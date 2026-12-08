@@ -1233,3 +1233,9 @@ a.accept-ans-v b{font-weight:700}
    否过什么、为什么:⛔ 再改措辞留在板顶 —— 12-04 已重排过一次(客户项目甲 红字墙坏例),他仍看不懂,因为这件事本来就不用他做;
    ⛔ 从 HTML 里删掉 —— wake-lines、_row_alert_refresh、接班换板顶都按它读写。 */
 [data-row-alerts], .head .eyebrow { display: none !important; }
+/* 1208 没在真入口试过 / 答应的钟点(kit paintTried;board.py _tried_row_apply 记在行上) */
+.tried-mark,.tried-card-mark{display:inline-block;margin:0 6px;padding:1px 8px;border-radius:5px;font-size:12px;font-weight:700;line-height:1.5;background:var(--warn-soft);color:var(--warn);border:1px solid var(--warn);vertical-align:1px}
+.tried-card-mark{align-self:flex-start;margin:0 0 4px;font-size:13px;padding:3px 10px}
+.promise-mark{display:inline-block;margin:0 6px;padding:0 6px;border-radius:4px;font-size:12px;color:var(--dim);border:1px solid var(--line);vertical-align:1px}
+.promise-mark.promise-late{background:var(--crit-soft);color:var(--crit);border-color:var(--crit);font-weight:700}
+.promise-mark.promise-moved,.nx-tag.nx-amber{background:var(--warn-soft);color:var(--warn);border-color:var(--warn);font-weight:700}

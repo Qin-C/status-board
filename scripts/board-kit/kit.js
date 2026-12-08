@@ -194,6 +194,74 @@
     while ((m = re.exec(text || ''))) { t = mdDate(m[1], m[2], 'past'); if (t !== null) return t; }
     return null;
   }
+  // ⭐⭐ 1208 没在真入口试过 / 答应的钟点(board.py _tried_gate / _tried_row_apply 记在行上,客户项目甲-总控 12-08 两件事):
+  //   data-untried ⇒ 行上和链着这一行的卡顶一枚「没在真入口试过」(补 --tried 后 board.py 摘掉 data-untried,牌子跟着没);
+  //   首屏「最近的进展」那一行也挂同一枚(扫一眼最容易把「原因找到并改了」读成已修好 —— 负责人 12-08 吃过的亏)。
+  //   data-eta-at(+ data-eta-at-new)⇒ 行上「答应 HH:MM」;钟点过了、球不在他身上:
+  //     没改过 ⇒ 红「过了答应的时刻 HH:MM」;说过赶不上、新钟点还没到 ⇒ 橙「原定 HH:MM 已过,改到 HH:MM」;新钟点也过了 ⇒ 红「过了答应的时刻 新(原定 旧)」。
+  //   首屏头部:过了答应时刻的单独说一句、不算进「等你」/「标红」的件数 —— 那是别的线没做到,机器已经去追,不要他动手。
+  //   否过什么、为什么:
+  //     ⛔ 牌子由 board.py 写死进卡的 HTML —— 补 --tried 时要回头改每张链着的卡,漏一张就留一块假牌子;读行上现成的属性现画,摘掉自然一致。
+  //     ⛔ 改了钟点、新钟点没到也标红(第一版)—— 冷读读成又一次失约;原钟点照样留着,换橙色写「已过,改到」。
+  //     ⛔ 过了答应时刻和「等你」合成一个「标红的共 N 件」(第一版)—— 冷读以为几件都要他做。
+  function promiseOf(r) {
+    var m = /^(\d{1,2}):(\d{2})$/.exec((r.getAttribute('data-eta-at') || '').trim());
+    var em = /^(\d{1,2})-(\d{1,2})$/.exec((r.getAttribute('data-eta') || '').trim()), day = (m && em) ? mdDate(em[1], em[2], 'near') : null;
+    if (day === null) return null;
+    var neu = (r.getAttribute('data-eta-at-new') || '').trim();
+    var nm = /^(\d{1,2}):(\d{2})$/.exec(neu), pad = function (h, mi) { return (h.length < 2 ? '0' + h : h) + ':' + mi; };
+    return { at: pad(m[1], m[2]), neu: nm ? pad(nm[1], nm[2]) : '',
+      due: new Date(day).setHours(+m[1], +m[2], 0, 0), neuDue: nm ? new Date(day).setHours(+nm[1], +nm[2], 0, 0) : null };
+  }
+  // 答应的钟点现在算哪一种:null(没答应 / 球在他身上 / 已收)· ok · moved(说过赶不上、新钟点没到)· late(过了,改过的按新钟点)
+  function promiseState(r, f, now) {
+    f = f || rowFacts(r); now = now || Date.now(); var p = promiseOf(r);
+    if (!p || !f.open || BALL_HIS[f.you || '']) return null;
+    if (p.neu && now < p.neuDue) return { kind: 'moved', p: p, label: '原定 ' + p.at + (now >= p.due ? ' 已过' : '') + ',改到 ' + p.neu };
+    if (p.neu) return { kind: 'late', p: p, label: '过了答应的时刻 ' + p.neu + '(原定 ' + p.at + ')' };
+    if (now >= p.due) return { kind: 'late', p: p, label: '过了答应的时刻 ' + p.at };
+    return { kind: 'ok', p: p, label: '答应 ' + p.at };
+  }
+  function promiseLate(r, f, now) {
+    var ps = promiseState(r, f, now);
+    return ps && ps.kind === 'late' ? { late: 1, promise: 1, label: ps.label } : null;
+  }
+  function paintTried() { try {
+    var now = Date.now(), untried = {};
+    document.querySelectorAll('.crow[data-ack]').forEach(function (r) {
+      Array.prototype.forEach.call(r.querySelectorAll('.tried-mark, .promise-mark'), function (x) { x.remove(); });
+      var b = r.querySelector('.txt > b'), at = b ? b.nextSibling : null, host = b ? b.parentNode : (r.querySelector('.txt') || r);
+      var un = r.getAttribute('data-untried');
+      if (un !== null) {
+        untried[r.getAttribute('data-ack')] = un;
+        var s = document.createElement('span'); s.classList.add('tried-mark'); s.textContent = '没在真入口试过';
+        s.title = '改了,还没在真入口用过一遍' + (un ? '。为什么:' + un : ''); host.insertBefore(s, at);
+      }
+      var ps = promiseOf(r) ? promiseState(r, null, now) : null, p = promiseOf(r);
+      if (p) {
+        var c = document.createElement('span'); c.classList.add('promise-mark');
+        if (ps && ps.kind === 'late') c.classList.add('promise-late');
+        if (ps && ps.kind === 'moved') c.classList.add('promise-moved');
+        c.textContent = ps ? ps.label : '答应 ' + p.at + (p.neu ? ',改到 ' + p.neu : '');
+        var ow = r.getAttribute('data-ontime-why'); if (ow) c.title = '赶不上:' + ow;
+        host.insertBefore(c, at);
+      }
+    });
+    document.querySelectorAll('.card').forEach(function (cd) {
+      var old = cd.querySelector('.tried-card-mark'); if (old) old.remove();
+      if (cd.querySelector('.crow')) return;                                    // 台账卡本身(行上已经有牌子)
+      var acks = [];
+      Array.prototype.forEach.call(cd.querySelectorAll('a[href^="#row-"]'), function (a) { acks.push(a.getAttribute('href').slice(5)); });
+      (cd.getAttribute('data-accept-rows') || '').split(/\s+/).forEach(function (k) { if (k) acks.push(k); });
+      var hit = acks.filter(function (k) { return Object.prototype.hasOwnProperty.call(untried, k); });
+      if (!hit.length) return;
+      var q = cd.querySelector('h2.q') || cd.querySelector('h2') || cd.querySelector('.body');
+      if (!q || !q.parentNode) return;
+      var s = document.createElement('span'); s.classList.add('tried-card-mark'); s.textContent = '没在真入口试过';
+      s.title = '这张卡说的那一行改了,还没在真入口用过一遍' + (untried[hit[0]] ? '。为什么:' + untried[hit[0]] : '');
+      if (q.matches && q.matches('.body')) q.insertBefore(s, q.firstChild); else q.parentNode.insertBefore(s, q);
+    });
+  } catch (e) {} }
   function fmtMD(ms) { var d = new Date(ms); return ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
   function liState(li) {
     var s = li.getAttribute('data-st'); if (s) return s;
@@ -2193,6 +2261,7 @@
   paintToc();
   paintBlocked();
   paintDoingTop();   // 1009:首屏「在做的」—— 必须在 paintBlocked 之后(它要贴在「卡着的」索引正下方)
+  paintTried();      // 1208:没在真入口试过 / 答应的钟点(见 promiseOf 上方)
   tameAll();
 
   // ⭐⭐⭐ 2026-10-06 负责人拍(状态板 v1.5):「要你的」卡上直接答 —— 点选项 / 自己写一段,点完当场记到本机,不靠 AI 回来改板。
@@ -4264,6 +4333,7 @@
         //   全是机器误报)。报警真要他管时机器会挂卡,上面 cardOf 那条照样标红。
         //   否过什么、为什么:⛔ 只把晚上报的预计日改到次日 —— 第二天没人收照样红,红的仍是他管不了的事。
         if (/^ntc-/.test(it.r.getAttribute('data-ack') || '') && !BALL_HIS[f.you || '']) return null;
+        var pl = promiseLate(it.r, f); if (pl) return pl;   // ⭐ 1208 过了答应的钟点(见 promiseOf 上方):比「过了预计」先判,标签说几点
         var wd = /^日子\s*[:：]\s*(\d{1,2})-(\d{1,2})/.exec(f.waitFor || ''), wdt = wd ? mdDate(wd[1], wd[2], 'near') : null;
         // ⭐ 1208 等的日子早于预计日 = 挪预计日时漏改的旧日子(负责人 12-08 本线 r1128-c9ab:等 12-06、预计 12-12,标「过了预计 2 天」)⇒ 按预计日判。
         //   否过什么、为什么:⛔ 取两个日子里早的那个 —— 就是这次的错;写板端(board.py _wait_day_stale)同时改掉 / 拒写,lint 报存量。
@@ -4336,6 +4406,8 @@
       }
       var hm = function (t) { var d = new Date(t); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); };
       all.forEach(function (x) { x.his = hisOf(x.it.r); x.red = dgRed(x.it); });
+      // ⭐ 1208 冷读:说过赶不上、新钟点还没到 ⇒ 不红,橙色标签「原定 HH:MM 已过,改到 HH:MM」(见 promiseOf 上方)
+      all.forEach(function (x) { var ps = x.red || x.done ? null : promiseState(x.it.r, x.it.f); x.amber = ps && ps.kind === 'moved' ? ps.label : ''; });
       // ⭐⭐⭐ 1207 「最近的进展」改成一眼读得懂(负责人 12-07 15:2x 在示例-选品:「你这个最近的进展啊，这个也太多太多……这都什么玩意？……
       //   你这玩意能是你人能看的东西吗？」)。12-07 那块板的四处毛病和这里的改法:
       //   ① 头部一段塞了 6 个数(在办 / 你说过 / 过 2 小时 / 3 小时 / 今天做完 / 拖久)⇒ 只留一句:有标红的写「先看「哪件」:为什么红」,
@@ -4354,20 +4426,25 @@
       var reds = all.filter(function (x) { return x.red; }).sort(function (a, b) {
         return ((b.red.you || 0) - (a.red.you || 0)) || ((b.his ? 1 : 0) - (a.his ? 1 : 0)) || ((b.red.late || 0) - (a.red.late || 0));
       });
+      var amber = all.filter(function (x) { return !x.red && x.amber; });   // 1208:改了钟点的排在红的后面先露
       var his = all.filter(function (x) { return !x.red && x.his; }).sort(function (a, b) { return (b.his.open - a.his.open) || ((b.his.at || 0) - (a.his.at || 0)); });
       var calm = all.filter(function (x) { return !x.red && !x.his && moved(x) !== null; }).sort(function (a, b) { return moved(b) - moved(a); });
       var vis = [], inVis = typeof Set === 'function' ? new Set() : null;
       var take = function (x) { if (vis.length >= DG_VIS || (inVis && inVis.has(x))) return; vis.push(x); if (inVis) inVis.add(x); };
       // 1207 复核:头部写「标红的共 10 件」、列表只露 4 件红的,另 6 件折进「其余 30 件」,他找不到 ⇒ 红行全部先露(到 DG_VIS 为止),再放他说过的非红行;
       //   红行超过 DG_VIS 时头部明说「标红 N 件,这里先列 M 件」(M = 实际露出的红行数)。否过:⛔ 红行单独再给一个上限(原 RED_SHOW 4)—— 头部的数和看得见的红行对不上
-      reds.forEach(take); his.forEach(take); calm.forEach(take); all.forEach(take);   // 最后一轮补没记过动静的,别让列表空着
-      var redVis = vis.filter(function (x) { return x.red; }).length;
+      reds.forEach(take); amber.forEach(take); his.forEach(take); calm.forEach(take); all.forEach(take);   // 最后一轮补没记过动静的,别让列表空着
+      // ⭐ 1208 冷读:过了答应时刻(别的线没做到、机器已追)不算进头部「标红」的件数,另起一句说「不用你」;只剩它时头部不写「先看」
+      var owed = reds.filter(function (x) { return x.red.promise; }), redsH = reds.filter(function (x) { return !x.red.promise; });
+      var redVis = vis.filter(function (x) { return x.red && !x.red.promise; }).length;
+      var owedSay = owed.length ? '过了答应时刻 ' + owed.length + ' 件 · 不用你,机器已追' : '';
       var say;
-      if (reds.length) {
-        var r0 = reds[0], n0 = rowName(r0.it.r, r0.it.title || rowTitleText(r0.it.r));
-        say = '先看「' + n0 + '」:' + redSay(r0) + (reds.length > redVis ? '(标红 ' + reds.length + ' 件,这里先列 ' + redVis + ' 件)'
-          : reds.length > 1 ? '(标红的共 ' + reds.length + ' 件)' : '') + '。';
-      } else say = null;   // 见下面 shownLatest:列表画完再填
+      if (redsH.length) {
+        var r0 = redsH[0], n0 = rowName(r0.it.r, r0.it.title || rowTitleText(r0.it.r));
+        say = '先看「' + n0 + '」:' + redSay(r0) + (redsH.length > redVis ? '(标红 ' + redsH.length + ' 件,这里先列 ' + redVis + ' 件)'
+          : redsH.length > 1 ? '(标红的共 ' + redsH.length + ' 件)' : '') + '。' + (owedSay ? owedSay + '。' : '');
+      } else if (owedSay) say = '没有等你的;' + owedSay + '。';
+      else say = null;   // 见下面 shownLatest:列表画完再填
       // 头部和每行的状态字同一口径(1207 复核 ②⑥):红的只有「等你」和过了预计;头部写「等你定 / 等你做」,行上状态字写「等你」、下面一句写「要你定」
       function redSay(x) { return x.red.you ? '等' + String(x.red.label || '要你看卡').replace(/^要?你/, '你') : x.red.label; }
       // 1207 复核四轮 ⑦:模板拼「在等 / 等 / 经」后面接中文不留空格(「在等状态板」);接英文、数字照旧空一格(「在等 PR #5736」)
@@ -4424,6 +4501,7 @@
         if (x.red && x.red.you) return { tag: '等你', wait: x.red.label };
         wt = waitTxt(it); dp = dayParts(it);
         if (x.red && x.red.late) return { tag: x.red.label, wait: dp ? dp.full : wt ? cjkJoin('在等', wt) : '', wf: dp ? '' : wt };
+        if (x.amber) return { tag: x.amber, wait: dp ? dp.full : wt ? cjkJoin('在等', wt) : '', wf: dp ? '' : wt, amber: 1 };   // 1208 改了钟点、新钟点没到
         if (dp) return { tag: dp.tag, wait: dp.why };
         if (!wt) return { tag: '', wait: '' };
         if (Array.from(wt).length <= 8) return { tag: cjkJoin('等', wt), wait: '' };
@@ -4584,9 +4662,15 @@
         if (S.tag) {
           tg = el('span', 'nx-tag fsx-dg-st', S.tag);
           if (x.red) tg.classList.add('nx-red');
+          if (S.amber) tg.classList.add('nx-amber');
           t.appendChild(tg);
         }
         t.appendChild(document.createTextNode(rowName(r, full)));
+        // ⭐ 1208 冷读:首屏这一行也挂「没在真入口试过」(同 paintTried 的行上那枚),别让「原因找到并改了」被扫成已修好
+        if (r.getAttribute('data-untried') !== null) {
+          var tm = el('span', 'tried-mark', '没在真入口试过'); tm.title = '改了,还没在真入口用过一遍' + (r.getAttribute('data-untried') ? '。为什么:' + r.getAttribute('data-untried') : '');
+          t.appendChild(tm);
+        }
         // 1207 复核五轮 ③(并排冷读:「你说 / 你问」署名不一致):行尾不再写「你问 / 你说」这类署名,他问的那件只留提问那天的日期小灰字
         //   (他问的事看标题本身是问句就认得出);别线转来的「经 X」照旧(那是出处,不是署名)。
         //   否过什么:⛔ 按 data-asked 写「你问」(四轮)—— 只有一部分行记了 --asked,同样是他问的,有的标有的不标,读着不一致。
@@ -4622,7 +4706,7 @@
         });
         return best;
       }
-      var blk = el('section', 'fsx-blk fsx-digest ' + (reds.length ? 'fsx-red' : 'fsx-teal')); blk.id = 'fsx-host-digest';
+      var blk = el('section', 'fsx-blk fsx-digest ' + (redsH.length ? 'fsx-red' : owed.length ? 'fsx-amber' : 'fsx-teal')); blk.id = 'fsx-host-digest';
       var h = el('div', 'fsx-h'), ht = el('div', 'fsx-ht');
       ht.appendChild(el('strong', '', '最近的进展'));
       var sayEl = el('small', 'fsx-dg-say', say || ''); ht.appendChild(sayEl);

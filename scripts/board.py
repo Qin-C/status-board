@@ -8374,7 +8374,8 @@ BOARD_PROSE_ARGS = {      # 会印到他板上的文字参数:参数 ⇒ argpars
             "--situation": "situation", "--fixed": "fixed", "--did": "did", "--table": "table", "--left": "left", "--todo": "todo", "--drop": "drop", "--see": "see", "--freq": "freq", "--proved": "proved",
             "--why-not-direct": "why_not_direct", "--check": "check", "--title": "title", "--say": "say", "--sum": "sum", "--act": "act",
             "--wait-for": "wait_for", "--escalate": "escalate", "--chase": "chase", "--why": "push_why", "--checked": "checked", "--eta-what": "eta_what",
-            "--now": "col_now", "--next": "col_next", "--need-you": "col_you", "--name": "row_name"},
+            "--now": "col_now", "--next": "col_next", "--need-you": "col_you", "--name": "row_name",
+            "--tried": "tried", "--untried": "untried", "--on-time": "on_time"},
     "answer": {"--res": "res", "--why": "why", "--why-add": "why_add", "--sum": "sum", "--no-followup": "no_followup"},
     "head": {"--say": "say", "--dir": "dir_", "--main": "main", "--from": "frm"},
     "dir": {"--set": "set_"},
@@ -12311,6 +12312,7 @@ def cmd_wake_lines(dry=False, sess_dir=None, now=None):
         ("accept-retry", lambda: (_accept_pending_retry(now=now, sess_dir=sess_dir, dry=dry, deadline=deadline),
                                   _accept_line_rejects(_wake_board_map(), now=now, dry=dry, deadline=deadline))),
         ("chase", chase),
+        ("ontime", lambda: _wake_ontime(dry=dry, sess_dir=sess_dir, now=now, deadline=deadline)),   # 1208 答应的钟点(见 _wake_ontime)
         ("maintenance", lambda: None if dry else _wake_maintenance(now, deadline)),
     ]
     # 否过什么、为什么：每轮固定从回答开头跑，会反复饿死后面的阶段。
@@ -13453,7 +13455,7 @@ def _row_argument_problems(after, no_after, status, you, no_you, eta, say, act, 
     if you is not None and no_you:
         add("row-you-conflict", "--you 和 --no-you 只能给一个")
     if eta is not None and not re.fullmatch(r"\d{1,2}-\d{1,2}", str(eta).strip()):
-        add("row-eta-format", "--eta 要写成 MM-DD(现在是「%s」)" % eta)
+        add("row-eta-format", "--eta 要写成 MM-DD,带钟点写 \"MM-DD HH:MM\" 或当天的 \"HH:MM\"(现在是「%s」)" % eta)
     _pu = [m.group(0) for t in (say, act, wait_for) for m in _PROPOSAL_URL_RE.finditer(str(t or ""))]
     if _pu:
         add("row-proposal-url", "行的文字里写着方案板网址(%s)—— 写进去是一串点不动的字,lint 也会报错。\n"
@@ -21502,12 +21504,438 @@ def _row_col_hints(f, *, new=False, title=None, name=None, given=None, say_given
     return out
 
 
+# ⭐⭐ 1208 完工说法要带真入口证据(客户项目甲-总控 12-08 两件:
+#   ①「点重启更新没反应」15:15 --now 写「原因找到并修好」、15:39 新行标题「已修(PR #378)」—— 手上只有 146 项单元测试,
+#     从没在真 Windows 上点过;负责人据此对同事说能自动更新了,16:31 真机装不上。
+#   ② 16:03 --now「向导真点了:44 段在」只数了段数,没打开任何一段)。
+#   规则:写板文字里出现完工说法(_TRIED_WORD)⇒ 必须同时给 --tried "<真入口>:<怎么用了一遍> → <看到什么>";
+#     还没在真入口试 ⇒ 写 --untried "<为什么没试>",这时那些文字里不许有完工说法(改写成「改了,还没在真入口试」),
+#     行和挂着这一行的卡顶出牌子「没在真入口试过」(kit paintTried),之后补 --tried 自动摘。
+#   查哪些写入口(_TRIED_FIELDS):row 的 --now、--say 首句(给了 --now 就查 --now)、--new 的 --title、--name,
+#     --review 的 --got / --answer 首句 / --fixed / --did(--q 是请他验收的那一问,不查:做到哪写在 --got 里,查 --got)。
+#   不算:「」『』“”引号里的;转述别人的(「你 X 说:…」「同事反馈…」到句末);紧挨在前面的否定(没 / 未 / 还没 / 不 / 别 …)和将来 / 要求(等 / 待 / 争取 / 如果 / X 前 / 直接 / 尽快 …);
+#     后面跟「后 / 再 / 吗 / ?」;机器报告行、--covered-by(他点过通过)、--drop、--small(小修卡,他在卡上逐件「都看一眼」)。
+#   每次命中(放行 / 拒写 / 走 --untried)记一行状态目录下的 tried-gate.jsonl,12-15 拿它看误拦。
+#   否过什么、为什么(状态板线 12-08 任务书,事实清单 客户项目甲-f3a1):
+#     ⛔ 先只记一周再拦 —— 这次已经造成对外说错话(负责人对同事说能自动更新了),属「正在造成破坏」的例外;
+#     ⛔ 只查 --review —— 两次事故的完工话都写在 --now / 新行标题里,没走 --review,--see / --img 一次没碰到;
+#     ⛔ 把这些词并进 --live 那道(_LIVE_WORD)—— --live 要线上读回的版本,修好还没上线的事拿不出,只能乱填;这里要的是在哪个真入口用过一遍;
+#     ⛔ 只查 --tried 填没填 —— 「146 项测试全部通过」「已验证」也算填了,所以按 _tried_problem 判空话。
+TRIED_GATE_LOG = "tried-gate.jsonl"
+_TRIED_WORD = re.compile(
+    r"(?:已(?:经)?)?修好(?:了)?|已(?:经)?修(?:复|正)?(?![改订饰建理剪补整葺缮])|修复了|搬(?:好|完)(?:了)?|已(?:经)?搬(?:进|过|好|完)"
+    r"|(?:做|改|弄|装)好了|(?:能|可以)(?:正常)?(?:用|装|安装|更新|自动更新)了|都在(?=了|$|[，,。；;！!、\s）)」])"
+    r"|已(?:经)?解决|解决了|(?:已(?:经)?)?搞定(?:了)?|真(?:点|试|测|用|装)(?:了|过)|实测(?:通过|没问题|正常|过了)")
+_TRIED_QUOTE = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|\"[^\"]*\"")
+# 转述别人的话(「你 12-08 11:4x 说:修好别等晚上」「你交代:VPN 彻底修好」「同事反馈已修好」)到句末都不算本线的完工说法(12-08 回放全机各板,误拦全是这种)
+_TRIED_SAID = re.compile(r"(?:你|他们?|她|对方|同事|负责人|客户|用户)(?:\d{1,2}:\d|[^。！？!?\n:：「」]){0,24}?(?:说|问|交代|要求|让|提|反馈|报)(?:的|了|过)?\s*[:：]?[^。！？!?\n]*")
+_TRIED_NEG = re.compile(r"(?:(?:没(?:有)?|未|尚未|还没(?:有)?|不|别|无法|没能)[^，,。；;！!？?、]{0,6}"
+                        r"|等(?:到)?|待|要|争取|准备|计划|预计|如果|若|一旦|假如|以为|是否|能否|能不能|确认|核对|验证|才能|需要"
+                        r"|前|之前|直接|尽快|赶紧|马上|先|去|再)\s*$")
+_TRIED_AFTER = re.compile(r"^\s*(?:之?后|以后|再|才|之?前|没(?:有)?|了?吗|了?么|了没|与否|[?？])")
+_TRIED_FIELDS = (("--now", "col_now", False), ("--say", "say", True), ("--title", "title", False), ("--name", "row_name", False),
+                 ("--got", "got", False), ("--answer", "answer", True), ("--fixed", "fixed", False), ("--did", "did", False))
+_TRIED_TESTY = re.compile(r"单元测试|单测|自测|自检|selftest|unit\s*tests?|\btests?\b|测试|用例|npm\s+(?:run\s+)?test\w*|pytest|jest|\bci\b|lint|编译|构建|\bbuild\b", re.I)
+_TRIED_FILLER = re.compile(r"\d+(?:\.\d+)*\s*(?:项|条|个|例|处|次|轮|遍)?|全部|全都|全|都|均|已经|已|了|过|通过|绿|\bok\b|没问题|正常|无误|成功|完成"
+                           r"|验证|核对|核过|核|验过|验|确认|测过|跑过|跑|一遍|一次|结果|也|并|和|且|在|上|里", re.I)
+_TRIED_USE = re.compile(r"点|打开|安装|装|登录|登入|发|输入|扫|进入|进|拖|选|上传|下载|播放|开|走|试|翻|拍|切|填|拨|连|看")
+_TRIED_ARROW = re.compile(r"\s*(?:→|->|=>|⇒)\s*")
+TRIED_EXAMPLE = "在一台真 Windows 笔记本上装 1.5.21,点「重启更新」 → 重启后关于页显示 1.5.21"
+TRIED_HOLE = "<真入口>:<怎么用了一遍> → <看到什么>"
+UNTRIED_HOLE = "<为什么没在真入口试>"
+UNTRIED_SAY = "改了,还没在真入口试"
+
+
+def _tried_first(text):
+    return re.split(r"[。！？!?\n]", str(text or ""), maxsplit=1)[0]
+
+
+def _tried_hits(text):
+    """文字里的完工说法 ⇒ [词];引号里的、前面否定 / 将来、后面「后 / 再 / 吗」的不算。纯函数。"""
+    t = _TRIED_SAID.sub("", _TRIED_QUOTE.sub("", _html_unescape_attr(text)))
+    out = []
+    for clause in re.split(r"[，,。；;！!？?\n]", t):
+        for m in _TRIED_WORD.finditer(clause):
+            if _TRIED_NEG.search(clause[:m.start()]) or _TRIED_AFTER.match(clause[m.end():]):
+                continue
+            out.append(m[0])
+    return out
+
+
+def _tried_field_hits(o):
+    """[(参数, dest, 第几条, 词, 原文)]:按 _TRIED_FIELDS 查这次写板给的文字。纯函数。"""
+    out = []
+    for flag, dest, first in _TRIED_FIELDS:
+        value = getattr(o, dest, None)
+        if value is None:
+            continue
+        if dest == "say" and getattr(o, "col_now", None) is not None:
+            continue                                   # 给了 --now 就查现状那一栏,--say 余下是下一步 / 背景
+        if dest == "title" and not getattr(o, "new", False):
+            continue
+        if dest in ("got", "answer", "fixed", "did") and not getattr(o, "review", False):
+            continue
+        for i, one in enumerate(value if isinstance(value, (list, tuple)) else [value]):
+            text = str(one or "")
+            for word in _tried_hits(_tried_first(text) if first else text):
+                out.append((flag, dest, i, word, text))
+    return out
+
+
+def _tried_meaningful(text):
+    t = _TRIED_FILLER.sub("", _TRIED_TESTY.sub("", str(text or "")))
+    return len(re.findall(r"[一-鿿A-Za-z]", t))
+
+
+def _tried_problem(text):
+    """--tried 是空话 ⇒ 一句人话说缺什么;合格 ⇒ None。纯函数。"""
+    t = " ".join(str(text or "").split())
+    parts = _TRIED_ARROW.split(t, maxsplit=1)
+    if len(parts) < 2:
+        if _tried_meaningful(t) < 4 or _TRIED_TESTY.search(t):
+            return "--tried「%s」只说了测过 / 验过,没写在哪个真入口怎么用了一遍、看到了什么。单元测试、自检、「已验证」都不算在真入口用过" % _clause(t, 30)
+        return "--tried 缺「→ 看到什么」:写成「%s」" % TRIED_HOLE
+    left, right = parts[0], parts[1]
+    rest = _TRIED_TESTY.sub("", left)
+    if _tried_meaningful(left) < 4 or (_TRIED_TESTY.search(left) and not _TRIED_USE.search(rest)):
+        return "--tried「%s」箭头前只写了测试 / 验证,没写在哪个真入口、怎么用了一遍。单元测试、自检、「已验证」都不算在真入口用过" % _clause(left, 30)
+    if _tried_meaningful(right) < 2:
+        return "--tried 箭头后要写看到了什么(界面上显示什么、结果是什么),「%s」不算" % _clause(right, 20)
+    return None
+
+
+def _untried_rewrite(text, first):
+    """把完工说法换成「改了,还没在真入口试」;first=True 只改首句。"""
+    def sub(t):
+        def one(clause):
+            def rep(m):
+                if _TRIED_NEG.search(clause[:m.start()]) or _TRIED_AFTER.match(clause[m.end():]):
+                    return m[0]
+                return "还没在真入口试" if re.match(r"都在|真|实测", m[0]) else UNTRIED_SAY
+            return _TRIED_WORD.sub(rep, clause)
+        quoted = []
+        t = _TRIED_QUOTE.sub(lambda m: quoted.append(m[0]) or "\0%d\0" % (len(quoted) - 1), t)
+        t = _TRIED_SAID.sub(lambda m: quoted.append(m[0]) or "\0%d\0" % (len(quoted) - 1), t)
+        t = "".join(one(p) if i % 2 == 0 else p for i, p in enumerate(re.split(r"([，,。；;！!？?\n])", t)))
+        return re.sub(r"\0(\d+)\0", lambda m: quoted[int(m[1])], t)
+    parts = re.split(r"([。！？!?\n])", text, maxsplit=1)
+    if not first or len(parts) == 1:
+        return sub(text)
+    return sub(parts[0]) + parts[1] + parts[2]
+
+
+def _tried_log(checks, hits, verdict, tried=None, untried=None):
+    """命中记一行 tried-gate.jsonl。预检 / 自动改写试跑不记;临时板只在状态目录也是临时目录时记(别把自检写进真日志)。"""
+    if checks is None or checks.preview:
+        return
+    o = checks.original
+    path = os.path.realpath(str(getattr(o, "path", "") or ""))
+    state = BP.state(TRIED_GATE_LOG)
+    if path.startswith(_tmp_roots()) and not os.path.realpath(state).startswith(_tmp_roots()):
+        return
+    try:
+        os.makedirs(os.path.dirname(state), exist_ok=True)
+        with open(state, "a", encoding="utf-8") as fh:
+            for flag, _dest, _i, word, text in hits or [(None, None, None, None, None)]:
+                fh.write(json.dumps(dict(ts=datetime.datetime.now().isoformat(timespec="seconds"), board=os.path.basename(path),
+                                         row=getattr(o, "ack", None) or ("(新行)" if getattr(o, "new", False) else None),
+                                         field=flag, word=word, text=text, verdict=verdict,
+                                         tried=tried or None, untried=untried or None), ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _tried_gate(checks, *, skip=False):
+    """写板前查完工说法(见上面 1208 那段)。问题进 checks;返回判定(None = 没命中也没给 --tried / --untried)。"""
+    o = checks.original
+    tried = " ".join(str(getattr(o, "tried", None) or "").split())
+    untried = " ".join(str(getattr(o, "untried", None) or "").split())
+    given_tried, given_untried = getattr(o, "tried", None) is not None, getattr(o, "untried", None) is not None
+    hits = [] if skip else _tried_field_hits(o)
+    before = len(checks.items)
+    if given_tried and given_untried:
+        checks.add("tried-conflict", "--tried 和 --untried 只能给一个:在真入口用过一遍就写 --tried,没用过写 --untried")
+    if given_tried and (problem := _tried_problem(tried)):
+        checks.add("tried-hollow", "缺 --tried 的真入口证据:" + problem + "。\n  合格的例子:--tried \"%s\"\n  还没在真入口试过 ⇒ 去掉 --tried,改写 --untried \"%s\""
+                   % (TRIED_EXAMPLE, UNTRIED_HOLE))
+        checks.holes["tried"] = TRIED_HOLE
+    if given_untried and _tried_meaningful(untried) < 2 and not re.search(r"\d", untried):
+        checks.add("untried-reason", "--untried 要写为什么没在真入口试(例「没有 Windows 机器,等同事明早装」)")
+        checks.holes["untried"] = UNTRIED_HOLE
+    if hits:
+        flag, dest, _i, word, _text = hits[0]
+        words = "、".join(dict.fromkeys("「%s」(%s)" % (w, f) for f, _d, _n, w, _t in hits))
+        rewrites = {}
+        for f, d, _n, _w, _t in hits:
+            first = any(x[0] == f and x[2] for x in _TRIED_FIELDS)
+            value = getattr(o, d)
+            rewrites[d] = ([_untried_rewrite(str(v or ""), first) for v in value] if isinstance(value, (list, tuple))
+                           else _untried_rewrite(str(value or ""), first))
+        if given_untried:
+            checks.add("untried-claim", "写了 --untried(还没在真入口试),%s 就不能说成做好了:%s 是完工说法。"
+                       "改写成「%s」,他看了才知道还不能对外说。" % (flag, words, UNTRIED_SAY))
+            checks.edits.update(rewrites)
+        elif not given_tried:
+            alt = dict(vars(o) | checks.edits | rewrites | {"untried": UNTRIED_HOLE, "tried": None, "check_only": False})
+            checks.add("tried-missing", "缺 --tried。%s 是完工说法,说做好了要带在真入口用过一遍的证据:--tried \"%s\""
+                       "(例:%s)。单元测试、自检、「已验证」不算。\n  还没在真入口试过 ⇒ 别说做好了,照下面这条写(换掉占位):\n  %s"
+                       % (words, TRIED_HOLE, TRIED_EXAMPLE, _write_cli(*checks.command_argv(alt))))
+            checks.holes["tried"] = TRIED_HOLE
+    rejected = len(checks.items) > before
+    verdict = ("reject" if rejected else "untried" if given_untried else "pass") if (hits or given_tried or given_untried) else None
+    if hits or given_untried:
+        _tried_log(checks, hits, verdict, tried, untried)
+    return verdict
+
+
+# ⭐⭐ 1208 预计可以带钟点(客户项目甲-总控 12-08:负责人 15:47 要 16:30 前给版本,那条线 15:50 说「16:10 核一次,保证 16:30 有能装的版本」,
+#   16:10 没核,16:27 才说赶不上,第一次说的还不是真原因)。
+#   --eta "12-08 16:30" / "16:30"(当天)⇒ data-eta 照旧 MM-DD,钟点记 data-eta-at;行上显示「答应 HH:MM」。
+#   到点前 ONTIME_WARN_MIN 分钟还没交验收 ⇒ wake-lines 的 ontime 段叫醒那条线(走到点该追同一条送达路:开着的会话直发,不在投信箱),
+#     要它当轮写 --on-time "赶得上" 或 --on-time "赶不上:<卡在哪>,改到 HH:MM";赶不上 ⇒ 原答应的钟点不动,另记 data-eta-at-new。
+#   到点还没交验收 ⇒ 他首屏那一行标红「过了答应的时刻 HH:MM」(kit dgRed / promiseLate)。
+#   否过什么、为什么:
+#     ⛔ 钟点写进 data-eta —— 全仓几十处按 MM-DD 解析 data-eta(_eta_pushed、kit mdDate…),塞钟点会让它们全都认不出预计日;
+#     ⛔ 并进「到点该追」那一轮 —— 那条一天一条线只叫一次、按天去重,赶不上 20 分钟的窗口;另一个暂存在改那段,这里只加独立一段;
+#     ⛔ 写了「赶不上」就把答应的钟点改成新的 —— 他要看到的是「答应了什么、没做到」,所以原钟点留着、新钟点另记。
+ONTIME_WARN_MIN = 20   # 暂定、未验证:到点前 20 分钟叫醒,够写一句赶不赶得上、赶不上还来得及先告诉他;12-15 看 tried-gate / 叫醒记录再定
+ONTIME_TICK_S = 120    # 依据: 窗口 20 分钟,2 分钟扫一轮最多晚 2 分钟;每轮读全机板,别跟着 30 秒一轮的回答转发跑
+_ETA_AT_RE = re.compile(r"^\s*(?:(\d{1,2})-(\d{1,2})\s+)?(\d{1,2})[:：](\d{2})\s*$")
+_ONTIME_RE = re.compile(r"^\s*(赶得上|赶不上)\s*(?:[:：，,]\s*(.*?))?\s*$", re.S)
+_ONTIME_NEW = re.compile(r"[，,;；\s]*改(?:到|成)\s*(\d{1,2})[:：](\d{2})\s*[。.]?\s*$")
+ONTIME_HELP = "--on-time 只认两种写法:「赶得上」,或「赶不上:<卡在哪>,改到 HH:MM」"
+
+
+def _promise_normalize(a, checks=None, today=None):
+    """--eta 带钟点 ⇒ a.eta 改成 MM-DD、钟点放 a._eta_at;改好的命令里仍是原写法。不带钟点 / 写错 ⇒ 原样(格式错交给原检查)。"""
+    a._eta_at = None
+    raw = str(getattr(a, "eta", None) or "").strip()
+    m = _ETA_AT_RE.match(raw)
+    if not m or int(m[3]) > 23 or int(m[4]) > 59:
+        return
+    day = today or datetime.date.today()
+    a.eta = "%02d-%02d" % (int(m[1]), int(m[2])) if m[1] else day.strftime("%m-%d")
+    a._eta_at = "%02d:%02d" % (int(m[3]), int(m[4]))
+    if checks is not None:
+        checks.original.eta, checks.original._eta_at = a.eta, a._eta_at
+        checks.edits.setdefault("eta", raw)
+
+
+def _ontime_parse(text):
+    """--on-time ⇒ ("ok"|"miss", 卡在哪, 新钟点) 或 (None, 报错, None)。纯函数。"""
+    m = _ONTIME_RE.match(str(text or ""))
+    if not m:
+        return None, ONTIME_HELP, None
+    if m[1] == "赶得上":
+        return "ok", (m[2] or "").strip() or None, None
+    rest = m[2] or ""
+    n = _ONTIME_NEW.search(rest)
+    why = rest[:n.start()].strip(" ,，;；。") if n else rest.strip()
+    if not n or int(n[1]) > 23 or int(n[2]) > 59:
+        return None, "--on-time 写了赶不上,要带新钟点:「赶不上:<卡在哪>,改到 HH:MM」", None
+    if len(re.findall(r"[一-鿿A-Za-z0-9]", why)) < 2:
+        return None, "--on-time 写了赶不上,要写卡在哪(真原因):「赶不上:<卡在哪>,改到 HH:MM」", None
+    return "miss", why, "%02d:%02d" % (int(n[1]), int(n[2]))
+
+
+def _ontime_gate(checks):
+    ot = getattr(checks.original, "on_time", None)
+    if ot is None:
+        return
+    kind, why, _new = _ontime_parse(ot)
+    if kind is None:
+        checks.add("on-time-format", why)
+        checks.holes["on_time"] = "赶不上:<卡在哪>,改到 <HH:MM>"
+    if getattr(checks.original, "new", False):
+        checks.add("on-time-new", "--on-time 答的是已有行答应的钟点赶不赶得上;新行用 --eta \"MM-DD HH:MM\" 答应钟点")
+
+
+def _tried_row_apply(out, a, notes, old_fact=None):
+    """写板最后一步:行上记 --tried / --untried 牌子、答应的钟点、赶不赶得上。行号已定(新行也有)。"""
+    tried = " ".join(str(getattr(a, "tried", None) or "").split())
+    untried = " ".join(str(getattr(a, "untried", None) or "").split())
+    at, ot = getattr(a, "_eta_at", None), getattr(a, "on_time", None)
+    if not (tried or untried or at or ot is not None or getattr(a, "eta", None)):
+        return out
+    ra, rb, _rz = _row_span(out, a.ack)
+    tag = out[ra:rb]
+    def attr(name):
+        m = _row_attr_pattern(name).search(tag)
+        return _html_unescape_attr(m.group(1)) if m else None
+    stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")
+    if tried:
+        if attr("data-untried") is not None:
+            notes.append("在真入口试过了,摘掉「没在真入口试过」牌子")
+        tag = _attr_set(_attr_set(_attr_set(tag, "data-untried", None), "data-tried", _clause(tried, 120)), "data-tried-at", stamp)
+    elif untried:
+        tag = _attr_set(_attr_set(tag, "data-untried", _clause(untried, 80)), "data-tried", None)
+        notes.append("行和卡顶挂「没在真入口试过」牌子(之后补 --tried 自动摘)")
+    promise_attrs = ("data-eta-at", "data-eta-at-set", "data-eta-at-new", "data-ontime", "data-ontime-for", "data-ontime-why", "data-ontime-at")
+    if at:
+        for name in promise_attrs:
+            tag = _attr_set(tag, name, None)
+        tag = _attr_set(_attr_set(tag, "data-eta-at", at), "data-eta-at-set", stamp)
+        notes.append("答应 %s %s 交;到点前 %d 分钟还没交验收会叫醒本线问赶不赶得上" % (a.eta, at, ONTIME_WARN_MIN))
+    elif getattr(a, "eta", None) and attr("data-eta-at") and old_fact and a.eta != (old_fact.get("eta_raw") or a.eta):
+        for name in promise_attrs:                     # 改了日子却没再写钟点 ⇒ 原来答应的钟点不再算数
+            tag = _attr_set(tag, name, None)
+        notes.append("预计日改了、没写钟点 ⇒ 原答应的钟点撤掉")
+    if ot is not None:
+        kind, why, new = _ontime_parse(ot)
+        promise = attr("data-eta-at")
+        if not promise:
+            die("行 %s 没答应过钟点,--on-time 无从答。先 --eta \"MM-DD HH:MM\" 写答应几点交。" % a.ack)
+        due = attr("data-eta-at-new") or promise
+        tag = _attr_set(_attr_set(_attr_set(tag, "data-ontime", kind), "data-ontime-for", due), "data-ontime-at", stamp)
+        tag = _attr_set(tag, "data-ontime-why", _clause(why, 60) if why else None)
+        if kind == "miss":
+            tag = _attr_set(tag, "data-eta-at-new", new)
+            notes.append("赶不上答应的 %s:原钟点留着,新钟点 %s;到点前 %d 分钟再问一次" % (promise, new, ONTIME_WARN_MIN))
+        else:
+            notes.append("记下赶得上 %s;到点还没交验收他首屏标红" % due)
+    return out[:ra] + tag + out[rb:]
+
+
+def _ontime_due(attrs, f, now_dt):
+    """这一行该不该问赶不赶得上 ⇒ (答应的钟点, 现在要赶的钟点, 还剩几分钟);不该 ⇒ None。纯函数。"""
+    if not f.get("open") or not attrs.get("data-eta-at"):
+        return None
+    if f.get("you") in ROW_YOU_MINE:
+        return None                                    # 球在他那边(已交验收 / 等他拍 / 等他动手)
+    m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", str(f.get("eta_raw") or ""))
+    if not m or (int(m[1]), int(m[2])) != (now_dt.month, now_dt.day):
+        return None
+    promise, due = attrs["data-eta-at"], attrs.get("data-eta-at-new") or attrs["data-eta-at"]
+    hh, mi = (int(x) for x in due.split(":"))
+    due_dt = now_dt.replace(hour=hh, minute=mi, second=0, microsecond=0)
+    warn = due_dt - datetime.timedelta(minutes=ONTIME_WARN_MIN)
+    if now_dt < warn or attrs.get("data-ontime-for") == due:
+        return None
+    set_at = attrs.get("data-ontime-at") if attrs.get("data-eta-at-new") else attrs.get("data-eta-at-set")
+    try:
+        if set_at and datetime.datetime.fromisoformat(set_at) >= warn:
+            return None                                # 窗口里才答应的钟点,刚说过,不再问
+    except ValueError:
+        pass
+    return promise, due, int((due_dt - now_dt).total_seconds() // 60)
+
+
+def _ontime_text(line, items, code):
+    import shlex as _shx
+    out = ["【要你做#%s】%s【答应的钟点快到了】下面 %d 件你答应了几点交,还没交验收。这一轮就在板上写一句赶不赶得上"
+           "(改板就是回复,不用回【回执】;没写算没处理,到点还没交验收他首屏标红「过了答应的时刻」):" % (code, ("发给 %s:" % line) if line else "", len(items))]
+    for i, (bp, f, (promise, due, left)) in enumerate(items, 1):
+        base = ["row", bp, "--ack", f["ack"], "--on-time"]
+        out.append("%d. %s 行 %s「%s」答应 %s%s,%s" % (
+            i, os.path.basename(bp), f["ack"], _clause(_html_unescape_attr(f.get("title")), 30), promise,
+            ("(上次改到 %s)" % due) if due != promise else "", ("还有 %d 分钟" % left) if left >= 0 else "已经过了 %d 分钟" % -left))
+        out.append("   赶得上:python3 ~/.claude/scripts/board.py " + _shx.join(base + ["赶得上"]))
+        out.append("   赶不上:python3 ~/.claude/scripts/board.py " + _shx.join(base + ["赶不上:<卡在哪>,改到 <HH:MM>"]))
+    out.append("做完了就直接交验收(row --review),不用再答。")
+    return "\n".join(out)
+
+
+def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=None):
+    """答应的钟点前 ONTIME_WARN_MIN 分钟叫醒(见上面 1208 那段)。送达复用到点该追那条路。返回叫了 / 投了几条线。"""
+    now = time.time() if now is None else now
+    stamp = BP.state("board-server", "ontime-last.json")
+    if not dry and boards is None and os.environ.get("BOARD_CHASE_THROTTLE") != "0":
+        last = _launch_json_load(stamp).get("ts") or 0
+        if now - float(last) < ONTIME_TICK_S:
+            return 0
+    now_dt = datetime.datetime.fromtimestamp(now)
+    state_path = BP.state("board-server", "ontime-woken.json")
+    woken = _launch_json_load(state_path) if not dry else {}
+    today = now_dt.date().isoformat()
+    woken = {k: v for k, v in woken.items() if isinstance(v, str) and v.startswith(today)}
+    groups, ctx = {}, None
+    for bp in sorted(set(all_boards() if boards is None else boards)):
+        if _wake_time_left(deadline) <= 0:
+            return 0                                   # 没扫完不记时间,下一轮从头
+        try:
+            src = Path(bp).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if ("data-eta-at=" not in src or _derived_copy(os.path.basename(bp)) or _ASK_BOARD_STATE.search(src)
+                or re.search(r"<title>[^<]*[（(]已退场[）)]</title>", src)):
+            continue                                   # 同到点该追:派生副本 / 问答板 / 退场的板不叫
+        facts = (_yours_zone_rows(src, today=now_dt.date()) or {}).get("facts", [])
+        if _board_paused(facts, now_dt, src=src):
+            continue                                   # 暂停的线叫不醒(同到点该追)
+        due = []
+        for f in facts:
+            if not f.get("ack"):
+                continue
+            try:
+                ra, rb, _ = _row_span(src, f["ack"])
+            except ValueError:
+                continue
+            tag = src[ra:rb]
+            attrs = {n: _html_unescape_attr(m.group(1)) for n in ("data-eta-at", "data-eta-at-new", "data-eta-at-set", "data-ontime-for", "data-ontime-at")
+                     if (m := _row_attr_pattern(n).search(tag))}
+            hit = _ontime_due(attrs, f, now_dt)
+            key = "%s|%s|%s" % (bp, f["ack"], hit[1] if hit else "")
+            if hit and key not in woken:
+                due.append((f, hit, key))
+        if not due:
+            continue
+        if ctx is None:
+            sdir, live, st, writes = _wake_ctx(sess_dir)
+            titles = _wake_live_titles(sdir, live)
+            sessions = _registry_sessions(include_archived=True)
+            ctx = _wake_owner_live(live, titles, sessions), st, writes, titles, sessions
+        live, st, writes, titles, sessions = ctx
+        if _child_parent_of(bp):
+            sid, mode = _wake_pick_child(os.path.basename(bp), _child_parent_of(bp), st, writes, live, titles)
+            line = None if mode == "parent" else (_accept_owner(bp, src) or None)
+        else:
+            sid, line = _wake_chase_owner(bp, src, st, writes, live, titles, sessions)
+        if not line and sid:
+            line = _TITLE_VER_RE.sub('', titles.get(sid, '')).strip() or None
+        g = groups.setdefault(line or sid or bp, dict(line=line, sid=sid, items=[]))
+        g["items"] += [(bp, f, hit, key) for f, hit, key in due]
+    n = 0
+    for name, g in groups.items():
+        items = [(bp, f, hit) for bp, f, hit, _k in g["items"]]
+        code = hashlib.sha1(("ontime|%s|%s" % (name, now_dt.isoformat(timespec="minutes"))).encode("utf-8")).hexdigest()[:4]
+        text = _ontime_text(g["line"], items, code)
+        what = " ".join("%s/%s" % (os.path.basename(bp), f["ack"]) for bp, f, _h in items)
+        if dry:
+            print("答应的钟点 %s → %s:%s" % (name, g["sid"] or "信箱", what))
+            continue
+        live = ctx[0] if ctx else {}
+        if g["sid"] and g["sid"] in live:
+            err, how = _wake_send(live[g["sid"]][0], live[g["sid"]][1], text), "叫了"
+        elif g["line"]:
+            err, how = _chase_inbox(g["line"], "要你做#%s" % code, text), "投了信箱"
+        else:
+            err, how = "认不出主人线", "没叫"
+        _wake_log("%s 答应的钟点 线=%s sid=%s %s" % (("✓ " + how) if not err else "✗ 没叫(%s;下一轮再试)" % str(err)[:200],
+                                               name, (g["sid"] or "-")[:8], what))
+        if err:
+            continue
+        n += 1
+        for _bp, _f, _h, key in g["items"]:
+            woken[key] = now_dt.isoformat(timespec="minutes")
+    if not dry:
+        try:
+            _launch_json_save(state_path, woken)
+            if boards is None:
+                _launch_json_save(stamp, {"ts": now})
+        except OSError as e:
+            _sweep_alert("ontime-stamp", e)
+    return n
+
+
+
+
 @_board_write_command("row")
 def cmd_row(a):
     """⭐ 0930 #5516:一行改「你交代的」某一行 —— 现状 / 状态 / 预计日 / 标要你(见 _row_apply)。"""
     checks = _CURRENT_WRITE.get()
     if getattr(a, "handed_to", None) is not None:
         return _row_handed_to(a, checks)
+    _promise_normalize(a, checks)                     # 1208 预计带钟点(见 _promise_normalize 上方)
     _cols_given = _row_cols_given(a)                  # 1203 分栏(见 ROW_COLS 上方):--now / --next / --need-you 拼成现状;没再给的栏读到行后从原行带过来
     _name = getattr(a, "row_name", None)
     if _cols_given:
@@ -21867,7 +22295,8 @@ def cmd_row(a):
         if not any([a.say, a.status, a.eta, a.you, a.act, a.wait_for, a.no_you, _after is not None, _no_after, getattr(a, "sum", None),
                     getattr(a, "live", None), getattr(a, "eta_what", None), getattr(a, "chase", None), getattr(a, "push_why", None), getattr(a, "chase_after", None), getattr(a, "escalate", None),
                     getattr(a, "chat", None) is not None, getattr(a, "no_chat", False), getattr(a, "checked", None), getattr(a, "chat_kw", None) is not None, _asked_arg,
-                    _name is not None]):
+                    _name is not None, getattr(a, "on_time", None) is not None,
+                    getattr(a, "tried", None) is not None, getattr(a, "untried", None) is not None]):
             checks.add("row-no-edit", "什么都没给要改的 —— 至少给一个:--say / --status / --eta / --you / --act / --wait-for / --chase / --why / --chase-after / --no-you / --after / --no-after / --sum / --chat / --no-chat / --checked / --asked")
     _wait_progress = getattr(a, "wait_progress", False)
     if _wait_progress and (_new or _review or _drop is not None):
@@ -21933,6 +22362,8 @@ def cmd_row(a):
     halfdone, eta_what, first_hint = _row_halfdone(_view(), old_fact, machine_delivery=machine_delivery)
     wait_confirmation = old_fact is not None and _waiting_confirmation_needed(old_fact, a)
     _halfdone_report(checks, _live_issue + halfdone, answer_card=_answer_card, say=a.say, old_fact=old_fact)
+    _tried_gate(checks, skip=bool(machine_delivery or _cov or _drop is not None or getattr(a, "small", False)))   # 1208 完工说法要带真入口证据(见 _tried_gate 上方)
+    _ontime_gate(checks)
     result_hint = _row_missing_result(old_fact or dict(title=_title, why=None), a.say) and not _HIS_SAY_TITLE.match(
         _html_unescape_attr(_title or (old_fact or {}).get("title")))
     not_waiting = getattr(a, "not_waiting", None)
@@ -22202,6 +22633,7 @@ def cmd_row(a):
                 out = _board_text_attr(out, target, live=evidence)
         if eta_what:
             out = _board_text_attr(out, a.ack, eta_what=eta_what)
+        out = _tried_row_apply(out, a, notes, old_fact)   # 1208 没在真入口试过的牌子 / 答应的钟点
         if _name is not None:                            # 1203 分栏:事名(首屏用它,标题留他的原话;给空串拿掉)
             out = _board_text_attr(out, a.ack, name=_row_col_one(_name))
         if reason := getattr(a, "push_why", None):
@@ -31197,6 +31629,150 @@ def _answer_accounting_selftest():
                    {(r["page"], r["id"]): r["reason"] for r in report["routes"]} == cases
                    and all(reason in alarms[-1][1] for reason in cases.values())
                    and "连接中断" in alarms[-1][1] and len(report["queue"]["owner"]) == len(cases) - 1)
+
+
+def _tried_selftest():
+    """1208 完工说法要带真入口证据 + 预计带钟点:在仓外临时板、临时状态目录上真跑 cmd_row / _wake_ontime(内容照 12-08 那两件)。"""
+    import contextlib
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    ap, _ = _board_parser()
+    mark = "zz-tried1208"
+    today = datetime.date.today()
+    T = today.strftime("%m-%d")                        # 预计日写今天:别的检查要「往后排写在等什么」,这里不测那个
+
+    def fixture(extra=""):
+        return ('<title>%s 状态板</title><div class="wrap">'
+                '<div class="zone"><h2>要你的</h2><span class="n">0 件</span></div>'
+                '<div class="zone"><h2>你交代的</h2><span class="n">1 件</span></div>'
+                '<article class="card"><div class="body"><div class="checks">'
+                '<div class="crow" data-status="doing" data-ack="r1208-a1b2" data-eta="%s" data-upd="%s"%s>'
+                '<span class="mk"></span><span class="txt"><b>点重启更新没反应 %s</b><span class="why">现状:在查。下一步:今天修</span></span>'
+                '</div></div></div></article><div class="zone"><h2>排队中的活</h2></div></div>' % (mark, T, today.isoformat() + "T09:00", extra, mark))
+
+    with tempfile.TemporaryDirectory(prefix="tried-1208-") as tmp:
+        board, state = Path(tmp) / (mark + ".html"), Path(tmp) / "state"
+        config = dict(BP.DEFAULTS, board_roots=[tmp], web_root=tmp, state_dir=str(state))
+
+        def run(args, fresh=True, extra=""):
+            if fresh:
+                board.write_text(fixture(extra), encoding="utf-8")
+            before = board.read_text(encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(BP, "_CACHE", config), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    rc = cmd_row(ap.parse_args(["row", str(board), *args, "--no-touch"]))
+                except SystemExit as e:
+                    rc = e.code
+            after = board.read_text(encoding="utf-8")
+            return rc, out.getvalue() + err.getvalue(), after, after != before
+
+        def row(text, ack="r1208-a1b2"):
+            m = re.search(r'<div class="crow"[^>]*data-ack="%s"[^>]*>' % re.escape(ack), text)
+            return m.group(0) if m else ""
+
+        def log():
+            p = state / TRIED_GATE_LOG
+            return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+        good = "在一台真 Windows 笔记本上装 1.5.21,点「重启更新」 → 重启后关于页显示 1.5.21"
+        now = ["--ack", "r1208-a1b2", "--now", "点重启更新没反应:原因找到并修好,待换上和实机验", "--next", "今天换上"]
+
+        # ① 纯函数:命中 / 不命中
+        cases = {"原因找到并修好,待换上和实机验": True, "③「点重启更新没反应」已修(PR #378)": True, "向导真点了:44 段在": True,
+                 "「已修」是他们的说法": False, "还没修好": False, "修好后再装": False, "等修好了再说": False, "已修改文案": False,
+                 "两件都搬好了": True, "12-08 11:4x 你说:修好别等晚上": False, "你交代:团队 VPN 彻底修好": False, "说明已修,实时数未全修": True, "没逐项对标真测过": False, "他 11-30 12:23 在飞书说网络已修好": False, "现在能自动更新了": True, "没完全修好": False}
+        bad = {k: _tried_hits(k) for k, v in cases.items() if bool(_tried_hits(k)) != v}
+        yield not bad, "完工词判定(引号 / 否定 / 之后不算)", bad
+        probs = {t: _tried_problem(t) for t in ("146 项测试全部通过", "已验证", "单测全绿 → 通过", "OK", "在手机上点了一下", good)}
+        yield (all(probs[t] for t in ("146 项测试全部通过", "已验证", "单测全绿 → 通过", "OK", "在手机上点了一下"))
+               and probs[good] is None), "--tried 空话判定(测试 / 已验证 / 没写看到什么不算)", probs
+
+        # ② 没 --tried ⇒ 拒写,带整条改好的命令
+        rc, msg, after, changed = run(now)
+        yield (rc == 2 and not changed and "缺 --tried" in msg and "「修好」(--now)" in msg and "--untried" in msg
+               and "改了,还没在真入口试" in msg), "现状说修好、没 --tried ⇒ 拒写,给 --untried 的整条命令", (rc, msg[-600:])
+        hit = [r for r in log() if r["verdict"] == "reject" and r["field"] == "--now"]
+        yield (len(hit) == 1 and hit[0]["word"] == "修好" and hit[0]["row"] == "r1208-a1b2" and hit[0]["board"] == board.name), \
+            "拒写记进 tried-gate.jsonl(时间 / 板 / 行 / 参数 / 词 / 原文 / 判定)", log()
+        # ③ 空话 --tried ⇒ 拒写
+        for hollow in ("146 项测试全部通过", "已验证"):
+            rc, msg, after, changed = run(now + ["--tried", hollow])
+            yield rc == 2 and not changed and "不算在真入口用过" in msg, "--tried「%s」⇒ 拒写" % hollow, (rc, msg[-400:])
+        # ④ 合格 --tried ⇒ 写进,行上记证据
+        rc, msg, after, changed = run(now + ["--tried", good])
+        yield rc == 0 and changed and 'data-tried="' in row(after) and "data-untried" not in row(after), "合格 --tried ⇒ 写进", (rc, msg[-400:])
+        # ⑤ --untried 但现状还说修好 ⇒ 拒写,改好的命令把那句换掉
+        rc, msg, after, changed = run(now + ["--untried", "没有 Windows 机器,等同事明早装"])
+        yield (rc == 2 and not changed and "改写成「改了,还没在真入口试」" in msg and "原因找到并改了,还没在真入口试" in msg), \
+            "--untried 配完工说法 ⇒ 拒写,改好的命令替换成「改了,还没在真入口试」", (rc, msg[-600:])
+        # ⑥ 「改了,还没在真入口试」+ --untried ⇒ 写进,挂牌子;之后补 --tried 摘掉
+        rc, msg, after, changed = run(["--ack", "r1208-a1b2", "--now", "改了,还没在真入口试", "--next", "等同事明早装",
+                                       "--untried", "没有 Windows 机器,等同事明早装"])
+        yield rc == 0 and changed and 'data-untried="没有 Windows 机器' in row(after), "--untried ⇒ 写进,行上挂牌子", (rc, msg[-400:], row(after))
+        rc, msg, after2, changed = run(["--ack", "r1208-a1b2", "--now", "装上能自动更新了", "--next", "明天交验收", "--tried", good], fresh=False)
+        yield (rc == 0 and changed and "data-untried" not in row(after2) and 'data-tried="' in row(after2)
+               and "摘掉「没在真入口试过」" in msg), "之后补 --tried ⇒ 牌子摘掉", (rc, msg[-400:], row(after2))
+        # ⑦ 引号里的、否定的 ⇒ 不拦
+        for text in ("「已修」是他们的说法,我们还在查", "还没修好,还在找原因"):
+            rc, msg, after, changed = run(["--ack", "r1208-a1b2", "--now", text, "--next", "今天查完"])
+            yield rc == 0 and changed and "--tried" not in msg, "「%s」⇒ 不拦" % text, (rc, msg[-400:])
+        # ⑧ --review --got 说已修、没 --tried ⇒ 拒写;新行标题说已修 ⇒ 拒写
+        rc, msg, after, changed = run(["--ack", "r1208-a1b2", "--review", "--state", "done", "--got", "已修,装上就能更新",
+                                       "--check", "设置页 → 关于 → 版本号", "--left", "无"])
+        yield rc == 2 and not changed and "「已修」(--got)" in msg, "--review --got 说已修、没 --tried ⇒ 拒写", (rc, msg[-600:])
+        rc, msg, after, changed = run(["--new", "--title", "③「点重启更新没反应」已修(PR #378)", "--now", "在等换上", "--next", "今天换上", "--eta", T])
+        yield rc == 2 and not changed and "(--title)" in msg, "新行标题说已修、没 --tried ⇒ 拒写", (rc, msg[-600:])
+
+        # B ① --eta 带钟点:data-eta 仍 MM-DD,钟点另记
+        rc, msg, after, changed = run(["--ack", "r1208-a1b2", "--eta", T + " 16:30", "--eta-what", "给能装的版本"])
+        r = row(after)
+        yield (rc == 0 and 'data-eta="%s"' % T in r and 'data-eta-at="16:30"' in r), "--eta \"MM-DD 16:30\" ⇒ data-eta=MM-DD + data-eta-at=16:30", (rc, msg[-400:], r)
+        rc2, msg2, *_ = run(["--ack", "r1208-a1b2", "--eta", T + " 25:30", "--eta-what", "给能装的版本"])
+        yield rc2 == 2 and "HH:MM" in msg2, "钟点写错 ⇒ 拒写并说新写法", (rc2, msg2[-300:])
+
+        # B ② 到点前 20 分钟叫醒(假钟今天 16:10);同一钟点只叫一次;答「赶不上…改到 17:30」⇒ 不再叫,到 17:10 再叫
+        sent = []
+        def wake(at):
+            t = datetime.datetime.combine(today, datetime.time(*at)).timestamp()
+            ctx = (tmp, {"s-1": ("/nonexistent.sock", "k")}, {}, [])
+            with patch.object(BP, "_CACHE", config), \
+                    patch.dict(globals(), {"_wake_ctx": lambda sess_dir=None: ctx, "_wake_live_titles": lambda s, l: {"s-1": "测试线 v1.0"},
+                                           "_registry_sessions": lambda *a, **k: [], "_wake_owner_live": lambda live, titles, sessions=None: live,
+                                           "_wake_chase_owner": lambda *a: ("s-1", "测试线"),
+                                           "_wake_send": lambda sock, key, text, timeout=3.0: sent.append(text) or "",
+                                           "_wake_log": lambda line: None}):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return _wake_ontime(now=t, boards=[str(board)])
+        run(["--ack", "r1208-a1b2", "--eta", T + " 16:30", "--eta-what", "给能装的版本"])
+        def backdate(name, hhmm):                      # 写板记的是真钟点;假钟测试把「几点答应 / 几点答」挪回假钟之前
+            board.write_text(re.sub(r'%s="[^"]*"' % name, '%s="%sT%s"' % (name, today.isoformat(), hhmm), board.read_text(encoding="utf-8")), encoding="utf-8")
+        backdate("data-eta-at-set", "15:50")
+        ns = argparse.Namespace(eta="16:30")
+        _promise_normalize(ns, today=datetime.date(2026, 12, 9))
+        yield (ns.eta, ns._eta_at) == ("12-09", "16:30"), "--eta \"16:30\" ⇒ 当天", vars(ns)
+        n0 = wake((16, 5))
+        n1 = wake((16, 10))
+        n2 = wake((16, 12))
+        text = sent[0] if sent else ""
+        yield (n0 == 0 and n1 == 1 and n2 == 0 and len(sent) == 1 and "答应 16:30" in text and "--on-time '赶得上'" in text
+               and "'赶不上:<卡在哪>,改到 <HH:MM>'" in text), "16:10 叫醒问赶不赶得上(16:05 不叫,16:12 不重叫)", (n0, n1, n2, text)
+        rc, msg, after, changed = run(["--ack", "r1208-a1b2", "--on-time", "赶不上:同事的笔记本还没装上新版,改到 17:30"], fresh=False)
+        r = row(after)
+        backdate("data-ontime-at", "16:14")
+        yield (rc == 0 and 'data-eta-at="16:30"' in r and 'data-eta-at-new="17:30"' in r and 'data-ontime="miss"' in r), \
+            "答「赶不上…改到 17:30」⇒ 原钟点留着、新钟点另记", (rc, msg[-300:], r)
+        n3, n4 = wake((16, 20)), wake((17, 11))
+        yield n3 == 0 and n4 == 1 and "上次改到 17:30" in (sent[-1] if sent else ""), "答过后 16:20 不再叫,新钟点前 20 分钟(17:11)再叫", (n3, n4, sent[-1:])
+        rc, msg, *_ = run(["--ack", "r1208-a1b2", "--on-time", "赶不上"])
+        yield rc == 2 and "改到 HH:MM" in msg, "「赶不上」不写卡在哪 / 新钟点 ⇒ 拒写", (rc, msg[-300:])
+        rc, msg, *_ = run(["--ack", "r1208-a1b2", "--on-time", "赶得上"])
+        yield rc == 2 and "没答应过钟点" in msg, "没答应过钟点就答 --on-time ⇒ 拒写", (rc, msg[-300:])
+        yield (_ontime_due({"data-eta-at": "16:30"}, dict(open=True, you="decide", eta_raw="12-09"), datetime.datetime(2026, 12, 9, 16, 15)) is None
+               and _ontime_due({"data-eta-at": "16:30"}, dict(open=True, you="wait", eta_raw="12-09"), datetime.datetime(2026, 12, 9, 16, 15)) is not None), \
+            "已交验收(球在他那边)的行不叫", None
 
 
 def cmd_selftest():
@@ -40932,7 +41508,8 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
             g["row --review %s 有内部词 ⇒ 拒写板不动" % k] = r == "exit" and a_ == full and "内部词" in o and k in o
         r2, o2, a2, _ = _w10_cmd(bd, review=True, q='出单来源改了,通过吗?', got=['出单看板来源一栏显示渠道名'])
         g["row --review 讲人话 ⇒ 照挂"] = r2 != "exit" and 'data-accept="1"' in a2
-        r2b, o2b, a2b, _ = _w10_cmd(bd, review=True, q='出单来源改了,通过吗?', got=['退出码 2 已修'], see='日志里能看到')
+        r2b, o2b, a2b, _ = _w10_cmd(bd, review=True, q='出单来源改了,通过吗?', got=['退出码 2 已修'], see='日志里能看到',
+                                 tried='打开出单看板 → 来源一栏显示渠道名')   # 1208:「已修」是完工说法
         g["row --review 换得掉的内部词 ⇒ 机器改正后照挂、说清改了什么"] = (r2b != "exit" and 'data-accept="1"' in a2b
                                                          and "机器已改正" in o2b and "退出码" not in a2b and "日志" not in a2b)
         try:
@@ -47739,7 +48316,8 @@ console.log(JSON.stringify([
             ):
                 w(fixture([("doing", key, ' data-eta="%s"' % eta, subject, before_say)]))
                 no_result = cli("row", "--ack", key, "--say", vague)
-                answer_result = cli("row", "--ack", key, "--say", good, *(("--live", "线上读回规则显示已启用，提交 1234abc") if number == 37 else ()))
+                answer_result = cli("row", "--ack", key, "--say", good, *(("--live", "线上读回规则显示已启用，提交 1234abc") if number == 37 else ()),
+                                    *(("--tried", "打开实时数据页 → 说明一栏显示新口径") if number == 26 else ()))   # 1208:「说明已修」是完工说法
                 prompt_text = "现状第一句先写"
                 checks1123.append(case("#%s 首句缺结论只提示" % number, no_result[0] == 0
                                        and no_result[3].count(prompt_text) == 1 and vague in no_result[2]
@@ -48146,6 +48724,9 @@ console.log(JSON.stringify([
     for ok, name, detail in _done_state_selftest():
         fails += not ok
         cases.append((ok, "donestate", "1120 " + name, str(detail)))
+    for ok, name, detail in _tried_selftest():
+        fails += not ok
+        cases.append((ok, "tried", "1208 " + name, str(detail)))
     for ok, grp, name, detail in cases:
         print("  %s [%s] %-32s %s" % ("✓" if ok else "✗ FAIL", grp, name, detail))
     if fails:
@@ -48769,7 +49350,13 @@ def _board_parser(parser_class=argparse.ArgumentParser):
                        "「你问 / 你说」的行还要交代是否要他参与。整段换掉,旧的进账本")
     p_rowc.add_argument("--sum", help="标成做完时必填(1020):" + SUM_HELP)
     p_rowc.add_argument("--status", help="doing / blocked / todo / watch / waiting-you(--new 时:todo / doing / blocked / watch,缺省 todo);⛔ done 一律拒:做完走 --review,他已在别处点过通过走 --covered-by")
-    p_rowc.add_argument("--eta", help="交付日 MM-DD，配 --eta-what 或「下一步:」")
+    p_rowc.add_argument("--eta", help="交付日 MM-DD，配 --eta-what 或「下一步:」;答应了几点交写 \"MM-DD HH:MM\"(当天可只写 \"HH:MM\"),到点前 20 分钟没交验收会叫醒问赶不赶得上")
+    p_rowc.add_argument("--tried", default=None,
+                        help="说修好 / 已修 / 搬好 / 能用了这类完工话时必带:在哪个真入口怎么用了一遍、看到什么 —— 写成 \"<真入口>:<怎么用了一遍> → <看到什么>\";单元测试 / 自检 / 已验证不算")
+    p_rowc.add_argument("--untried", default=None,
+                        help="改了但还没在真入口试:写为什么没试;现状里别说做好了(写「改了,还没在真入口试」),行和卡顶挂「没在真入口试过」,补 --tried 自动摘")
+    p_rowc.add_argument("--on-time", dest="on_time", default=None,
+                        help="答应的钟点快到时答:\"赶得上\" 或 \"赶不上:<卡在哪>,改到 HH:MM\"(原答应的钟点留着,另记新钟点)")
     p_rowc.add_argument("--eta-what", help="那天交什么，一句。往后挪日期时，原交付物没变就给 --why。机器报警回填可用默认交付物")
     p_rowc.add_argument("--live", help="上线、落地、生效或已部署时，给线上读回的版本或现值 + 对应提交")
     p_rowc.add_argument("--you", help="要他做哪一类:decide 拍 / do 动手 / nudge 去催 / wait 不用他 / stuck 卡住(do / nudge 会自动进「要你的」的机器小卡;"

@@ -1873,3 +1873,67 @@ test('acc1208 已由 X 线验收的行:小标两态、打回写一句记成 acc-
   assert.doesNotMatch(await chip('r-acc-wait').evaluate(el => getComputedStyle(el).fontFamily), /mono/i);
   assert.deepEqual(errors, []);
 });
+
+// ⭐ 1208 没在真入口试过 / 答应的钟点(tried1208,board.py _tried_row_apply 记在行上,kit paintTried / promiseLate 现画):
+//   ① data-untried 的行出「没在真入口试过」,链着这一行的卡顶同一枚;没有 data-untried 的不出(补 --tried 后摘掉)
+//   ② data-eta-at 的行出「答应 HH:MM」;过了钟点、球不在他身上 ⇒ 行上和首屏都红「过了答应的时刻 HH:MM」;
+//      说过赶不上、新钟点没到 ⇒ 橙「原定 HH:MM 已过,改到 HH:MM」;新钟点也过了 ⇒ 红「过了答应的时刻 新(原定 旧)」
+//   ③ 首屏「最近的进展」那一行也挂「没在真入口试过」;头部过了答应时刻单独一句「不用你,机器已追」,不算进「标红的共 N 件」
+test('tried1208 没在真入口试过的牌子(行 + 卡顶)与答应的钟点(行上 + 首屏标红)', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, hm, shell } = s;
+  const now = Date.now(), D = 864e5;
+  const row = (ack, eta, title, extra = '') => `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(eta)}" data-you="wait"
+    data-created="${stamp(now - D)}" data-fp0="${stamp(now - D)}" data-upd="${stamp(now - 60e3)}" data-txt-at="${stamp(now - 60e3)}" ${extra}><span class="mk"></span>
+    <span class="txt"><b>${title}</b><span class="why">现状:改了,还没在真入口试。下一步:今天装上看</span></span></div>`;
+  const late = now - 5 * 60e3, soon = now + 2 * 36e5, early = now - 40 * 60e3, mid = now - 10 * 60e3;
+  const rows = [
+    row('tr-untried', now + D, '点重启更新没反应 tried1208', 'data-untried="没有 Windows 机器,等同事明早装"'),
+    row('tr-tried', now + D, '向导能走完 tried1208', 'data-tried="在真手机上走完向导 → 最后一页显示已连上"'),
+    row('tr-late', late, '给能装的版本 tried1208', `data-eta-at="${hm(late)}"`),
+    row('tr-miss', late, '换上新版 tried1208', `data-eta-at="${hm(late)}" data-eta-at-new="${hm(soon)}" data-ontime="miss" data-ontime-why="同事的笔记本还没装上"`),
+    row('tr-soon', soon, '晚点交的事 tried1208', `data-eta-at="${hm(soon)}"`),
+    row('tr-miss2', early, '改过钟点又过了 tried1208', `data-eta-at="${hm(early)}" data-eta-at-new="${hm(mid)}" data-ontime="miss" data-ontime-why="打包机坏了"`),
+  ];
+  const yours = `<article class="card" data-ack="ask-tr1208"><div class="body"><h2 class="q">点重启更新没反应:你看要不要先告诉同事</h2>
+    <p>说的是 <a href="#row-tr-untried">那一行</a></p></div></article>`;
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 460, height: 1600 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/tr.html') return route.fulfill({ contentType: 'text/html', body: shell(yours, rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://tried1208.test/tr.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const mark = (ack, sel) => page.locator(`.crow[data-ack="${ack}"] ${sel}`);
+  assert.equal(await mark('tr-untried', '.tried-mark').textContent(), '没在真入口试过');
+  assert.equal(await mark('tr-tried', '.tried-mark').count(), 0, '有 --tried 的行不挂牌子');
+  assert.equal(await page.locator('article[data-ack="ask-tr1208"] .tried-card-mark').textContent(), '没在真入口试过', '链着这一行的卡顶同一枚');
+  assert.match(await page.locator('article[data-ack="ask-tr1208"] .tried-card-mark').getAttribute('title'), /没有 Windows 机器/);
+  assert.equal(await mark('tr-soon', '.promise-mark').textContent(), '答应 ' + hm(soon));
+  assert.equal(await mark('tr-soon', '.promise-late').count(), 0);
+  assert.equal(await mark('tr-late', '.promise-mark.promise-late').textContent(), '过了答应的时刻 ' + hm(late));
+  assert.equal(await mark('tr-miss', '.promise-mark.promise-moved').textContent(), `原定 ${hm(late)} 已过,改到 ${hm(soon)}`, '新钟点没到 ⇒ 橙,不红');
+  assert.equal(await mark('tr-miss', '.promise-late').count(), 0);
+  assert.equal(await mark('tr-miss2', '.promise-mark.promise-late').textContent(), `过了答应的时刻 ${hm(mid)}(原定 ${hm(early)})`);
+  const red = await page.evaluate(() => Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row')).map(a => ({
+    t: a.textContent, tag: ((a.querySelector('.nx-tag.nx-red') || {}).textContent || ''),
+    amber: ((a.querySelector('.nx-tag.nx-amber') || {}).textContent || ''), tried: ((a.querySelector('.tried-mark') || {}).textContent || '') })));
+  const by = k => red.find(x => x.t.includes(k)) || {};
+  assert.equal(by('给能装的版本').tag, '过了答应的时刻 ' + hm(late), JSON.stringify(red));
+  assert.equal(by('换上新版').tag || '', '', '改了钟点、新钟点没到 ⇒ 首屏不红');
+  assert.equal(by('换上新版').amber, `原定 ${hm(late)} 已过,改到 ${hm(soon)}`);
+  assert.equal(by('改过钟点又过了').tag, `过了答应的时刻 ${hm(mid)}(原定 ${hm(early)})`);
+  assert.equal(by('点重启更新没反应').tried, '没在真入口试过', '首屏那一行也挂牌子');
+  const say = await page.locator('#fsx-host-digest .fsx-dg-say').textContent();
+  assert.match(say, /过了答应时刻 2 件 · 不用你,机器已追/, say);
+  assert.doesNotMatch(say, /标红的共/, '过了答应时刻的不算进「标红」件数:' + say);
+  assert.equal(by('晚点交的事').tag || '', '', '钟点没到不红');
+  assert.deepEqual(errors, []);
+});
