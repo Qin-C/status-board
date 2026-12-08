@@ -34,7 +34,8 @@
  *   · 不让 wake-lines 打断正忙的父板主人 —— 它这一轮收尾时本钩子会把子板回答一起带上(11-23 客户项目甲-总控 #c4a9:子板回答因只查本板被漏)
  */
 const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawn } = require('child_process');
+const { createInterface } = require('readline');
 const Q = path.join(os.homedir(), '.status-board');
 const ANSWERS = process.env.BOARD_ANSWERS_HOOK_DIR || path.join(Q, 'board-server', 'answers');
 const WRITES = process.env.BOARD_ANSWERS_HOOK_WRITES || path.join(Q, 'board-stop-hook', 'writes.jsonl');   // 两个 env 只给自测用
@@ -54,7 +55,7 @@ const BOARDS = (process.env.BOARD_ANSWERS_HOOK_BOARDS
 const CHILDREN = process.env.BOARD_ANSWERS_HOOK_CHILDREN || path.join(BOARDS[0], '_children.json');
 // 依据:board.py _wake_state_file() 记录已送达的板名、卡号与回答 ts;路径覆盖只给自测用。
 const WOKEN = process.env.BOARD_ANSWERS_HOOK_WOKEN || path.join(Q, 'board-server', 'woken.json');
-const BOARD_PY = process.env.BOARD_ANSWERS_HOOK_BOARD_PY || path.join(os.homedir(), '.claude', 'scripts', 'board.py');
+const BOARD_OVERRIDE = process.env.BOARD_ANSWERS_HOOK_BOARD_PY;
 // 未验证: board-answers-hook.log无重复提醒的有效性标注,一小时间隔无对照;11-03按重复提醒/已处理回答复盘。
 const REPEAT_MS = 60 * 60 * 1000;
 const NONE = '没有待处理的回答';
@@ -64,7 +65,7 @@ const ASKS_BOARD = /(状态板|板上|板里|方案板|方案页)[^。!?！？\n
 function asksBoard(prompt) { return ASKS_BOARD.test(String(prompt || '')); }
 function log(line) { try { fs.mkdirSync(path.dirname(LOG), { recursive: true }); fs.appendFileSync(LOG, new Date().toISOString() + ' ' + line + '\n'); } catch (_) {} }
 
-const { readBoardSnapshot, isRetiredBoard, boardRetirementCheck, reportBoardIssue } = require('./own-board');   // 1113:认板跳过已退场的板(见 own-board.js)
+const { readBoardSnapshot, isRetiredBoard, boardRetirementCheck, reportBoardIssue, BOARD_PY, BOARD_RUN } = require('./own-board');   // 1113:认板跳过已退场的板(见 own-board.js)
 function ownBoard(sid) {                             // 与 board-pane-check.js 同一套找法:先 stop hook 学出来的 own,再 touch 的声明
   if (!sid) return null;
   try {
@@ -332,7 +333,7 @@ function queryPath(file, cwd) {
   } catch (_) { /* 路径提示不可用时仍走 board.py 的路径检查。 */ }
   return file;
 }
-function childAnswers(board, sid, prefix, take, tracker, query) {
+async function childAnswers(board, sid, prefix, take, tracker, query) {
   const children = readJson(CHILDREN)?.[path.basename(board)];
   if (!Array.isArray(children) || !children.length) return [];
   const woken = readJson(WOKEN);
@@ -357,7 +358,7 @@ function childAnswers(board, sid, prefix, take, tracker, query) {
         continue;
       }
     }
-    const out = pendingAnswers(file, sid, name, childPrefix, take, tracker, query, true);
+    const out = await pendingAnswers(file, sid, name, childPrefix, take, tracker, query, true);
     if (out) sections.push(`【子线的卡】下面是 ${child.title || name} 的卡(子板 ${name}),他多半是在你板上的投影卡里答的:子线开着就用 SendMessage 带给它,不开着就代它处理并在子板上收卡(answer 的板参数用子板)\n${out}`);
   }
   return sections;
@@ -393,14 +394,83 @@ function queryTimedOut(err) {
   return err.code === 'ETIMEDOUT' || err.code === 'ROUND_TIMEOUT'
     || (!err.code && err.status == null && err.signal === 'SIGKILL');
 }
-function pendingAnswers(file, sid, board, prefix, take, tracker, query, child = false) {
+// Keep one interpreter for the round. Query in board order so draft submission
+// and shown receipts are visible to the next board, as with individual calls.
+// A single batch timeout would drop completed boards and let one slow board
+// spend the full round. Kill only a stalled worker; the next board can restart it.
+function answersQuery(input, budget) {
+  const deadline = performance.now() + budget;
+  const program = process.env.BOARD_ANSWERS_HOOK_BOARD_RUN || BOARD_RUN;
+  const legacy = BOARD_OVERRIDE || (!fs.existsSync(program) && BOARD_PY);
+  let worker;
+  function close(kill = false) {
+    if (!worker) return;
+    const { proc, lines } = worker;
+    worker = undefined;
+    if (kill) {
+      proc.kill('SIGKILL');
+      lines.close();
+    }
+    proc.stdin.end();
+  }
+  function start() {
+    const proc = spawn('python3', ['-X', 'utf8', program, '--answers-worker'],
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const lines = createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    const current = { proc, lines, stderr: '', failure: null };
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', chunk => { current.stderr = (current.stderr + chunk).slice(-8192); });
+    lines.on('close', () => { current.closed = true; });
+    proc.on('error', err => { current.failure = err; lines.close(); });
+    proc.stdin.on('error', err => { current.failure ||= err; lines.close(); });
+    return current;
+  }
+  async function run(file, take) {
+    const target = queryPath(file, input.cwd || process.cwd());
+    const started = performance.now();
+    const limit = Math.min(deadline, started + ANSWERS_TIMEOUT_MS);
+    const timeout = Math.floor(limit - started);
+    if (timeout <= 0) throw Object.assign(new Error('本轮答复查询已用完时间，下一轮重查'), { code: 'ROUND_TIMEOUT' });
+    if (legacy) {
+      // Existing overrides supply a standalone CLI. Older installs can still
+      // check answers before the launcher has been copied into place.
+      return execFileSync('python3', [legacy, 'answers', target].concat(take ? ['--take-drafts'] : []),
+        { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'], killSignal: 'SIGKILL' });
+    }
+    if (worker?.closed) close();
+    const current = worker ||= start();
+    const { proc, lines } = current;
+    const result = await new Promise((resolve, reject) => {
+      const onLine = line => { cleanup(); resolve(line); };
+      const onClose = () => {
+        cleanup();
+        close();
+        reject(current.failure || Object.assign(new Error('答复进程提前退出'), { stderr: current.stderr }));
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        close(true);
+        reject(Object.assign(new Error('答复查询超时'), { code: 'ETIMEDOUT' }));
+      }, Math.max(1, Math.floor(limit - performance.now())));
+      function cleanup() {
+        clearTimeout(timer);
+        lines.off('line', onLine);
+        lines.off('close', onClose);
+      }
+      lines.once('line', onLine);
+      lines.once('close', onClose);
+      proc.stdin.write(JSON.stringify([target, take]) + '\n');
+    });
+    const { status, out, err } = JSON.parse(result);
+    if (status !== 0) throw Object.assign(new Error('答复查询退出 ' + status), { status, stderr: err });
+    return out;
+  }
+  return { run, close };
+}
+async function pendingAnswers(file, sid, board, prefix, take, tracker, query, child = false) {
   let raw;
   try {
-    const target = queryPath(file, query.cwd);
-    const timeout = Math.min(ANSWERS_TIMEOUT_MS, Math.floor(query.deadline - performance.now()));
-    if (timeout <= 0) throw Object.assign(new Error('本轮答复查询已用完时间，下一轮重查'), { code: 'ROUND_TIMEOUT' });
-    raw = execFileSync('python3', [BOARD_PY, 'answers', target].concat(take ? ['--take-drafts'] : []),
-      { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'], killSignal: 'SIGKILL' });
+    raw = await query.run(file, take);
   } catch (err) {
     if (queryTimedOut(err)) {
       try {
@@ -444,7 +514,7 @@ function pendingAnswers(file, sid, board, prefix, take, tracker, query, child = 
   log(`${prefix} verdict=${STOP_MODE ? 'BLOCK' : 'PRINTED'}(${out.length} chars)`);
   return child ? raw : out;
 }
-function main(input) {
+async function main(input) {
   const argv = process.argv.slice(2);
   const bi = argv.indexOf('--board'), si = argv.indexOf('--session');
   const sid = si >= 0 ? argv[si + 1] : (input.session_id || '');
@@ -452,8 +522,15 @@ function main(input) {
   const board = bi >= 0 ? argv[bi + 1] : ownBoard(sid);
   if (!board) { log(`${tag} verdict=silent(no-board)`); return; }
   const tracker = sessionTracker(input, sid, board);
-  const query = { cwd: input.cwd || process.cwd(), deadline: performance.now() + (STOP_MODE ? 14000 : 9000) };
-  if (STOP_MODE) return stopMain(input, sid, tag, board, tracker, query);
+  const query = answersQuery(input, STOP_MODE ? 14000 : 9000);
+  try {
+    if (STOP_MODE) await stopMain(input, sid, tag, board, tracker, query);
+    else await promptMain(input, sid, tag, board, tracker, query);
+  } finally {
+    query.close();
+  }
+}
+async function promptMain(input, sid, tag, board, tracker, query) {
   const file = boardFile(board);
   if (!file) { log(`${tag} board=${board} verdict=silent(board-file-missing)`); return; }
   const prefix = `${tag} board=${board}`;
@@ -469,8 +546,8 @@ function main(input) {
       + '(`board.py row <板> --ack <行> --say "现在到哪了" …`,跑完板上红标自动拿掉);要他回对方 ⇒ 挂卡 `board.py ask <板> --row <行> …`:\n' + chat.join('\n') + '\n';
   }
   const take = asksBoard(input.prompt);
-  const own = ownAnswers(file, src, sid, board, prefix, take, tracker, query);
-  const sections = childAnswers(board, sid, prefix, take, tracker, query);
+  const own = await ownAnswers(file, src, sid, board, prefix, take, tracker, query);
+  const sections = await childAnswers(board, sid, prefix, take, tracker, query);
   if (own) sections.unshift(own);
   if (sections.length) {
     output += '📋 他在状态板上直接答了下面这些,还没粘给你(机器读的板上记录,不是他这一轮打的字)。这一轮一并处理,做法见每条后面的命令:\n' + sections.join('\n');
@@ -490,14 +567,14 @@ function ownAnswers(file, src, sid, board, prefix, take, tracker, query) {
   if (!STOP_MODE) log(`${prefix} verdict=silent(no-answers-on-disk)`);
   return '';
 }
-function stopMain(input, sid, tag, board, tracker, query) {
+async function stopMain(input, sid, tag, board, tracker, query) {
   if (input.stop_hook_active) return;                // 这一轮已经被拦过一次 ⇒ 放行
   const file = boardFile(board);
   if (!file) return;
   const prefix = `${tag} board=${board} stop`;
   const src = readBoard(file, board, prefix);
-  const own = ownAnswers(file, src, sid, board, prefix, false, tracker, query);
-  const sections = childAnswers(board, sid, prefix, false, tracker, query);
+  const own = await ownAnswers(file, src, sid, board, prefix, false, tracker, query);
+  const sections = await childAnswers(board, sid, prefix, false, tracker, query);
   if (own) sections.unshift(own);
   const notes = src === null ? '' : noteSection(src, sid, board, tracker);
   const answers = sections.length ? '📋 收尾前再查:这一轮里他在状态板上交了下面这些回答(机器读的板上记录,你这一轮还没见过)。'
@@ -509,12 +586,11 @@ function stopMain(input, sid, tag, board, tracker, query) {
 if (require.main !== module) {
   module.exports = { answerReport, repeatReminder };
 } else if (process.stdin.isTTY || process.argv.includes('--board') || process.argv.includes('--session')) {
-  try { main({}); } catch (e) { log('main threw (argv mode): ' + (e && e.stack || e)); }
+  main({}).catch(e => log('main threw (argv mode): ' + (e && e.stack || e)));
 } else {
   let input = '';
   process.stdin.on('data', (c) => { input += c; });
-  process.stdin.on('end', () => {
-    try { main(JSON.parse(input || '{}')); } catch (e) { log('main threw (stdin mode): ' + (e && e.stack || e)); }
-    process.exit(0);
+  process.stdin.on('end', async () => {
+    try { await main(JSON.parse(input || '{}')); } catch (e) { log('main threw (stdin mode): ' + (e && e.stack || e)); }
   });
 }

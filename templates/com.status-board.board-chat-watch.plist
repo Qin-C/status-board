@@ -9,7 +9,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/opt/homebrew/bin/python3</string>
-    <string>__HOME__/.claude/scripts/board.py</string>
+    <string>__HOME__/.claude/scripts/board_run.py</string>
     <string>chat-watch</string>
     <string>--all</string>
   </array>

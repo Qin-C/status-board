@@ -26341,6 +26341,7 @@ def mirror_web(quiet=False, force=False, mirrors=None, web=None, stamp_path=None
 #   发布出去的硬链被 git checkout 拆开后冻结)。⇒ 建这个目录的同一轮就得有东西保证两边一致,
 #   而且那个东西要是**闸**(selftest 会红),不是提醒。
 SKILL_FILES = [
+    ("scripts/board_run.py", "board_run.py"),
     # 依据: 团队包随脚本发布缺省，保持旧安装的配置和服务路径。
     ("scripts/team-defaults.json",    "team-defaults.json"),
     ("scripts/board.py",              "board.py"),

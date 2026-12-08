@@ -5,6 +5,8 @@
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
 const crypto = require('crypto');
 const BOARD_PY = path.join(os.homedir(), '.claude', 'scripts', 'board.py');
+const BOARD_RUN = path.join(path.dirname(BOARD_PY), 'board_run.py');
+const boardProgram = () => fs.existsSync(BOARD_RUN) ? BOARD_RUN : BOARD_PY;
 
 // 与 boards-server.py 的 wake-alarm 共用日志、报警板及 board.py row 入口。
 const ALARM_DIR = process.env.BOARD_HOOK_ALARM_DIR;
@@ -147,7 +149,7 @@ function drainBoardIssues() {
     if (!fs.readdirSync(ALARMS).some(name => /^ntc-.*\.json$/.test(name))) return;
     const home = os.homedir();
     const config = process.env.BOARD_CONFIG || path.join(home, '.status-board', 'board-config.json');
-    const args = ['-B', '-c', ALARM_WORKER, ALARMS, BOARD_PY, config, WAKE_LOG, path.join(__dirname, '..', 'scripts')];
+    const args = ['-B', '-c', ALARM_WORKER, ALARMS, boardProgram(), config, WAKE_LOG, path.join(__dirname, '..', 'scripts')];
     if (process.env.BOARD_HOOK_ALARM_SYNC === '1') {
       cp.execFileSync('python3', args, { cwd: home, stdio: 'ignore' });
       return;
@@ -383,7 +385,7 @@ function resolveRelativeBoard(cwd, own, fallback) {
   try { file = exactBoardPath(cwd, own); } catch (err) { gitError = err; }
   if (!file) {
     // 依据: 沿用认板路径的 5 秒预算，超时作为检查失败处理。
-    file = cp.execFileSync('python3', [BOARD_PY, 'path', path.basename(own).replace(/\.html$/, '')],
+    file = cp.execFileSync('python3', [boardProgram(), 'path', path.basename(own).replace(/\.html$/, '')],
       { cwd, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().split('\n').pop();
   }
   if (!file || !path.isAbsolute(file)) throw new Error('board.py path 没有给出绝对路径');
@@ -482,7 +484,7 @@ function ownBoard(sid, cwd, { report = true, transcriptPath } = {}) {
 // 依据:board.py 读一个 HTML,10-28 实测 0.3 秒内;5 秒是给慢盘的余量,超了就不加这段。
 function recheck(file, { report = true, throwOnError = true } = {}) {
   try {
-    return cp.execFileSync('python3', [BOARD_PY, 'recheck', file, '--quiet'],
+    return cp.execFileSync('python3', [boardProgram(), 'recheck', file, '--quiet'],
       { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   } catch (err) {
     if (report) reportBoardIssue('own-board', '状态板复查失败', `原板 ${file}；${String(err.stderr || err.message).trim()}`,
@@ -492,4 +494,4 @@ function recheck(file, { report = true, throwOnError = true } = {}) {
   }
 }
 
-module.exports = { readBoardSnapshot, ownBoard, recheck, isRetiredBoard, boardRetirementCheck, reportBoardIssue, drainBoardIssues, readBoardStopState, alarmWording, BOARD_PY };
+module.exports = { readBoardSnapshot, ownBoard, recheck, isRetiredBoard, boardRetirementCheck, reportBoardIssue, drainBoardIssues, readBoardStopState, alarmWording, BOARD_PY, BOARD_RUN, boardProgram };

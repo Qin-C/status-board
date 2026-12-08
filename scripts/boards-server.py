@@ -1158,7 +1158,7 @@ def _launch_heal_loop():
     (0928 由 5 分钟改:桌面端恢复会话那一刻会清掉 launch.json,他正是那时要点 ▶;一轮实测约 0.5 秒 CPU)。
     子进程跑:崩了不连累伺服;补不补、补成什么只在 board.py 一处定(每补一次记在 ~/.status-board/launch-heal.log)。"""
     import time
-    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board.py")
+    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board_run.py")
     time.sleep(20)
     fails = 0
     pending = None
@@ -1871,7 +1871,7 @@ def _wake_loop():
     `board.py wake-lines`(一条回答只叫一次,记 ~/.status-board/board-wake.log);这里只每 30 秒看一眼答案目录,
     近期未扫过的提交走快扫，另外每三分钟实跑一轮。"""
     import time
-    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board.py")
+    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board_run.py")
     adir = Handler.ANS_DIR
     # ⭐ 1113 等外部计时(负责人 11-13 18:17 卡 ask-ee1ae1b3):到点该追的叫醒不能等他刚在板上答过题 ⇒ 另外每 CHASE_TICK_S 无条件起一次 wake-lines
     #   (它一进来先跑 _wake_chase:一条线一天最多叫一次;没有到点的、没有回答的,子进程几百毫秒就退)。
