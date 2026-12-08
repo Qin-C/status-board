@@ -623,6 +623,13 @@ details.settled .row b{color:var(--ink);font-weight:600}
 /* 1208 欠账小标:改稿中灰,过约定时间琥珀;不用红(改稿中是线欠他,不是等他) */
 .rowe{display:inline-block;margin-left:6px;font-size:11.5px;padding:1px 7px;border-radius:999px;vertical-align:middle;line-height:1.5;border:1px solid var(--line);color:var(--ink-3);background:var(--sunk)}
 .rowe.rowe-late{border-color:var(--warn);color:var(--warn);background:var(--warn-soft)}
+.racc{display:inline-block;margin-left:6px;font-size:11.5px;padding:1px 7px;border-radius:999px;vertical-align:middle;line-height:1.5;border:1px solid var(--line);color:var(--ink-3);background:var(--sunk)}
+.racc-back{margin-left:4px;font-size:11.5px;padding:0 7px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--ink-3);cursor:pointer;vertical-align:middle;line-height:1.5}
+.racc-box{margin-left:4px;display:inline-flex;gap:4px;vertical-align:middle}
+.racc-box[hidden]{display:none}
+.racc-box input{font-size:12px;padding:1px 6px;border:1px solid var(--line);border-radius:6px;width:12em}
+.racc-box button{font-size:11.5px;padding:0 8px;border-radius:999px;border:1px solid var(--warn);color:var(--warn);background:transparent;cursor:pointer}
+.racc.racc-back-done{border-color:var(--warn);color:var(--warn);background:var(--warn-soft)}
 .crow .txt .res{display:block;margin-top:2px;color:var(--ink-2)}
 .crow .txt .res::before{content:"→ ";color:var(--ink-3)}
 /* 1020 负责人:做完的行先写结论再写原话(kit.js doneResFirst):结论当大字,原话退成一行灰字 */

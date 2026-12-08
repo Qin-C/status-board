@@ -760,11 +760,14 @@ class _WriteChecks:
                 return None
             seen.add(tuple(argv))
             trials = []
+            trial_mark = _IN_TRIAL.set(True)
             with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
                 try:
                     rc = handler(ap.parse_args(argv), _preview=True, _trials=trials)
                 except SystemExit as e:
                     rc = e.code
+                finally:
+                    _IN_TRIAL.reset(trial_mark)
             if rc == 0:
                 return formatted
             if not trials:
@@ -782,11 +785,47 @@ class _WriteChecks:
                 self.holes.setdefault(field, value)
         return None
 
+    def autofix_ready(self, command):
+        """机器能自己改正、不用作者判断 ⇒ True(见 _AUTOFIX_KEYS 上方)。"""
+        if not command or self.holes or self.table_rewrite or self.deferred_blocks():
+            return False
+        if not all(key in _AUTOFIX_KEYS for key, _ in self.items):
+            return False
+        for field, value in self.edits.items():
+            if field in _AUTOFIX_DROP_OK and value is None:
+                continue
+            if not (isinstance(value, str) and value.strip()
+                    or isinstance(value, list) and value and all(isinstance(x, str) and x.strip() for x in value)):
+                return False
+            if field not in _AUTOFIX_TEXT_FIELDS:
+                return False
+        return bool(self.edits)
+
+    def deferred_blocks(self):
+        return any("填入实际" in d for d in self.deferred)
+
+    def autofix_notes(self):
+        """改了哪几个参数、从什么改成什么(给写板的线看)。"""
+        out = []
+        _, commands = _board_parser()
+        names = {a.dest: a.option_strings[0] for a in commands[self.command]._actions if a.option_strings}
+        for field, value in self.edits.items():
+            before = getattr(self.original, field, None)
+            option = names.get(field, "--" + field.replace("_", "-"))
+            if value is None:
+                out.append("%s 删掉(内容已并进 --say)" % option)
+                continue
+            shown = lambda v: "|".join(v) if isinstance(v, list) else str(v or "")
+            out.append("%s:「%s」→「%s」" % (option, _clause(shown(before), 60) if before else "(没写)", _clause(shown(value), 80)))
+        return out
+
     def finish(self):
         if not self.items:
             return
         if not self.silent:
             command = self.fixed_command()
+            if self.autofix_ready(command) and not _AUTOFIX_DONE.get():
+                raise _AutoFixed(self)
             if not command and self.holes and any(message.startswith("缺 --") for _, message in self.items):
                 # 有些占位依赖真实的行号、卡号、页面或截图，预检无法代填。
                 command = _write_cli(*self.command_argv(vars(self.original) | self.edits | self.holes | {"check_only": False}))
@@ -809,6 +848,9 @@ class _WriteChecks:
             elif self.table_rewrite:
                 lines.extend(["已把表移到 --table 的整条命令(先按上面的提示改完再跑):", self.table_rewrite])
             lines.append("  ⇒ 什么都没写。")
+            # 12-08 第四件:运维线拿 x / y / z 试真命令,真挂上了他的板 ⇒ 每次拒写都指一条不落板的查法。
+            #   否过:⛔ 只在真命令里印 —— 预演和真跑的拒写文字要逐字一致(test_reject_preview 守着),两边都印同一句。
+            lines.append("  · 查为什么被拒用 --check-only(只校验、什么都不写),别拿占位内容试真命令。")
             self._err().write("\n".join(lines) + "\n")
         raise SystemExit(2)
 
@@ -865,6 +907,36 @@ def _dollar_eaten_note(args):
         pass
 
 
+def _board_terms_problem(board_path, values):
+    """板所在仓的禁用叫法表(见 plan.board_terms_load 上方)命中 ⇒ 一句拒写的话;没表 / 没命中 ⇒ None。
+    只在仓里真有表时才加载 plan.py(多数仓没有表,写板不多花这一下)。"""
+    if not board_path:
+        return None
+    path = os.path.abspath(os.path.expanduser(str(board_path)))
+    roots = [canonical_repo_root(path)]
+    if os.path.basename(os.path.dirname(path)) == "boards":
+        roots.append(os.path.dirname(os.path.dirname(os.path.dirname(path))))   # 不在 git 里的板:<根>/.claude/boards/x.html
+    root = next((r for r in roots if r and os.path.isfile(os.path.join(r, ".claude", "board-terms.json"))), None)
+    if root is None:
+        return None
+    pl = _board_plan_module()
+    try:
+        hits = pl.board_terms_hits(pl.board_terms_load(root), values)
+    except ValueError as e:
+        return str(e)
+    return pl.board_terms_message(hits, "这次要写上板的文字") if hits else None
+
+
+def _arg_texts(args):
+    """写板命令里所有文字参数的值(路径参数除外)。"""
+    out = []
+    for k, v in vars(args).items():
+        if k in ("path", "board", "func", "cmd"):
+            continue
+        out += [x for x in (v if isinstance(v, (list, tuple)) else [v]) if isinstance(x, str)]
+    return out
+
+
 def _board_write_command(command):
     def decorate(fn):
         @wraps(fn)
@@ -872,6 +944,14 @@ def _board_write_command(command):
             import copy
 
             _dollar_eaten_note(args)
+            board_path = getattr(args, "path", None) or getattr(args, "board", None)
+            terms = _board_terms_problem(board_path, _arg_texts(args))
+            if terms:
+                if not (_preview or getattr(args, "check_only", False)):
+                    _board_write_event(board_path, command, ["banned-term"], detail={"banned-term": terms[:60]})
+                # 不走 die():试跑改好的命令时外层的校验还挂着,die 会把这条记到外层去
+                sys.stderr.write("✗ %s\n  ⇒ 什么都没写。\n" % terms)
+                raise SystemExit(2)
             original = copy.deepcopy(vars(args))
             for attempt in range(1, _BOARD_WRITE_ATTEMPTS + 1):
                 checks = _WriteChecks(command, args, preview=_preview or getattr(args, "check_only", False))
@@ -880,15 +960,70 @@ def _board_write_command(command):
                 cv_mark = _CURRENT_WRITE.set(checks)
                 try:
                     return fn(args)
+                except _AutoFixed as fixed:
+                    _CURRENT_WRITE.reset(cv_mark)
+                    cv_mark = None
+                    return _autofix_rerun(run, command, fixed.checks, original, _preview)
                 except _BoardWriteConflict as conflict:
                     if (checks.preview or checks.written or checks.board_committed
                             or not _board_collision(checks.path, command, attempt, conflict)):
                         die("%s —— 重试已结束，未覆盖并发写入。" % conflict)
                 finally:
-                    _CURRENT_WRITE.reset(cv_mark)
+                    if cv_mark is not None:
+                        _CURRENT_WRITE.reset(cv_mark)
                 args = argparse.Namespace(**copy.deepcopy(original))
         return run
     return decorate
+
+
+# ──────────────── 12-08 措辞 / 长度 / 格式由机器改正后直接写(负责人 12-08 在方案页 ops-100x-1208 的 v2-rules 题选「都改」,经 AI Harness #a7c1)
+#   回放依据:14 天写板 20,039 次、拒 6,730 次(33.6%),其中换个词就能过 1,630 次 —— 线被打回、读提示、照抄改好的命令再跑一次,
+#   一来一回全是机器能自己做完的事。
+#   规则:这次的问题全在下面这张表里(只是说法 / 长度 / 位置不对)、机器给出的改法没有一处占位、
+#   按改法试跑一遍校验全过 ⇒ 按改法直接写,输出里逐条告诉写板的线改了什么;否则照旧拒写。
+#   仍然拒:缺实质(没结论、没写等谁、说做完没证据、要他拍却没卡)—— 那些机器替不了作者。
+#   否过什么、为什么:
+#     · 按改法写完再回头让线确认 —— 又是一来一回,省不下线的那一轮;改了什么写在输出里,线不认同可以再改。
+#     · 改卡的类型(问答卡 ⇄ 验收卡、去掉 --small)、删作者写的内容 —— 意思会变,只认「换词 / 挪位置 / 截到整句并保留原文」三类。
+#     · 长度超了就硬截 —— 截掉的半句就丢了;首屏那一句截到整句,原文整段留在 --say 里当细节。
+_AUTOFIX_KEYS = frozenset({
+    "internal-words",       # 内部词按 _PLAIN_REPLACEMENTS 换成人话
+    "row-now-jargon",       # 现状里的行话按 _ROW_JARGON_PLAIN 换成人话
+    "row-now-long",         # 现状太长:首屏那句截到整句,原文留在 --say
+    "say-next",             # 缺「下一步:」由 --eta / --eta-what 或现状里写明的那步补
+    "eta-what",             # 缺交付说明:现状里恰好一句写着预计日和要做的事 ⇒ 拿那句补「下一步:」
+    "why-misplaced",        # --why 用错地方:并进 --say
+})
+_AUTOFIX_TEXT_FIELDS = frozenset({"say", "why", "col_now", "col_next", "q", "got", "answer", "see", "text", "rec",
+                                  "how", "act", "title", "name", "row_name", "sum", "res", "left", "check", "steps",
+                                  "fixed", "eta_what", "opt", "copy"})
+_AUTOFIX_DROP_OK = frozenset({"push_why"})       # 只认「--why 并进 --say」这一种删参数
+_AUTOFIX_DONE = ContextVar("board_autofix_done", default=False)
+
+
+class _AutoFixed(Exception):
+    def __init__(self, checks):
+        super().__init__("autofix")
+        self.checks = checks
+
+
+def _autofix_rerun(run, command, checks, original, preview):
+    """按机器改法重跑一遍(仍走写板外层:并发重试照旧,这一遍不再自动改);改完还不过就照常拒写。"""
+    import copy
+    notes = checks.autofix_notes()
+    keys = [key for key, _ in checks.items]
+    values = copy.deepcopy(original) | copy.deepcopy(checks.edits)
+    mark = _AUTOFIX_DONE.set(True)
+    try:
+        sys.stderr.write("· 机器已改正 %d 处说法 / 长度 / 位置,按改正后的内容%s(不对就再改一次):\n%s\n" % (
+            len(notes), "校验" if checks.preview else "写入",
+            "\n".join("  %s %s" % (_NUM_MARKS[i] if i < len(_NUM_MARKS) else "(%d)" % (i + 1), n) for i, n in enumerate(notes))))
+        if not checks.preview:
+            _board_write_event(checks.path, command, [], event="board-write-autofix", fixed=keys,
+                               detail={k: m.split("\n", 1)[0][:60] for k, m in checks.items})
+        return run(argparse.Namespace(**values), _preview=preview)
+    finally:
+        _AUTOFIX_DONE.reset(mark)
 
 
 def die(msg):
@@ -1712,7 +1847,8 @@ def cmd_note(a):
     if not text or not re.fullmatch(r"(?:codex|cron):\S.*|inbox:[^#]+#\S+", a.src):
         die("要写一句结论和一个来源：--src codex:运行目录 / cron:标签 / inbox:线#号")
     fields = [("--text", text)]
-    problem = _prose_path_problem(fields) or _plain_problem(fields) or _board_ref_problem(fields)
+    problem = (_prose_path_problem(fields) or _plain_problem(fields) or _board_ref_problem(fields)
+               or _board_terms_problem(a.board, [text]))
     if problem:
         die(problem)
     p = assert_canonical(a.board, retired=False)
@@ -2463,6 +2599,88 @@ def _chain_wait_warns(facts):
             cur = edges[cur]
         visited.update(path)
     return warns
+
+
+# ⭐ 12-08 第二件 b:观察期和交付分开(负责人方案页 ops-100x-1208「v2-rules」,卡 ask-fcc6f206;经 #a7c1)。
+#   活做完了、只剩「等定时跑一轮 / 试跑满一周」这类观察期 ⇒ 当轮交付(row --review),观察期机器拆成单独一行「观察期:…」等日子;
+#   原来的做法是整行挂着 blocked + 日子:… 直到观察期过完才交 ⇒ 他要等一周才看得到结果,首屏「卡着的」也被这类行占着。
+#   这里给 lint 找已经在板上的这种行:没做完(卡着 / 没开工 / 盯着)、等的是日子、现状第一句已经在说做完 / 修好 / 上线了。
+#   否过什么、为什么:
+#   ⛔ 一律报错拦 touch —— 新加的闸先只提醒(ai-dev-loop「先只记不拦跑一周」),这里只 warn;
+#   ⛔ 拿「等日子」本身当判据 —— 等日子的大多是真没做完(等平台审核到期、等合同日),只有第一句已经说做完的才算「做完了只为观察挂着」;
+#   ⛔ 交付时把观察期丢掉 —— 拆出的行带原来的日子和等的什么,到点照旧由「到点该追」叫醒去核。
+_OBS_DONE_RE = re.compile(r"(?:已(?:经)?|都|并)(?:做完|修好|修完|改好|改完|改成|上线|合(?:并|进|入)|部署|交付|落地|跑通|装(?:好|上)|生效|同步到|挪走|放开)"
+                          r"|(?:做完|修好|修完|改好|改完|上线|跑通|装上)了")
+_OBS_LEFT_RE = re.compile(r"还差|没做完|未完成|还没(?:做|改|修|上线)|剩下|待办|卡在")
+
+
+def _obs_held_rows(facts):
+    """已经做完、只为观察期挂着的行 ⇒ [(行标签, 等的日子)]。纯函数。见上。"""
+    out = []
+    for f in facts or ():
+        if not f.get("open") or f.get("st") not in ("blocked", "todo", "watch") or f.get("you") in _BALL_HIS:
+            continue
+        if not _WAIT_DATE_PREFIX.match(_html_unescape_attr(f.get("wait_for") or "")):
+            continue
+        first = re.split(r"[。；;\n]", re.sub(r"^\s*现状\s*[:：]\s*", "", _html_unescape_attr(f.get("why") or "").strip()), maxsplit=1)[0]
+        if _OBS_DONE_RE.search(first) and not _OBS_LEFT_RE.search(first):
+            out.append((_row_label(f), f.get("eta_raw") or ""))
+    return out
+
+
+def _obs_held_warns(facts):
+    rows = _obs_held_rows(facts)
+    if not rows:
+        return []
+    return ["「你交代的」有 %d 行活已经做完、只为观察期挂着 —— 当轮交付,观察期单独一行:"
+            "`row --ack <行> --review …`(行上写着「日子:…」的,交付时机器自动拆出「观察期:…」一行等那天)\n%s"
+            % (len(rows), "\n".join("      · %s(等到 %s)" % x for x in rows[:10]))]
+
+
+def _obs_split_off(src, ack, today=None, before=None, wait_for=None, eta=None, line=None):
+    """交付(row --review)的这一行还挂着观察期(等的是「日子:…」、那天还没过)⇒ 拆成单独一行「观察期:…」等那天,原行拿掉等待照常交验收。
+    纯函数:返回 (新文本, (新行号, 给写板线的一句) 或 None)。拆不成(结构认不出 / 契约不过)⇒ 原样返回 None,照旧交付(不拦)。
+    before = 这次命令改之前的板(交付那一步会把「在等」清掉,要从改之前读);wait_for / eta = 这次命令里写的(优先);
+    line = 这块板的线名(观察行写明到时谁来核)。要在验收分流之后调:原行上有 data-accept-by ⇒ 验收归那条线,观察行照实写。"""
+    today = today or datetime.date.today()
+    try:
+        a, b, z = _row_span(before or src, ack)
+    except ValueError:
+        return src, None
+    tag = (before or src)[a:b]
+    f = _row_facts(tag, (before or src)[b:z], today)
+    wf = _html_unescape_attr(wait_for if wait_for and _WAIT_DATE_PREFIX.match(str(wait_for)) else (f.get("wait_for") or ""))
+    eta_raw = str(eta or f.get("eta_raw") or "")
+    m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", eta_raw.strip())
+    eta_d = _md_to_date(m.group(1), m.group(2), today, "near") if m else None
+    if not _WAIT_DATE_PREFIX.match(wf) or not eta_d or eta_d < today:
+        return src, None
+    title = _clause(re.sub(r"^\s*你[^:：]{0,16}[:：]\s*", "", _html_unescape_attr(f.get("title") or ack)) or ack, 40)   # 「你 12-01 说:」不搬:观察行不是他又说了一件
+    wait = _WAIT_DATE_PREFIX.sub("", wf).strip()
+    # 12-08 冷读:「本线」「机器叫醒」「照常交」他读不懂,「已交验收」又和上面还在等他的验收卡读成矛盾 ⇒ 写真线名、说清验收在哪、到时谁核
+    # 否过:照旧写「本线 / 叫醒」—— 那是 AI 之间的说法,他只看板,看不出是谁、要不要他做事。
+    who = "%s 线" % line if line else "这块板的线"
+    by = _html_unescape_attr(_card_attr(src[slice(*_row_span(src, ack)[:2])], "data-accept-by") or "")
+    head = "验收由 %s 线做,不用你" % by if by else "验收另在「要你的」里"
+    when = "到时" if wait.startswith(eta_raw) else "到 %s" % eta_raw
+    say = "%s;这一行只管观察:%s,%s由 %s核完%s。" % (head, _clause(wait, 60), when, who, "收尾" if by else "再报给你")
+    try:
+        out, new_ack, _n = _row_new(src, "观察期:" + title, status="blocked", say=say, eta=eta_raw, you="wait",
+                                    wait_for=wf)
+    except ValueError:
+        return src, None
+    na, nb, _nz = _row_span(out, new_ack)
+    ntag = _attr_set(out[na:nb], "data-obs-of", ack)
+    if _card_attr(tag, "data-origin"):
+        ntag = _attr_set(ntag, "data-origin", _html_unescape_attr(_card_attr(tag, "data-origin")))
+    out = out[:na] + ntag + out[nb:]
+    oa, ob, _oz = _row_span(out, ack)
+    otag = out[oa:ob]
+    otag = _attr_set(otag, "data-wait-for", None)
+    if _card_attr(otag, "data-you") == "wait":      # 交验收那一步已改成要他拍 / 交给线;只清还停在「等」的
+        otag = _attr_set(otag, "data-you", None)
+    out = out[:oa] + otag + out[ob:]
+    return out, (new_ack, "观察期拆成单独一行 %s(等到 %s:%s),这一行照常交验收" % (new_ack, eta_raw, _clause(wait, 30)))
 
 
 def _chain_wait_rot(f, now):
@@ -5329,6 +5547,7 @@ def lint(path):
             if _afe:
                 errors.append(_afe)
             warns.extend(_chain_wait_warns(_y["facts"]))
+            warns.extend(_obs_held_warns(_y["facts"]))     # 1208 第二件 b:做完了只为观察期挂着(见 _obs_held_rows)
             _dse = _doing_stale_error(path, s, y=_y)           # 1009:标着在做、超过一天没动 ⇒ 报错(见 _doing_rows)
             if _dse:
                 errors.append(_dse)
@@ -8168,7 +8387,7 @@ BOARD_PROSE_ARGS_OK = {   # 放过的参数 ⇒ 为什么
             "--replaces": "旧卡号，仅用于定位旧卡", "--source": "原板及卡行编号，仅用于归属",
             "--not-same": "原卡编号和放行理由，仅记查重日志",
             "--one-decision": "合写理由，仅记写卡日志"},
-    "row": {"path": "板文件", "--check-only": "只校验的开关", "--review": "开关", "--small": "开关", "--asked": "开关", "--new": "开关", "--no-after": "开关", "--no-you": "开关",
+    "row": {"path": "板文件", "--check-only": "只校验的开关", "--review": "开关", "--small": "开关", "--asked": "开关", "--origin": "谁提的:you / line:线名 / machine(_origin_arg 校验)", "--new": "开关", "--no-after": "开关", "--no-you": "开关",
             "--no-touch": "开关", "--no-chat": "开关", "--handed-to": "经接手板的行号核对", "--url": "验收入口网址", "--img": "本来就是本地图片路径", "--ack": "行号", "--after": "行号",
             "--dup-of": "行号", "--merge-into": "行号", "--unmerge": "行号", "--covered-by": "卡号 / 行号", "--src": "四选一", "--status": "枚举", "--you": "枚举", "--state": "三选一", "--eta": "日子",
             "--live": "现场读回的证据，允许版本号、提交和线上地址",
@@ -8279,12 +8498,91 @@ def _prose_path_problem(fields, report=None, *, value_prefix="", chat_pointer=Fa
     return None
 
 
+# ⭐ 12-08 第四件:给他看的字段拒收占位 / 无意义内容。
+#   由来:负责人 12-08 15:31 打回一张标题是「x」的卡 —— 运维线拿 ask --q "x" --rec "y" --why "z" 试参数,长文案连拒 5 次,
+#   单字母反倒过了、真挂上了他的板。⇒ 拒写,并提示「查原因用 --check-only,别拿真命令试」。
+#   判据(只认「整段就是占位」,句中出现 test / x 不算):去掉空白和标点后为空;整段是 <…>;整段是常见占位词;
+#   只有 1–2 个英文字母(ok / no 除外);同一个字符重复(只查 ≤8 字);标题类(卡标题 / 行标题 / 事名 / 建议 / 为什么)不足 2 个字或全是数字。
+#   回放(12-08):全机 127 块板 + 22 份留档里他看到的字段逐段过一遍,命中数与误伤见交付说明。
+#   否过什么、为什么:
+#   ⛔ 按字数下限拒(如「卡标题 ≥8 字」)—— 他的回答「好」「行」、「要你:无」本来就短,一刀切会误伤正常写板;
+#   ⛔ 句中含 test / foo 就拒 —— 「test 环境」「foo 分支」是正常内容;只认整段;
+#   ⛔ 「无」「没有」「none」算占位 —— 「要你:无」是他要看的结论,不是占位。
+_PLACEHOLDER_WORDS = frozenset({
+    "x", "y", "z", "xx", "xxx", "xxxx", "xyz", "abc", "a", "b", "c", "test", "tests", "testing", "foo", "bar", "baz", "qux",
+    "tbd", "todo", "fixme", "placeholder", "dummy", "lorem", "ipsum", "asdf", "qwer", "hello", "hi",
+    "占位", "占位符", "待填", "待补", "测试", "测", "随便", "略", "某某", "xx事", "这里写", "此处填写",
+})
+_PLACEHOLDER_OK = frozenset({"ok", "no"})
+_PLACEHOLDER_FIELDS = {    # 他会在板上读到的字段(argparse dest);只放整段就是一句话的
+    "ask": ("q", "rec", "why", "how", "steps", "opt", "deep_why", "cost", "wait_for"),
+    "row": ("q", "got", "answer", "title", "say", "col_now", "col_next", "col_you", "row_name", "see", "sum", "left",
+            "fixed", "did", "situation", "because", "act", "eta_what", "check", "proved", "todo", "drop", "push_why",
+            "wait_for", "chase", "escalate"),
+    "answer": ("res", "why", "sum"),
+}
+_PLACEHOLDER_TITLE_FIELDS = frozenset({"q", "title", "row_name", "sum"})   # --rec 不在内:常写选项名「发」「删」(12-08 回放 4 处)
+_PLACEHOLDER_STRIP_RE = re.compile(r"[\s\W_]+", re.U)
+_IN_TRIAL = __import__("contextvars").ContextVar("board_in_trial", default=False)
+
+
+def _placeholder_hit(text, title=False):
+    """整段是占位 / 无意义 ⇒ 为什么(一短句);不是 ⇒ None。纯函数。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"<[^<>]*>|＜[^＜＞]*＞", raw):
+        if _IN_TRIAL.get() and raw.startswith("<填"):
+            return None   # 改好命令的试跑里本来就带 <填…>,不在这里拦
+        return "整段是尖括号占位"
+    norm = _PLACEHOLDER_STRIP_RE.sub("", raw).lower()
+    if not norm:
+        return "只有标点"
+    if norm in _PLACEHOLDER_WORDS:
+        return "是占位词"
+    if norm.isascii() and norm.isalpha() and len(norm) <= 2 and norm not in _PLACEHOLDER_OK:
+        return "只有 %d 个字母" % len(norm)
+    # 同一个字符重复只查短值(≤8):卡长度上限的用例 / 真话里会拿「甲甲甲…」凑满 40、100 字,
+    # 否过「不限长度」—— 会把这些凑长度的写法也当占位拒掉;真占位几乎都是 2–4 个字符的 xx / 111。
+    if 2 <= len(norm) <= 8 and len(set(norm)) == 1:
+        return "同一个字符重复"
+    if title and (len(norm) < 2 or norm.isdigit()):
+        return "标题不足 2 个字" if len(norm) < 2 else "标题只有数字"
+    return None
+
+
+def _placeholder_problem(cmd, a, report=None):
+    """他会读到的字段里有整段是占位 / 无意义的 ⇒ 一句要报的话(各处合成一条);没有 ⇒ None。"""
+    opts = {dest: opt for opt, dest in BOARD_PROSE_ARGS.get(cmd, {}).items()}
+    hits = []
+    for dest in _PLACEHOLDER_FIELDS.get(cmd, ()):
+        val = getattr(a, dest, None)
+        if val is None or isinstance(val, bool):
+            continue
+        for v in (val if isinstance(val, (list, tuple)) else [val]):
+            why = _placeholder_hit(v, title=dest in _PLACEHOLDER_TITLE_FIELDS)
+            if why:
+                hits.append("%s「%s」%s" % (opts.get(dest, "--" + dest), _clause(str(v), 20), why))
+                break
+    if not hits:
+        return None
+    problem = ("%s —— 他在板上读不出是什么事,写真实内容。只想看命令为什么被拒 ⇒ 原样加 --check-only 跑,别拿占位内容试真命令"
+               "(负责人 12-08 15:31 打回过一张标题是「x」的卡)" % "、".join(hits))
+    if report is None:
+        return problem
+    report("placeholder", problem)
+    return None
+
+
 def _prose_args_problem(cmd, a, report=None, *, skip=()):
     """cmd = ask / row / answer / head / dir / deep-ok:BOARD_PROSE_ARGS 里列的参数有写成文件路径的 ⇒ 一句要报的话;没有 ⇒ None。"""
     fields = [(f, getattr(a, dest, None)) for f, dest in BOARD_PROSE_ARGS[cmd].items() if dest not in skip]
     # --text 已读取原文，--copy 可以放裸路径。这两项照常查指回聊天的文字。
     path_skip = ("--text", "--copy") if cmd == "ask" else ()
     fields.extend((f, getattr(a, f[2:], None)) for f in path_skip)
+    placeholder = _placeholder_problem(cmd, a, report=report)
+    if placeholder and report is None:
+        return placeholder
     return _prose_path_problem(fields, report=report, chat_pointer=cmd in ("row", "ask", "answer"),
                                path_skip=path_skip)
 
@@ -10877,8 +11175,8 @@ def _chase_state_file():
     return BP.state("board-server", "chase-woken.json")
 
 
-def _chase_inbox(line, tag, text):
-    """没有开着的会话 ⇒ 投那条线的信箱【要你做#xxxx】--by today。成了回 "",没成回原因(⛔ 不抛)。"""
+def _chase_inbox(line, tag, text, frm='状态板(机器:到点该追)'):
+    """没有开着的会话 ⇒ 投那条线的信箱【要你做#xxxx】--by today。成了回 "",没成回原因(⛔ 不抛)。frm = 信里写的发信方。"""
     import subprocess
     # 无主人汇总可能和昨天同文,每日的提醒各投一次。
     since_ms = int(datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
@@ -10886,7 +11184,7 @@ def _chase_inbox(line, tag, text):
         return ''
     try:
         r = subprocess.run([_node_bin(), os.path.expanduser('~/.claude/scripts/inbox.js'), 'send', '--to', line, '--tag', tag, '--by', 'today',
-                            '--text', text, '--from', '状态板(机器:到点该追)'], capture_output=True, text=True, timeout=CHASE_INBOX_TIMEOUT)
+                            '--text', text, '--from', frm], capture_output=True, text=True, timeout=CHASE_INBOX_TIMEOUT)
         return '' if r.returncode == 0 else (r.stderr.strip() or r.stdout.strip() or '退出码 %s' % r.returncode)
     except (OSError, subprocess.TimeoutExpired) as e:
         if isinstance(e, subprocess.TimeoutExpired) and _inbox_has(line, text, since_ms=since_ms):
@@ -11075,32 +11373,138 @@ def _row_alert_reason(why):
     return why.startswith(_ROW_ALERT_WHYS)
 
 
+# ──────────────── 12-08 到点该追提速:跨轮持久的解析缓存
+#   实测(12-08 状态板三件):追办阶段在伺服里常年 30–40 秒、负载高时 100 秒,一轮预算 35 秒。
+#   拆开量:每轮重读约 2 万份后台任务元数据(1.6 秒)、3,400 份会话注册表(0.65 秒,单份 37KB)、
+#   127 块板(共 246MB)读两遍并全量解析(约 2 秒);机器一忙这些固定开销按倍数放大。
+#   改法:按文件身份(inode、大小、修改时间、ctime)缓存解析结果,没变的文件只 stat 不重读。
+#   否过什么、为什么:
+#     · 只按修改时间判 —— 板顶提示的写法会把修改时间改回原值(_chase_head_write 保留生成时间),
+#       内容变了 mtime 不变;ctime 写入即变、改不回去,所以签名必带 ctime。
+#     · 跳过整块板不读 —— 追办要板原文判暂停、主人、关联卡,只省解析不省读取。
+#     · 缓存坏了就报错 —— 缓存只是加速,读不了 / 版本不对就当没有,照全量算。
+_SCAN_CACHE_VERSION = 1
+
+
+def _stat_sig(st):
+    return [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+class _ScanCache:
+    """一个持久缓存文件:{键: [签名, 值]}。save 只留本轮见过的键,删掉的文件随之出缓存。"""
+
+    def __init__(self, name):
+        import pickle
+        self._pickle = pickle
+        self.path = BP.state("board-server", "scan-cache-%s.pickle" % name)
+        self.data, self.seen, self.dirty = {}, set(), False
+        try:
+            with open(self.path, "rb") as fh:
+                d = pickle.load(fh)
+            if isinstance(d, dict) and d.get("v") == _SCAN_CACHE_VERSION and isinstance(d.get("items"), dict):
+                self.data = d["items"]
+        except Exception:
+            self.data = {}
+
+    def get(self, key, sig):
+        self.seen.add(key)
+        hit = self.data.get(key)
+        return hit[1] if hit is not None and hit[0] == sig else None
+
+    def put(self, key, sig, value):
+        self.seen.add(key)
+        self.data[key] = [sig, value]
+        self.dirty = True
+
+    def save(self, prune=True):
+        if prune and set(self.data) - self.seen:
+            self.data = {k: v for k, v in self.data.items() if k in self.seen}
+            self.dirty = True
+        if not self.dirty:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = "%s.%d.tmp" % (self.path, os.getpid())
+            with open(tmp, "wb") as fh:
+                self._pickle.dump({"v": _SCAN_CACHE_VERSION, "items": self.data}, fh, protocol=4)
+            os.replace(tmp, self.path)
+            self.dirty = False
+        except OSError:
+            pass
+
+
+_RUN_META_FILES = ("meta.json", "meta.pending.json", "meta", "summary.json")
+
+
+def _run_folders(root):
+    """codex-runs 下的 */ 与 */rounds/*/(与 glob 同口径:跳过点开头的名字、跟随软链)。"""
+    out = []
+    try:
+        top = [e for e in os.scandir(root) if not e.name.startswith(".") and e.is_dir()]
+    except OSError:
+        return out
+    for e in top:
+        out.append(e.path)
+        try:
+            out += [r.path for r in os.scandir(os.path.join(e.path, "rounds"))
+                    if not r.name.startswith(".") and r.is_dir()]
+        except OSError:
+            pass
+    return out
+
+
+def _run_folder_parse(folder):
+    """一份运行目录 → (关联行键, 结束时刻或 None, pending 的 started_epoch) 或 None(没关联行)。"""
+    final = _codex_run_json(folder / "meta.json")
+    pending = _codex_run_json(folder / "meta.pending.json")
+    summary = _codex_run_json(folder / "summary.json")
+    meta = final or pending or _codex_run_json(folder / "meta")
+    ref = meta.get("board_row")
+    if not isinstance(ref, dict):
+        value = meta.get("row")
+        path, sep, ack = value.rpartition(":") if isinstance(value, str) else ("", "", "")
+        ref = dict(board=path, row=ack) if sep else dict(board=meta.get("board"), row=value)
+    if not all(isinstance(ref.get(k), str) and ref[k] for k in ("board", "row")):
+        return None
+    key = (os.path.basename(ref["board"]), ref["row"])
+    finished = summary.get("finished_epoch") or meta.get("finished_epoch")
+    if finished and (summary.get("outcome") or meta.get("outcome")):
+        try:
+            return key, float(finished), None
+        except (TypeError, ValueError):
+            return key, "bad", None
+    return key, None, pending.get("started_epoch")
+
+
 def _row_alert_runs():
-    """按板行索引有显式关联的后台任务，继续运行的轮次以 pending 为准。"""
+    """按板行索引有显式关联的后台任务，继续运行的轮次以 pending 为准。
+    12-08:元数据按文件身份缓存(见 _ScanCache),没变的目录只 stat;进程在不在每轮现查。"""
     active, ended = {}, {}
-    root = Path(BP.state("codex-runs"))
-    names = ("meta.pending.json", "meta.json", "meta")
-    folders = {meta.parent for name in names for prefix in ("*/", "*/rounds/*/") for meta in root.glob(prefix + name)}
-    for folder in folders:
-        final = _codex_run_json(folder / "meta.json")
-        pending = _codex_run_json(folder / "meta.pending.json")
-        summary = _codex_run_json(folder / "summary.json")
-        meta = final or pending or _codex_run_json(folder / "meta")
-        ref = meta.get("board_row")
-        if not isinstance(ref, dict):
-            value = meta.get("row")
-            path, sep, ack = value.rpartition(":") if isinstance(value, str) else ("", "", "")
-            ref = dict(board=path, row=ack) if sep else dict(board=meta.get("board"), row=value)
-        if not all(isinstance(ref.get(k), str) and ref[k] for k in ("board", "row")):
-            continue
-        key = os.path.basename(ref["board"]), ref["row"]
-        finished = summary.get("finished_epoch") or meta.get("finished_epoch")
-        if finished and (summary.get("outcome") or meta.get("outcome")):
+    root = BP.state("codex-runs")
+    cache = _ScanCache("runs")
+    for folder_s in _run_folders(root):
+        sig = []
+        for name in _RUN_META_FILES:
             try:
-                ended.setdefault(key, []).append((float(finished), folder))
-            except (TypeError, ValueError):
-                pass
+                sig.append(_stat_sig(os.stat(os.path.join(folder_s, name))))
+            except OSError:
+                sig.append(None)
+        if not any(sig[:3]):                       # 三份元数据都没有 = glob 口径下不算运行目录
             continue
+        hit = cache.get(folder_s, sig)
+        if hit is None:
+            hit = [_run_folder_parse(Path(folder_s))]
+            cache.put(folder_s, sig, hit)
+        parsed = hit[0]
+        if parsed is None:
+            continue
+        key, finished, started = parsed
+        folder = Path(folder_s)
+        if finished is not None:
+            if finished != "bad":
+                ended.setdefault(key, []).append((finished, folder))
+            continue
+        pending = {"started_epoch": started} if started else {}
         try:
             pid_file = folder / "pid"
             pid = int(pid_file.read_text().strip())
@@ -11112,27 +11516,83 @@ def _row_alert_runs():
         except (OSError, ValueError, TypeError):
             continue
         active.setdefault(key, []).append(folder)
+    cache.save()
     return active, ended
 
 
-def _row_alert_cards(boards, now):
+class _BoardScan:
+    """追办一轮内读板:原文每轮读一次;「要你的」区卡号、「你交代的」行事实按文件身份跨轮复用(见 _ScanCache)。
+    缓存的行事实存成 pickle 字节,每次取出都是新对象 —— 调用方改了 dict 也不会污染缓存。"""
+
+    def __init__(self, today):
+        import pickle
+        self._pickle = pickle
+        self.today = today
+        self.cache = _ScanCache("boards")
+
+    def read(self, bp):
+        """→ (原文, 签名);读的前后文件身份不一致(读的同时被写)⇒ 签名 None,本轮不用也不存缓存。"""
+        with open(bp, "rb") as fh:
+            before = _stat_sig(os.fstat(fh.fileno()))
+            raw = fh.read()
+            after = _stat_sig(os.fstat(fh.fileno()))
+        return raw.decode("utf-8"), (after if before == after else None)
+
+    def _entry(self, bp, sig):
+        hit = self.cache.get(bp, sig) if sig else None
+        if hit is None:
+            hit = {}
+            if sig:
+                self.cache.put(bp, sig, hit)
+        return hit
+
+    def yours_acks(self, bp):
+        """「要你的」区里的卡号;没有这个区 ⇒ None。读不了抛 OSError(和原来逐块读同口径)。"""
+        try:
+            hit = self.cache.get(bp, _stat_sig(os.stat(bp)))
+        except OSError:
+            hit = None
+        if hit is not None and "acks" in hit:
+            return hit["acks"]
+        src, sig = self.read(bp)
+        head, end = _yours_zone_span(src)
+        acks = re.findall(r'<article\b[^>]*\bdata-ack="(ask-[0-9a-f]{8})"', src[head.end():end]) if head else None
+        self._entry(bp, sig)["acks"] = acks
+        self.cache.dirty = True
+        return acks
+
+    def rows(self, bp, src, sig):
+        e = self._entry(bp, sig)
+        key = "rows:" + self.today.isoformat()
+        if key not in e:
+            for k in [k for k in e if k.startswith("rows:")]:
+                del e[k]
+            e[key] = self._pickle.dumps(_yours_zone_rows(src, today=self.today), protocol=4)
+            self.cache.dirty = True
+        return self._pickle.loads(e[key])
+
+    def save(self):
+        self.cache.save()
+
+
+def _row_alert_cards(boards, now, scan=None):
     """卡号 -> 已提交或已收的来源板，以及仍活跃的来源板，用于消解裸引用。"""
     closed, live = {}, {}
     pages = {os.path.basename(bp): bp for bp in boards}
+    scan = scan or _BoardScan(datetime.datetime.fromtimestamp(now).date())
     for e in _answers_consumed_tail(n=None):
         page, ack = e.get("page"), e.get("id")
         if isinstance(ack, str) and isinstance(page, str) and _WAIT_CARD_REF.fullmatch(ack):
             closed.setdefault(ack, set()).add(page)
     for page, bp in pages.items():
         try:
-            src = Path(bp).read_text(encoding="utf-8")
+            acks = scan.yours_acks(bp)
         except OSError:
             continue
-        head, end = _yours_zone_span(src)
-        if not head:
+        if acks is None:
             continue
         answers = _answers_load(page)
-        for ack in re.findall(r'<article\b[^>]*\bdata-ack="(ask-[0-9a-f]{8})"', src[head.end():end]):
+        for ack in acks:
             live.setdefault(ack, set()).add(page)
             rec = answers.get(ack)
             if isinstance(rec, dict) and any(_late_answer_version(rec)) and _ans_submitted(rec, now):
@@ -11442,6 +11902,10 @@ def _chase_scan_checkpoint(path, day, paths, scanned, groups, dispositions, head
                                  headers=sorted(headers), complete=complete))
 
 
+# 12-08:追办各段耗时(后台任务索引 / 卡号索引 / 逐板扫描),wake-lines 慢日志带出来,下次慢能直接看是哪段。
+_CHASE_PHASES = {}
+
+
 def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=None, completed=None):
     """到点该追的行叫醒各自板的主人线(见上面那段)。返回这一轮叫了 / 投了几条线。"""
     if BP._load().get("wake_chase", True) is False:
@@ -11472,19 +11936,31 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
     dirty = False
     if not dry:
         _chase_fill_pending(woken, deadline)
-    runs, cards = _row_alert_runs(), _row_alert_cards(boards, now)
+    scan = _BoardScan(today)
+    phase_t = {}
+    t0 = time.monotonic()
+    runs = _row_alert_runs()
+    phase_t["runs"] = time.monotonic() - t0
+    t0 = time.monotonic()
+    cards = _row_alert_cards(boards, now, scan=scan)
+    phase_t["cards"] = time.monotonic() - t0
+    _CHASE_PHASES.clear()
+    _CHASE_PHASES.update(phase_t)
+    t_loop = time.monotonic()
     for bp in _sweep_order("chase-scan", set(boards) - seen):
         if _wake_time_left(deadline) <= 0:
             # 否过什么、为什么：只记最后板号会丢已经发现的同线行，续扫仍要保住合并送达。
             _chase_scan_checkpoint(checkpoint, day, boards, seen, groups,
                                    dispositions, old_codex_headers, complete)
+            scan.save()
+            _CHASE_PHASES["scan"] = time.monotonic() - t_loop
             if completed is not None:
                 completed.append(False)
             return 0
         seen.add(bp)
         _sweep_progress("chase-scan", after=bp)
         try:
-            src = Path(bp).read_text(encoding="utf-8")
+            src, src_sig = scan.read(bp)
         except (OSError, UnicodeError) as e:
             complete = False
             _sweep_alert("chase-board-read", "%s: %s" % (bp, e))
@@ -11492,7 +11968,7 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
         if (_derived_copy(os.path.basename(bp)) or _ASK_BOARD_STATE.search(src)
                 or re.search(r"<title>[^<]*[（(]已退场[）)]</title>", src)):
             continue
-        facts = (_yours_zone_rows(src, today=today) or {}).get("facts", [])
+        facts = (scan.rows(bp, src, src_sig) or {}).get("facts", [])
         paused = _board_paused(facts, now_dt, src=src)
         peer_writes = _row_latest_peer_writes(facts, now_dt)
         alerts = [(f, why) for f in facts
@@ -11577,6 +12053,8 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
         g["sid"] = g["sid"] or sid
         g["items"] += [(bp, f, why) for f, why in due]
         g["notes"] += [(bp, f, why) for f, why in aged_notes]
+    scan.save()
+    _CHASE_PHASES["scan"] = time.monotonic() - t_loop
     if prior:
         # 用当前行版本筛掉续扫之间已经改判或改字的项。
         current_rows = {}
@@ -11830,7 +12308,8 @@ def cmd_wake_lines(dry=False, sess_dir=None, now=None):
                 _wake_chase_due(now)
     stages = [
         ("answers", lambda: _wake_lines_answers(dry=dry, sess_dir=sess_dir, now=now, deadline=deadline)),
-        ("accept-retry", lambda: _accept_pending_retry(now=now, sess_dir=sess_dir, dry=dry, deadline=deadline)),
+        ("accept-retry", lambda: (_accept_pending_retry(now=now, sess_dir=sess_dir, dry=dry, deadline=deadline),
+                                  _accept_line_rejects(_wake_board_map(), now=now, dry=dry, deadline=deadline))),
         ("chase", chase),
         ("maintenance", lambda: None if dry else _wake_maintenance(now, deadline)),
     ]
@@ -11859,7 +12338,8 @@ def cmd_wake_lines(dry=False, sess_dir=None, now=None):
             _wake_log("⚠ " + message)
             _sweep_alert("wake-budget", message)
         if time.monotonic() - start > WAKE_SLOW_S:
-            _wake_log("⚠ wake-lines 慢: %s" % times)
+            sub = {k: round(v, 1) for k, v in _CHASE_PHASES.items()} if "chase" in times else {}
+            _wake_log("⚠ wake-lines 慢: %s%s" % (times, (" 追办分段 %s" % sub) if sub else ""))
         if not dry:
             _launch_json_save(progress_path, progress)
         notices = {}
@@ -17644,9 +18124,14 @@ def _repair_plain_args(checks, fields, exempt=None):
         # 用等长遮盖保留原偏移，避免把「充电接口」一类原有豁免也改写。
         text = str(text)
         masked = _PLAIN_OK_RE.sub(lambda m: " " * len(m[0]), text)
+        quoted = _REL_QUOTED_RE.sub(lambda m: "\0" * len(m[0]), masked)
         for m in reversed(list(_PLAIN_RE.finditer(masked))):
             if m[0].lower() in hits:
-                text = text[:m.start()] + _PLAIN_REPLACEMENTS[m[0].lower()] + text[m.end():]
+                if m[0].lower() in _PLAIN_SWAP_UNSAFE:
+                    return None  # 这几个词换了要看上下文(「所有字段」→「所有这一栏」),机器不改,照旧拒写
+                if "\0" in quoted[m.start():m.end()]:
+                    return None  # 命中在引号里(多半是他或同事的原话):机器不改原话,照旧拒写让写的人自己定
+                text = _swap_word(text, m.start(), m.end(), _PLAIN_REPLACEMENTS[m[0].lower()])
         return text
 
     for option, value in fields:
@@ -17654,7 +18139,24 @@ def _repair_plain_args(checks, fields, exempt=None):
         if not getattr(checks.original, field, None) or field in checks.holes:
             continue
         if _plain_problem([(option, value)], exempt=exempt):
-            checks.edits[field] = [replace(text) for text in value] if isinstance(value, list) else replace(value)
+            fixed = [replace(text) for text in value] if isinstance(value, list) else replace(value)
+            if fixed is None or (isinstance(fixed, list) and None in fixed):
+                continue
+            checks.edits[field] = fixed
+
+
+_PLAIN_SWAP_UNSAFE = frozenset({"字段", "参数"})  # 12-08 抽检 30 条里这两个词各有 1 条换完意思偏了
+
+
+def _swap_word(text, start, end, rep):
+    """text[start:end] 换成 rep;英文词两边的空格若夹在两个中文字之间就一并去掉(「已派 Codex 加」→「已派帮手加」)。纯函数。"""
+    left, right = text[:start], text[end:]
+    if text[start:end].isascii() and not rep.isascii():
+        if left.endswith(" ") and len(left) > 1 and not left[-2].isascii():
+            left = left[:-1]
+        if right.startswith(" ") and len(right) > 1 and not right[1].isascii():
+            right = right[1:]
+    return left + rep + right
 
 
 # ⭐ 1116 讲人话 ②:验收卡必须写「你在哪能看到什么变化」(--see),卡上标题下第一行「去哪看:…」。
@@ -20063,6 +20565,251 @@ _YOU_STEP = re.compile(r"(?:要(?:不要)?你\s*[:：]\s*\S|不(?:用|需要)你
 _HIS_SAY_TITLE = re.compile(r"^你(?:问|说)\s*[:：]")
 
 
+# ⭐ 12-08 第一件:验收按「谁提的谁验」(负责人卡 ask-bd176fa0,12-08 14:30;经 AI Harness #b4d2)。
+#   ① row --review 时看两件:是不是他提的 / 问的;结果落不落在他眼前(界面、板上显示、发给人的消息、店铺、钱)。有一样是 ⇒ 照旧进他的「要你的」。
+#   ② 两样都不是(线和线之间的内部修补、机器报警 / 定时任务派生的)⇒ 不进「要你的」:线转来的交给提的那条线验(信箱【要你做】),
+#      机器派生的由负责线自己带证据收;行上显示「等 X 线验收 · 不用你 / 已由 X 线验收」,他随时可以点「我不认,打回」,打回的这一行以后验收都回到他那一档。
+#   ③ 看不出谁提的 ⇒ 按他的算。④ 行从建起就记「谁提的」(data-origin);信箱【要你做#xxxx】建的行自动认出来源线;标题看不出来源的新行提醒一句(只记不拦)。
+#   数据(~/.status-board/work/1208/deadcards/accept-origin.md):两周 984 次验收,线之间 102 + 机器派生 127 = 229 次,他只打回 3 次(且都是借卡提方向);
+#     229 次里 67 次结果落在他眼前(照旧他点)、75 次纯内部、87 次判不了(按 ③ 归他)。
+#   否过什么、为什么:
+#   ⛔ 交给线验就从板上消失 —— 他要能随时点开打回,所以行留在「你交代的」里、标着谁验的;
+#   ⛔ 「看不出谁提的」交给线 —— 299 / 984 次标题没写来源,宁可他多点几次,不能把他的事悄悄转走;
+#   ⛔ 新行没写来源就拒写 —— 两周 299 行没写,一下拒掉会把各线正常写板刷红;先提醒、记 row-origin-missing,一周后看命中再定;
+#   ⛔ 「结果落在他眼前」靠线自己填 —— 线会倾向填「不落」;按标题 / 卡面关键词 + 有没有入口 / 截图机器判,判不准一律归他。
+ORIGIN_YOU, ORIGIN_MACHINE, ORIGIN_LINE = "you", "machine", "line:"
+_ORIGIN_HIS_RE = re.compile(r"你\s*(?:\d{1,2}-\d{1,2}\s*)?(?:\d{1,2}:[\dx]{2}\s*)?(?:亲口|当面|在群里|截图|板上|在卡上)?\s*"
+                            r"(?:说|问|定|拍|判|交代|要|提|报|打回|追问|点名|选|批)|负责人")
+_ORIGIN_LINE_RE = re.compile(r"经\s*([^\s:：,，;；()（）「」]{1,20}?)(?:\s+v\d+(?:\.\d+)*)?\s*线?\s*转?\s*[:：]"
+                             r"|^\s*([^\s:：,，;；()（）「」]{1,20}?)(?:\s+v\d+(?:\.\d+)*)?\s*线?转来")
+_ORIGIN_ASK_RE = re.compile(r"要你做#([0-9a-f]{4})")
+_ORIGIN_MACHINE_RE = re.compile(r"巡查|巡检|报警|告警|定时(?:任务|程序)|出故障|守护|自查|夜导|scheduled-failure")
+ACCEPT_FRONT_RE = re.compile(r"界面|页面|首屏|板上|看板|状态板|卡面|消息|群里|发给|店铺|在售|上架|下架|链接|商品|价格|定价|佣金|钱|账|订单|"
+                             r"达人|员工|客户|同事|截图|报价|退款|财务|飞书|微信|邮件|出单")
+
+
+def _inbox_sender(code, inbox_dir=None):
+    """信箱里【要你做#code】是哪条线发的(去掉版本号);找不到 ⇒ None。"""
+    d = inbox_dir or os.path.join(os.path.expanduser("~"), ".status-board", "inbox")
+    needle = '"tag":"要你做#%s"' % code
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".jsonl")]
+    except OSError:
+        return None
+    for n in names:
+        try:
+            for ln in open(os.path.join(d, n), encoding="utf-8"):
+                if needle in ln.replace(" ", ""):
+                    frm = str(json.loads(ln).get("from") or "")
+                    frm = re.sub(_TITLE_VER_RE, "", frm).strip()
+                    return frm or None
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _origin_infer(title, ack="", inbox_dir=None):
+    """行标题 / 行号 ⇒ (谁提的, 怎么认出来的);认不出 ⇒ (None, "")。纯读(信箱只读)。
+    顺序:机器报警行号 → 他的话 → 「经 X 线」/「X 转来」→ 信箱【要你做#xxxx】的发信线 → 机器关键词。"""
+    t = re.sub(r"\s+", " ", str(title or "")).strip()
+    if str(ack or "").startswith("ntc-"):
+        return ORIGIN_MACHINE, "机器报警行"
+    if _ORIGIN_HIS_RE.search(t):
+        return ORIGIN_YOU, "标题里是他的话"
+    m = _ORIGIN_LINE_RE.search(t)
+    if m:
+        name = re.sub(r"线$", "", (m.group(1) or m.group(2) or "").strip())
+        if name and not _ORIGIN_HIS_RE.search(name):
+            return ORIGIN_LINE + name, "标题写了经哪条线"
+    m = _ORIGIN_ASK_RE.search(t)
+    if m:
+        frm = _inbox_sender(m.group(1), inbox_dir)
+        if frm:
+            return ORIGIN_LINE + re.sub(r"线$", "", frm), "信箱【要你做#%s】的发信线" % m.group(1)
+    if _ORIGIN_MACHINE_RE.search(t):
+        return ORIGIN_MACHINE, "标题是机器报警 / 定时任务"
+    return None, ""
+
+
+def _origin_arg(value):
+    """--origin 的值 ⇒ 规范写法;不认得 ⇒ ValueError。you / machine / line:<线名>(也认「<线名>线」)。"""
+    v = str(value or "").strip()
+    if v in (ORIGIN_YOU, "他", "负责人"):
+        return ORIGIN_YOU
+    if v in (ORIGIN_MACHINE, "机器"):
+        return ORIGIN_MACHINE
+    name = v[len(ORIGIN_LINE):] if v.startswith(ORIGIN_LINE) else v
+    name = re.sub(r"线$", "", re.sub(_TITLE_VER_RE, "", name).strip())
+    if not name or re.search(r"[<>\"\n]", name):          # 线名可以带空格(AI Harness)
+        raise ValueError("--origin 写 you / machine / line:<线名>(例 line:示例-选品),现在是「%s」" % v)
+    return ORIGIN_LINE + name
+
+
+def _accept_route(origin, *, own_line, title="", texts=(), asked=False, drop=False, small=False, batch=False,
+                  url=None, imgs=None, his_again=False):
+    """这次验收归谁点 ⇒ ("you", None, 为什么) 或 ("line", 验收的线, 为什么)。纯函数。见本节上方 ①–③。"""
+    if his_again:
+        return "you", None, "你打回过这一行的线验收,之后都归你"
+    if asked:
+        return "you", None, "你问的"
+    if drop or small or batch:
+        return "you", None, "不做了 / 小修合批 / 多行一张卡,照旧你点"
+    if not origin or origin == ORIGIN_YOU:
+        return "you", None, "你提的" if origin == ORIGIN_YOU else "看不出谁提的,按你的算"
+    if str(url or "").strip() or imgs:
+        return "you", None, "带入口 / 截图,结果落在你眼前"
+    hit = ACCEPT_FRONT_RE.search(" ".join(str(x) for x in (title, *texts) if x))
+    if hit:
+        return "you", None, "结果落在你眼前(「%s」)" % hit.group(0)
+    if origin.startswith(ORIGIN_LINE):
+        return "line", origin[len(ORIGIN_LINE):], "线之间的内部事,交给提的那条线验"
+    return "line", own_line, "机器报警 / 定时任务派生,负责线自己带证据收"
+
+
+def _accept_line_close(p, card, row, by, kind, title, got):
+    """线验收:刚挂的卡由机器当场收掉(走 answer --done 的收法,不冒充他点过),行上留「交给 / 已由 X 线验收」。
+    kind = "line" ⇒ 再投【要你做】给提的那条线;"machine" ⇒ 负责线自己收,不投。返回给写板线看的几句话。"""
+    import shlex
+    bname = os.path.basename(p)
+    res = ("等 %s 线验收,不用你:这件事是它提的,结果不落在你眼前;做到:%s" % (by, _clause(got, 60)) if kind == "line" else
+           "%s 线带证据收了:机器报警 / 定时任务派生,结果不落在你眼前;做到:%s" % (by, _clause(got, 60)))
+    summary = re.sub(r'[^一-鿿\w ]', ' ', "线验收: " + str(title or row)).strip()[:60]
+    if _sum_problem(summary):
+        summary = "线验收: 这件内部事项已收"
+    args = argparse.Namespace(path=p, ack=card, res=res, row=row, done=True, why=None, no_row=False, no_touch=True,
+                              sum=summary, force=True, _answer_page=bname, _auto_accept=True, _pass_receipt=False,
+                              _wake_no_wait=True)
+    import contextlib
+    out = []
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            cmd_answer(args)
+    except SystemExit as e:
+        if e.code not in (0, None):
+            return ["⚠ 交给线验收没收成(卡 %s 还在「要你的」,照旧等他点):%s" % (card, buf.getvalue().strip()[-200:])]
+    if kind == "line":
+        code = hashlib.sha1(("%s|%s|%s" % (bname, row, card)).encode()).hexdigest()[:4]
+        text = ("【要你做#%s】发给 %s:%s 板那一行「%s」做完了,这件事是你这边提的,验收归你。做到:%s。"
+                "核过没问题回一句给那块板的线、并跑 `board.py accept-line %s --ack %s --by %s --text \"核了什么\"`;"
+                "不对就直接告诉那条线哪里不对。负责人随时能在板上点「我不认,打回」。"
+                % (code, by, Path(p).stem, _clause(title, 40), _clause(got, 80), shlex.quote(p), row, shlex.quote(by)))
+        err = _chase_inbox(by, "要你做#" + code, text, frm="状态板(机器:验收交给提的线)")
+        out.append(("✓ 已交给 %s 线验收(信箱【要你做#%s】)" % (by, code)) if not err else
+                   ("⚠ 交给 %s 线验收的信没投成(%s)—— 自己转告一声" % (by, _clause(err, 60))))
+    else:
+        out.append("✓ 机器派生的事:%s 线带证据收了,没进他的「要你的」" % by)
+    out.append("  行上显示「%s」;他觉得不对随时点「我不认,打回」,打回后这一行的验收回到他那一档" %
+               ("等 %s 线验收 · 不用你" % by if kind == "line" else "已由 %s 线验收" % by))
+    return out
+
+
+def _accept_set_attrs(src, row, **attrs):
+    """行开标签上设 / 删 data-accept-* 等属性(None 删)。纯函数。"""
+    a, b, _z = _row_span(src, row)
+    tag = src[a:b]
+    for k, v in attrs.items():
+        tag = _attr_set(tag, k.replace("_", "-"), v)
+    return src[:a] + tag + src[b:]
+
+
+def cmd_accept_line(a):
+    """提的那条线核过了 ⇒ 行上从「等 X 线验收 · 不用你」改成「已由 X 线验收」,记一句核了什么。"""
+    by = _origin_arg(a.by)[len(ORIGIN_LINE):] if not str(a.by).startswith(ORIGIN_MACHINE) else None
+    text = " ".join(str(a.text or "").split())
+    if not by or not text:
+        die("要写 --by <线名> 和 --text \"核了什么\"")
+    fields = [("--text", text)]
+    problem = (_prose_path_problem(fields) or _plain_problem(fields) or _board_ref_problem(fields)
+               or (_placeholder_hit(text) and "--text「%s」是占位,写核了什么" % text) or _board_terms_problem(a.board, [text]))
+    if problem:
+        die(problem)
+    p = assert_canonical(a.board, retired=False)
+    with _locked_machine_board(p, "note") as fh:
+        src = _board_read(fh)
+        try:
+            ra, rb, _rz = _row_span(src, a.ack)
+        except ValueError:
+            die("找不到行 %s,未写入。" % a.ack)
+        tag = src[ra:rb]
+        if _card_attr(tag, "data-accept-by") != by:
+            die("行 %s 不是交给 %s 线验收的(行上是「%s」),未写入。" % (a.ack, by, _card_attr(tag, "data-accept-by") or "没交给线验"))
+        out = _accept_set_attrs(src, a.ack, data_accept_wait=None, data_accept_note=_clause(text, 80),
+                                data_accept_at=datetime.datetime.now().strftime("%m-%d %H:%M"))
+        if out != src:
+            _board_replace(fh, _maintenance_genhash(src, out, mtime=os.fstat(fh.fileno()).st_mtime))
+    _board_write_event(p, "accept-line", [], event="accept-line", row=a.ack, by=by)
+    print("✓ 行 %s 显示「已由 %s 线验收」" % (a.ack, by))
+    return 0
+
+
+def _wake_board_map(adir=None):
+    """答案目录里有没处理的「打回线验收」(键 acc-<行号>)的板 ⇒ {板文件名: boards-web 里的路径}。只读,先按字面筛再解析。"""
+    try:
+        adir = adir or BP.state("board-server", "answers")
+        web = BP.web_root()
+    except (KeyError, OSError, ValueError):      # 没配网页目录(别人的机器 / 自检假配置)⇒ 没有可打回的板
+        return {}
+    out = {}
+    for f in glob.glob(os.path.join(web, "*.html")):
+        page = os.path.basename(f)
+        try:
+            raw = open(_answers_file(page, adir), encoding="utf-8").read()
+        except OSError:
+            continue
+        if '"acc-' in raw:
+            out[page] = f
+    return out
+
+
+def _accept_line_rejects(boards, now=None, dry=False, *, deadline=None):
+    """他在「交给 / 已由 X 线验收」的行上点了「打回」(页面记成回答 acc-<行号>)⇒ 行重新打开、标成以后验收归他,叫那块板的线回去改。
+    返回处理了几条。⛔ 不抛(叫醒循环里跑)。"""
+    n = 0
+    for bname, bpath in boards.items():
+        if _wake_time_left(deadline) <= 0:
+            break
+        try:
+            recs = _answers_raw(bname) or {}
+        except (OSError, ValueError):
+            continue
+        todo = [(k, r) for k, r in recs.items() if k.startswith("acc-") and isinstance(r, dict) and not r.get("copied")
+                and str(r.get("choice") or "") in ("不通过", "打回")]
+        for key, rec in todo:
+            row = key[4:]
+            if dry:
+                n += 1
+                continue
+            try:
+                with _locked_machine_board(bpath, "accept-reject") as fh:
+                    src = _board_read(fh)
+                    ra, rb, rz = _row_span(src, row)
+                    tag = src[ra:rb]
+                    by = _card_attr(tag, "data-accept-by")
+                    if not by:
+                        continue
+                    title = _html_unescape_attr(_row_facts(tag, src[rb:rz]).get("title") or row)
+                    note = str(rec.get("note") or "").strip()
+                    say = "你 %s 打回了 %s 线的验收%s,这一行以后的验收归你" % (_ans_when(rec.get("ts")), by, (":" + note) if note else "")
+                    out, _ch = _row_apply(src, row, say=say, status="doing", eta=datetime.date.today().strftime("%m-%d"))
+                    out = _accept_set_attrs(out, row, data_accept_by=None, data_accept_wait=None, data_accept_kind=None,
+                                            data_accept_note=None, data_accept_at=None, data_accept_his="1")
+                    _board_replace(fh, _maintenance_genhash(src, out, mtime=os.fstat(fh.fileno()).st_mtime))
+            except (OSError, ValueError, BlockingIOError, SystemExit):
+                continue
+            _answers_mark([dict(kind="page", page=bname, id=key, ts=str(rec.get("ts") or ""), machine=True)],
+                          datetime.datetime.now(datetime.timezone.utc).isoformat())
+            owner = Path(bname).stem
+            code = hashlib.sha1(("%s|%s|%s" % (bname, key, rec.get("ts"))).encode()).hexdigest()[:4]
+            _chase_inbox(owner, "要你做#" + code,
+                         "【要你做#%s】发给 %s:他打回了「%s」的线验收%s。这一行已重新打开,改完照常 row --review,验收会进他的「要你的」。"
+                         % (code, owner, _clause(title, 40), (":「%s」" % _clause(note, 80)) if note else ""),
+                         frm="状态板(机器:他打回了线验收)")
+            _board_write_event(bpath, "accept-reject", [], event="accept-line-reject", row=row, by=by)
+            n += 1
+    return n
+
+
 def _live_claim(value, *, answer_card=False):
     text = _html_unescape_attr(value)
     text = re.sub(r'(写|词|文案|状态|标题|措辞|叫)[：:]?\s*[「『“"](已上线|已落地|已生效|已部署|上线|落地|生效)[^」』”"]{0,14}[」』”"]', r'\1', text)
@@ -20240,6 +20987,37 @@ def _answer_next_from_say(say):
 _ROW_SAY_HOLE = "<保留原事实，写清现状和下一步：谁 哪天 交什么；若等负责人，写明在哪张现有卡上处理>"
 
 
+_SAY_STEP_VERB = re.compile(r"交|出|发|给|补|上线|换上|核对|复核|取|写|提|装|做完|定稿|回报|汇报")
+
+
+def _say_dated_step(say, eta):
+    """12-08 机器改正:现状里已有一句写着预计日 MM-DD 和要做的事(常见「还差:12-02 把首周报告发你」)⇒ 拿那一句当下一步。
+    没有 / 多句都像 ⇒ ""(交作者)。纯函数。否过什么、为什么:拿别的日子那句凑 —— 下一步的日子和预计日对不上,lint 照样报。"""
+    eta = str(eta or "").strip()
+    m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", eta)
+    if not m:
+        return ""
+    day = re.compile(r"(?<!\d)0?%d-0?%d(?!\d)" % (int(m[1]), int(m[2])))
+    bare = _REL_QUOTED_RE.sub(lambda q: " " * len(q[0]), str(say or ""))
+    hits = []
+    for part in re.finditer(r"[^。；;，,\n]+", bare):
+        text = str(say)[part.start():part.end()].strip(" ·")
+        text = re.sub(r"^(?:还差|接下来|然后)\s*[:：]?\s*", "", text)
+        if day.search(text) and _SAY_STEP_VERB.search(text) and 6 <= len(text) <= ROW_COL_MAX:
+            hits.append(text)
+    return "我这边 " + hits[0] if len(hits) == 1 else ""
+
+
+def _eta_next_step(a):
+    """12-08 机器改正:命令里已给 --eta MM-DD 和 --eta-what ⇒「我这边 MM-DD 交…」;缺一样 ⇒ ""(交作者)。纯函数。
+    否过什么、为什么:只有 --eta 没有 --eta-what 时猜交什么 —— 那是作者才知道的实质。"""
+    eta = str(getattr(a, "eta", None) or "").strip()
+    what = " ".join(str(getattr(a, "eta_what", None) or "").split())
+    if not (re.fullmatch(r"\d{2}-\d{2}", eta) and what):
+        return ""
+    return "我这边 %s %s" % (eta, what if what.startswith(("交", "给", "出")) else "交" + what)
+
+
 def _halfdone_report(checks, issues, *, answer_card=False, say=None, old_fact=None):
     if "live-proof" in issues:
         checks.add("live-proof", "缺 --live。写上线、落地、生效或已部署前，先读回线上现值，再给 --live \"<线上版本或现值 + 对应提交>\"。"
@@ -20249,7 +21027,11 @@ def _halfdone_report(checks, issues, *, answer_card=False, say=None, old_fact=No
     if "eta-what" in issues:
         checks.add("eta-what", "缺 --eta-what 或现状里的交付说明。加 --eta-what，或在 --say 里写「下一步:谁 哪天 交什么」。")
         if "say-next" not in issues:
-            checks.holes["eta_what"] = "<填那天交什么>"
+            step = _say_dated_step(say, getattr(checks.original, "eta", None)) if say and not _row_cols_given(checks.original) else ""
+            if step:
+                checks.edits["say"] = (checks.original.say or "").rstrip("。；; ") + "。下一步:" + step
+            else:
+                checks.holes["eta_what"] = "<填那天交什么>"
     if "eta-push-reason" in issues:
         message = "缺 --why 或新的 --eta-what。预计日往后挪，要写新原因，或给与原交付物不同的 --eta-what。"
         current = re.split(r"下一步\s*[:：]", say or "", maxsplit=1)[0]
@@ -20273,6 +21055,9 @@ def _halfdone_report(checks, issues, *, answer_card=False, say=None, old_fact=No
                 checks.holes["col_next"] = "<填谁 哪天 交什么>"
         elif step:
             checks.edits["say"] = original + "。下一步:" + step
+        elif _eta_next_step(checks.original) or _say_dated_step(say, getattr(checks.original, "eta", None)):
+            checks.edits["say"] = original + "。下一步:" + (_eta_next_step(checks.original)
+                                                             or _say_dated_step(say, getattr(checks.original, "eta", None)))
         else:
             checks.holes["say"] = original + "。下一步:<填谁 哪天 交什么>"
     if "say-you" in issues:
@@ -20556,16 +21341,65 @@ def _row_readable_problems(*, new, title, name, given, say, why, old, review, dr
     if len(now) > ROW_COL_MAX:
         how = ("只留结论那一句,原文已挪进 --say 当细节" if src != "--say 第一句" else
                "首屏取 --say 第一整句当现状(到句号或「下一步:」为止)⇒ 加 --now 一句结论,--say 原样留作细节")
+        cut = _row_now_cut(now)
+        fix = ({}, dict(keep(), col_now=cut)) if cut and not _row_now_jargon(cut) else ({"col_now": ROW_NOW_HOLE}, keep())
         out.append(("row-now-long", "现状太长:%s %d 字,上限 %d(依据: 规格 3「现状一句 ≤40 字」;首屏面板一行约 30 字,两行放得下)。%s"
-                    % (src, len(now), ROW_COL_MAX, how), {"col_now": ROW_NOW_HOLE}, keep()))
+                    % (src, len(now), ROW_COL_MAX, how), *fix))
     # 没写「现状:」时首屏取的第一整句:只查机器痕迹(机器名 / UTC 时刻 / 提交号 / 12-07 截图词),不查整张行话词表 ——
     #   ⛔ 整张词表也查:「还没上线,等部署」这种一句短话 12-03 起一直照写(cols-jargon 还在只记的一周里),改成拦会一下子拦掉大批正常写板
     jar = (_row_now_jargon(now) if src != "--say 第一句" else
            list(dict.fromkeys(m_.group(0) for m_ in _ROW_NOW_MACHINE_RE.finditer(_REL_QUOTED_RE.sub(lambda q_: " " * len(q_.group(0)), now)))))
     if jar:
+        plain = _row_now_plain(now) if all(w.lower() in _ROW_JARGON_PLAIN for w in jar) else None
+        if plain and len(plain) <= ROW_COL_MAX and not _row_now_jargon(plain):
+            fix = ({}, {"col_now": plain})   # 只换词、一字没丢 ⇒ 不用把原句挪进 --say(挪了反倒把行话留在细节里)
+        else:
+            fix = ({"col_now": ROW_NOW_HOLE}, keep())
+        if out and out[-1][0] == "row-now-long" and not out[-1][2]:
+            out[-1] = out[-1][:2] + ({"col_now": ROW_NOW_HOLE}, keep())   # 截过的那句还带行话 ⇒ 两处都交作者
         out.append(("row-now-jargon", "现状里有他看不懂的词:「%s」。写他能看到的结果(好了没 / 还差什么),机器名、编号、时刻、过程放 --say;%s"
-                    % ("、".join(jar[:4]), PLAIN_EXAMPLE), {"col_now": ROW_NOW_HOLE}, keep()))
+                    % ("、".join(jar[:4]), PLAIN_EXAMPLE), *fix))
     return out
+
+
+# 12-08 写板机器改正(见 _AUTOFIX_KEYS):现状行话的人话说法。只收「换个词意思不变」的;机器名、编号、时刻不在表里 ⇒ 照旧交作者。
+#   否过什么、为什么:把编号 / 时刻直接删掉 —— 「#4512 合了」删成「合了」,他就不知道是哪件。
+_ROW_JARGON_PLAIN = dict(_PLAIN_REPLACEMENTS, **{
+    "codex": "帮手", "本线": "我这边", "主干": "正式版", "集成分支": "待合并的版本", "换棒": "换人接手",
+    "巡检": "例行检查", "子线": "分出去的那条线", "压缩后": "整理记录后"})
+
+
+def _row_now_plain(now):
+    """现状那句里表内的行话换成人话(引号里的原话不动)。纯函数。"""
+    text = str(now)
+    masked = _REL_QUOTED_RE.sub(lambda m: " " * len(m[0]), _PLAIN_OK_RE.sub(lambda m: " " * len(m[0]), text))
+    words = sorted(_ROW_JARGON_PLAIN, key=len, reverse=True)
+    pat = re.compile("|".join(("(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(w)) if w.isascii() else re.escape(w)
+                              for w in words), re.I)
+    for m in reversed(list(pat.finditer(masked))):
+        text = _swap_word(text, m.start(), m.end(), _ROW_JARGON_PLAIN[m[0].lower()])
+    return text
+
+
+def _row_now_cut(now):
+    """太长的现状截到 ≤ROW_COL_MAX 的整句 / 整分句(到 。；;，, 为止);截不出 ≥8 字的整段 ⇒ ""。纯函数。
+    否过什么、为什么:按字数硬截 —— 截在半个词上,他读到的是半句话。"""
+    best = ""
+    for m in re.finditer(r"[。；;，,!！?？]", now):
+        head = now[:m.start()].strip(" ·")
+        if len(head) > ROW_COL_MAX:
+            break
+        if not _brackets_closed(head):
+            continue  # 截在没合上的括号 / 引号里 ⇒ 半句话,不要(12-08 抽检:「开前开后对比(按美西广告日」)
+        best = head
+    return best if len(best) >= 8 else ""
+
+
+def _brackets_closed(text):
+    """（( 与 )）、「 与 」、『 与 』、“ 与 ” 各自成对 ⇒ True。纯函数。"""
+    t = str(text or "")
+    return all(t.count(a) + t.count(b) == t.count(c) + t.count(d)
+               for a, b, c, d in (("(", "（", ")", "）"), ("「", "「", "」", "」"), ("『", "『", "』", "』"), ("“", "“", "”", "”")))
 
 
 def _row_next_days(text, today):
@@ -20680,6 +21514,12 @@ def cmd_row(a):
         a.say = _row_cols_compose(_cols_given, a.say)
     _markdown_table_reject(checks, ("got", "answer", "say", "push_why"))
     _work_source_arg(a, checks)
+    _origin_given, _origin_missing, _line_route = None, False, None    # 1208 谁提的 / 验收归谁(见 _accept_route 上方)
+    if getattr(a, "origin", None) is not None:
+        try:
+            _origin_given = _origin_arg(a.origin)
+        except ValueError as e:
+            checks.add("row-origin", str(e))
     original = checks.original
     # 1203 分栏:规则(下一步 / 上线要读回 / 机器报告)读的是拼好的现状 —— 不然「--next」写了下一步也被说缺,「--now 已上线」能绕过读回闸。
     #   checks.original 不动:报错时拼回去的命令仍是作者原样给的 --now / --next / --say。
@@ -20899,7 +21739,9 @@ def cmd_row(a):
     if _review and _drop is None and _answer is None and not (_parts and _asked) and not (_small and getattr(a, 'q', None) is None):   # 1116:小修的 --q 可省(省了用行标题)
         _review_q_problem(getattr(a, 'q', None), report=checks.add)
     _got_split = None
-    if _review and _answer is None and not _parts and (_drop is None or _gots):
+    # 12-08:提问行没写 --answer 也没给 --got ⇒ 只报缺 --answer;不再同时报「缺 --got」、改好的命令里也不留 --got 占位 ——
+    # 回答卡本来就不用 --got,那个占位照抄重跑会被并进回答、原样上板(写板拒占位那一版回放撞出来的)。
+    if _review and _answer is None and not _parts and (_drop is None or _gots) and not (_asked and not _gots):
         _got_rows = len(_batch_acks) or 1
         _got_short = [re.sub(r"\s+", " ", str(x or "")).strip() for x in (_gots or [])]
         if _drop is None and not (_small or _asked) and _got_rows == len(_got_short) == 1 and len(_got_short[0]) > REVIEW_GOT_MAX:
@@ -21206,7 +22048,7 @@ def cmd_row(a):
             checks.holes["check"] = "<填入口的具体核对步骤和通过条件>"
         if "left-long" in keys:
             checks.holes["left"] = DONE_LEFT_HOLE
-        if "small-got-count" in keys or "got-count" in keys:
+        if ("small-got-count" in keys or "got-count" in keys) and not (_asked or checks.edits.get("asked") or "answer" in checks.edits):
             missing_gots = max(1, len(_batch_acks)) - len(_gots or [])
             if missing_gots > 0:
                 checks.holes.setdefault("got", list(_gots or []))
@@ -21368,7 +22210,23 @@ def cmd_row(a):
             _qa, _qb, _qz = _row_span(out, a.ack)
             out = out[:_qa] + _attr_set(out[_qa:_qb], "data-asked", "1") + out[_qb:]
             notes.append("标成他问的(答完 --review 挂回答卡:看过了 / 没答到点上)")
+        if _origin_given or _new:                        # 1208 谁提的(见 _accept_route 上方):给了就记,新行没给就按标题猜
+            _oa, _ob, _oz = _row_span(out, a.ack)
+            _ov = _origin_given or _origin_infer(_html_unescape_attr(_row_facts(out[_oa:_ob], out[_ob:_oz]).get("title") or ""), a.ack)[0]
+            if _ov:
+                out = out[:_oa] + _attr_set(out[_oa:_ob], "data-origin", _ov) + out[_ob:]
+            else:
+                _origin_missing = True
         _updated_cards = []
+        if _review and _small and not (_batch and len(_batch) > 1):   # 1208 谁提的谁验:机器 / 线派生的小修也不进他的小修卡,照线验收走
+            _sa_, _sb_, _sz_ = _row_span(out, a.ack)
+            _stag_ = out[_sa_:_sb_]
+            _stitle_ = _html_unescape_attr(_row_facts(_stag_, out[_sb_:_sz_]).get("title") or "")
+            if _accept_route(_card_attr(_stag_, "data-origin") or _origin_infer(_stitle_, a.ack)[0], own_line=Path(p).stem,
+                             title=_stitle_,
+                             texts=[str(getattr(a, 'q', None) or ""), *[str(g) for g in (_gots or [])], str(_see or "")],
+                             his_again=_card_attr(_stag_, "data-accept-his") == "1")[0] == "line":
+                _small = False
         if _review and _small:                           # 1116 小修每天一张:并进今天的小修卡
             _small_day, _small_done = _small_today(), _small_answered(p)
             _small_name = None if _batch else getattr(a, 'q', None)
@@ -21387,6 +22245,20 @@ def cmd_row(a):
             except ValueError:
                 _small_mech = None
         elif _review:
+            _ra_, _rb_, _rz_ = _row_span(out, a.ack)
+            _rtag_ = out[_ra_:_rb_]
+            _rtitle_ = _html_unescape_attr(_row_facts(_rtag_, out[_rb_:_rz_]).get("title") or "")
+            _rorigin_ = _card_attr(_rtag_, "data-origin") or _origin_infer(_rtitle_, a.ack)[0]   # 老行没记谁提的 ⇒ 按标题认
+            _tier = _accept_route(_rorigin_, own_line=Path(p).stem, title=_rtitle_,
+                                  texts=[str(getattr(a, 'q', None) or ""), *[str(g) for g in (_gots or [])], str(_see or "")],
+                                  asked=bool(_asked or _answer is not None), drop=_drop is not None, batch=bool(_batch and len(_batch) > 1),
+                                  url=_url, imgs=_imgs, his_again=_card_attr(_rtag_, "data-accept-his") == "1")
+            if _tier[0] == "line":
+                _lkind = "line" if str(_rorigin_).startswith(ORIGIN_LINE) else "machine"
+                out = _accept_set_attrs(out, a.ack, data_accept_by=_tier[1], data_accept_kind=_lkind,
+                                        data_accept_wait="1" if _lkind == "line" else None)
+                _line_route = (_tier[1], _lkind, _rtitle_, ";".join(str(g) for g in (_gots or []) if g) or str(getattr(a, 'q', None) or ""))
+            notes.append("验收归%s(%s)" % ("他" if _tier[0] == "you" else _tier[1] + " 线", _tier[2]))
             out, _existing = _review_add(out, a.ack, str(_url or '').strip(), str(_check or '').strip(), imgs=_imgs, more=_batch[1:],
                                          q=getattr(a, 'q', None), gots=_gots, todo=_todos, drop=_drop, see=_see, asked=_asked, how=_how, answer=_answer, table=_table or None,
                                          state=_state, left=_left_s, page=os.path.basename(p), other_half=_other_half, review_parts=_parts, live=evidence, because=_because)
@@ -21401,6 +22273,10 @@ def cmd_row(a):
             if str(_check or '').strip() and not str(_url or '').strip():
                 notes.append('没给 --url:--check 不上卡(卡上没有入口,「看什么」无处可看)')
             # 1114:行的现状不再进验收卡(卡上是 --got),原「现状超 80 字会整段进做到哪」的提示随之撤掉
+        if _review and _drop is None and not (_batch and len(_batch) > 1):   # 1208 第二件 b:观察期和交付分开(见 _obs_held_rows 上方);放在验收分流之后,观察行才写得出验收归谁
+            out, _obs_split = _obs_split_off(out, a.ack, before=s, wait_for=a.wait_for, eta=a.eta, line=Path(p).stem)
+            if _obs_split:
+                notes.append(_obs_split[1])
         # 1006:这条命令成功跑完 = 这一棒看过这一行(文字没变也算)⇒ 记上板顶现在的棒次,板上那枚「这一棒还没核过」就没了
         _b4 = out
         out = _row_mark_baton(out, a.ack)
@@ -21420,7 +22296,7 @@ def cmd_row(a):
                                         "data-chk-at", datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")) + out[_cb:]   # 1104:要核名单与首屏按它算「上次核过」
             notes.append("核过:%s" % _clause(_checked.strip(), 40))
     except ValueError as e:
-        checks.add("row-edit", e)
+        checks.add("why-misplaced" if isinstance(e, _RowWhyAsSay) else "row-edit", e)
         if isinstance(e, _MissingWriteArgument):
             checks.holes[e.field] = e.hole
         if isinstance(e, _RowWhyAsSay):
@@ -21554,6 +22430,13 @@ def cmd_row(a):
         # ⭐ 1020 负责人:「有些要我看结果的事项呢,就放在要你的里面,这个很重要,就必须得拉上来…还有些…只是说要通知我一声,那么就放在做完了里面挂24小时」
         print("  ↳ 做完了:要他看结果、验收或审核才算完的 ⇒ 挂卡 `board.py ask %s --row %s --q \"…\" …`(进「要你的」);"
               "只是告诉他一声 ⇒ 不用管,首屏「最近做完的」挂 24 小时。" % (__import__("shlex").quote(p), a.ack))
+    if _origin_missing:
+        _hint_log(p, a.ack, ["row-origin-missing"])
+        print("  · 标题看不出这件事是谁提的 —— 加 --origin you / line:<线名> / machine(看不出的验收一律归他;只提醒,不拦)")
+    if _line_route and cards and not a.no_touch:
+        for _ln in _accept_line_close(p, next(iter(cards)), a.ack, *_line_route):
+            print("  " + _ln)
+        cards = ()
     _rc = _touch_after_edit(p, a.no_touch)
     if cards and not a.no_touch:
         _verify_written_cards(p, cards)
@@ -24339,6 +25222,7 @@ def _registry_sessions(reg_root=None, errs=None, *, include_archived=False):
     import glob as _g
     root = reg_root or BP.claude_sessions_root()
     best = {}
+    disk = _ScanCache("registry-" + hashlib.sha1(os.path.abspath(root).encode("utf-8")).hexdigest()[:8])
     for f in _g.glob(os.path.join(root, "*", "*", "local_*.json")):
         try:
             st = os.stat(f)
@@ -24346,8 +25230,14 @@ def _registry_sessions(reg_root=None, errs=None, *, include_archived=False):
             key = (f, st.st_mtime_ns, st.st_size)
             d = _REG_JSON_CACHE.get(key)
             if d is None:
-                d = json.load(open(f, encoding="utf-8"))
+                sig = _stat_sig(st)
+                d = disk.get(f, sig)
+                if d is None:
+                    d = _registry_slim(json.load(open(f, encoding="utf-8")))
+                    disk.put(f, sig, d)
                 _REG_JSON_CACHE[key] = d
+            else:
+                disk.get(f, None)                  # 记为见过,save 时不当删掉的文件
         except Exception:
             if errs is not None:               # 1115 C10:读坏的交给调用方判(原来静悄悄跳过,和「没有这条会话」分不开)
                 errs.append(f)
@@ -24359,7 +25249,31 @@ def _registry_sessions(reg_root=None, errs=None, *, include_archived=False):
         sid = d.get("sessionId") or os.path.basename(f)[:-5]
         if sid not in best or m > best[sid][0]:
             best[sid] = (m, dict(d, sessionId=sid))
+    disk.save()
     return [d for _m, d in best.values() if include_archived or not d.get("isArchived")]
+
+
+# 12-08 注册表单份约 37KB,大头是连接器配置、旁注、提示快照,本文件一处都不读。
+#   跨轮缓存只存小字段 + 下面这些点名要用的字段(不论大小),一轮从 0.65 秒降到 stat 的 0.01 秒。
+#   否过什么、为什么:整份原样缓存 —— 3,400 份 × 37KB = 128MB 的缓存文件,读它比读原文件还慢。
+_REGISTRY_KEEP = ("sessionId", "cliSessionId", "cwd", "originCwd", "createdAt", "lastActivityAt", "isArchived", "title")
+_REGISTRY_SMALL = 1000
+
+
+def _registry_slim(d):
+    if not isinstance(d, dict):
+        return d
+    out = {}
+    for k, v in d.items():
+        if k in _REGISTRY_KEEP or isinstance(v, (bool, int, float, type(None))):
+            out[k] = v
+            continue
+        try:
+            if len(json.dumps(v, ensure_ascii=False)) <= _REGISTRY_SMALL:
+                out[k] = v
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def _launch_board_urls(lj):
@@ -29022,13 +29936,11 @@ def _answer_friction_selftest():
                             _hint_log=lambda *a, **kw: None, _registrable_board=lambda p: p == str(board)), \
              patch.object(BP, "state", return_value=str(log)):
             fail = run(base + ["--answer", answer, "--state", "partial", "--left", "三批今晚换上", "--say", say])
-            yield (fail[0] == 2 and fail[2] == fixture % title and "这次有 1 处" in fail[1]
-                   and "现状缺" in fail[1] and "怎么来的" not in fail[1]), "首个原命令只剩真实缺项，拒写原文不变", fail[0]
-            repair = next((line for line in fail[1].splitlines() if line.startswith("python3 ")), "")
-            repaired = shlex.split(repair)
-            wrote = run(repaired[4:], reset=False) if repaired[2:4] == ["row", str(board)] else (2, fail[1], "")
-            yield (wrote[0] == 0 and 'data-accept="1"' in wrote[2]
-                   and "下一步:热修线" in wrote[2]), "按第一条完整修正命令重跑一次写进", wrote[0]
+            # 12-08 起唯一的缺项(缺「下一步:」)现状里写明了那一步 ⇒ 机器补上直接写(见 _AUTOFIX_KEYS「say-next」),
+            # 不再拒写、让线照抄改好的命令重跑;这两条改成核机器补得对、没多报「怎么来的」
+            yield (fail[0] == 0 and "机器已改正 1 处" in fail[1] and "怎么来的" not in fail[1]
+                   and fail[2] != fixture % title), "首个原命令只剩真实缺项，机器补上直接写", fail[0]
+            yield ('data-accept="1"' in fail[2] and "下一步:热修线" in fail[2]), "机器补的下一步取自现状原话、卡照挂", fail[0]
             source = ["--answer", "看板显示六单。", "--state", "na", "--left", "无"]
             page = run(base + source)
             yield page[0] == 0, "提到看板页面名无需数据来源", page[0]
@@ -29503,11 +30415,12 @@ def _reject_selftest():
                "复拒：已做完的目标行仍拒重复收行", self_done)
 
         whole = ["--ack", "r1120-1752", "--review", "--left", "无"]
-        text_args = whole + ["--small", "--got", "日志里显示退款，脚本核了两笔",
+        # 12-08 起只有换得掉的词(日志 / 脚本)机器直接改正写入;夹一个换了会偏意思的词(字段)⇒ 整条照旧拒,两处同一次列齐
+        text_args = whole + ["--small", "--got", "日志里显示退款，字段核了两笔",
                              "--see", "看不出变化:退款金额保持和账单一致"]
         jargon = call("row", text_args)
-        clear = call("row", [x.replace("日志", "运行记录").replace("脚本", "自动处理程序") for x in text_args])
-        yield (matches(jargon, "「日志」→「运行记录」") and "「脚本」→「自动处理程序」" in jargon[1]
+        clear = call("row", [x.replace("日志", "运行记录").replace("字段", "金额一栏") for x in text_args])
+        yield (matches(jargon, "「日志」→「运行记录」") and "「字段」→「这一栏」" in jargon[1]
                and clear[0] == 0 and not clear[2], "复拒：内部词同一次列齐，按提示换词一次写成", (jargon, clear))
         disputed = call("row", whole + ["--q", "上周退款为什么多了", "--state", "done", "--answer", "同一个客人分六次退，是子代理核的。",
                         "--table", "时段|退款", "--table", "上周|六单", "--see", "看不出变化:这是调查结论",
@@ -29636,8 +30549,9 @@ def _reject_selftest():
               "1122 多行验收留占位并保留结果顺序", fix_args(multiple, "--got")
 
         why = call("row", ["--ack", "r1120-1752", "--say", "已查原订单", "--why", "商家更正了退款金额"])
-        why_ok, why_info = rerun(why, "已查原订单 · 商家更正了退款金额")
-        yield why_ok and "别的现状写 --say" in why[1], "1122 用错 --why 给保留现状文字的完整命令", why_info
+        # 12-08 起 --why 用错地方由机器并进 --say 直接写(见 _AUTOFIX_KEYS「why-misplaced」),现状原文一字不丢
+        why_ok = why[0] == 0 and not why[2] and "机器已改正" in why[1] and "已查原订单 · 商家更正了退款金额" in board.read_text()
+        yield why_ok, "1122 用错 --why 由机器并进现状、原文不丢", why[1].splitlines()[:3]
 
         def write(command, args, fixture=base):
             if command == "row" and "--review" in args and "--left" not in args:
@@ -39663,8 +40577,9 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         g["没写「现状:」、第一整句去掉记账时刻够短没行话 ⇒ 照写(首屏取的就是这句,kit ownNow 同判)"] = (
             rc != "exit" and "已推返工版" in after and _row_now_shown(long_say) == "查了杭州机器,内存 97%,三个排队位卡死")
         rc, out, after, _ = _w10_cmd(bd, say="杭州机器晚高峰内存挤满,三个排队位一直卡死,返工版已经推上去了,还在等今晚的复测结果出来再看。下一步:运维 今天 交复测", strict=True)
-        g["没写「现状:」、第一整句超 40 字 ⇒ 现状太长拒、说明首屏取第一整句、--say 不动"] = (
-            rc == "exit" and "① 现状太长:--say 第一句" in out and "首屏取 --say 第一整句" in out and "--now '<填一句结论" in out)
+        # 12-08 起现状太长由机器截到整句写入、原文整段留在 --say(见 _AUTOFIX_KEYS「row-now-long」),不再拒
+        g["没写「现状:」、第一整句超 40 字 ⇒ 机器截短写入、说清改了什么、原文留在细节"] = (
+            rc != "exit" and "机器已改正" in out and "还在等今晚的复测结果出来再看" in after)
         rc, out, after, _ = _w10_cmd(bd, say=long_say, col_now="返工版已推上,在等复测", strict=True)
         g["带 --now ⇒ 照写,现状那一句在最前"] = rc != "exit" and "现状:返工版已推上，在等复测。" in after
         rc, out, after, _ = _w10_cmd(bd, say="在核第二家", strict=True)
@@ -39678,8 +40593,8 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         rc, out, after, _ = _w10_cmd(bd, say="hz-light-3 已重启。下一步:运维 %s 交复测结果" % today, strict=True)
         g["第一句当现状也查行话"] = rc == "exit" and "① 现状里有他看不懂的词" in out and "hz-light-3" in out
         rc, out, after, _ = _w10_cmd(bd, col_now="杭州机器晚高峰内存挤满,三个排队位一直卡死,返工版已经推上去了,还在等今晚的复测结果出来再看", col_next="运维 %s 交复测" % today, strict=True)
-        g["--now 超 40 字 ⇒ 现状太长拒、写明依据、原文挪进 --say"] = (rc == "exit" and "① 现状太长" in out and "依据:" in out
-                                                     and "--say '杭州机器晚高峰内存挤满" in out)
+        g["--now 超 40 字 ⇒ 机器截短写入、说清改了什么、原文挪进细节"] = (rc != "exit" and "机器已改正" in out
+                                                       and "还在等今晚的复测结果出来再看" in after)
         rc, out, after, _ = _w10_cmd(bd, col_now="hz-light-3 在 08:59Z 起卡死,已推 b8d42e46", col_next="运维 %s 交复测" % today, strict=True)
         g["--now 有机器名 / UTC 时刻 / 提交号 ⇒ 拒、列出词"] = (rc == "exit" and "① 现状里有他看不懂的词" in out
                                                 and all(w in out for w in ("hz-light-3", "08:59Z", "b8d42e46")))
@@ -39798,7 +40713,7 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
             g["带入口拒的话"] = "要他打开页面看的就不是小修" in outs["--url"] and "还要他亲手做事的就不是小修" in outs["--todo"]
             g["不配 --review 拒的话"] = "--small 只和 --review 一起用" in outs["不配 --review"]
             g["带图拒的话:去掉 --small 挂普通验收卡"] = "要他看图才能判的就不是小修" in outs["--img"] and "普通验收卡" in outs["--img"]
-            rr, oo, bb, aa = run(ack="k17", got=["脚本跑通了"])
+            rr, oo, bb, aa = run(ack="k17", got=["字段对上了"])
             g["小修也讲人话(内部词拒)"] = rr == "exit" and aa == full and "内部词" in oo
             rr, oo, bb, aa = run(ack="k17", got=["第 17 件改好了"], see=None)
             g["小修也要 --see"] = rr == "exit" and aa == full and "--see" in oo
@@ -40004,10 +40919,12 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         g["报出哪条、哪个词、改写例子"] = "第 2 条 --got" in msg and "「脚本」" in msg and "出单看板的来源一栏现在显示主站的渠道名" in msg
         bd = _w10_bd([('todo', 'k', ' data-eta="12-30"', '测试事项', '正在做')], '')
         full = '<title>zz-wait 状态板</title><div class="wrap">' + bd + '</div>'
-        cases = {"--q": dict(q='出单来源改读脚本,通过吗?', got=['出单看板来源一栏显示渠道名']),
-                 "--got": dict(q='出单来源改了,通过吗?', got=['退出码 2 已修']),
+        # 12-08 起换个词意思不变的内部词(脚本 / 日志 / 退出码…)由机器改正后照挂(见 _AUTOFIX_KEYS);
+        # 这里要拒写的用例改用换了会偏意思的词(字段 / 参数,_PLAIN_SWAP_UNSAFE),--todo 不在机器改正范围照旧拒。
+        cases = {"--q": dict(q='出单来源改读字段,通过吗?', got=['出单看板来源一栏显示渠道名']),
+                 "--got": dict(q='出单来源改了,通过吗?', got=['参数已修']),
                  "--todo": dict(q='出单来源改了,通过吗?', got=['出单看板来源一栏显示渠道名'], todo=['跑一次脚本']),
-                 "--see": dict(q='出单来源改了,通过吗?', got=['出单看板来源一栏显示渠道名'], see='日志里能看到')}
+                 "--see": dict(q='出单来源改了,通过吗?', got=['出单看板来源一栏显示渠道名'], see='字段里能看到')}
         outs = {}
         for k, kw in cases.items():
             r, o, a_, _ = _w10_cmd(bd, review=True, **kw)
@@ -40015,6 +40932,9 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
             g["row --review %s 有内部词 ⇒ 拒写板不动" % k] = r == "exit" and a_ == full and "内部词" in o and k in o
         r2, o2, a2, _ = _w10_cmd(bd, review=True, q='出单来源改了,通过吗?', got=['出单看板来源一栏显示渠道名'])
         g["row --review 讲人话 ⇒ 照挂"] = r2 != "exit" and 'data-accept="1"' in a2
+        r2b, o2b, a2b, _ = _w10_cmd(bd, review=True, q='出单来源改了,通过吗?', got=['退出码 2 已修'], see='日志里能看到')
+        g["row --review 换得掉的内部词 ⇒ 机器改正后照挂、说清改了什么"] = (r2b != "exit" and 'data-accept="1"' in a2b
+                                                         and "机器已改正" in o2b and "退出码" not in a2b and "日志" not in a2b)
         try:
             _review_add(full, 'k', '', '', q='出单来源改了,通过吗?', gots=['部署好了'])
             g["_review_add 自己也拦"] = False
@@ -40022,10 +40942,10 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
             g["_review_add 自己也拦"] = "「部署」" in str(e)
         d, media, P, back = _c13_env()
         try:
-            rc3, o3, a3, f3 = _c13_ask(d, bd, q='出单来源脚本要不要换?')
+            rc3, o3, a3, f3 = _c13_ask(d, bd, q='出单来源字段要不要换?')
             rc4, o4, a4, f4 = _c13_ask(d, bd, why='上周的字段对不上。')
             rc5, o5, a5, f5 = _c13_ask(d, bd, why='上周拍了新图,转化页还在用旧图。')
-            g["ask --q 有内部词 ⇒ 拒写板不动"] = rc3 == "exit" and a3 == f3 and "「脚本」" in o3
+            g["ask --q 有内部词 ⇒ 拒写板不动"] = rc3 == "exit" and a3 == f3 and "「字段」" in o3
             g["ask --why 有内部词 ⇒ 拒写板不动"] = rc4 == "exit" and a4 == f4 and "「字段」" in o4
             g["ask 讲人话 ⇒ 照挂"] = rc5 != "exit" and a5 != f5
         finally:
@@ -42157,7 +43077,7 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
                     patch.object(BP, "state", side_effect=lambda *parts: os.path.join(root, *parts)), \
                     patch.dict(globals(), {
                         "_wake_lines_answers": lambda **kwargs: 0, "all_boards": lambda **kw: boards,
-                        "_row_alert_runs": lambda: None, "_row_alert_cards": lambda *args: None,
+                        "_row_alert_runs": lambda: None, "_row_alert_cards": lambda *args, **kw: None,
                         "_yours_zone_rows": lambda *a, **k: {"facts": [{"ack": "a", "st": "wait", "machine_notes": {}}]},
                         "_board_paused": lambda *a, **k: None, "_row_alert_due": lambda *a, **k: None,
                         "_chase_due": lambda *a, **k: (None, "测试到点"),
@@ -47807,6 +48727,9 @@ def _board_parser(parser_class=argparse.ArgumentParser):
                         help="和 --review 一起用(必填):你在哪能看到什么变化(≤%d 字),卡上标题下第一行「去哪看:…」;"
                              "看不出变化写「看不出变化:<为什么,和你有什么关系>」;一张卡一条" % REVIEW_SEE_MAX)
     p_rowc.add_argument("--because", help="回答卡可选。与 --review --answer 同用，理由、取舍和下一步直接写在结论下方；超过 400 字写入后提醒。")
+    p_rowc.add_argument("--origin", default=None,
+                        help="1208 这件事是谁提的:you(他)/ line:<线名>(别的线转来)/ machine(机器报警、定时任务)。--new 不写就按标题猜,猜不出提醒一句;"
+                             "--review 时按它和「结果落不落在他眼前」分:他的照旧进「要你的」,线之间的交给提的线验,机器派生的本线带证据收")
     p_rowc.add_argument("--asked", action="store_true",
                         help="1117 这一行是他问的问题(行上记 data-asked):--new 时一起给,或对已有行补标;答完 --review 挂的卡标「你问的」,按钮「看过了 / 没答到点上」,标题写结论（--answer 或 --fixed 第一句），原提问放小字，不进小修清单")
     p_rowc.add_argument("--src", dest="how_src", default=None, choices=sorted(REVIEW_SRC_SHOW),
@@ -47905,6 +48828,11 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_yours = sub.add_parser("yours", help="⭐ 只读:这块板此刻「要你的」里有哪些卡、「你交代的」里哪些行标着要他拍 / 动手(--json 给交接自检等脚本核「这件事在不在板上」)")
     p_yours.add_argument("path", help="板文件")
     p_yours.add_argument("--json", action="store_true", help="输出 JSON:{board, cards:[{id,title,row,machine}], rows:[{ack,you,title,parked}]}")
+    p_accl = sub.add_parser("accept-line", help="1208 提的那条线核过了:行上「等 X 线验收」改成「已由 X 线验收」(信箱【要你做】里给了整条命令)")
+    p_accl.add_argument("board", metavar="板")
+    p_accl.add_argument("--ack", required=True, help="行号")
+    p_accl.add_argument("--by", required=True, help="验收的线名(就是信里的「发给」那条线)")
+    p_accl.add_argument("--text", required=True, help="一句人话:核了什么")
     p_note = sub.add_parser("note", help="机器把执行结论回填到负责行，同一来源更新原结果",
                             description="结果出现在行首。负责线用 row --ack <行> --say / --review / --checked 接住。")
     p_note.add_argument("board", metavar="板")
@@ -48144,6 +49072,8 @@ def main():
         return cmd_digest()
     if a.cmd == "note":
         return cmd_note(a)
+    if a.cmd == "accept-line":
+        return cmd_accept_line(a)
     if a.cmd == "row":
         return cmd_row(a)
 

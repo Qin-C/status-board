@@ -1816,3 +1816,60 @@ test('owe1208 普通卡停手到点显示已交、记下写明看得到;欠账�
   assert.notEqual(colors.doing, colors.late);
   assert.deepEqual(errors, []);
 });
+
+// acc1208:验收按「谁提的谁验」(负责人卡 ask-bd176fa0)—— 线之间的内部事 / 机器派生的,行上写「等 X 线验收 · 不用你 / 已由 X 线验收」,
+//   他随时能点「我不认,打回」写一句 ⇒ 记成回答 acc-<行号>(不通过),board.py 叫醒循环把行打开、以后验收归他。
+test('acc1208 已由 X 线验收的行:小标两态、打回写一句记成 acc-<行号> 不通过', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now();
+  const row = (ack, extra, title) => `<div class="crow" data-status="done" data-ack="${ack}" data-eta="${md(now)}" data-created="${stamp(now - 864e5)}" ${extra}>
+    <span class="mk"></span><span class="txt"><b>${title}</b><span class="why">做完了。</span></span></div>`;
+  const rows = [
+    row('r-acc-wait', 'data-accept-by="示例-基建" data-accept-kind="line" data-accept-wait="1"', '修同步脚本的时区 acc1208'),
+    row('r-acc-done', 'data-accept-by="状态板" data-accept-kind="machine" data-accept-note="重跑三次都过了"', '告警误报修掉 acc1208'),
+    row('r-acc-none', '', '普通完成行 acc1208'),
+  ];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 900, height: 1400 } });
+  const errors = [], posted = [];
+  page.on('pageerror', e => errors.push(String(e)));
+  await page.route('**/*', route => {
+    const req = route.request(), { pathname } = new URL(req.url());
+    if (pathname === '/acc1208.html') return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_answer' && req.method() === 'POST') {
+      const b = JSON.parse(req.postData() || '{}'); posted.push(b);
+      return route.fulfill({ json: { answers: { [b.id]: { choice: b.choice, note: b.note, ts: b.ts } } } });
+    }
+    if (pathname === '/_answers') return route.fulfill({ json: { answers: {} } });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://acc1208.test/acc1208.html');
+  const chip = ack => page.locator(`.crow[data-ack="${ack}"] .racc`);
+  await chip('r-acc-done').waitFor({ state: 'attached' });
+  await page.evaluate(() => document.querySelectorAll('details').forEach(d => { d.open = true; }));   // 做完的行在折叠抽屉里,他点开才看到
+  assert.equal(await chip('r-acc-wait').textContent(), '等 示例-基建 线验收 · 不用你');
+  assert.equal(await page.locator('.crow[data-ack="r-acc-wait"] > .mk').textContent(), '○', '没验完不给绿勾');
+  assert.equal(await page.locator('.crow[data-ack="r-acc-done"] > .mk').textContent(), '✓');
+  assert.equal(await page.locator('.crow[data-ack="r-acc-done"] .racc-back').textContent(), '我不认,打回');
+  assert.equal(await page.locator('.crow[data-ack="r-acc-done"] .racc-back').getAttribute('title'), '点了这件重新打开,以后验收归你');
+  assert.equal(await chip('r-acc-done').textContent(), '已由 状态板 线验收');
+  assert.match(await chip('r-acc-done').getAttribute('title'), /重跑三次都过了/);
+  assert.equal(await page.locator('.crow[data-ack="r-acc-none"] .racc').count(), 0);
+  assert.equal(await page.locator('.crow[data-ack="r-acc-done"] .racc-box').isVisible(), false, '没点打回前不出输入框');
+  await page.locator('.crow[data-ack="r-acc-done"] .racc-back').click();
+  await page.locator('.crow[data-ack="r-acc-done"] .racc-box input').fill('还是误报 acc1208');
+  await page.locator('.crow[data-ack="r-acc-done"] .racc-box button').click();
+  await page.waitForFunction(() => /你打回了/.test(document.querySelector('.crow[data-ack="r-acc-done"] .racc').textContent));
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].id, 'acc-r-acc-done');
+  assert.equal(posted[0].choice, '不通过');
+  assert.equal(posted[0].note, '还是误报 acc1208');
+  assert.equal(posted[0].q, '告警误报修掉 acc1208');
+  assert.equal(await page.locator('.crow[data-ack="r-acc-done"] .racc-back').isVisible(), false, '打回后按钮收起');
+  assert.doesNotMatch(await chip('r-acc-wait').evaluate(el => getComputedStyle(el).fontFamily), /mono/i);
+  assert.deepEqual(errors, []);
+});

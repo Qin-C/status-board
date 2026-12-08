@@ -582,6 +582,44 @@
         ow.title = '这条线欠你一版新稿:你对新稿点通过、或明说不要了,这件事才算了结';
         var tbo = txtEl.querySelector('b'); if (tbo) tbo.insertAdjacentElement('afterend', ow); else txtEl.appendChild(ow);
       }
+      // ⭐ 1208 验收按「谁提的谁验」(负责人卡 ask-bd176fa0):线之间的内部事 / 机器派生的,验收不进「要你的」,交给提的那条线或负责线自己带证据收。
+      //   board.py 在行上写 data-accept-by(哪条线)、data-accept-wait(=1 还等那条线核)、data-accept-note(那条线核了什么)。
+      //   这里画一个小标「等 X 线验收 · 不用你 / 已由 X 线验收」+「我不认,打回」:他点打回写一句 ⇒ 记成回答 acc-<行号>(不通过),
+      //   board.py 叫醒循环把这一行重新打开、以后的验收归他。
+      //   否过什么、为什么:⛔ 只画小标不给打回 —— 他要随时能推翻;⛔ 打回不写原因也照收 —— 跟验收卡的「不通过」一样,写不写由他。
+      if (row.hasAttribute('data-accept-by') && !row.querySelector('.racc')) {
+        var acBy = row.getAttribute('data-accept-by') || '', acWait = row.getAttribute('data-accept-wait') === '1';
+        var ac = document.createElement('span'); ac.classList.add('racc');
+        // 12-08 冷读:「交给 X 线验收」配绿勾读不出验完没有、光写「打回」不知道是谁的按钮 ⇒ 没验完写「等 X 线验收 · 不用你」、行首换成空心圈;
+        //   按钮写成他的口吻「我不认,打回」,悬停说清点了会怎样。否过:保留绿勾只改字 —— 绿勾在全板都表示「做完了、不用管」,和「还在等线验」打架。
+        ac.textContent = acWait ? '等 ' + acBy + ' 线验收 · 不用你' : '已由 ' + acBy + ' 线验收';
+        var acNote = row.getAttribute('data-accept-note') || '';
+        ac.title = (acWait ? '这件事是 ' + acBy + ' 线提的、结果不落在你眼前,由它来验,还没验完;' : (acNote ? acBy + ' 线核了:' + acNote + ';' : '')) + '你觉得不对可以点「我不认,打回」';
+        if (acWait) { var acMk = row.querySelector('.mk'); if (acMk) { acMk.textContent = '○'; acMk.classList.remove('mk-done'); acMk.classList.add('mk-todo'); acMk.title = '还没验完'; } }
+        var acBtn = document.createElement('button'); acBtn.type = 'button'; acBtn.classList.add('racc-back'); acBtn.textContent = '我不认,打回';
+        acBtn.title = '点了这件重新打开,以后验收归你';
+        var acBox = document.createElement('span'); acBox.classList.add('racc-box'); acBox.hidden = true;
+        var acIn = document.createElement('input'); acIn.type = 'text'; acIn.placeholder = '哪里不对(可不写)';
+        var acGo = document.createElement('button'); acGo.type = 'button'; acGo.textContent = '确认打回';
+        acBox.appendChild(acIn); acBox.appendChild(acGo);
+        (function (rowEl, btn, box, inp, go, chip) {
+          btn.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); box.hidden = !box.hidden; if (!box.hidden) { try { inp.focus(); } catch (e) {} } });
+          box.addEventListener('click', function (ev) { ev.stopPropagation(); });
+          go.addEventListener('click', function (ev) {
+            ev.preventDefault(); ev.stopPropagation();
+            var ack = rowEl.getAttribute('data-ack') || '', tb = rowEl.querySelector('.txt b'), ts = new Date().toISOString();
+            if (!ack) return;
+            go.disabled = true;
+            ansPost({ id: 'acc-' + ack, q: tb ? tb.textContent : ack, choice: '不通过', note: inp.value || '', ts: ts, sub: ts }).then(function (map) {
+              if (map && map['acc-' + ack]) { box.hidden = true; btn.hidden = true; chip.textContent = '你打回了 · 这一行会重新打开,以后验收归你'; chip.classList.add('racc-back-done'); }
+              else { go.disabled = false; chip.title = '没存上(伺服没开?),再点一次'; }
+            });
+          });
+        })(row, acBtn, acBox, acIn, acGo, ac);
+        var tba = txtEl.querySelector('b');
+        if (tba) { tba.insertAdjacentElement('afterend', ac); ac.insertAdjacentElement('afterend', acBtn); acBtn.insertAdjacentElement('afterend', acBox); }
+        else { txtEl.appendChild(ac); txtEl.appendChild(acBtn); txtEl.appendChild(acBox); }
+      }
       // 0907 负责人:「我交代过的事项里面,最好能直接跳出来,比如等我的事情,点一下直接跳到等你拍」
       // ⚠ 可选的 id 别用字面量直接传给 getElementById —— lint 扫到字面量就会要求页面里必须有它(三块旧板 0907 当场红)
       // ⛔ 0908(#4495):五区形态的 zone-等你拍 回退已删 —— 只认三块形态的「要你的」区。

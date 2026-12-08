@@ -2696,6 +2696,81 @@ def log_soft(issues, page):
             hint_log("plan-dec-ahead", page, line=ln, q=msg.split("」")[0].lstrip("「")[:60])
 
 
+# ⭐ 12-08 第五件:各仓自己定的禁用叫法(<仓根>/.claude/board-terms.json),写板(board.py)和方案页(render)共用这一份判定。
+#   由来:负责人 12-08 15:15 第五次纠正「加拿大店 / 美国店」→「某店乙 店 / 某店甲 店」;两周里示例-选品线 33 次写成旧叫法(经 AI Harness #d3b1)。
+#   表的格式:{"banned":[{"term":"加拿大店","say":"某店乙 店","why":"…"}]};表由各仓的负责线建,这里只读。仓里没有表 ⇒ 什么都不查。
+#   规则:原样包含(区分大小写)就拒;全角「」里的字不算(那是在引他的原话)。
+#   否过什么、为什么:
+#   ⛔ 全机一张总表 —— 「美国店」在别的仓可能就是对的叫法,叫法归各仓自己定;
+#   ⛔ 只记不拦先跑一周 —— 他明说要拦,且已经五次返工;规则是原样匹配,误伤只可能来自表写错,改表即可;
+#   ⛔ 机器直接替换成正确叫法 —— 「加拿大店」有时说的是要新开的店、不是 某店乙 店,换不换要写的人判断。
+TERMS_FILE = os.path.join(".claude", "board-terms.json")
+_TERMS_QUOTED_RE = re.compile(r"「[^「」]*」")
+
+
+def board_terms_load(root):
+    """仓根下的禁用叫法表 ⇒ [{"term","say","why"}];没有表 ⇒ []。表坏了 ⇒ ValueError(写错的表不能悄悄失效)。"""
+    if not root:
+        return []
+    path = os.path.join(root, TERMS_FILE)
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        items = [dict(term=str(x["term"]), say=str(x.get("say") or ""), why=str(x.get("why") or ""))
+                 for x in data.get("banned", []) if str(x.get("term") or "").strip()]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+        raise ValueError("禁用叫法表 %s 读不了(%s)—— 先让建表的线修好" % (path, e))
+    return items
+
+
+def board_terms_hits(terms, texts):
+    """texts 里(去掉「」引的原话后)出现的禁用叫法 ⇒ [term 条目](按表的顺序、去重)。纯函数。"""
+    body = "\n".join(_TERMS_QUOTED_RE.sub(" ", str(t)) for t in texts if isinstance(t, str))
+    return [t for t in terms if t["term"] in body]
+
+
+def board_terms_message(hits, where):
+    """命中 ⇒ 一句拒写的话。"""
+    parts = ["「%s」→ 写「%s」%s" % (h["term"], h["say"] or "这个仓定的叫法", "(%s)" % h["why"] if h["why"] else "")
+             for h in hits]
+    return ("%s里用了这个仓禁用的叫法:%s。改成右边的叫法再写;引他原话的放进全角「」里不算。表在 <仓根>/%s"
+            % (where, ";".join(parts), TERMS_FILE))
+
+
+def terms_repo_root(path):
+    """草稿所在仓的仓根(worktree 归到主仓);不在 git 仓里 ⇒ None。
+    纯文件系统往上找 .git,不起子进程:render 每出一页都要查,且自测会替换 subprocess.run 数报警次数(12-08 撞过)。"""
+    cur = os.path.realpath(os.path.dirname(os.path.abspath(path)) if path and path != "-" else os.getcwd())
+    while True:
+        dot = os.path.join(cur, ".git")
+        if os.path.isdir(dot):
+            return cur
+        if os.path.isfile(dot):  # worktree / 子模块:.git 是一行 gitdir: <路径>,主仓在它的 commondir
+            try:
+                with open(dot, encoding="utf-8") as f:
+                    line = f.read().strip()
+            except OSError:
+                return None
+            if not line.startswith("gitdir:"):
+                return None
+            gitdir = line[len("gitdir:"):].strip()
+            gitdir = gitdir if os.path.isabs(gitdir) else os.path.join(cur, gitdir)
+            common = gitdir
+            try:
+                with open(os.path.join(gitdir, "commondir"), encoding="utf-8") as f:
+                    rel = f.read().strip()
+                common = rel if os.path.isabs(rel) else os.path.join(gitdir, rel)
+            except OSError:
+                pass
+            return os.path.dirname(os.path.realpath(common))
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
 def cmd_render(path, out_path, strict=False, text=None, no_coldread=None, coldread=None):
     if text is None:
         text, name = read_draft(path)
@@ -2706,6 +2781,14 @@ def cmd_render(path, out_path, strict=False, text=None, no_coldread=None, coldre
             print("从标准输入读草稿时必须用 -o 指定输出文件", file=sys.stderr)
             return 2
         out_path = os.path.splitext(path)[0] + ".html"
+    try:
+        term_hits = board_terms_hits(board_terms_load(terms_repo_root(path)), [text])
+    except ValueError as e:
+        print("没有生成页面:%s" % e, file=sys.stderr)
+        return 1
+    if term_hits:
+        print("没有生成页面:%s" % board_terms_message(term_hits, "草稿"), file=sys.stderr)
+        return 1
     doc = parse_doc(text)
     issues, stats = lint_doc(doc)
     if not report(issues, stats, name, strict):
