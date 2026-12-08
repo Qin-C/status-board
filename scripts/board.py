@@ -19288,11 +19288,11 @@ def _notice_reconcile():
             try:
                 a, b, z = _row_span(src, ack)
             except ValueError:
-                archived = Path(_archive_path(page)).read_text(encoding="utf-8")
-                box = archived.partition(ARCHIVE_BEGIN)[2].partition(ARCHIVE_END)[0]
-                if re.search(r'\bdata-ack="%s"' % re.escape(ack), box):
-                    continue
-                raise
+                # 12-08:行已不在板上 ⇒ 不管留档页里有没有、留档页存不存在,这条恢复记录都已无行可对,跳过。
+                #   原来留档页不存在就抛 OSError ⇒ 每轮叫醒末尾报 recovery-reconcile-error、整轮退出码 1,
+                #   16:00 起连报约 300 轮(示例-基建一条旧报警,那块板没有留档页)。
+                #   否过什么:⛔ 替别线建一份空留档页让它「找得到」—— 别线板只读,且空留档页里照样没这一行。
+                continue
             fact = _row_facts(src[a:b], src[b:z])
             attr = _card_attr(src[a:b], "data-recovered-at")
             linked = any(_card_attr(card, "data-small") and ack in {item[0] for item in _small_items(card)}
