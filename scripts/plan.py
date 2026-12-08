@@ -20,7 +20,7 @@ AI 只写一份很短的 Markdown 草稿,本工具把它拼成一页网页,并�
 发之前冷读(1117 负责人:「我根本都看不懂在说什么玩意」):带题的页没有通过的冷读记录 ⇒ render / patch 不出页面。
   plan.py coldread 草稿.md            导出他会看到的全部文字 + 印给冷读者的任务书
   plan.py coldread 草稿.md --save 回答  存冷读者回的 JSON(草稿.coldread.json)
-  plan.py coldread 草稿.md --check     冷读者标 blocks:true(挡路)的都清空才算过;false 的只印参考
+  plan.py coldread 草稿.md --check     查开头三项、怎么运作和 blocks:true 的挡路项;false 的只印参考
 
 按组批量定(一题定一组条目;1113 负责人:「我不可能点105次」):
   ```batch
@@ -45,6 +45,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -60,7 +61,8 @@ HEAD_MIN = 6          # 节标题下限
 # 依据: 80a39ab54 的plan-kit/README.md规定无图的一节外露文字超过300字报错。
 SEC_MAX = 300         # 一节没图时露在外面的文字上限
 # 依据: 80a39ab54 的plan-kit/README.md规定全页外露文字超过2500字报错。
-PAGE_MAX = 2500       # 全页露在外面的文字上限
+PAGE_MAX = 2200       # 依据: 11-15 至 11-28 已核回答的方案页，通过稿最高 2142 字；2200 字挡住 2325、2390 字两份打回稿，误挡 0/5。
+CARD_MAX = 330        # 依据: board.py ask 的 --why 170 字 + --how 4 条 × 40 字，与页面统计一样不计标题。
 # 依据: 80a39ab54 的plan-kit/README.md规定超过800字的页面至少有一张外露图。
 NOFIG_MAX = 800       # 超过这么多字的页面至少要有一张图
 # 依据: 80a39ab54 的plan-kit/README.md规定单句超过45字警告，严格模式按错误处理。
@@ -79,7 +81,16 @@ ROW_UNANSWERED = "没选"
 SECTION_PICK_ID = "pick.per-section"
 # 依据: boards-server.py 的 q 字段保留前 400 个字符。
 ROW_TITLE_MAX = 400
-NEVER_BLOCK = ("dec-many",)   # 只提醒的代码:--strict 也不当 error
+NEVER_BLOCK = ("dec-many", "use-card", "dec-opt-ref")   # 只提醒的代码:--strict 也不当 error
+# 依据: 负责人 12-03 12:14 在 memory-recall-1203 页:「跟我讲清楚说按补调研后的方案改吗?那这个方案是什么呢」——
+#   选项写「按新方案做 / 按上一版做」,他选完答案里只记下这几个字(answers/<页>.json 的 choice 存的就是选项标题),
+#   方案是什么要回去翻说明。⇒ 选项标题只剩代称(新方案 / 上一版 / 方案 B / 按建议 / 按上表)、去掉代称和虚字后不到 2 个字 ⇒ dec-opt-ref。
+#   先只提醒(放进 NEVER_BLOCK,--strict 也不拦):新加的检查先看一周命中再定要不要拦;真正挡路的是冷读(任务书把这类选项列为 blocks:true)。
+#   ⛔ 否过:查选项说明(| 后面)写没写 —— 那一页说明是写了的,照样被他打回;他选的、记下的是标题。
+_OPT_REF = re.compile(r"(?:补调研后的?|调研后的?|改后的?|新的?|旧的?|原来的?|原|老|上一?|这一?|下一?|第[一二三四五六七八九十\d]+|推荐的?|建议的?|现在的?|当前的?)?"
+                      r"\s*(?:方案|版本?|做法|思路|办法|路线|计划)\s*[A-Za-z一二三四五六七八九十甲乙丙丁\d]?(?![A-Za-z\d])"
+                      r"|(?:上|下)(?:表|图|面的?)|上述|如上|以上|这样|建议|推荐")
+_OPT_FILLER = re.compile(r"[按照用走选做改来的吧就还是继续先采用执行同意批准好行吗呢那个这个全部一起都\W_]+")
 # 依据: 04850cfc5 规定表格单格超过60字报错，防止将长文放进表格绕过字数检查。
 CELL_MAX = 60         # 表格一格上限(error:长文塞进表格能躲过每节 / 全页字数,所以按格卡)
 REL_WORDS = ("今天", "今晚", "明天", "昨天", "明早", "今早")
@@ -126,12 +137,13 @@ EXAMPLES = {
     "head-short": "## 方案板改成由工具生成页面",
     "head-colon": "## 我们卡在状态板和方案板两处   (标题本身就是结论,不要用冒号引出下文)",
     "sec-wall": "把过程画成图,或把细节收起:\n```flow\n写草稿 -> 工具拼页面 -> 你点选项\n```\n```fold 细节:五类检查各查什么\n(原来那一大段放这里)\n```",
-    "page-long": "每节只留结论和图,展开的细节放进 ```fold 标题 ... ``` 里",
     "page-nofig": "```bars\n一张图都没有 | 45 | 94 | 45 / 94\n正文超过 6000 字 | 19 | 94 | 19 / 94\n```",
     "dec-opts": "```decision\n方案板归谁管？\ncost: 不定的话这套工具没人能动。\n- *状态板线接管 | 结构和检查归我。\n- 仍归设计系统线 | 我把方案交给它。\n```",
     "dec-sug": "恰好一个选项以 * 开头:\n- *状态板线接管 | 结构和检查归我。\n- 仍归设计系统线 | 我把方案交给它。",
     "dec-cost": "cost: 不定的话这套工具没人能动。",
     "dec-dup": "两道题问法相同时各写一行 id:\nid: owner-board\nid: owner-plan",
+    "dec-opt-ref": "选项标题写做法本身,别写代称:\n- *流程改成仓里的技能 | 一件事一个技能,AI 要做时自己调出来。\n- 只把全文搬进仓里文档 | 关键词命中就把整份塞给 AI。\n"
+                   "  ✕ 按新方案做 / 按上一版做 / 方案 B / 按建议做",
     "dec-fold": "把 ```decision 块挪到 ```fold 外面(要他定的题不能收起)",
     "dec-many": "同类的题合成一道按组批量定:\n```batch\n这 87 条都下架？\ncost: 不定的话这批链接继续占着广告预算。\n- *都下架 | 30 天 0 单。\n- 都先留着 | 等大促后再看。\nitems:\n- 链接 A-001 | 30 天 0 单\n- 链接 A-002 | 退货率 40%\n```",
     "batch-items": "items: 下面每条一行「- 条目名 | 一句理由(可不写)」,至少 2 条、条目名不重复:\nitems:\n- 链接 A-001 | 30 天 0 单\n- 链接 A-002",
@@ -476,6 +488,14 @@ def parse_decision(body, line, issues, batch=False):
     if not d["id"]:
         d["id"] = "d" + hashlib.sha1(plain(d["q"]).encode("utf-8")).hexdigest()[:6]
     return d
+
+
+def opt_self_ref(title):
+    """选项标题只剩代称(新方案 / 上一版 / 方案 B / 按建议 / 按上表)⇒ True。依据见 _OPT_REF 上方。纯函数。"""
+    t = plain(title).strip()
+    if not _OPT_REF.search(t):
+        return False
+    return nchars(_OPT_FILLER.sub("", _OPT_REF.sub("", t))) < 2
 
 
 def _split_label(s):
@@ -875,6 +895,222 @@ def _is_image_para(b):
     return b["kind"] == "para" and any(_IMG.search(t) for _, t in b["lines"])
 
 
+# 选图看说明和正文，不从文件名或拼图像素猜候选。
+_IMAGE_REF = re.compile(r"^(?:现状|现有|现用|原图|旧图|对照|对标|参考|店里(?:现在|首图)|上一版)")
+_IMAGE_ACTION = re.compile(r"^(?:选择|选用|采用|使用|换成|用|选)\s*")
+_IMAGE_NAME = re.compile(r"^(?:([A-Z])(?![A-Za-z0-9])|(?:方案|候选(?:图(?=\s|$))?)\s*([^\s:：、，,。|（）()]+))")
+_IMAGE_NUMBERED_NAME = re.compile(r"^([A-Z][0-9]+)(?![A-Za-z0-9])")
+_IMAGE_PICK_QUESTION = re.compile(r"用哪(?:一)?(?:张|版)|(?:首图|主图|横幅|图片)(?:要)?怎么(?:选|挑)")
+_IMAGE_PICK_TALK = re.compile(
+    r"(?:选|挑)(?:择|选)?(?:一张|哪张|个)?(?:首图|主图|图片|横幅|图|版本)|(?:从|在)[^。！？]{0,30}(?:图|版)[^。！？]{0,12}(?:选|挑)"
+    r"|(?:图|版)[^。！？]{0,10}(?:里|中|可|供|让你)(?:选|挑)|(?:想|要|请)(?:用)?哪(?:张|版)"
+    r"|(?:选|挑)[^。！？]{0,12}(?:哪一?张|一张|一个版本|一版|候选)|[两三四五2-5](?:张|版)(?:都|新图)")
+_IMAGE_PANEL = re.compile(
+    r"(?:(?:新版|方案|候选)\s*([A-Z])|版本\s*(\d+)|(?:^|[。；;，,\n])\s*([A-Z])\s*(?=是|为|用|[:：]))"
+    r"(?![A-Za-z0-9])")
+_IMAGE_PANEL_TALK = re.compile(r"[两三四五2-5]\s*(?:版|张(?:新图|候选))|[A-Z]\s*(?:、|和|或|/|及)\s*[A-Z](?![A-Za-z0-9])")
+
+
+def image_choice_evidence(blocks):
+    lines = []
+    for b in blocks:
+        if b["kind"] in ("para", "h", "table", "list"):
+            lines.extend(t for _, t, _ in text_items([b]))
+        elif b["kind"] in ("fold", "draft"):
+            lines.extend(image_choice_evidence(b["blocks"]))
+    return lines
+
+
+def image_choices(lines, opts):
+    # board.py 的问答预检也调用这个接口，继续返回原有的四项。
+    return _image_choices(lines, opts, label_images=False)
+
+
+def _image_choices(lines, opts, *, label_images):
+    captions = [plain(m[1]).strip() for t in lines for m in _IMG.finditer(t)]
+    if not captions:
+        return
+    prose = "\n".join(plain(_IMG.sub("", t)) for t in lines)
+    labels = {}
+    for i, caption in enumerate(captions, 1):
+        if not _IMAGE_REF.match(caption):
+            label = _IMAGE_ACTION.sub("", caption) if label_images else caption
+            numbered = _IMAGE_NUMBERED_NAME.match(label) if label_images else None
+            match = _IMAGE_NAME.match(label)
+            labels[i] = numbered[1] if numbered else (match[1] or match[2]) if match else None
+    named = {i: name for i, name in labels.items() if name}
+    if label_images:
+        # 完整图注也能直接对应选项，尤其是「用 X1」这类带动作的标题。
+        option_names = {plain(o).strip() for o in opts}
+        named.update({i: captions[i - 1] for i in labels if i not in named and captions[i - 1] in option_names})
+    candidates = list(dict.fromkeys(named.values()))
+    if len(labels) >= 2 and (_IMAGE_PICK_TALK.search(prose) or (label_images and _IMAGE_PICK_QUESTION.search(prose))):
+        for i in labels:
+            if i not in named:
+                candidates.append(captions[i - 1] or "第 %d 张图" % i)
+    if len(candidates) < 2 and _IMAGE_PANEL_TALK.search(prose + "\n" + "\n".join(captions)):
+        # 一张拼图里的多个版本可能只在正文里命名。
+        candidates = list(dict.fromkeys(
+            "版本 " + m[2] if m[2] else m[1] or m[3] for m in _IMAGE_PANEL.finditer(prose)))
+    if len(candidates) < (1 if label_images else 2):
+        return
+
+    # 一项只能对应一个候选；A 或 B、用新图等合并选项不算。
+    def option_hits(option):
+        label = plain(option).strip()
+        if label_images and label in candidates:
+            return [label]
+        label = label.replace("「", "").replace("」", "")
+        label = _IMAGE_ACTION.sub("", label)
+        label = re.sub(r"^(?:新版|方案|候选(?:图(?=\s))?)\s*", "", label)
+        label = re.sub(r"^版本\s*(?=\d)", "版本 ", label)
+        hits = [(name, hit) for name in candidates
+                if (hit := re.search((r"(?<![A-Za-z0-9])" if re.match(r"[A-Za-z0-9]", name) else "")
+                                     + re.escape(name) + (r"(?![A-Za-z0-9])" if re.search(r"[A-Za-z0-9]$", name) else ""),
+                                     label))]
+        first = max((hit.end() for _, hit in hits if hit.start() == 0), default=0)
+        return [name for name, hit in hits if hit.end() >= first] if first else []
+
+    matches = [(o, option_hits(o)) for o in opts]
+    covered = {hits[0] for _, hits in matches if len(hits) == 1}
+    missing = [name for name in candidates if name not in covered]
+    keep = [o for o, hits in matches if not hits
+            and re.match(r"^(?:保持|保留|再改|重做|不换|暂缓|不选)", plain(o))]
+    # 没写说明、同名的图先逐张命名，例子用这些新名字。
+    relabel = []
+    if (len(set(candidates)) != len(candidates) or any("|" in name for name in candidates)
+            or any(not captions[i - 1] for i in labels)):
+        candidates = [str(i) for i in labels]
+        relabel = ["把第 %d 张图的说明改为「方案 %s」。" % (i, name)
+                   for i, name in zip(labels, candidates)]
+        missing = ["方案 " + name for name in candidates]
+        repaired = ["用方案 " + name for name in candidates]
+    else:
+        repaired = [next((o for o, hits in matches if hits == [name]),
+                         "用" + (" " if re.match(r"[A-Za-z0-9]", name) else "") + name)
+                    for name in candidates]
+    if not label_images:
+        return missing, relabel, repaired, keep
+    by_name = {hits[0]: o for o, hits in reversed(matches) if len(hits) == 1}
+    if len(candidates) == 1 and not by_name:
+        return
+    image_options = {}
+    images = [m[0] for t in lines for m in _IMG.finditer(t)]
+    for i in labels:
+        caption = captions[i - 1]
+        option = by_name.get(caption) or by_name.get(named.get(i))
+        if option:
+            image_options[images[i - 1]] = option
+    # 拼图里的选项也进入可见检查，提示作者拆出逐张图片。
+    return missing if len(candidates) >= 2 else [], relabel, repaired, keep, image_options
+
+
+
+def report_image_choices(iss, where, ln, check, field, suggestion=None, shared=None):
+    if check is None or not check[0]:
+        return
+    missing, relabel, repaired, keep, _ = check
+    row_choices = shared if shared is not None else repaired
+    row_opts = list(dict.fromkeys(row_choices + keep))
+    if field and len(row_opts) <= ROW_OPTIONS_MAX:
+        edit = field + ": " + " | ".join(row_opts)
+        if suggestion and suggestion not in [plain(o).strip() for o in row_opts]:
+            edit += "\n建议: " + plain(repaired[0]).strip()
+    else:
+        options = list(dict.fromkeys(repaired + keep))
+        edit = "\n".join(("- *" if i == 0 else "- ") + o for i, o in enumerate(options))
+        tip = "替换题内的选项："
+        if field == "选":
+            tip = "把本节的「选:」及「建议:」改成独立的 ```decision，使用以下选项："
+        elif field == "每行选":
+            tip = "共用选项超过上限，把 batch 改成逐品的 ```decision，本品使用以下选项："
+        edit = tip + "\n" + edit
+    iss.append((ln, "error", "image-options",
+                "%s缺少逐张对应的选项：%s。\n  ⇒ %s%s"
+                % (where, "、".join(missing), "".join(relabel), edit)))
+
+
+def image_choice_groups(doc):
+    sections = doc["sections"]
+    for section in [{"title": "", "blocks": doc["pre"]}] + sections:
+        blocks = section["blocks"]
+        lines = image_choice_evidence(blocks)
+        title = plain(section["title"]).strip()
+        where = "第 %d 节「%s」" % (section["num"], title) if title else "结论下方"
+        pick = section.get("pick")
+        if pick:
+            check = _image_choices([title] + lines, pick["row_opts"], label_images=True)
+            if check:
+                yield where, pick, section, blocks, check, "选", None, None
+        decisions = decisions_in(blocks)
+        for i, d in enumerate(decisions):
+            if d["row_opts"] is not None:
+                checks = []
+                for item in d["items"]:
+                    name = plain(item["title"]).strip()
+                    matching = [sec for sec in sections if plain(sec["title"]).strip() == name]
+                    if not matching and name:
+                        matching = [sec for sec in sections
+                                    if re.match(re.escape(name) + r"(?:\s|[：:（(])", plain(sec["title"]).strip())]
+                    target = matching[0] if len(matching) == 1 else None
+                    evidence = image_choice_evidence(target["blocks"]) if target else []
+                    check = _image_choices([d["q"], item["title"], item["desc"]] + evidence,
+                                           d["row_opts"], label_images=True)
+                    if check:
+                        checks.append((name, item, target, check))
+                shared = list(dict.fromkeys(o for _, _, _, check in checks for o in check[2]))
+                for name, item, target, check in checks:
+                    yield "%s batch 条目「%s」" % (where, name), d, target, (
+                        target["blocks"] if target else []), check, "每行选", item, shared
+            elif d["items"] is None and not pick:
+                # 一节有多题时，只将题前、上一道题之后的图归给这道题。
+                previous = decisions[i - 1]["line"] if i else 0
+                scope = blocks if len(decisions) == 1 else [b for b in blocks if previous < b["line"] < d["line"]]
+                check = _image_choices([title, d["q"]] + image_choice_evidence(scope),
+                                       [o["title"] for o in d["opts"]], label_images=True)
+                if check:
+                    yield "%s的题「%s」" % (where, plain(d["q"])), d, section, scope, check, None, None, None
+
+
+def lint_doc_image_choices(doc, iss):
+    for where, d, _, _, check, field, item, shared in image_choice_groups(doc):
+        report_image_choices(iss, where, item["line"] if item else d["line"], check, field,
+                             d.get("suggestion"), shared)
+
+
+def image_layout(doc):
+    """把候选标签和对应题目的插入位置绑定到原文中的图块。"""
+    labels, questions, moved, batch, expected, expected_options = {}, {}, set(), {}, [], []
+    for _, d, section, blocks, check, field, item, _ in image_choice_groups(doc):
+        missing, _, options, _, images = check
+        if missing:
+            continue
+        if item:
+            rid = pick_row_id(d["id"], item["title"])
+        elif field == "选":
+            rid = pick_row_id(doc["section_pick"]["id"], section["title"])
+        else:
+            rid = d["id"]
+        expected.extend((rid, plain(o).strip()) for o in options)
+        row_options = d["row_opts"] if field else [o["title"] for o in d["opts"]]
+        expected_options.extend((rid, plain(o).strip()) for o in row_options)
+        tagged = {inline(img): (rid, plain(o).strip()) for img, o in images.items()}
+        anchors = []
+        for block in blocks:
+            if any(m[0] in images for t in image_choice_evidence([block]) for m in _IMG.finditer(t)):
+                labels.setdefault(block["line"], {}).update(tagged)
+                anchors.append(block["line"])
+        if item:
+            batch[(d["id"], item["title"])] = (bool(anchors), tagged)
+            if anchors:
+                questions.setdefault(anchors[-1], []).append((d, item))
+        elif anchors:
+            moved.add(d["line"])
+            questions.setdefault(anchors[-1], []).append((d, None))
+    return {"labels": labels, "questions": questions, "moved": moved, "batch": batch,
+            "expected": expected, "expected_options": expected_options}
+
+
 def has_figure(blocks, tables=False):
     """露在外面的图:flow / compare / bars / steps / 图片(fold 里的不算)。
     tables=True 时表格也算(只给 sec-wall 用:表格里的字不算正文字数,那条只管大段正文;
@@ -1045,6 +1281,16 @@ def sentences(t):
     return [x for x in re.split(r"[。！？；!?\n]", t) if nchars(x)]
 
 
+def opening_title(title):
+    """识别开头的行动或拍板标题，允许编号和标题后的具体结论。"""
+    title = re.sub(r"^\d+[.、．]\s*", "", plain(title).strip())
+    if re.match(r"^(?:要做的(?:几步|步骤)|接下来(?:要)?做什么|落地步骤|执行步骤|我决定做的[一二两三四五六七八九十0-9]+件事)", title):
+        return "steps"
+    if re.match(r"^(?:要你定的题|要你定的事|请你定|请[^，。？：:｜|\s]{1,6}定[一二两三四五六七八九十0-9]+件事)", title):
+        return "decision"
+    return ""
+
+
 def lint_doc(doc):
     """返回 (issues, stats)。issues = [(行号, 'error'|'warn', 代码, 说明)],按行号排好。"""
     iss = list(doc["issues"])
@@ -1107,7 +1353,7 @@ def lint_doc(doc):
         if title.endswith((":", "：")):
             iss.append((s["line"], "error", "head-colon",
                         "节标题「%s」以冒号结尾,不是一句完整的话" % title))
-        elif tn < HEAD_MIN and title != KEEP_TITLE:
+        elif tn < HEAD_MIN and title != KEEP_TITLE and not opening_title(title):
             iss.append((s["line"], "error", "head-short",
                         "节标题「%s」只有 %d 个字,不足 %d 个字(标题要是一句结论)" % (title, tn, HEAD_MIN)))
         items = text_items(s["blocks"])
@@ -1125,7 +1371,20 @@ def lint_doc(doc):
 
     if total > PAGE_MAX:
         iss.append((doc["body_line"], "error", "page-long",
-                    "全页露在外面的文字 %d 字,超过 %d 字" % (total, PAGE_MAX)))
+                    "露在外面的字 %d,上限 %d。开头只留:结论一段、要做的几步(一张表)、要你定的题;其余挪进 ```fold。"
+                    % (total, PAGE_MAX)))
+    first = doc["sections"][0] if doc["sections"] else None
+    pre = doc["pre"]
+    if pre:
+        first_ok = pre[0]["kind"] == "decision"
+        first_line = pre[0]["line"]
+    else:
+        first_ok = first and (opening_title(first["title"]) or first.get("pick")
+                              or any(b["kind"] == "decision" for b in first["blocks"]))
+        first_line = first["line"] if first else doc["body_line"]
+    if not first_ok:
+        iss.append((first_line, "error", "opening-order",
+                    "结论段后第一节要写「要做的几步」或「要你定的题」。把步骤表或题块挪到结论下面,背景和明细放进 ```fold。"))
     if total > NOFIG_MAX and not any_fig:
         iss.append((doc["body_line"], "error", "page-nofig",
                     "这一页 %d 字,超过 %d 字,却一张图都没有(flow / compare / bars / steps / 图片;表格不算图)"
@@ -1165,6 +1424,11 @@ def lint_doc(doc):
                        )
         if not d["cost"]:
             iss.append((d["line"], "error", "dec-cost", "「%s」没写 cost:(不定会卡住什么)" % q))
+        for o in d["opts"]:
+            if opt_self_ref(o["title"]):
+                iss.append((o["line"], "warn", "dec-opt-ref",
+                            "「%s」的选项「%s」只是代称,没说要做什么 —— 他选完,答案里只记下这几个字。"
+                            "把做法写进选项标题。负责人 12-03:「按补调研后的方案改吗?那这个方案是什么呢」" % (q, plain(o["title"]).strip())))
         if d.get("items") is not None:            # 1113 按组批量定
             its = d["items"]
             if len(its) < 2:
@@ -1191,7 +1455,11 @@ def lint_doc(doc):
             seen[d["id"]] = d["line"]
 
     lint_section_picks(doc, iss, seen)
+    lint_doc_image_choices(doc, iss)
     _nd = decision_count(doc)
+    if _nd == 0 and total <= CARD_MAX:
+        iss.append((doc["body_line"], "warn", "use-card",
+                    "这页没有要他定的题、内容一张卡装得下 —— 直接挂卡,别出页"))
     if _nd > DEC_MANY:                            # 1113:题太多(只提醒,见 DEC_MANY 上方原话)
         iss.append((doc["body_line"], "warn", "dec-many",
                     "这一页 %d 道题,超过 %d 道 —— 题太多,把同类的合成按组批量定(```batch:一题定一组,个别勾例外)。"
@@ -1498,7 +1766,7 @@ def render_steps(b, ctx):
 
 def render_decision(d, ctx):
     if d["row_opts"] is not None:
-        return render_batch_rows(d)
+        return render_batch_rows(d, ctx)
     did = esc(d["id"])
     _bn = (' data-batch="%d"' % len(d["items"])) if d.get("items") is not None else ""
     # ⚠ class 必须正好是 "decision":伺服 _ans_suggestion 按 `<div class="decision" id=` 找题读建议项 ⇒ 按组题用 data-batch 标,不加类
@@ -1535,13 +1803,39 @@ def render_decision(d, ctx):
     return "".join(out)
 
 
-def render_batch_rows(d):
+def render_image_labels(html, labels):
+    if not labels:
+        return html
+
+    def label_image(m):
+        label = labels.get(m[0])
+        if not label:
+            return m[0]
+        rid, option = label
+        return ('<span class="pick-image"><strong class="pick-image-label" data-pick-for="%s">%s</strong>%s</span>'
+                % (esc(rid), esc(option), m[0]))
+
+    return re.sub(r'<img [^>]*>', label_image, html)
+
+
+def render_image_row(d, it, layout):
+    _, labels = layout["batch"].get((d["id"], it["title"]), (False, {}))
+    return render_pick_row(d["id"], it["title"], d["row_opts"], desc=it["desc"],
+                           image_labels=labels, question=d["q"] if labels else "")
+
+
+def render_batch_rows(d, ctx):
     did = esc(d["id"])
+    layout = ctx["image_layout"]
     out = ['<div class="batch-rows" id="%s"><h3>%s</h3>' % (did, inline(d["q"]))]
     out.append('<p class="cost">%s</p>' % inline(d["cost"]))
     out.append('<p class="batch-n">每行选一项，也可以留空。</p>')
     for it in d["items"]:
-        out.append(render_pick_row(d["id"], it["title"], d["row_opts"], desc=it["desc"]))
+        moved, _ = layout["batch"].get((d["id"], it["title"]), (False, {}))
+        if moved:
+            out.append('<p><a href="#%s">%s →</a></p>' % (pick_row_id(d["id"], it["title"]), inline(it["title"])))
+        else:
+            out.append(render_image_row(d, it, layout))
     return "".join(out) + "</div>"
 
 
@@ -1550,23 +1844,28 @@ def pick_row_id(group_id, title):
     return "row." + hashlib.sha256((group_id + "\n" + plain(title).strip()).encode("utf-8")).hexdigest()
 
 
-def render_pick_row(group_id, title, opts, desc="", heading_id=None, suggestion=None):
+def render_pick_row(group_id, title, opts, desc="", heading_id=None, suggestion=None,
+                    image_labels=None, question="", section_pick=False):
     rid = pick_row_id(group_id, title)
     name = esc(plain(title).strip())
-    inline_section = ' data-section-pick' if heading_id else ''
+    inline_section = ' data-section-pick' if heading_id or section_pick else ''
     out = ['<div class="decision" id="%s" data-q="%s" data-row-of="%s"%s><div class="ans" hidden></div>'
            % (rid, name, esc(group_id), inline_section)]
     if not heading_id:
         heading_id = rid + "-title"
-        out.append('<h4 id="%s">%s</h4>' % (heading_id, inline(title)))
+        heading = inline(title)
+        if question:
+            heading = "%s · %s" % (heading, inline(question))
+        out.append('<h4 id="%s">%s</h4>' % (heading_id, heading))
     if desc:
-        out.append('<div class="cost">%s</div>' % inline(desc))
+        out.append('<div class="cost">%s</div>' % render_image_labels(inline(desc), image_labels))
     out.append('<div class="opts" role="radiogroup" aria-labelledby="%s">' % heading_id)
     for o in opts:
         value = plain(o).strip()
-        badge = ' <span class="sug">建议</span>' if value == suggestion else ''
-        out.append('<label class="opt"><input type="radio" name="%s" value="%s"><span>%s%s</span></label>'
-                   % (rid, esc(value), inline(o), badge))
+        suggested = value == suggestion
+        badge = ' <span class="sug">建议</span>' if suggested else ''
+        out.append('<label class="opt"><input type="radio" name="%s" value="%s"%s><span>%s%s</span></label>'
+                   % (rid, esc(value), ' data-sug="1"' if suggested else '', inline(o), badge))
     out.append('<button type="button" class="row-clear" hidden>取消选择</button></div>')
     out.append('<textarea class="note" rows="2" maxlength="8000" aria-label="%s的补充" '
                'placeholder="补充（可不填）"></textarea></div>' % name)  # 依据: 伺服 note 保留前 8000 字。
@@ -1619,14 +1918,23 @@ def render_table(b):
 
 def render_blocks(blocks, ctx):
     out = []
+    layout = ctx.get("image_layout")
     for b in blocks:
         k = b["kind"]
+        if layout and b["line"] in layout["moved"]:
+            continue
+        start = len(out)
         if k == "para":
             text = join_lines([t for _, t in b["lines"]])
             m = _IMG.fullmatch(text.strip())
             if m:
+                image = inline(text)
+                label = layout["labels"].get(b["line"], {}).get(image) if layout else None
+                caption = m.group(1)
+                if label and caption == label[1]:
+                    caption = ""
                 out.append('<div class="fig">%s%s</div>'
-                           % (inline(text), '<div class="cap">%s</div>' % esc(m.group(1)) if m.group(1) else ""))
+                           % (image, '<div class="cap">%s</div>' % esc(caption) if caption else ""))
             else:
                 out.append("<p>%s</p>" % inline(text))
         elif k == "h":
@@ -1660,16 +1968,30 @@ def render_blocks(blocks, ctx):
             out.append(render_steps(b, ctx))
         elif k == "quota":
             out.append(render_quota(b, ctx))
+        if layout:
+            labels = layout["labels"].get(b["line"])
+            if labels:
+                out[start:] = [render_image_labels(fragment, labels) for fragment in out[start:]]
+            for question, item in layout["questions"].get(b["line"], []):
+                if item:
+                    out.append(render_image_row(question, item, layout))
+                elif question["kind"] == "section-pick":
+                    section, group = ctx["section"], ctx["pick_group"]
+                    out.append(render_pick_row(group["id"], section["title"], question["row_opts"],
+                                               suggestion=question["suggestion"], section_pick=True))
+                else:
+                    out.append(render_decision(question, ctx))
     return "\n".join(out)
 
 
-def render_section(s, group=None):
+def render_section(s, group, layout):
     nd = len(decisions_in(s["blocks"]))
     tag = '<span class="tag">%d 件要你定</span>' % nd if nd else ""
     sec = "s%d" % s["num"]
-    body = render_blocks(s["blocks"], {"sec": sec, "fig": 0})
+    body = render_blocks(s["blocks"], {"sec": sec, "fig": 0, "image_layout": layout,
+                                       "section": s, "pick_group": group})
     title_attr = ""
-    if s.get("pick"):
+    if s.get("pick") and s["pick"]["line"] not in layout["moved"]:
         heading_id = sec + ".title"
         title_attr = ' id="%s"' % heading_id
         pick = s["pick"]
@@ -1707,12 +2029,12 @@ def render_toc(doc):
     return "\n".join(out)
 
 
-def render_lead(doc):
+def render_lead(doc, layout):
     out = ""
     if doc["lead"]:
         out = '<div class="lead">%s</div>' % inline(join_lines([t for _, t in doc["lead"]["lines"]]))
     if doc["pre"]:
-        out += "\n" + render_blocks(doc["pre"], {"sec": "s0", "fig": 0})
+        out += "\n" + render_blocks(doc["pre"], {"sec": "s0", "fig": 0, "image_layout": layout})
     return out
 
 
@@ -1737,8 +2059,22 @@ def M(name):
     return "<!--plan:%s-->" % name, "<!--/plan:%s-->" % name
 
 
-def build(doc):
+def render_annotation():
+    return (
+        '<button type="button" id="anno-pick" hidden>批注</button>'
+        '<dialog id="anno-editor" aria-label="这句的批注"><form id="anno-form">'
+        '<blockquote id="anno-quote"></blockquote>'
+        '<textarea id="anno-note" rows="2" aria-label="意见" placeholder="写一句意见" required maxlength="8000"></textarea>'
+        '<div class="anno-actions"><button type="submit" id="anno-send">交</button>'
+        '<button type="button" id="anno-remove" hidden>撤回</button>'
+        '<button type="button" id="anno-close">关闭</button></div>'
+        '<div id="anno-status" role="status"></div></form></dialog>'
+    )
+
+
+def build(doc, layout=None):
     """整页 HTML。同一份草稿永远拼出同一串字节(patch 靠这一点)。"""
+    layout = image_layout(doc) if layout is None else layout
     m = doc["meta"]
     css, js = _kit("plan.css"), _kit("plan.js")
     if "</style" in css.lower() or "</script" in js.lower():
@@ -1750,12 +2086,12 @@ def build(doc):
          '<div class="wrap">',
          '<main id="plan" data-title="%s" data-date="%s">' % (esc(m.get("title", "")), esc(m.get("date", ""))),
          "<h1>%s</h1>" % esc(m.get("title", ""))]
-    for name, body in (("meta", render_meta(doc)), ("toc", render_toc(doc)), ("lead", render_lead(doc))):
+    for name, body in (("meta", render_meta(doc)), ("toc", render_toc(doc)), ("lead", render_lead(doc, layout))):
         a, b = M(name)
         p.append(a + body + b)
     for s in doc["sections"]:
         a, b = M("sec %d" % s["num"])
-        p.append(a + render_section(s, doc["section_pick"]) + b)
+        p.append(a + render_section(s, doc["section_pick"], layout) + b)
     a, b = M("pick summary")
     p.append(a + render_pick_summary(doc["section_pick"]) + b)
     p += ["</main>", "</div>",
@@ -1764,6 +2100,7 @@ def build(doc):
           '<dialog id="dlg"><div class="hd"><span>你的回复</span><button id="close" type="button">关闭</button></div>'
           '<div class="bd"><div class="hint">复制后粘回和这条线的对话。这里只复制,不会自动发送。</div>'
           '<pre id="out"></pre><button id="copy" type="button">复制回复</button> <span id="ok"></span></div></dialog>',
+          *([render_annotation()] if m.get("annotate", "").lower() == "true" else []),
           SRC_OPEN + enc_source(doc["text"]) + SRC_CLOSE,
           "<script>", js, "</script>", "</body>", "</html>", ""]
     return "\n".join(p)
@@ -1771,7 +2108,7 @@ def build(doc):
 
 # ───────────────────────── 冷读(1117,依据见 COLDREAD_REASON_MIN 上方) ─────────────────────────
 
-def _cr_blocks(blocks, out, ind=""):
+def _cr_blocks(blocks, out, ind="", *, include_folded=True):
     """块 → 他会看到的纯文字(按阅读顺序)。折叠的标【折叠】,要点开才看到。"""
     for b in blocks:
         k = b["kind"]
@@ -1818,7 +2155,7 @@ def _cr_blocks(blocks, out, ind=""):
                 out.append(ind + "    ○ %s%s%s" % (plain(o["title"]), "(建议)" if o["sug"] else "",
                                                  " —— " + plain(o["desc"]) if o["desc"] else ""))
             out.append(ind + "    ○ %s —— 都不是的话选这个,在下面写你的说法。" % OTHER)
-            if b.get("items") is not None:
+            if include_folded and b.get("items") is not None:
                 out.append(ind + "    【折叠 · 要点开才看到】展开这 %d 条 · 个别不按整组办就勾「例外」" % len(b["items"]))
                 out += [ind + "        - " + plain(it["title"]) + (" —— " + plain(it["desc"]) if it["desc"] else "") for it in b["items"]]
                 out.append(ind + "    【折叠结束】")
@@ -1900,10 +2237,51 @@ def coldread_fp(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
+def coldread_opening(doc):
+    """只摘结论、紧随其后的行动和拍板块。"""
+    out = ["【开头 · 只用这一段回答 core】", "【结论段】"]
+    if doc["lead"]:
+        out.append(plain(join_lines([t for _, t in doc["lead"]["lines"]])))
+    for b in doc["pre"]:
+        if b["kind"] != "decision":
+            return "\n".join(out) + "\n"
+        _cr_blocks([b], out, include_folded=False)
+    for sec in doc["sections"]:
+        title_kind = opening_title(sec["title"])
+        picks = sec.get("pick")
+        questions = [b for b in sec["blocks"] if b["kind"] == "decision"]
+        if not (title_kind or picks or questions):
+            break
+        out.append("## %d %s" % (sec["num"], plain(sec["title"])))
+        if title_kind == "steps":
+            steps = next((b for b in sec["blocks"] if b["kind"] in ("table", "steps")), None)
+            if steps:
+                _cr_blocks([steps], out)
+        if title_kind == "decision" and not (questions or picks):
+            _cr_blocks([b for b in sec["blocks"] if b["kind"] in ("para", "list", "table")], out)
+        _cr_blocks(questions, out, include_folded=False)
+        if picks:
+            out.extend("    ○ " + plain(o) for o in picks["row_opts"])
+    return "\n".join(out) + "\n"
+
+
+# 依据: 11-28 周复查被打回，负责人要求开头直接给重要论点和决定。
 COLDREAD_TASK = """你是「冷读者」:对这件事一无所知,不认识作者,也不知道他们在做什么项目。
 只许读这一份文本:{txt}
-不许查任何别的文件、代码、网页,也不许猜作者「大概是想说」什么。文本是一页方案页上读者会看到的全部文字,
-按阅读顺序排;标着【折叠 · 要点开才看到】的部分默认收起。
+不许查任何别的文件、代码、网页,也不许猜作者「大概是想说」什么。
+先只读【开头 · 只用这一段回答 core】里的三块:结论一段、要做的几步(一张表)、要你定的题。用自己的话填必答的 core:
+- conclusion:这页的结论是什么? 写出这些数或事实说明了什么。
+- why:为什么会这样?
+- decided:作者决定做什么,或具体要读者定什么? 写出做法本身(做什么、改哪里)。
+  开头只给了「按新方案做 / 按上一版 / 方案 B / 按建议改」这类代称、说不出那个方案具体是什么的,写空串。
+开头读不出的那一项写空串 ""。填完这三项再读【全文】答其余各项,不得用全文补答 core 的这三项。
+读完全文再填 core 的最后两项(只有这两项可以用全文):
+- how:假如照作者的建议做了(选了标「建议」的那一项,或照作者决定的做法),接下来具体会发生什么?
+  拿页上写着的一件真事走一遍:谁(哪个人 / 哪条线 / 哪个程序)、什么时候、做了什么、改了哪里、读者之后会看到什么不一样。
+  只能复述做法的名字(例:「改成技能、机器递要点、能查的直接拦」——这只是三个名字,没说哪件事、谁、改哪里)、
+  或页上找不到这样一件具体的事的,写空串 ""。别自己编例子,页上没有就是没有。
+- how_quote:你走的那件事在页上的原文,从【全文】里原样抄一句(不许改字、不许用省略号);how 是空串就也写空串。
+全文按阅读顺序排;标着【折叠 · 要点开才看到】的部分默认收起。
 
 读完回答(全部用中文):
 ① summary:这页在讲什么事,两句话。
@@ -1915,12 +2293,15 @@ COLDREAD_TASK = """你是「冷读者」:对这件事一无所知,不认识作�
 ⑤ open_questions:读完你仍答不上的问题。
 ④⑤ 每条写成 {{"text": "…", "blocks": true 或 false}}。blocks 是「这一条挡不挡路」,只有两类标 true:
    a. 不懂这个词 / 这个数,就读不懂这页在讲什么,或答不了页面要你定的那道题
-      (要你选的选项里有没解释过的做法名、只能靠猜它具体怎么做,也算这一类);
+      (要你选的选项里有没解释过的做法名、只能靠猜它具体怎么做,也算这一类;
+       选项名字只是代称 ——「按新方案做」「按上一版」「方案 B」「按建议做」—— 自己没说要做什么的,哪怕后面的说明讲了也算:
+       选完记下的只有这个名字,text 写成「选项『按新方案做』只是代称」);
    b. 要做页面要你做的那个决定,必需却没给的信息 —— 比如说的是哪一种额度、上限多少、现在用了多少、每个选项的代价。
    其余一律标 false:想多了解一点、样本够不够稳、还能不能更省、有没有别的办法、举例没列全。
    例子(一页问「会议室按小时租还是按月租」):
    - 页面没解释「工位券」,而月租的价钱就是按它算的 → true(不懂它就比不了两个选项)
    - 选项写「弹性租」,页面没说弹性租是怎么租的 → true(不知道选了它是什么)
+   - 选项写「按新方案租」→ true(选项只是代称,没说新方案是怎么租)
    - 只说「月租更划算」,没写月租多少钱、按小时现在每月花多少 → true(决定必需的数没给)
    - 「按小时的价格明年会不会涨?」→ false(延伸追问)
    - 「三个月的用量样本够不够?」→ false(样本稳不稳)
@@ -1928,7 +2309,8 @@ COLDREAD_TASK = """你是「冷读者」:对这件事一无所知,不认识作�
    挡路的(true)一条都别漏;不挡路的(false)最多列 3 条,挑最要紧的。
 
 只输出一个 JSON 对象,不要别的字:
-{{"fp": "<文本第一行【指纹 …】里那串字母数字,原样抄>", "summary": "…", "asks": ["…"],
+{{"fp": "<文本第一行【指纹 …】里那串字母数字,原样抄>",
+ "core": {{"conclusion": "…", "why": "…", "decided": "…", "how": "…", "how_quote": "…"}}, "summary": "…", "asks": ["…"],
  "numbers": [{{"value": "…", "what": "…", "unit_period": "…", "compared_to": "…"}}],
  "unclear_terms": [{{"text": "…", "blocks": true}}], "open_questions": [{{"text": "…", "blocks": false}}]}}
 unclear_terms、open_questions 确实没有就写 []。"""
@@ -1939,7 +2321,17 @@ COLDREAD_DISPATCH = ("用精简子代理(subagent_type 写 lean-worker,没有就
                      "prompt 开头写 [no-worktree],其余只给上面的任务书(里面带 txt 路径)。"
                      "为什么:精简子代理不带 MCP 工具和技能清单,开局固定开销小一半;[no-worktree] 免得只读的冷读者被建工作树的钩子拦下")
 
-COLDREAD_KEYS = ("fp", "summary", "asks", "numbers", "unclear_terms", "open_questions")
+# 依据: 11-28 周复查要求冷读记录给出开头的结论、原因和决定。
+COLDREAD_KEYS = ("fp", "core", "summary", "asks", "numbers", "unclear_terms", "open_questions")
+COLDREAD_CORE_FIELDS = (("conclusion", "结论"), ("why", "原因"), ("decided", "作者决定做什么或要读者定什么"))  # 依据: 同上。
+# 依据: 负责人 12-03 12:14(memory-recall-1203 页):「你这个方案板上都没有跟我讲清楚，你到底方案是什么……我以为你要全部换成技能，
+#   然后我到外面这张卡上，我才知道哦，还有d要点和能查的直接来什么玩意的」。那页只列了三个做法名,没拿一件真事走一遍,
+#   冷读的 decided 填「按补调研后的新方案改吗」照样过 —— 三项只查填没填,自指的一句就能填满。
+#   ⇒ core 加 how(选了建议之后,拿页上一件真事走一遍:谁、何时、做什么、改哪里)+ how_quote(那件事的原文):
+#   how 空 ⇒ 挡路「页上没有拿一件真事走一遍」;how_quote 在页上找不到 / 太短 ⇒ 挡路(冷读者编的或页上没有)。
+#   ⛔ 否过:让机器从 how 的字面判「讲没讲清」(数有没有人名、日期)—— 判不了也会被凑字绕过;机器只核「原文真在页上」这一件它核得了的。
+COLDREAD_HOW_FIELDS = ("how", "how_quote")
+COLDREAD_QUOTE_MIN = 8   # 依据: 与 COLDREAD_REASON_MIN 同一把尺:8 个字刚够一个最短的完整小句;再短就只是一个做法名
 
 
 def hints_path():
@@ -1947,7 +2339,7 @@ def hints_path():
 
 
 def hint_log(key, page, **extra):
-    """记一行到提醒日志(与 board.py 同一份、同一格式:{"ts","board","keys",…});只记,不拦,写不了就算了。"""
+    """记一行到提醒日志(与 board.py 同一份、同一格式:{"ts","board","keys",…});写完返回 True,写不了则报警并返回 False。"""
     try:
         f = hints_path()
         os.makedirs(os.path.dirname(f) or ".", exist_ok=True)
@@ -1956,8 +2348,25 @@ def hint_log(key, page, **extra):
         with open(f, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return True
-    except OSError:
+    except OSError as e:
+        _coldread_log_failed(key, page, e)
         return False
+
+
+def _coldread_log_failed(key, page, error):
+    print("提醒日志没写进去:%s" % error, file=sys.stderr)
+    title = "冷读提醒日志写入失败"
+    detail = "%s（%s）：%s" % (page, key, error)
+    hook = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks", "own-board.js")
+    try:
+        subprocess.run([
+            "node", "-e",
+            "const [hook, title, detail] = process.argv.slice(1);"
+            "if (!require(hook).reportBoardIssue('plan.py', title, detail, { failed: false })) process.exitCode = 1;",
+            hook, title, detail,
+        ], check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("状态板报警提交失败：%s" % e, file=sys.stderr)
 
 
 def _cr_blocking(x):
@@ -1982,18 +2391,58 @@ def _cr_item(x):
     return str(x), "", True
 
 
-def coldread_status(rec, fp):
-    """→ (致命问题[], 挡路没清的[(类别, 文字, 豁免理由太短?)], 已豁免[(类别, 文字, 理由)], 不挡路的参考[(类别, 文字)])。"""
+def _cr_norm(t):
+    """核原文用:去掉空白和标点(冷读者抄全角 / 半角、→ 这类符号会走样)。"""
+    return re.sub(r"[\W_]+", "", str(t or ""))
+
+
+def coldread_status(rec, fp, doc=None):
+    """→ (致命问题[], 挡路没清的[(类别, 文字, 豁免理由太短?)], 已豁免[(类别, 文字, 理由)], 不挡路的参考[(类别, 文字)])。
+    doc 给了 ⇒ 还核 how_quote 真在页上、有题的页 asks 不是空的。"""
     if not isinstance(rec, dict):
         return ["冷读记录不是一个 JSON 对象"], [], [], []
+    if "core" not in rec:
+        return ["冷读记录缺 core:重跑冷读（重新导出、按新任务书回答，再 --save）。"], [], [], []
     lack = [k for k in COLDREAD_KEYS if k not in rec]
     if lack:
-        return ["冷读记录缺 %s(冷读者要按任务书回全六项)" % " / ".join(lack)], [], [], []
+        return ["冷读记录缺 %s(冷读者要按任务书补全各项)" % " / ".join(lack)], [], [], []
     if not str(rec.get("summary") or "").strip():
         return ["冷读记录的 summary 是空的 —— 像是没真读过"], [], [], []
     if str(rec.get("fp")) != fp:
         return ["正文改过了:冷读记录读的是指纹 %s 的版本,现在是 %s —— 要重新冷读" % (rec.get("fp"), fp)], [], [], []
+    core = rec["core"]
+    if not isinstance(core, dict):
+        return ["冷读记录的 core 要是一个 JSON 对象"], [], [], []
+    lack = [k for k in COLDREAD_HOW_FIELDS if k not in core]
+    if lack:
+        return ["冷读记录缺 core.%s:任务书 12-03 加了「选了建议之后拿页上一件真事走一遍」,重跑冷读(重新导出、按新任务书回答,再 --save)。"
+                % " / core.".join(lack)], [], [], []
     pend, waived, ref = [], [], []
+    for key, label in COLDREAD_CORE_FIELDS:
+        answer = core.get(key, "")
+        if not isinstance(answer, str):
+            return ["冷读记录的 core.%s 要是字符串，读不出就写空串" % key], [], [], []
+        if not answer.strip():
+            pend.append(("开头要点", "开头读不出%s。改法:结论段写成『结论 + 原因 + 我决定做什么』，"
+                         "要读者定的就写清具体要定什么，数据挪到后面折叠。" % label, False))
+    how, quote = core.get("how"), core.get("how_quote")
+    if not isinstance(how, str) or not isinstance(quote, str):
+        return ["冷读记录的 core.how / core.how_quote 要是字符串，举不出就写空串"], [], [], []
+    if not how.strip():
+        pend.append(("怎么做", "页上没有拿一件真事走一遍:冷读者说不出选了建议之后谁、什么时候、做什么、改了哪里,"
+                     "只读到做法的名字。改法:加一节「拿 <一件真事> 走一遍」,写清谁在哪天做了什么、改了哪个文件 / 哪张表、他之后会看到什么。", False))
+    elif doc is not None:
+        pieces = [_cr_norm(x) for x in re.split(r"…+|\.{3,}", quote)]
+        page = _cr_norm(coldread_text(doc))
+        if nchars(_cr_norm(quote)) < COLDREAD_QUOTE_MIN:
+            pend.append(("怎么做", "冷读者抄的例子只有「%s」,不到 %d 个字 —— 像是只抄了一个做法名,页上没有一件完整的事。"
+                         "改法同上:加一段拿真事走一遍;页上确实有的,重跑冷读让它抄整句。" % (quote.strip(), COLDREAD_QUOTE_MIN), False))
+        elif not all(x in page for x in pieces if x):
+            pend.append(("怎么做", "冷读者抄的例子在页上找不到:「%s」—— 要么它是编的(页上没有这件事),要么抄走了样。"
+                         "页上没有 ⇒ 加一段拿真事走一遍;页上有 ⇒ 重跑冷读。" % quote.strip()[:60], False))
+    if doc is not None and decision_count(doc) and not any(str(x).strip() for x in (rec.get("asks") or [])):
+        pend.append(("开头要点", "这页有 %d 道要他定的题,冷读者的 asks 却是空的 —— 读完全文也没读出要定什么。"
+                     "改法:题面写成具体的取舍(选了会怎样、代价是什么),别只写「按新方案改吗」。" % decision_count(doc), False))
     for key, label in (("unclear_terms", "不懂的词"), ("open_questions", "答不上的问题")):
         val = rec.get(key)
         if not isinstance(val, list):
@@ -2007,6 +2456,13 @@ def coldread_status(rec, fp):
             else:
                 pend.append((label, txt, bool(why)))
     return [], pend, waived, ref
+
+
+def _cr_pend_line(label, t, short):
+    """挡路的一条怎么印:冷读者标的(不懂的词 / 答不上的问题)照旧;机器核出来的(开头要点 / 怎么做)直说是哪一项没过。"""
+    if label in ("不懂的词", "答不上的问题"):
+        return "冷读者标了挡路的%s:「%s」%s" % (label, t, "(waived 理由不足 %d 个字)" % COLDREAD_REASON_MIN if short else "")
+    return "%s:%s" % (label, t)
 
 
 def coldread_load(path):
@@ -2025,7 +2481,7 @@ def coldread_steps(target, extra=""):
             "    1. %s coldread %s%s   —— 导出他会看到的全部文字,印出给冷读者的任务书\n"
             "    2. 派冷读者:%s。它回的 JSON 存下来:\n"
             "       %s coldread %s --save <它的回答文件>%s\n"
-            "    3. %s coldread %s --check%s   —— 标 blocks:true(挡路)的都清空才算过(改正文);blocks:false 的只印出来参考,不拦\n"
+            "    3. %s coldread %s --check%s   —— 开头三项和怎么运作齐、标 blocks:true(挡路)的都清空才算过;blocks:false 的只印参考\n"
             "    没法派子代理时:加 --no-coldread \"原因(至少 %d 个字)\",会记进提醒日志"
             % (me, target, extra, COLDREAD_DISPATCH, me, target, extra, me, target, extra, COLDREAD_REASON_MIN))
 
@@ -2037,18 +2493,21 @@ def coldread_gate(doc, record, page, strict=False, skip=None, target="草稿.md"
         if nchars(skip) < COLDREAD_REASON_MIN:
             print("--no-coldread 的原因只有 %d 个字,至少 %d 个字(写清为什么这页没法冷读)" % (nchars(skip), COLDREAD_REASON_MIN), file=err)
             return False
-        hint_log("plan-coldread-skip", page, why=skip)
-        print("冷读:跳过(--no-coldread:%s),已记进提醒日志" % skip, file=err)
+        key = "plan-coldread-skip"
+        if hint_log(key, page, why=skip):
+            print("冷读:跳过(--no-coldread:%s),已记进提醒日志" % skip, file=err)
         return True
     fp = coldread_fp(coldread_text(doc))
     rec, why = coldread_load(record)
-    fatal, pend, waived, ref = coldread_status(rec, fp) if rec is not None else ([why], [], [], [])
+    fatal, pend, waived, ref = coldread_status(rec, fp, doc) if rec is not None else ([why], [], [], [])
     for label, t in ref:
         print("冷读参考(不挡路,不拦):%s「%s」" % (label, t), file=err)
     if not fatal and not pend:
         if waived:
-            hint_log("plan-coldread-waive", page, fp=fp, items=[{"kind": k, "text": t, "waived": w} for k, t, w in waived])
-            print("冷读:通过(%d 条豁免,已记进提醒日志)" % len(waived), file=err)
+            key = "plan-coldread-waive"
+            items = [{"kind": k, "text": t, "waived": w} for k, t, w in waived]
+            if hint_log(key, page, fp=fp, items=items):
+                print("冷读:通过(%d 条豁免,已记进提醒日志)" % len(waived), file=err)
         else:
             print("冷读:通过", file=err)
         return True
@@ -2057,8 +2516,8 @@ def coldread_gate(doc, record, page, strict=False, skip=None, target="草稿.md"
     for x in fatal:
         print("%s: %s [coldread] %s" % (page, lv, x), file=err)
     for label, t, short in pend:
-        print("%s: %s [coldread] 冷读者标了挡路的%s:「%s」%s" % (page, lv, label, t, "(waived 理由不足 %d 个字)" % COLDREAD_REASON_MIN if short else ""), file=err)
-    if pend:
+        print("%s: %s [coldread] %s" % (page, lv, _cr_pend_line(label, t, short)), file=err)
+    if any(label in ("不懂的词", "答不上的问题") for label, _, _ in pend):
         print("  改正文:第一次出现就用一句话解释那个词 / 把答案写进页面,再重新冷读。确实不该改的,在记录里把那一条写成"
               " {\"text\": \"…\", \"waived\": \"为什么不改(至少 %d 个字)\"}。" % COLDREAD_REASON_MIN, file=err)
     print(coldread_steps(target, extra), file=err)
@@ -2101,22 +2560,48 @@ def cmd_lint(path, strict=False, text=None):
     return 0 if report(issues, stats, name, strict, out=sys.stdout) else 1
 
 
-def _check_visible(page):
+def _check_visible(page, expected_image_labels=(), expected_image_options=()):
     from html.parser import HTMLParser
     class Visible(HTMLParser):
         def __init__(self):
             super().__init__(convert_charrefs=True)
             self.hidden = 0
             self.parts = []
+            self.stack = []
+            self.image_labels = set()
+            self.question_text = {}
+
         def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
             if tag in ("script", "style", "head"):
                 self.hidden += 1
+            if tag not in ("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+                           "param", "source", "track", "wbr"):
+                concealed = (self.hidden or (self.stack and self.stack[-1][1]) or "hidden" in attrs
+                             or (tag == "details" and "open" not in attrs)
+                             or (tag == "dialog" and "open" not in attrs))
+                classes = attrs.get("class", "").split()
+                label = attrs.get("data-pick-for") if "pick-image-label" in classes else None
+                question = attrs.get("id") if "decision" in classes else None
+                self.stack.append((tag, concealed, label, question, []))
+
         def handle_endtag(self, tag):
             if tag in ("script", "style", "head") and self.hidden:
                 self.hidden -= 1
+            if self.stack and self.stack[-1][0] == tag:
+                _, concealed, label, question, parts = self.stack.pop()
+                if label and not concealed:
+                    self.image_labels.add((label, "".join(parts)))
+                if question and not concealed:
+                    self.question_text[question] = "".join(parts)
+
         def handle_data(self, data):
             if not self.hidden:
                 self.parts.append(data)
+            if self.stack and not self.stack[-1][1]:
+                for _, _, label, question, parts in reversed(self.stack):
+                    if label or question:
+                        parts.append(data)
     parser = Visible()
     parser.feed(page)
     visible = "".join(parser.parts)
@@ -2124,6 +2609,17 @@ def _check_visible(page):
         raise ValueError("正文出现未渲染的图片标记 ![；请改用相对路径或 data:image/png;base64,...")
     if _VISIBLE_BASE64.search(visible):
         raise ValueError("正文出现过长的 base64；请改用相对路径或 data:image/png;base64,...")
+    missing = [name for key, name in dict.fromkeys(expected_image_labels)
+               if (key, name) not in parser.image_labels]
+    if missing:
+        raise ValueError("候选图上方缺少可见选项名：%s。请把每张候选图单独放在对应题目旁、移出折叠，"
+                         "并把图片说明写成对应的完整选项名（例如 ![用 X1](x1.png)）。"
+                         % "、".join("「%s」" % name for name in missing))
+    invisible = [name for key, name in dict.fromkeys(expected_image_options)
+                 if (key, name) not in parser.image_labels and name not in parser.question_text.get(key, "")]
+    if invisible:
+        raise ValueError("题目缺少可见选项名：%s。请把这些选项的标题写成可见文字。"
+                         % "、".join("「%s」" % name for name in invisible))
 
 
 def cmd_render(path, out_path, strict=False, text=None, no_coldread=None, coldread=None):
@@ -2146,8 +2642,9 @@ def cmd_render(path, out_path, strict=False, text=None, no_coldread=None, coldre
     if not coldread_gate(doc, record, name, strict, no_coldread, target):
         return 1
     try:
-        page = build(doc)
-        _check_visible(page)
+        layout = image_layout(doc)
+        page = build(doc, layout)
+        _check_visible(page, layout["expected"], layout["expected_options"])
     except ValueError as e:
         print("没有生成页面:%s" % e, file=sys.stderr)
         return 1
@@ -2222,8 +2719,21 @@ def patch_page(page, want, new_md, strict=False, name="<patch>"):
     group = new_doc["section_pick"]
     if (doc["section_pick"] or group) and summary_marker[0] not in page:
         return None, "旧页面脚本不支持节内「选:」,请用新草稿重新 render。"
+    layout = image_layout(new_doc)
+    old_layout = image_layout(doc)
+    if layout["expected"] and ".pick-image-label{" not in page:
+        return None, "旧页面没有选图标签样式，请用新版重新 render。"
+    if layout["expected"] or old_layout["expected"]:
+        # 跨节的 batch 行改动会影响另一节，patch 仍只换指定的一节。
+        def other_regions(doc, layout):
+            return [render_lead(doc, layout)] + [
+                render_section(s, doc["section_pick"], layout)
+                for s in doc["sections"] if s["num"] != sec["num"]
+            ]
+        if other_regions(doc, old_layout) != other_regions(new_doc, layout):
+            return None, "选图题在另一节也有选项或图，请用新版重新 render 整页。"
     out = page
-    swaps = [(M("sec %d" % sec["num"]), render_section(new_doc["sections"][sec["num"] - 1], group)),
+    swaps = [(M("sec %d" % sec["num"]), render_section(new_doc["sections"][sec["num"] - 1], group, layout)),
              (M("meta"), render_meta(new_doc)), (M("toc"), render_toc(new_doc)),
              ((SRC_OPEN, SRC_CLOSE), enc_source(new_src))]
     if doc["section_pick"] or group:
@@ -2233,6 +2743,10 @@ def patch_page(page, want, new_md, strict=False, name="<patch>"):
         if r is None:
             return None, "页面里找不到标记 %s,不是 plan.py 生成的页面(或被手改过),页面没有动。" % a
         out = out[:r[0]] + body + out[r[1]:]
+    try:
+        _check_visible(out, layout["expected"], layout["expected_options"])
+    except ValueError as e:
+        return None, str(e)
     return out, ""
 
 
@@ -2307,7 +2821,7 @@ def cmd_coldread(src, section=None, new_md=None, check=False, save=None, record=
             with open(save, encoding="utf-8") as f:
                 raw = f.read()
         rec = _first_json(raw)
-        fatal, _p, _w, _r = coldread_status(rec, fp) if rec is not None else (["回答里找不到 JSON 对象"], [], [], [])
+        fatal, _p, _w, _r = coldread_status(rec, fp, doc) if rec is not None else (["回答里找不到 JSON 对象"], [], [], [])
         if fatal:
             for x in fatal:
                 print("没有存:" + x, file=err)
@@ -2321,24 +2835,24 @@ def cmd_coldread(src, section=None, new_md=None, check=False, save=None, record=
         check = True
     if check:
         rec, why = coldread_load(record)
-        fatal, pend, waived, ref = coldread_status(rec, fp) if rec is not None else ([why], [], [], [])
+        fatal, pend, waived, ref = coldread_status(rec, fp, doc) if rec is not None else ([why], [], [], [])
         for x in fatal:
             print("冷读没过:" + x, file=err)
         for label, t in ref:
             print("参考(不挡路,不拦):%s「%s」" % (label, t))
         for label, t, short in pend:
-            print("冷读没过:冷读者标了挡路的%s:「%s」%s" % (label, t, "(waived 理由不足 %d 个字)" % COLDREAD_REASON_MIN if short else ""), file=err)
+            print("冷读没过:" + _cr_pend_line(label, t, short), file=err)
         for label, t, w in waived:
             print("豁免:%s「%s」—— %s" % (label, t, w))
         if fatal or pend:
-            if pend:
+            if any(label in ("不懂的词", "答不上的问题") for label, _, _ in pend):
                 print("  改正文:第一次出现就用一句话解释那个词 / 把答案写进页面,再重新冷读(导出 → 冷读者 → --save)。"
                       "确实不该改的,把那一条写成 {\"text\": \"…\", \"waived\": \"为什么不改(至少 %d 个字)\"}。" % COLDREAD_REASON_MIN, file=err)
             return 1
         print("冷读通过:%s(指纹 %s)" % (record, fp))
         return 0
     txt = base + ".coldread.txt"
-    write_in_place(txt, ("【指纹 %s】\n" % fp + body).encode("utf-8"))
+    write_in_place(txt, ("【指纹 %s】\n\n" % fp + coldread_opening(doc) + "\n【全文】\n" + body).encode("utf-8"))
     lint_e = [x for x in lint_doc(doc)[0] if x[1] == "error"]
     print("已导出他会看到的全部文字:%s(%d 字,指纹 %s)" % (txt, nchars(body), fp))
     if lint_e:
@@ -2349,7 +2863,7 @@ def cmd_coldread(src, section=None, new_md=None, check=False, save=None, record=
     print("\n──────── 作者下一步 ────────\n"
           "  1. 派冷读者:%s。⛔ 别自己答(你有上下文,等于没查)\n"
           "  2. %s coldread %s --save <它的回答文件>     (从标准输入给就写 --save -)\n"
-          "  3. 标 blocks:true 的没清空就改正文,重跑这三步;过了再 render / patch" % (COLDREAD_DISPATCH, me, target))
+          "  3. 开头有读不出的项或 blocks:true 没清空就改正文,重跑这三步;过了再 render / patch" % (COLDREAD_DISPATCH, me, target))
     return 0
 
 
@@ -2405,6 +2919,26 @@ def selftest():
         tests.append(("%s:不该报的没报" % code, lambda: code not in _codes(near)))
 
     tests.append(("合格草稿:0 error 0 warn", lambda: _codes(GOOD) == set()))
+    for flag in ("", "annotate: false\n", "annotate: true\n"):
+        tests.append(("划句批注:frontmatter %r" % flag, lambda flag=flag:
+                      ('id="anno-pick"' in build(parse_doc(GOOD.replace("---\n", "---\n" + flag, 1))))
+                      == (flag == "annotate: true\n")))
+
+    def annotation_js(assertion):
+        import subprocess
+        js = _kit("plan.js").split("  function annotationQuote(", 1)[1].split("  function annotations(", 1)[0]
+        result = subprocess.run(["node", "-e", "function annotationQuote(" + js +
+                                 "\nif (!(" + assertion + ")) process.exit(1);"],
+                                capture_output=True, text=True, timeout=30)
+        return result.returncode == 0
+
+    tests.append(("划句批注:原句最多 200 字且不截断表情", lambda: annotation_js(
+        "annotationQuote('  '+ '字'.repeat(199)+'😀末尾 ') === '字'.repeat(199)+'😀'")))
+    tests.append(("划句批注:原句去首尾空格", lambda: annotation_js("annotationQuote('  原句  ') === '原句'")))
+    tests.append(("划句批注:键稳定，同句不同位置可各自提交", lambda: annotation_js(
+        "annotationId('a',0,0)==='anno-e40c292c.0.0' && annotationId('a',1,0)==='anno-e40c292c.1.0'"
+        " && annotationId('a',0,1)==='anno-e40c292c.0.1' && annotationId('b',0,0)!==annotationId('a',0,0)"
+    )))
     pair("meta", GOOD.replace("status: 提议中", "status: 进行中"), GOOD.replace("status: 提议中", "status: 已定"))
     tests.append(("meta:缺 date 报了", lambda: "meta" in _codes(GOOD.replace("date: 2026-10-06\n", ""))))
     tests.append(("meta:没有 frontmatter 报了", lambda: "meta" in _codes(LEAD + SEC1)))
@@ -2443,7 +2977,36 @@ def selftest():
                 out += "```bars\n甲 | 1 | 2\n```\n\n"
         return out
 
-    pair("page-long", many(10, 18), many(8, 18))
+    def at_chars(limit):
+        draft = GOOD + "\n| 项 | 值 |\n|---|---|\n| 甲 | 1 |\n"
+        _, base = lint_doc(parse_doc(draft))
+        return draft + "\n" + "字" * (limit - base["chars"]) + "\n"
+
+    pair("page-long", at_chars(PAGE_MAX + 1), at_chars(PAGE_MAX))
+    action = "## 要做的几步\n\n| 步骤 | 动作 |\n|---|---|\n| 第一步 | 跑检查 |\n\n"
+    setup = FM + LEAD + action
+    pair("opening-order", FM + LEAD + SEC2 + SEC1, setup + SEC2)
+    tests.append(("首节:无标题的题块、逐节题和拍板标题都能放在结论后", lambda: all(
+        "opening-order" not in _codes(md) for md in (
+            FM + LEAD + SEC1[SEC1.index("```decision"):],
+            FM + LEAD + "## 这一款是否涨价\n\n选: 涨 | 不涨\n",
+            FM + LEAD + "## 要你定的题\n\n- 先试哪家？\n"))))
+    card_base = lint_doc(parse_doc(setup))[1]["chars"]
+    card_text = "字" * (CARD_MAX - card_base)
+    card_fit = setup + "\n\n".join(card_text[i:i + 30] for i in range(0, len(card_text), 30)) + "\n"
+    card_over = card_fit.rstrip() + "字\n"
+    pair("use-card", card_fit, card_over, level="warn")
+    tests.append(("use-card:有题免提醒；无题刚好装下时 --strict 也只提醒", lambda: (
+        "use-card" not in _codes(GOOD)
+        and _quiet(cmd_lint, "card.md", strict=True, text=card_fit)[0] == 0
+        and "warn [use-card]" in _quiet(cmd_lint, "card.md", strict=True, text=card_fit)[1])))
+    @t("冷读开头:结论、行动表、题面和选项；明细只在全文")
+    def _one_screen_opening():
+        doc = parse_doc(setup + SEC1 + "## 核对明细都留在后面\n\n```fold 收起的细节\n细项。\n```\n")
+        opening, full = coldread_opening(doc), coldread_text(doc)
+        return (all(x in opening for x in ("结论段", "跑检查", "这件事归谁管", "甲线接管"))
+                and all(x not in opening and x in full for x in ("核对明细", "收起的细节")))
+
     pair("page-nofig", many(4, 18, fig=False), many(4, 18, fig=True))
     tests.append(("page-nofig:800 字以内没图不报", lambda: "page-nofig" not in _codes(many(2, 18, fig=False))))
     ok_dec = "这件事归谁管？\ncost: 不定就没人能动。\n- *甲线 | 说明\n- 乙线 | 说明"
@@ -2484,7 +3047,7 @@ def selftest():
     _NBARS = "```bars\n每天全扫 | 1750\n分档轮转 | 860\n按店名筛导出 | 270 | | 约 270 | ok\n```\n"
 
     def _nsec(body, title="## 对标店铺怎么盯最省额度"):
-        return FM + LEAD + title + "\n\n这一节比三种做法。\n\n" + body + "\n"
+        return FM + LEAD + SEC1 + title + "\n\n这一节比三种做法。\n\n" + body + "\n"
 
     pair("nums-nofig", _nsec(_NT), _nsec(_NBARS + "\n```fold 明细表\n" + _NT + "```\n"), level="warn")
     tests.append(("nums-nofig:是 warn 不是 error(默认出页面)", lambda: "nums-nofig" not in _codes(_nsec(_NT), "error")))
@@ -2548,6 +3111,15 @@ def selftest():
     tests.append(("bars 分组:组名也查相对日期(露在外面的字)", lambda: "rel-date" in _codes(_nsec(_BG.replace("@ 女装 10 家", "@ 明天女装")))))
 
     with tempfile.TemporaryDirectory(prefix="plan-selftest-") as tmp:
+        @t("page-long:render 超一字拒出页，正好到上限照常出页")
+        def _page_max_render():
+            path = os.path.join(tmp, "page-limit.html")
+            rc, out = _quiet(R, "page-limit.md", path, text=at_chars(PAGE_MAX + 1))
+            if rc != 1 or os.path.exists(path) or "error [page-long] 露在外面的字" not in out:
+                return False
+            rc, _ = _quiet(R, "page-limit.md", path, text=at_chars(PAGE_MAX))
+            return rc == 0 and os.path.isfile(path)
+
         _old_hints = os.environ.get(HINTS_ENV)
         os.environ[HINTS_ENV] = os.path.join(tmp, "hints.log")     # ⛔ 自测不写真的 state_dir/board-hints.log
         src, out = os.path.join(tmp, "good.md"), os.path.join(tmp, "good.html")
@@ -2935,15 +3507,17 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
         @t("逐行批量定提交:一次整页提交,两行所选及补充按原接口字段记录")
         def _():
             caption, posts = _row_submit()
-            return (caption == "已发给 AI ✓" and len(posts) == 4
+            return (caption == "已发给 AI ✓" and len(posts) == 3
                     and [(x["q"], x["choice"], x["note"]) for x in posts[:2]]
                     == [("甲品", "涨", ""), ("乙品", "不涨", "等两周")]
-                    and posts[3] == {"page": "row.html", "submit": ["a", "b", "c"]})
+                    and posts[2] == {"page": "row.html", "submit": ["a", "b"]})
 
-        @t("逐行批量定提交:未动的行也带行名及「没选」")
+        @t("逐行批量定提交:空行不写成答复，只交有补充的行")
         def _():
-            _caption, posts = _row_submit()
-            return posts[2]["q"] == "丙品" and posts[2]["choice"] == "没选"
+            caption, posts = _row_submit([["a", "甲品", "", ""], ["b", "乙品", "", "等两周"]])
+            return (caption == "已发给 AI ✓" and len(posts) == 2
+                    and posts[0]["id"] == "b" and posts[0]["choice"] == "" and posts[0]["note"] == "等两周"
+                    and posts[1] == {"page": "row.html", "submit": ["b"]})
 
         def _pick_md(opts="涨 | 不涨", second="第二款方形桌面镜", suggestion="涨"):
             return (FM + LEAD + "## 第一款帆布收纳袋\n"
@@ -2956,7 +3530,7 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
         def _():
             page = build(parse_doc(_pick_md()))
             section = page.split('<section id="s1">', 1)[1].split("</section>", 1)[0]
-            return (re.search(r'甲品价格。.*data-section-pick.*value="涨"><span>涨.*class="sug".*textarea.*</div>\s*$', section, re.S)
+            return (re.search(r'甲品价格。.*data-section-pick.*value="涨" data-sug="1"><span>涨.*class="sug".*textarea.*</div>\s*$', section, re.S)
                     and " checked" not in section and page.count("data-section-pick><div") == 3)
 
         @t("节内选汇总:只算一道题，按节顺序列齐未选项并链接节标题")
@@ -2968,7 +3542,7 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
                     and re.findall(r'<li><a href="#(s\d+)">([^<]+) <span[^>]*>→</span> <span[^>]*>没选</span>', summary)
                     == [(f"s{s['num']}", s["title"]) for s in doc["sections"]])
 
-        @t("节内选提交:同题同名与每行选生成相同的请求，补充和没选一起提交")
+        @t("节内选提交:同题同名与每行选生成相同的请求，保留补充，略过空行")
         def _():
             import html
             titles = [s["title"] for s in parse_doc(_pick_md())["sections"]]
@@ -2982,12 +3556,13 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
                     return False
                 caption, posts = _row_submit([[rid, html.unescape(q), pick, note] for (rid, q), (pick, note)
                                              in zip(rows, [("涨", ""), ("不涨", "等两周"), ("", "")])])
-                if caption != "已发给 AI ✓" or len(posts) != 4:
+                if caption != "已发给 AI ✓" or len(posts) != 3:
                     return False
                 envelopes.append([{k: v for k, v in post.items() if k != "ts"} for post in posts])
             return (envelopes[0] == envelopes[1]
-                    and [(p["choice"], p["note"]) for p in envelopes[0][:3]]
-                    == [("涨", ""), ("不涨", "等两周"), ("没选", "")])
+                    and [(p["choice"], p["note"]) for p in envelopes[0][:-1]]
+                    == [("涨", ""), ("不涨", "等两周")]
+                    and envelopes[0][-1]["submit"] == [p["id"] for p in envelopes[0][:-1]])
 
         for label, md, expected in (
             ("空选项", _pick_md("涨 | "), "选项不能为空"),
@@ -3013,6 +3588,101 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
             page = build(parse_doc(_pick_md()))
             out, err = patch_page(page, "2", "## 换成另一款桌面镜\n选: 涨 | 不涨")
             return not err and out == build(parse_doc(page_source(out))) and "换成另一款桌面镜 → 没选" in coldread_text(parse_doc(page_source(out)))
+        def _image_pick(section, opts):
+            return FM + LEAD + "## 掌机首图怎么挑\n\n" + section + "\n\n选: " + opts + "\n"
+
+        @t("选图 render: 两张新图合为一项拒出页，拆图并逐项选择后通过")
+        def _():
+            collage = "![原图与新图并排](preview.png)\n\n两版都用了父子背景。A 是浅木，B 是石材。"
+            md = _image_pick(collage, "用新图 | 保持原图 | 再改")
+            target = os.path.join(tmp, "image-pick.html")
+            rc, output = _quiet(R, "image-pick.md", target, text=md)
+            example = "选: 用 A | 用 B | 保持原图 | 再改"
+            if not (rc == 1 and not os.path.exists(target) and "选项：A、B" in output and example in output):
+                return False
+            md = md.replace("选: 用新图 | 保持原图 | 再改", example)
+            rc, output = _quiet(R, "image-pick.md", target, text=md)
+            return (rc == 1 and not os.path.exists(target) and "可见选项名：「用 A」、「用 B」" in output
+                    and _quiet(R, "image-pick.md", target, text=md.replace(collage, "![A](a.png) ![B](b.png)"))[0] == 0)
+
+        @t("选图 render / patch: X1、X2 上方标签照抄按钮，题目紧跟图组")
+        def _():
+            md = _image_pick("![X1 浅木](a.png) ![X2 石材](b.png)\n\n材质另看供应商清单。", "用 X1 | 用 X2 | 再改")
+            doc = parse_doc(md)
+            page = build(doc)
+            a = page.index('>用 X1</strong><img src="a.png"')
+            b = page.index('>用 X2</strong><img src="b.png"')
+            q = page.index('role="radiogroup"', b)
+            assert a < b < q < page.index("材质另看供应商清单")
+            new_md = md[md.index("## "):].replace("石材", "深木")
+            out, err = patch_page(page, "1", new_md)
+            return not err and out == build(parse_doc(page_source(out)))
+
+        @t("选图 render: X2 只在折叠图的 alt 附近，拒出页且指出选项")
+        def _():
+            md = _image_pick("![X1](a.png)\n\n```fold 详情\n![X2](b.png)\n```", "用 X1 | 用 X2")
+            target = os.path.join(tmp, "hidden-image-pick.html")
+            rc, output = _quiet(R, "hidden-image-pick.md", target, text=md)
+            return (rc == 1 and not os.path.exists(target) and "可见选项名：「用 X2」" in output
+                    and "移出折叠" in output)
+
+        @t("选图 render: 只在 alt 里的其他选项名拒出页")
+        def _():
+            md = _image_pick("![X1](a.png) ![X2](b.png)", "用 X1 | 用 X2 | ![再拍一版](again.png)")
+            target = os.path.join(tmp, "hidden-image-option.html")
+            rc, output = _quiet(R, "hidden-image-option.md", target, text=md)
+            return rc == 1 and not os.path.exists(target) and "题目缺少可见选项名：「再拍一版」" in output
+
+        @t("选图: 候选图组合并按钮报错，同一候选的多张图只要一个按钮")
+        def _():
+            images = "![现状](old.png)\n![用 A](a.png)\n![B 首帧](b.png)\n![B 次帧](b2.png)"
+            return ("image-options" in _codes(_image_pick(images, "用 A 或 B | 再改"))
+                    and "image-options" not in _codes(_image_pick(images, "用 A | 用 B | 再改")))
+
+        @t("选图: 五张候选和保持现状超限时建议拆题，保留六项")
+        def _():
+            images = "\n".join("![候选 %s](%s.png)" % (name, name) for name in "ABCDE")
+            md = _image_pick(images, "用 A | 保持现状")
+            errors = [msg for _, _, code, msg in lint_doc(parse_doc(md))[0] if code == "image-options"]
+            return (len(errors) == 1 and "独立的 ```decision" in errors[0]
+                    and all("用 " + name in errors[0] for name in "ABCDE")
+                    and "- 保持现状" in errors[0])
+
+        @t("选图: 正文明确在挑才按普通图注匹配，参考图不要求按钮")
+        def _():
+            images = "![参考图](old.png)\n![浅色客厅版](a.png)\n![深色版](b.png)\n\n"
+            return ("image-options" not in _codes(_image_pick(images, "继续 | 再改").replace("怎么挑", "制作流程"))
+                    and "image-options" in _codes(_image_pick(images + "请挑一张。", "用浅色客厅版 | 再改"))
+                    and "image-options" not in _codes(_image_pick(images + "请挑一张。", "用浅色客厅版 | 用深色版")))
+
+        @t("选图: decision 题按按钮标题对应方案名")
+        def _():
+            md = (FM + LEAD + "## 掌机首图给你挑\n\n![方案 暖色](a.png)\n![候选 冷色](b.png)\n\n"
+                  "```decision\n用哪版？\ncost: 不定就不上线。\n- *用暖色 | 有浅木桌。\n- 再改\n```\n")
+            return ("image-options" in _codes(md)
+                    and "image-options" not in _codes(md.replace("- 再改", "- 用冷色")))
+
+        @t("选图: batch 从同名节和条目说明找图，并逐品核对每行选")
+        def _():
+            md = (FM + LEAD + "## RHC 复古掌机\n\n![A 暖色](a.png)\n![B 冷色](b.png)\n\n"
+                  "## 这两款各自挑首图\n\n```batch\n请分别选图。\ncost: 不定就不上线。\n"
+                  "每行选: 用新图 | 再改\nitems:\n- RHC\n- 某商品乙 | ![方案 B](a2.png) ![候选 C](b2.png)\n```\n")
+            errors = [msg for _, _, code, msg in lint_doc(parse_doc(md))[0] if code == "image-options"]
+            example = "用 A | 用 B | 用 C | 再改"
+            return (len(errors) == 2 and "选项：A、B" in errors[0] and "选项：B、C" in errors[1]
+                    and "条目「RHC」" in errors[0] and "条目「某商品乙」" in errors[1]
+                    and all("每行选: " + example in msg for msg in errors)
+                    and "image-options" not in _codes(md.replace("用新图 | 再改", example))
+                    and valid_batch_image_layout(md.replace("用新图 | 再改", example)))
+
+        def valid_batch_image_layout(md):
+            doc = parse_doc(md)
+            layout = image_layout(doc)
+            page = build(doc, layout)
+            _check_visible(page, layout["expected"], layout["expected_options"])
+            return (page.index('>用 B</strong><img src="b.png"') < page.index("RHC · 请分别选图。")
+                    < page.index('class="batch-rows"') < page.index('>用 C</strong><img src="b2.png"'))
+
         # ──────────── 1117 数字对比只有表格:默认出页面但印出来,--strict 拦;例子印在报错下面
         def _nums_render():
             target = os.path.join(tmp, "1117-nums.html")
@@ -3024,16 +3694,21 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
                     and "每天全扫 | 1750 | | 约 1,750" in o1 and "cap: 每周次数" in o1 and rc2 == 1 and not os.path.exists(target)
                     and "error [nums-nofig]" in o2)
 
+        def with_steps(md):
+            first_heading = re.search(r"^## ", md, re.M)
+            return md[:first_heading.start()] + action + md[first_heading.start():]
+
         def _nums_examples():
             ex = os.path.join(KIT, "examples")
             good = open(os.path.join(ex, "good-numbers-as-bars.md"), encoding="utf-8").read()
             bad = open(os.path.join(ex, "bad-numbers-only-table.md"), encoding="utf-8").read()
             bad_iss, _s = lint_doc(parse_doc(bad))
-            return _codes(good) == set() and [c for _l, _v, c, _m in bad_iss if c == "nums-nofig"] == ["nums-nofig"] * 2
+            return _codes(good) == {"opening-order"} and _codes(with_steps(good)) == set() and [
+                c for _l, _v, c, _m in bad_iss if c == "nums-nofig"] == ["nums-nofig"] * 2
 
         tests.extend([
             ("1117 数字对比只有表格 render:默认出页面并印 nums-nofig 和照表拼的 bars,--strict 不出页面", _nums_render),
-            ("1117 数字对比只有表格 examples:好例子 0 报,坏例子两张表各报一次 nums-nofig", _nums_examples),
+            ("1117 数字对比只有表格 examples:好例子把行动表提到开头后 0 报,坏例子两张表各报一次 nums-nofig", _nums_examples),
         ])
 
         # ──────────── 1117 讲数量先给框(```quota;负责人 11-17:「这两个是不同的额度，那这里面用的都是多少呢？」)
@@ -3041,7 +3716,7 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
               "查询额度 | 每月 3,000 次 | 2,400 | 300 | 程序逐个问商品详情\ncap: 已用是近一个周期的实际次数。\n```\n")
 
         def _qsec(body, title="## 两种额度各用了多少"):
-            return FM + LEAD + title + "\n\n这一节讲用量。\n\n" + body + "\n"
+            return FM + LEAD + SEC1 + title + "\n\n这一节讲用量。\n\n" + body + "\n"
 
         def _q_render():
             p = build(parse_doc(_qsec(_Q)))
@@ -3098,7 +3773,7 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
                     and all(quota_amount(x) is None for x in ("很多", "200–180", "")))
 
         def _q_missing():
-            two = FM + LEAD + "## 盘点导出用了多少次\n\n导出额度快用完了。按店名筛每周约 270 次。\n"
+            two = FM + LEAD + action + "## 盘点导出用了多少次\n\n导出额度快用完了。按店名筛每周约 270 次。\n"
             one = FM + LEAD + "## 盘点导出用了多少次\n\n导出额度快用完了。\n"
             rc_s, o_s = _quiet(cmd_lint, "q.md", strict=True, text=two)
             rc_n, o_n = _quiet(cmd_lint, "q.md", text=two)
@@ -3123,7 +3798,10 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
         CRD = GOOD + _CR_FOLD + "\n## 两种额度各用了多少\n\n" + _Q
 
         def _rec(fp, unclear=(), questions=(), **kw):
-            r = {"fp": fp, "summary": "讲把草稿拼成网页这件事。", "asks": [], "numbers": [],
+            r = {"fp": fp, "core": {"conclusion": "草稿可以拼成网页。", "why": "检查可以随生成过程一起跑。",
+                                   "decided": "把草稿拼成网页。", "how": "甲线接管后,写好草稿先过检查再出页面,读者在页面上点选项。",
+                                   "how_quote": "写草稿 → 出页面(检查)"},
+                 "summary": "讲把草稿拼成网页这件事。", "asks": ["这件事归甲线还是乙线管"], "numbers": [],
                  "unclear_terms": list(unclear), "open_questions": list(questions)}
             r.update(kw)
             return r
@@ -3169,11 +3847,22 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
                     and _fp(CRD.replace("收起的说明。", "收起的说明!")) != base)          # 折叠里的改了也算
 
         def _cr_cmd_export():
-            md = _w(os.path.join(tmp, "cr1.md"), CRD)
+            source = CRD.replace("这里是一小段说明文字。", "这里是一小段说明文字。次句不进开头。")
+            md = _w(os.path.join(tmp, "cr1.md"), source)
             rc, o = _quiet(cmd_coldread, md)
             txt = os.path.join(tmp, "cr1.coldread.txt")
             body = open(txt, encoding="utf-8").read() if os.path.exists(txt) else ""
-            return (rc == 0 and body == "【指纹 %s】\n" % _fp(CRD) + coldread_text(parse_doc(CRD))
+            opening, sep, full = body.partition("\n【全文】\n")
+            return (rc == 0 and sep and full == coldread_text(parse_doc(source))
+                    and opening.startswith("【指纹 %s】\n\n【开头" % _fp(source))
+                    and "【结论段】\n结论:这页只做一件事。 把草稿拼成网页。" in opening
+                    and "## 1 第一节讲清楚要做什么\n【要你定】这件事归谁管？" in opening
+                    and "次句不进开头" not in opening and "收起的说明" not in opening
+                    and "次句不进开头" in full and "【折叠 · 要点开才看到】细节在这里" in full
+                    and '"core": {"conclusion": "…", "why": "…", "decided": "…", "how": "…", "how_quote": "…"}' in o
+                    and all(x in o for x in ("拿页上写着的一件真事走一遍", "只能复述做法的名字", "原样抄一句", "只是代称"))
+                    and "结论一段、要做的几步(一张表)、要你定的题" in o
+                    and "不得用全文补答 core" in o
                     and all(x in o for x in ("一无所知", "只许读这一份文本:" + os.path.abspath(txt), "unclear_terms", "open_questions",
                                              "\"blocks\": true", "没解释过的做法名", "挡路的(true)一条都别漏", "最多列 3 条", "原样抄", "--save",
                                              "⛔ 别自己答", "哪一种额度", "lean-worker", "[no-worktree]", "开局固定开销小一半"))
@@ -3192,7 +3881,7 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
             gone2 = not os.path.exists(rec_path)
             _w(reply, json.dumps({k: v for k, v in _rec(_fp(CRD)).items() if k != "open_questions"}))
             rc3, o3 = _quiet(cmd_coldread, md, save=reply)
-            return (rc1 == 0 and saved.get("fp") == _fp(CRD) and list(saved)[:6] == list(COLDREAD_KEYS) and "冷读通过" in o1
+            return (rc1 == 0 and saved == _rec(_fp(CRD)) and list(saved) == list(COLDREAD_KEYS) and "冷读通过" in o1
                     and rc2 == 1 and gone2 and "读的不是现在这一版" in o2 and rc3 == 1 and "缺 open_questions" in o3
                     and not os.path.exists(rec_path))
 
@@ -3221,6 +3910,38 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
             res.append(rc == 1 and "还没有冷读记录" in o)
             return all(res) and len(res) == 13
 
+        def _cr_core_complete():
+            md = _w(os.path.join(tmp, "core-complete.md"), CRD)
+            _w(_default_record(md), _rec(_fp(CRD)))
+            rc, o = _quiet(cmd_coldread, md, check=True)
+            return rc == 0 and "冷读通过" in o
+
+        def _cr_core_blank():
+            md = _w(os.path.join(tmp, "core-blank.md"), CRD)
+            reply = os.path.join(tmp, "core-reply.json")
+            missing = "开头读不出作者决定做什么或要读者定什么。改法:"
+            for value in ("", "  ", None):
+                rec = _rec(_fp(CRD))
+                if value is None:
+                    del rec["core"]["decided"]
+                else:
+                    rec["core"]["decided"] = value
+                _w(reply, rec)
+                saved, save_out = _quiet(cmd_coldread, md, save=reply)
+                checked, check_out = _quiet(cmd_coldread, md, check=True)
+                if (saved != 1 or "已存冷读记录" not in save_out or missing not in save_out
+                        or checked != 1 or missing not in check_out or "waived" in check_out):
+                    return False
+            return True
+
+        def _cr_core_legacy():
+            md = _w(os.path.join(tmp, "core-legacy.md"), CRD)
+            rec = _rec(_fp(CRD))
+            del rec["core"]
+            _w(_default_record(md), rec)
+            rc, o = _quiet(cmd_coldread, md, check=True)
+            return rc == 1 and "冷读记录缺 core:重跑冷读" in o
+
         def _cr_render():
             md = _w(os.path.join(tmp, "cr4.md"), CRD)
             html, rp = os.path.join(tmp, "cr4.html"), os.path.join(tmp, "cr4.coldread.json")
@@ -3238,7 +3959,7 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
                     and rc2 == 0 and made2 and "冷读:通过" in o2 and rc3 == 1 and not os.path.exists(html) and "正文改过了" in o3)
 
         def _cr_show_only():
-            show = FM + LEAD + SEC2 + SEC3                                   # 没有题的纯展示页
+            show = setup + SEC2 + SEC3                                   # 没有题的纯展示页
             md = _w(os.path.join(tmp, "cr5.md"), show)
             html = os.path.join(tmp, "cr5.html")
             rc1, o1 = _quiet(cmd_render, md, html)
@@ -3292,6 +4013,28 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
             return (rc == 0 and len(new) == 1 and new[0]["keys"] == ["plan-coldread-waive"] and new[0]["fp"] == _fp(CRD)
                     and new[0]["items"] == [{"kind": "不懂的词", "text": "甲线", "waived": "读这页的人都认识甲线乙线"}] and "1 条豁免" in o)
 
+        def _cr_hints_unwritable():
+            from errno import EEXIST
+            from unittest.mock import patch
+
+            md = _w(os.path.join(tmp, "cr-unwritable.md"), CRD)
+            skip_out = os.path.join(tmp, "cr-unwritable-skip.html")
+            waive_out = os.path.join(tmp, "cr-unwritable-waive.html")
+            _w(os.path.join(tmp, "cr-unwritable.coldread.json"),
+               _rec(_fp(CRD), [{"term": "甲线", "waived": "读这页的人都认识甲线乙线"}]))
+            # 父路径是普通文件；拥有管理员权限时也无法在其中创建日志。
+            log = os.path.join(md, "hints.log")
+            reason = str(FileExistsError(EEXIST, os.strerror(EEXIST), md))
+            with patch.dict(os.environ, {HINTS_ENV: log}), patch("subprocess.run") as alarm:
+                skipped = _quiet(cmd_render, md, skip_out, no_coldread="这台机器派不了子代理")
+                waived = _quiet(cmd_render, md, waive_out)
+            return (all(rc == 0 and "提醒日志没写进去:" + reason in out
+                        and "已记进提醒日志" not in out for rc, out in (skipped, waived))
+                    and os.path.isfile(skip_out) and os.path.isfile(waive_out)
+                    and alarm.call_count == 2
+                    and all(key in call.args[0][-1] and reason in call.args[0][-1]
+                            for call, key in zip(alarm.call_args_list, ("plan-coldread-skip", "plan-coldread-waive"))))
+
         def _cr_patch():
             md = _w(os.path.join(tmp, "cr8.md"), CRD)
             html = os.path.join(tmp, "cr8.html")
@@ -3325,13 +4068,68 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
             rec, _why = coldread_load(_default_record(good_p))
 
             def clean(r):                       # 好例子要「挡路的为 0 且不靠豁免」
-                f, pd, wv, _rf = coldread_status(r, _fp(good)) if r else (["没有记录"], [], [], [])
+                f, pd, wv, _rf = coldread_status(r, _fp(good), parse_doc(good))
                 return not f and not pd and not wv
-            leaned = dict(rec or {}, unclear_terms=[{"text": "某个词", "blocks": True, "waived": "这一条靠豁免才过的"}])
-            rc, o = _quiet(cmd_render, os.path.join(tmp, "bad-jargon.md"), os.path.join(tmp, "bad-jargon.html"), text=bad)
-            return (_codes(good) == set() and clean(rec) and not clean(leaned) and "```quota" in good
+
+            if not clean(rec):
+                return False
+            leaned = dict(rec, unclear_terms=[{"text": "某个词", "blocks": True, "waived": "这一条靠豁免才过的"}])
+            no_walk = dict(rec, core=dict(rec["core"], how="", how_quote=""))
+            rc, o = _quiet(cmd_render, os.path.join(tmp, "bad-jargon.md"), os.path.join(tmp, "bad-jargon.html"), text=with_steps(bad))
+            return (_codes(with_steps(good)) == set()
+                    and not clean(leaned) and not clean(no_walk) and "```quota" in good
                     and "quota-missing" in _codes(bad, "warn") and rc == 1 and "error [coldread]" in o
                     and not os.path.exists(os.path.join(tmp, "bad-jargon.html")))
+
+        def _cr_how():
+            # 12-03 负责人在 memory-recall-1203 页:「你这个方案板上都没有跟我讲清楚，你到底方案是什么」
+            md = _w(os.path.join(tmp, "how.md"), CRD)
+            reply = os.path.join(tmp, "how-reply.json")
+            fp, res = _fp(CRD), []
+
+            def run(core=None, **kw):
+                rec = _rec(fp, **kw)
+                if core is not None:
+                    rec["core"] = dict(rec["core"], **core)
+                    rec["core"] = {k: v for k, v in rec["core"].items() if v is not None}
+                _w(reply, rec)
+                return _quiet(cmd_coldread, md, save=reply), _quiet(cmd_coldread, md, check=True)
+
+            (rs, os_), (rc, oc) = run()
+            res.append(rs == 0 and rc == 0 and "冷读通过" in oc)
+            (rs, os_), (rc, oc) = run({"how": "", "how_quote": ""})
+            res.append(rs == 1 and rc == 1 and "页上没有拿一件真事走一遍" in oc and "谁、什么时候、做什么、改了哪里" in oc
+                       and "第一次出现就用一句话解释那个词" not in oc)
+            (rs, os_), (rc, oc) = run({"how_quote": "甲线每周一把表格发给乙线核对"})
+            res.append(rc == 1 and "在页上找不到" in oc)
+            (rs, os_), (rc, oc) = run({"how_quote": "出页面"})
+            res.append(rc == 1 and "不到 8 个字" in oc)
+            (rs, os_), (rc, oc) = run({"how_quote": "写草稿->出页面（检查）"})      # 全角 / 半角、箭头抄走样不算编的
+            res.append(rc == 0)
+            (rs, os_), (rc, oc) = run({"how_quote": "写草稿 → 出页面……这里是一小段说明文字"})
+            res.append(rc == 0)
+            (rs, os_), (rc, oc) = run({"how": None, "how_quote": None})
+            res.append(rs == 1 and "没有存" in os_ and "缺 core.how" in os_ and "重跑冷读" in os_)
+            (rs, os_), (rc, oc) = run(asks=[])                                       # 有题的页读不出要定什么
+            res.append(rc == 1 and "asks 却是空的" in oc)
+            show = FM + LEAD + SEC2 + SEC3                                           # 纯展示页 asks 空是对的
+            f, pd, _w2, _r = coldread_status(_rec(_fp(show), asks=[], core={
+                "conclusion": "a", "why": "b", "decided": "c", "how": "d", "how_quote": "结论:这页只做一件事。"}), _fp(show), parse_doc(show))
+            res.append(not f and not pd)
+            return all(res) and len(res) == 9
+
+        def _opt_ref():
+            def dec(opts):
+                return _codes(_dec("按哪种做?\ncost: 不定就卡住。\n" + opts), "warn")
+            bad = all("dec-opt-ref" in dec("- *%s | 说明写了也不算。\n- 先不动 | 照旧。" % t)
+                      for t in ("按新方案做", "按上一版做", "方案 B", "按建议做", "按补调研后的方案改", "用新版 B"))
+            good = not any("dec-opt-ref" in dec("- *%s | 说明。\n- 先不动 | 照旧。" % t)
+                           for t in ("流程改成仓里的技能", "方案 B:只搬文档", "甲线接管", "每天导出一份同类店清单", "只补前置条件"))
+            md = _dec("按哪种做?\ncost: 不定就卡住。\n- *按新方案做 | 说明。\n- 先不动 | 照旧。")
+            issues, stats = lint_doc(parse_doc(md))
+            buf = io.StringIO()
+            ok = report(issues, stats, "x.md", strict=True, out=buf)
+            return bad and good and "dec-opt-ref" in NEVER_BLOCK and ok and "流程改成仓里的技能" in buf.getvalue()
 
         tests.extend([
             ("1117 冷读 导出:标题 / 页头 / 结论 / 各节 / 图里的字 / 题面和选项(含「其他」)/ 折叠标明,按阅读顺序", _cr_export),
@@ -3340,14 +4138,20 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
             ("1117 冷读 coldread 导出:写 .coldread.txt(第一行指纹)+ 印任务书和下一步,不建记录", _cr_cmd_export),
             ("1117 冷读 --save:从夹着别的字的回答里取 JSON 存记录;指纹不对 / 缺项 ⇒ 不存", _cr_save),
             ("1117 冷读 --check:挡路的清空才过,blocks:false 只印参考;没写 blocks 按挡路;waived 理由 ≥8 字才算;summary 空 / 指纹旧 / 没记录都不过", _cr_check),
+            ("1128 冷读 core:开头三项齐通过", _cr_core_complete),
+            ("1128 冷读 core:decided 空白或缺失，存回答后挡路并给改法", _cr_core_blank),
+            ("1128 冷读 core:旧记录指纹相同也要重跑", _cr_core_legacy),
             ("1117 冷读 render:带题的页没记录 ⇒ 不出页面且印全三步;有记录出页面;改了正文 ⇒ 又拦", _cr_render),
             ("1117 冷读 render:纯展示页只 warn(--strict 拦);按组批量定也算题", _cr_show_only),
             ("1117 冷读 blocks 判法 render:false 只印参考照出页面、不记豁免;true / 旧格式字符串拦", _cr_blocks_gate),
             ("1117 冷读 --no-coldread:原因不足 8 字拦;够了出页面并记 plan-coldread-skip", _cr_skip),
             ("1117 冷读 豁免记进提醒日志 plan-coldread-waive(带指纹和条目)", _cr_waive_log),
+            ("1203 冷读 提醒日志目录不可写:跳过和豁免均打印原因、报警并照常出页面", _cr_hints_unwritable),
             ("1117 冷读 patch:换完的整页没冷读 ⇒ 页面不动;coldread 页面 --section 存好记录后 patch 通过;.md 配 --section 拒", _cr_patch),
             ("1117 冷读 提醒日志:自测时写临时目录,缺省才是 state_dir/board-hints.log", _cr_hints_path),
-            ("1117 冷读 examples:好例子 0 报且附的冷读记录对得上当前正文、挡路的为 0 且不靠豁免;坏例子报 quota-missing、render 被冷读拦", _cr_examples),
+            ("1117 冷读 examples:行动表提到开头后好例子 0 报，随附记录无挡路项、无豁免;坏例子仍被冷读拦;举不出例子的记录不放", _cr_examples),
+            ("1203 冷读 how:举不出页上的例子 ⇒ 挡「页上没有拿一件真事走一遍」;原文页上找不到 / 太短 ⇒ 挡;抄走样不误拦;旧记录缺 how 不存;有题页 asks 空 ⇒ 挡", _cr_how),
+            ("1203 选项只是代称(按新方案做 / 上一版 / 方案 B)⇒ dec-opt-ref 提醒,--strict 也不拦;写了做法的不报", _opt_ref),
         ])
         failed = 0
         for k, (name, fn) in enumerate(tests, 1):
@@ -3393,7 +4197,7 @@ def main(argv=None):
     a.add_argument("src", help="草稿 .md;或已生成的 .html(配 --section,新的一节从标准输入读)")
     a.add_argument("--section", help="只配 .html:查换掉这一节后的整页(同 patch)")
     a.add_argument("--save", metavar="回答文件", help="冷读者回的 JSON(可夹在别的字里);- 表示从标准输入读")
-    a.add_argument("--check", action="store_true", help="检查冷读记录:指纹对得上、标 blocks:true 的都清空")
+    a.add_argument("--check", action="store_true", help="检查冷读记录:指纹对得上、开头三项齐、标 blocks:true 的都清空")
     a.add_argument("--record", metavar="记录.json", help="冷读记录路径(缺省:同名 .coldread.json)")
     sub.add_parser("selftest", help="自测(不联网,只写临时目录)")
     args = ap.parse_args(argv)

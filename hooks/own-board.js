@@ -1,8 +1,224 @@
 'use strict';
 // 找本会话自己的板 + 跑 board.py recheck(要核的行)。post-compact-checkpoint.js 与 daily-recheck.js 共用。
+// 否过什么、为什么:复查失败与成功读到空名单等价会让调用方误记今日已核。
 // 找板与 board-answers-inject.js 同一套:stop hook 学出来的 own → touch 写记录;找不到返回 ''。
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
+const crypto = require('crypto');
 const BOARD_PY = path.join(os.homedir(), '.claude', 'scripts', 'board.py');
+
+// 与 boards-server.py 的 wake-alarm 共用日志、报警板及 board.py row 入口。
+const ALARM_DIR = process.env.BOARD_HOOK_ALARM_DIR;
+const WAKE_LOG_PATH = process.env.BOARD_HOOK_WAKE_LOG;
+const ALARMS = path.resolve(ALARM_DIR || path.join(os.homedir(), '.status-board', 'board-server', 'hook-alarms'));
+const WAKE_LOG = path.resolve(WAKE_LOG_PATH || path.join(os.homedir(), '.status-board', 'board-wake.log'));
+const ALARM_SELFTEST_MARKER = process.env.BOARD_HOOK_SELFTEST_MARKER;
+const alarmSelftest = () => Boolean(process.env.NODE_TEST_CONTEXT || process.env.HOOK_SELFTEST || process.env.BOARD_HOOK_SELFTEST);
+
+// 允许尚未创建的临时路径，同时检查已存在的父目录软链接。
+function resolvedTarget(file) {
+  try { return fs.realpathSync(file); }
+  catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    let exists = false;
+    try { fs.lstatSync(file); exists = true; }
+    catch (err) { if (err.code !== 'ENOENT') throw err; }
+    if (exists) throw new Error('报警路径含无法解析的软链接: ' + file);
+    return path.join(resolvedTarget(path.dirname(file)), path.basename(file));
+  }
+}
+
+function assertTestAlarmPaths() {
+  if (!alarmSelftest()) return;
+  if (!ALARM_DIR || !WAKE_LOG_PATH) {
+    throw new Error('报警自检必须显式设置临时 BOARD_HOOK_ALARM_DIR 和 BOARD_HOOK_WAKE_LOG');
+  }
+  const canonical = resolvedTarget(path.join(os.userInfo().homedir, '.status-board'));
+  for (const file of [ALARMS, WAKE_LOG]) {
+    const target = resolvedTarget(file);
+    if (target === canonical || target.startsWith(canonical + path.sep)) {
+      throw new Error('报警自检禁止写真实报警路径: ' + target);
+    }
+  }
+}
+
+function wakeLog(line) {
+  try {
+    fs.mkdirSync(path.dirname(WAKE_LOG), { recursive: true });
+    const marker = ALARM_SELFTEST_MARKER ? ALARM_SELFTEST_MARKER + ' ' : '';
+    fs.appendFileSync(WAKE_LOG, `${new Date().toISOString()} ${marker}${line}\n`);
+  } catch (err) {
+    process.stderr.write(`[board-hook-alarms] 报警日志写失败: ${err.message}\n`);
+  }
+}
+
+// 一次性写板进程。用系统文件锁串行排空，进程异常退出时锁由系统释放。
+const ALARM_WORKER = String.raw`
+import datetime, fcntl, json, os, re, subprocess, sys
+from pathlib import Path
+
+pending, program, config, log = map(lambda p: Path(p).expanduser(), sys.argv[1:])
+
+def record(message):
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open('a', encoding='utf-8') as fh:
+        fh.write(f'{datetime.datetime.now().astimezone().isoformat()} {message}\n')
+
+def delivered(job, issue, message):
+    if issue.get('daily'):
+        (pending / ('.delivered-' + job.stem)).touch()
+    record(message)
+    job.unlink()
+
+
+def duplicate_ack(result, tag):
+    prefix = r'(?m)^[ \t]*[①-⑳㉑-㊿]?[ \t]*'
+    return result.returncode == 2 and re.search(
+        prefix + re.escape(tag + ' 板上(或留档页里)已经有了'), result.stderr + '\n' + result.stdout)
+
+
+with (pending / '.lock').open('a') as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    jobs = sorted(pending.glob('ntc-*.json'))
+    if not jobs:
+        sys.exit(0)
+    try:
+        cfg = json.loads(config.read_text(encoding='utf-8'))
+        board = Path(cfg.get('alarm_board') or cfg['public_board']).expanduser()
+        web = Path(cfg.get('web_root') or '~/.claude/boards-web').expanduser() / board.name
+        archive = board.with_name(board.stem + '-留档.html')
+        for job in jobs:
+            try:
+                issue = json.loads(job.read_text(encoding='utf-8'))
+                ack = job.stem
+                tag = f'data-ack="{ack}"'
+                env = dict(os.environ, BOARD_SKILL_UPDATE='0', BOARD_SKILL_PUBLISH='0', BOARD_NO_BRIEF='1')
+                env.pop('CLAUDE_CODE_HOST_SESSION_ID', None)
+                cmd = [sys.executable, str(program)]
+                adding = tag not in board.read_text(encoding='utf-8')
+                if adding:
+                    if archive.is_file() and tag in archive.read_text(encoding='utf-8'):
+                        delivered(job, issue, f'{ack} 行号已存在，视为已投递（留档）')
+                        continue
+                    # 12-08 状态板线:18:00 以后写的行当天没人核,预计日给次日。
+                    fixed = os.environ.get('BOARD_HOOK_ALARM_NOW')  # 仅自检固定时钟
+                    clock = datetime.datetime.fromisoformat(fixed) if fixed else datetime.datetime.now()
+                    eta = (clock.date() + datetime.timedelta(days=1 if clock.hour >= 18 else 0)).strftime('%m-%d')
+                    handoff = '交报警核对结论'
+                    # 12-08 状态板线:现状写一句结论(出了什么事、影响到谁),标题写他看得懂的事;旧队列件没带就按标题兜底。
+                    title = issue.get('display_title') or issue['title'].replace('待核对', '要查')
+                    now_text = issue.get('now') or f'自动检查报:{title};只影响这条检查本身,你不用处理'
+                    cmd += ['row', str(board), '--new', '--ack', ack, '--title', title,
+                            '--status', 'todo', '--now', now_text,
+                            '--next', f'状态板线 {eta} {handoff}', '--need-you', '不用',
+                            '--say=' + issue['detail'], '--eta', eta, '--eta-what', handoff]
+                elif not web.is_file() or tag not in web.read_text(encoding='utf-8'):
+                    cmd += ['touch', str(board)]
+                # 依据: boards-server.py wake-alarm 的现行 120 秒写板预算，独立进程不占收尾钩子的预算。
+                if len(cmd) > 2:
+                    result = subprocess.run(cmd, env=env, cwd=Path.home(), capture_output=True, text=True, timeout=120)
+                    if adding and duplicate_ack(result, tag):
+                        delivered(job, issue, f'{ack} 行号已存在，视为已投递（board.py 确认）')
+                        continue
+                    if result.returncode:
+                        detail = result.stderr.strip() or result.stdout.strip() or f'退出 {result.returncode}'
+                        if tag not in board.read_text(encoding='utf-8') or not web.is_file() or tag not in web.read_text(encoding='utf-8'):
+                            raise RuntimeError(detail)
+                        record(f'{ack} 已写入正本和镜像，board.py 退出 {result.returncode}: {detail}')
+                if tag not in board.read_text(encoding='utf-8'):
+                    raise RuntimeError(f'board.py 退出 0 但正本找不到 {ack}')
+                if not web.is_file() or tag not in web.read_text(encoding='utf-8'):
+                    raise RuntimeError(f'发布镜像找不到 {ack}')
+                delivered(job, issue, f"{issue['hook']} 已进板 {board.name} {ack}")
+            except Exception as err:
+                record(f'{job.stem} 进板失败，待重试: {err}')
+    except Exception as err:
+        record(f'board-hook-alarms 进板失败，待重试: {err}')
+`;
+
+function drainBoardIssues() {
+  // 自检只检查入队和日志。生产写板进程不会在自检中启动。
+  if (alarmSelftest()) return;
+  try {
+    if (!fs.readdirSync(ALARMS).some(name => /^ntc-.*\.json$/.test(name))) return;
+    const home = os.homedir();
+    const config = process.env.BOARD_CONFIG || path.join(home, '.status-board', 'board-config.json');
+    const args = ['-c', ALARM_WORKER, ALARMS, BOARD_PY, config, WAKE_LOG];
+    if (process.env.BOARD_HOOK_ALARM_SYNC === '1') {
+      cp.execFileSync('python3', args, { cwd: home, stdio: 'ignore' });
+      return;
+    }
+    const child = cp.spawn('python3', args, { cwd: home, detached: true, stdio: 'ignore' });
+    child.on('error', err => wakeLog(`board-hook-alarms 启动失败，待重试: ${err.message}`));
+    child.unref();
+  } catch (err) {
+    if (err.code !== 'ENOENT') wakeLog(`board-hook-alarms 启动失败，待重试: ${err.message}`);
+  }
+}
+
+// 12-08 状态板线(负责人截图看不懂「收到一条待核对的报警」「跨线回执对账待核对」):
+//   板上报警行的标题写成他看得懂的事,现状写一句结论 —— 出了什么事、影响到谁。行号仍按原 title 算,改措辞不改去重。
+//   否过什么、为什么:不在各调用方改 title —— title 进行号哈希,改了会让同一件报警重新上板一次。
+const ALARM_WORDING = {
+  '跨线回执对账待核对': ['别线派的活回执没对上', '有会话做完了别线派来的活,过了对方写的最晚期限还没回执(或派活标签写错位置、后台任务挂太久);发活的线可能还在等,你不用处理'],
+  '回执检查失败': ['回执提醒这次没跑成', '收尾时检查「做完要回执」的提醒报错没跑成,这一轮可能漏提醒;只影响发活的线收回执,你不用处理'],
+  '桌面提问和状态板卡待核对': ['有一条桌面提问可能没上板', '会话里问你的一句话没找到对应的板上卡,可能漏挂;影响是你在板上看不到这一问,状态板线去核'],
+  '状态板归属记录读取失败': ['有会话认不出自己的板', '一个会话读不到「自己是哪块板」的记录,这一轮它的板上提醒可能缺;只影响那条线,你不用处理'],
+  '状态板路径未确认': ['有会话找不到自己的板文件', '一个会话按记录找不到自己的板文件,这一轮它的板上提醒可能缺;只影响那条线,你不用处理'],
+  '状态板复查失败': ['板上到期行的复查没跑成', '板上到期行的自动复查这次报错没跑成,到期提醒可能晚一轮;你不用处理'],
+  '交代落板检查已降级': ['「交代有没有上板」当天没判', '判「你交代的事有没有落板」的模型调用失败,当天没判;影响是漏上板的交代可能没被发现,状态板线去补'],
+  '回复落板检查失败': ['「回复里的结论有没有上板」没查成', '检查回复结论有没有落板的钩子报错,这一轮没查;可能有结论没上板,状态板线去核'],
+  '状态板保鲜检查失败': ['板上过期行的检查没跑成', '检查板上过期行的钩子报错,这一轮过期行可能没被提醒;你不用处理'],
+  '来源落板检查失败': ['群消息来源的落板检查没跑成', '检查群里来的事有没有落板的钩子报错,这一轮没查;可能有群里的事没上板,状态板线去核'],
+  '无法确认当前面板': ['确认不了右侧面板开的是不是本线的板', '钩子读不到桌面版右侧面板状态,这一轮没核面板;只影响提醒,你不用处理'],
+  '收尾关卡读取失败': ['收尾检查读不到配置', '会话收尾检查读配置报错,这一轮收尾提醒可能缺;你不用处理'],
+};
+function alarmWording(hook, title) {
+  const hit = ALARM_WORDING[title];
+  if (hit) return { title: hit[0], now: hit[1] };
+  const plain = String(title).replace(/待核对/g, '要查');
+  return { title: plain, now: `自动检查(${hook})报:${plain};只影响这条检查本身,你不用处理` };
+}
+
+function reportBoardIssue(hook, title, detail, { failed = true, dailyKey, dedupeKey } = {}) {
+  assertTestAlarmPaths();
+  const message = String(detail).replace(/[\x00-\x1f\x7f]+/g, ' ');
+  if (failed) process.stderr.write(`[${hook}] ${title}: ${message}\n`);
+  if (!dailyKey) wakeLog(`${hook} ${title}: ${message}`);
+  // 同一证据或同日同因共用行号，命令失败后核对正本和镜像再清队列。
+  const evidence = dailyKey || (dedupeKey ?? message);
+  const ack = 'ntc-' + crypto.createHash('sha256').update(JSON.stringify([hook, title, evidence])).digest('base64url');
+  try {
+    fs.mkdirSync(ALARMS, { recursive: true });
+    if (dailyKey && fs.existsSync(path.join(ALARMS, '.delivered-' + ack))) return true;
+    const job = path.join(ALARMS, ack + '.json');
+    const temp = job + '.' + process.pid + '.tmp';
+    const wording = alarmWording(hook, title);
+    fs.writeFileSync(temp, JSON.stringify({ hook, title, display_title: wording.title, now: wording.now,
+      detail: message, daily: Boolean(dailyKey), selftest_run: ALARM_SELFTEST_MARKER }));
+    try {
+      fs.linkSync(temp, job);
+      if (dailyKey) wakeLog(`${hook} ${title}: ${message}`);
+    } catch (err) { if (err.code !== 'EEXIST') throw err; }
+    finally { fs.unlinkSync(temp); }
+    drainBoardIssues();
+    return true;
+  } catch (err) {
+    wakeLog(`${hook} 报警入队失败: ${err.message}`);
+    process.stderr.write(`[${hook}] 报警入队失败: ${err.message}\n`);
+    return false;
+  }
+}
+
+if (require.main === module && process.argv[2] === '--assign-degraded') {
+  const [backend, reason, day] = process.argv.slice(3);
+  const ok = reportBoardIssue('board-reply-sync', '交代落板检查已降级',
+    `${day}，${backend} 调用失败（${reason}），本轮没有交代落板判定。各轮降级见 board-hints.log 的 assign-judge-error。`,
+    { failed: false, dailyKey: [day, backend, reason] });
+  if (!ok) process.exitCode = 1;
+}
 
 // ⭐ 1113(客户项目甲-总控报):`board.py retire` 把板挪进 _retired/,8777 上原地留一页「已退场 → 去向」;state.json 里学到的 own 不会自己变。
 //   ⇒ 认板时跳过退场的板:8777 上那份是去向页(<title>…(已退场)</title>,board.py _retired_page 写的)⇒ 是退场的。读不到 ⇒ 当没退场(不误杀)。
@@ -17,27 +233,155 @@ function isRetiredBoard(name) {
   } catch (_) { return false; }
 }
 
-function ownBoard(sid, cwd) {
+// state 里的 own 本来就是文件名。有规范目录和同名文件时，直接走 board.py path 的首选分支，
+// 避免并行 Stop 时为这个常见情况启动大型 Python 脚本。别名仍交给 board.py path。
+function exactBoardPath(cwd, name) {
+  if (!cwd) return '';
+  let root = cwd;
+  try {
+    const common = cp.execFileSync('git', ['-C', cwd, 'rev-parse', '--git-common-dir'],
+      // 依据: 仓根快路径，超时改走 board.py 解析。
+      { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (common) root = path.dirname(fs.realpathSync(path.resolve(cwd, common)));
+  } catch (e) {
+    if (e.code === 'ETIMEDOUT') throw e;
+  }
+  const file = path.join(root, '.claude', 'boards', path.basename(name));
+  return fs.existsSync(file) ? file : '';
+}
+
+// 转录可能很大。只查头部完整 JSONL 行中的第一个有效会话目录。
+function transcriptCwd(file) {
+  if (!file) return '';
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const head = Buffer.alloc(256 * 1024);
+      const size = fs.readSync(fd, head, 0, head.length, 0);
+      const lines = head.subarray(0, size).toString('utf8').split('\n');
+      if (size === head.length) lines.pop();
+      for (const line of lines) {
+        try {
+          const cwd = JSON.parse(line)?.cwd;
+          if (typeof cwd === 'string' && path.isAbsolute(cwd)) return cwd;
+        } catch {}
+      }
+    } finally { fs.closeSync(fd); }
+  } catch {}
+  return '';
+}
+
+function resolveRelativeBoard(cwd, own, fallback) {
+  let file, gitError;
+  try { file = exactBoardPath(cwd, own); } catch (err) { gitError = err; }
+  if (!file) {
+    // 依据: 沿用认板路径的 5 秒预算，超时作为检查失败处理。
+    file = cp.execFileSync('python3', [BOARD_PY, 'path', path.basename(own).replace(/\.html$/, '')],
+      { cwd, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().split('\n').pop();
+  }
+  if (!file || !path.isAbsolute(file)) throw new Error('board.py path 没有给出绝对路径');
+  fs.accessSync(file, fs.constants.R_OK);
+  // board.py path 自己也能选到家目录。仓根查询超时时，不能把同名文件当成已确认。
+  if (gitError && path.resolve(file) === fallback) throw gitError;
+  return file;
+}
+
+function issueCategory(err) {
+  return err.code || (err.status != null ? 'exit-' + err.status : err.name);
+}
+
+// 否过首次解析错误就报警：12-04 23:02 的读曾撞到截断覆盖。只给 JSON 解析重试一次，持续损坏仍报。
+function readBoardStopState(file) {
+  const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  try { return read(); }
+  catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    // 10 ms 给旧写入者的覆盖留一个短窗口；正常读取没有等待。
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    try { return read(); }
+    catch (retryErr) {
+      if (retryErr.code === 'ENOENT') throw err;
+      throw retryErr;
+    }
+  }
+}
+
+function ownBoard(sid, cwd, { report = true, transcriptPath } = {}) {
   if (!sid) return '';
   const q = process.env.OWN_BOARD_STATE_DIR || path.join(os.homedir(), '.status-board', 'board-stop-hook');
   let own = null;
-  try { const st = JSON.parse(fs.readFileSync(path.join(q, 'state.json'), 'utf8')); for (const k of Object.keys(st)) if (k.startsWith(sid + '::') && st[k].own && !isRetiredBoard(st[k].own)) own = st[k].own; } catch {}
+  const readErrors = [], readErrorFiles = [];
+  try {
+    const st = readBoardStopState(path.join(q, 'state.json'));
+    for (const [key, entry] of Object.entries(st)) {
+      if (key.startsWith(sid + '::') && entry.own && !isRetiredBoard(entry.own)) own = entry.own;
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      readErrors.push(`state.json: ${err.message}`);
+      readErrorFiles.push('state.json');
+    }
+  }
   if (!own) {
-    try { const ls = fs.readFileSync(path.join(q, 'writes.jsonl'), 'utf8').trim().split('\n'); for (let i = ls.length - 1; i >= 0 && !own; i--) { try { const e = JSON.parse(ls[i]); if (e.sid === sid && e.board && !isRetiredBoard(e.board)) own = e.board; } catch {} } } catch {}
+    try {
+      const lines = fs.readFileSync(path.join(q, 'writes.jsonl'), 'utf8').trim().split('\n');
+      for (let i = lines.length - 1; i >= 0 && !own; i--) {
+        try {
+          const entry = JSON.parse(lines[i]);
+          if (entry.sid === sid && entry.board && !isRetiredBoard(entry.board)) own = entry.board;
+        } catch {}
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        readErrors.push(`writes.jsonl: ${err.message}`);
+        readErrorFiles.push('writes.jsonl');
+      }
+    }
+  }
+  if (readErrors.length) {
+    const detail = `会话 ${sid}，${readErrors.join('；')}，写入声明${own ? '找到原板 ' + own : '未找到原板'}`;
+    const dedupeKey = [sid, readErrorFiles];
+    if (report) reportBoardIssue('own-board', '状态板归属记录读取失败', detail, { failed: !own, dedupeKey });
+    if (!own) throw Object.assign(new Error(detail), { boardIssueKey: ['归属记录', dedupeKey] });
   }
   if (!own) return '';
-  let file = path.isAbsolute(own) ? own : '';
-  if (!file) {   // 只记了文件名 ⇒ 按会话目录问 board.py 规范落点(示例业务板在仓里,不在 ~/.claude/boards)
-    try { file = cp.execFileSync('python3', [BOARD_PY, 'path', path.basename(own).replace(/\.html$/, '')], { cwd, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim().split('\n').pop(); } catch {}
+  const fallback = path.join(os.homedir(), '.claude', 'boards', path.basename(own));
+  let origin = '', originError;
+  try {
+    if (path.isAbsolute(own)) {
+      fs.accessSync(own, fs.constants.R_OK);
+      return own;
+    }
+    return resolveRelativeBoard(cwd, own, fallback);
+  } catch (err) {
+    if (!path.isAbsolute(own)) {
+      origin = transcriptCwd(transcriptPath);
+      if (origin && origin !== (cwd || process.cwd())) {
+        try { return resolveRelativeBoard(origin, own, fallback); }
+        catch (err) { originError = err; }
+      }
+    }
+    const reason = e => String(e.stderr || e.message).trim();
+    const retry = originError ? `；起始目录 ${origin}；${reason(originError)}` : '';
+    const detail = `原板 ${own}；会话目录 ${cwd || process.cwd()}；同名候选 ${fallback}；${reason(err)}${retry}`;
+    const dedupeKey = [own, issueCategory(originError || err)];
+    if (report) reportBoardIssue('own-board', '状态板路径未确认', detail, { dedupeKey });
+    throw Object.assign(new Error(detail, { cause: originError || err }), { boardIssueKey: ['路径', dedupeKey] });
   }
-  if (!file || !fs.existsSync(file)) file = path.join(os.homedir(), '.claude', 'boards', path.basename(own));
-  return fs.existsSync(file) ? file : '';
 }
 
 // 状态板线 a548b58(负责人 11-04 19:57 方案页 dc6e06a「照这套改,两边一起」):没有要核的行 ⇒ 空串。
 // 依据:board.py 读一个 HTML,10-28 实测 0.3 秒内;5 秒是给慢盘的余量,超了就不加这段。
-function recheck(file) {
-  try { return cp.execFileSync('python3', [BOARD_PY, 'recheck', file, '--quiet'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; }
+function recheck(file, { report = true, throwOnError = true } = {}) {
+  try {
+    return cp.execFileSync('python3', [BOARD_PY, 'recheck', file, '--quiet'],
+      { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  } catch (err) {
+    if (report) reportBoardIssue('own-board', '状态板复查失败', `原板 ${file}；${String(err.stderr || err.message).trim()}`,
+      { dedupeKey: [file, issueCategory(err)] });
+    if (throwOnError) throw err;
+    return '';
+  }
 }
 
-module.exports = { ownBoard, recheck, isRetiredBoard, BOARD_PY };
+module.exports = { ownBoard, recheck, isRetiredBoard, reportBoardIssue, drainBoardIssues, readBoardStopState, alarmWording, BOARD_PY };

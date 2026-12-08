@@ -119,6 +119,8 @@ h1{font-size:clamp(27px,4.6vw,36px);font-weight:700;letter-spacing:-.022em;line-
 .q{font-size:20.5px;font-weight:600;letter-spacing:-.014em;line-height:1.32}
 .lede{color:var(--ink-2);font-size:14.8px}
 .lede b{color:var(--ink);font-weight:600}
+.ask-to{margin:0 0 5px;color:var(--ink-2);font-size:14px;overflow-wrap:anywhere}
+.ask-to b{margin-right:.3em;color:var(--ink)}
 
 /* ── evidence panel ── */
 .panel{background:var(--sunk);border-radius:10px;padding:15px 16px;display:flex;flex-direction:column;gap:13px}
@@ -642,6 +644,10 @@ details.settled .row b{color:var(--ink);font-weight:600}
 .rdrawer>summary::before{content:"▸ "}
 .rdrawer[open]>summary::before{content:"▾ "}
 .rdrawer .crow{opacity:.72}
+/* 1204 刚通过的痕迹合成「要你的」区底一行灰字,点开才列事名(kit.js paintRecentPasses);外观同 .rdrawer,不画卡片框 */
+details.passed-sum{background:none;border:0;border-top:1px dashed var(--line);border-radius:0;box-shadow:none;padding:0;margin:6px 0 0}
+details.passed-sum>summary{padding:8px 0 4px;font-size:12.5px;font-weight:400;color:var(--ink-3);font-family:"IBM Plex Mono",monospace}
+details.passed-sum>p{margin:2px 0 0 1.2em;font-size:13px;color:var(--ink-3)}
 /* 0907 四桶符号(由 kit.js 按 data-status 画,与汇总条同一套):✓ 做完 · ● 进行中 · ○ 还没开始 · ◎ 长期观察 · ❗ 等你 */
 .crow .mk.mk-done{color:var(--good)} .crow .mk.mk-doing{color:var(--signal)} .crow .mk.mk-todo{color:var(--ink-3)}
 .crow .mk.mk-watch{color:var(--warn)} .crow .mk.mk-you{color:var(--crit)}
@@ -916,7 +922,8 @@ a.rafter:hover{border-color:var(--signal);color:var(--signal)}
 .cimgs{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;min-width:0}
 .cimg{display:block;flex:0 1 220px;max-width:220px;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--sunk);cursor:zoom-in;line-height:0}
 .cimg:hover{border-color:var(--signal)}
-.cimg-i{display:block;width:100%;height:150px;object-fit:cover}
+.cimg-i{display:block;width:100%;height:150px;object-fit:contain}
+.cimg-label{display:block;padding:6px 8px;color:var(--ink);font-size:12px;line-height:1.4;overflow-wrap:anywhere}
 
 /* ⭐⭐ 1009 首屏「在做的」(#doing-top,kit.js paintDoingTop)—— 「卡着的」索引正下方,一行一件:标题 · 上次动 · 预计。
    超过一天没动的整行琥珀(--warn);⛔ 不用红,红留给「等你」。类名全部新起 `dgt-` 前缀,不复用现成的(同 bk- 那条教训)。
@@ -1071,6 +1078,7 @@ a.accept-got-t:hover{text-decoration:underline}
 .accept-see{margin:4px 0 6px;font-size:14px;line-height:1.55;color:var(--ink)}
 .accept-see b{color:#7a5ad8;font-weight:600;margin-right:2px}
 .accept-see-v{color:var(--ink)}
+.live-proof{display:block;color:var(--ink-2);font-size:.8em;overflow-wrap:anywhere}
 /* 1117 你问的 → 回答 / 怎么来的 / 挂了多久(负责人 11-17 批) */
 .accept-badge-asked{color:#1f7a6d}
 /* 1120 做完没有的牌子(board.py _done_state_label / kit doneStateMark):标题正上方,照 .chip 的样子放大一号;绿 = 做完了,橙 = 没做完 · 还差 … */
@@ -1110,3 +1118,107 @@ a.accept-ans-v b{font-weight:700}
 .card[data-accept="1"] .cimgs{flex-direction:column}   /* 1113 晚负责人:验收卡上的截图要能直接看清 ⇒ 大图、整张显示不裁 */
 .card[data-accept="1"] .cimg{flex:none;max-width:100%;width:max-content;cursor:zoom-in}
 .card[data-accept="1"] .cimg-i{width:auto;max-width:100%;height:auto;max-height:520px;max-height:min(520px,calc(100vh - 300px));object-fit:contain}   /* 1113 晚:图 + 选项 + 答题框要放得进一屏(打字时浏览器把框拉回眼前,图顶不能被挤出屏);依据: 选项 + 框 + 间距实测约 230px */
+
+/* ⭐ 1201 真卡着重排(负责人 12-01 17:5x 打回「分行分组一塌糊涂」):各组的色只用现有色变量 */
+.fsx-wt-amber{--wt:var(--warn);--wt-soft:var(--warn-soft)}
+.fsx-wt-teal{--wt:var(--signal);--wt-soft:var(--signal-soft)}
+.fsx-wt-red{--wt:var(--crit);--wt-soft:var(--crit-soft)}
+.fsx-wt-gray{--wt:var(--ink-3);--wt-soft:var(--line-soft)}
+.fsx-wnew .fsx-list{gap:0}
+.fsx-wg{border-top:1px solid var(--line-soft)}
+.fsx-wg-h{display:grid;grid-template-columns:2.2em minmax(0,1fr) auto 1em;align-items:center;column-gap:10px;width:100%;padding:10px 14px;border:0;background:none;text-align:left;font:inherit;color:var(--ink);cursor:pointer;box-shadow:inset 3px 0 0 var(--wt)}
+.fsx-wg-h:hover{background:var(--sunk)}
+.fsx-wg-h:focus-visible{outline:2px solid var(--wt);outline-offset:-2px}
+.fsx-wg-n{font-size:22px;line-height:1;font-weight:700;color:var(--wt);text-align:center;font-variant-numeric:tabular-nums}
+.fsx-wg-t{display:flex;flex-direction:column;gap:2px;min-width:0}
+.fsx-wg-t strong{font-size:14px;font-weight:600}
+.fsx-wg-t small{font-size:12.5px;line-height:1.4;color:var(--ink-2);overflow-wrap:anywhere}
+.fsx-wg-age{font-size:12px;color:var(--ink-3);white-space:nowrap}
+.fsx-wg-age.fsx-wg-hot{color:var(--crit);font-weight:600}
+.fsx-external .fsx-wg-t small:empty{display:none}
+.fsx-wg-car{font-size:12px;color:var(--ink-3);text-align:right}
+.fsx-wg-l{display:none;background:var(--ground);border-top:1px solid var(--line-soft)}
+.fsx-wg-open>.fsx-wg-l{display:block}
+.fsx-wg-open>.fsx-wg-h{background:var(--wt-soft)}
+.fsx-wg-l .fsx-row:first-child{border-top:0}
+/* 1203 首屏分栏(kit.js fsCols;负责人 12-03 11:17 选「按这个改,分两步」,示意 readability-1202/mock2):
+   事名一行(截断带…)+ 栏名 / 内容两列;正文黑灰不上色,红只在事名前那枚短标签上;缺的栏是虚线框「没写」 */
+.fsx-row.nx-row{display:block}
+.nx-t{display:block;font-size:13.5px;line-height:1.5;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nx-tag{display:inline-block;margin-right:6px;padding:0 7px;border-radius:4px;background:var(--sunk);color:var(--ink-2);font-size:11.5px;font-weight:600;line-height:1.6;vertical-align:1px}
+.nx-tag.nx-red{background:var(--crit-soft);color:var(--crit)}
+.nx-kv{display:grid;grid-template-columns:3.3em minmax(0,1fr);column-gap:8px;row-gap:1px;margin:3px 0 0;font-size:12.5px;line-height:1.5}
+.nx-kv dt{color:var(--ink-3);font-weight:400}
+.nx-kv dd{margin:0;color:var(--ink-2);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.nx-kv dd.nx-you{color:var(--ink)}
+.nx-y0{color:var(--ink-3)}
+.nx-y1{font-weight:600;color:var(--ink)}
+.nx-go{color:var(--signal);cursor:pointer}
+.nx-go:hover{text-decoration:underline}
+.nx-when{display:inline-block;padding:0 6px;border-radius:4px;background:var(--sunk);color:var(--ink-2);font-size:11.5px;line-height:1.45;white-space:nowrap}
+.nx-miss{display:inline-block;padding:0 6px;margin:0 1px;border:1px dashed var(--line);border-radius:4px;color:var(--ink-3);font-size:11.5px;line-height:1.45;white-space:nowrap}
+.nx-foot{display:block;margin-top:2px;font-size:11.5px;line-height:1.4;color:var(--ink-3);overflow-wrap:anywhere}
+.nx-out{grid-column:1/-1}
+.nx-out .fsx-wfold{border-top:0}
+.nx-out-row .nx-t{font-weight:500}
+/* 窄面板(他实际用的约 380 宽):右下角「自动刷新中」收成一个小点贴边,不压块头;有更新时(kit 加 upd-pending)照旧露字 */
+@media (max-width:640px){
+  #refresh-badge:not(.upd-pending){right:3px !important;bottom:8px !important;padding:3px !important;gap:0 !important;opacity:.85}
+  #refresh-badge:not(.upd-pending) #refresh-text{display:none}
+}
+/* 1205 首屏「进展」一块(kit.js fsDigest):右列 = 一句人话 + 标红的 + 今天有新进展的;其余原来三块收进块下一行「其余 N 件…分开看 ▸」。
+   ⛔ 折叠不嵌进 .fsx-blk 里:`.fsx-blk:not(.fsx-open) .fsx-over` 会被外层没展开的块藏掉里层三块的行。 */
+.fsx-grid.fsx-dg-on{align-items:start}
+.fsx-digest .fsx-ht small.fsx-dg-say{font-size:13px;line-height:1.55;color:var(--ink-2)}
+/* 1207 readable:每行一句结论 · 状态,不再两行截「…」(长度由 kit.js dgGist 管);事名可折两行,不省略号截半;「新进展」胶囊撤了 */
+.fsx-dg-now{display:block;margin-top:2px;font-size:12.5px;line-height:1.5;color:var(--ink-2);overflow-wrap:anywhere}
+.fsx-dg-row .nx-t{white-space:normal;overflow-wrap:anywhere}
+.fsx-dg-rest{min-width:0}
+.fsx-dg-rest-h{display:block;width:100%;text-align:left;font:inherit;font-size:13px;line-height:1.45;color:var(--ink-2);background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 14px;cursor:pointer}
+.fsx-dg-rest-h:hover{background:var(--sunk);color:var(--ink)}
+.fsx-dg-rest-h:focus-visible{outline:2px solid var(--signal);outline-offset:-2px}
+.fsx-dg-rest-l{display:none;flex-direction:column;gap:12px;margin-top:12px;min-width:0}
+.fsx-dg-rest-open .fsx-dg-rest-l{display:flex}
+.fsx-dg-rest-l .nx-out{grid-column:auto}
+/* ⭐ 1205 他亲口说的排最前(kit.js fsDigest 的 dgRow)。1207 起不再出「你 HH:MM 说的,还没结论」标签、不再因此标红(只在事名后一个小灰字 .fsx-dg-when),
+   原来的 .fsx-dg-his-tag / -late / -open 三个类没有产出了,删掉(board.py 自检 1115 A4 守「每个类都有产出」) */
+.fsx-dg-his{min-width:0}
+/* ⭐ 1207 「最近的进展」一眼读得懂(kit.js fsDigest 1207 段):红只给要你动手 / 过了预计;每行下面一句 = 现状 · 等谁;其余只一层 */
+.fsx-dg-red{box-shadow:inset 3px 0 0 var(--crit)}
+.fsx-dg-wait{color:var(--ink-3)}
+/* 1207 复核四轮 ①:事名前的标签(kit.js fsDigest 的 tagOf)只剩 等你 / 过了预计 N 天 / 等 X / MM-DD 再看。灰底是默认 .nx-tag;等你 / 过了预计用 .nx-red。
+   「好了」绿标和尾巴里的红字「过了预计」撤了(那两个类没有产出了,删)。标签不折行 */
+.fsx-dg-st{min-width:3em;text-align:center;white-space:nowrap}
+.fsx-dg-day{white-space:nowrap}
+/* 1207 复核四轮 ⑥:来源「经 X」「12-05 你问」整体不拆行 */
+.fsx-dg-when{margin-left:6px;font-size:11.5px;font-weight:400;color:var(--ink-3);white-space:nowrap}
+.fsx-dg-restblk{border-top-color:var(--line)}
+.fsx-dg-grp-h{padding:10px 14px 4px;font-size:12px;font-weight:600;color:var(--ink-3)}
+.fsx-dg-grp-h:not(:first-child){border-top:1px solid var(--line-soft)}
+/* ⭐ 1205 一批验收卡合成一张(kit.js accGroups / accGroupDom):外壳 + 每件只露结论、选项、补充框;「看细节」展开整张卡;底部「都通过」 */
+.acc-grp{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:14px 16px;margin:14px 0}
+.acc-grp.fsx-flash{box-shadow:0 0 0 3px var(--crit);transition:box-shadow .3s}
+.acc-grp-h{display:flex;flex-direction:column;gap:2px;margin-bottom:10px}
+.acc-grp-t{font-size:16px;line-height:1.45;color:var(--ink)}
+.acc-grp-sub{font-size:12.5px;line-height:1.5;color:var(--ink-2)}
+.acc-grp-l{display:flex;flex-direction:column;gap:10px}
+.acc-grp-l > .card.acc-grp-m{box-shadow:none;margin:0}
+.acc-grp-m:not(.acc-grp-full) .acc-grp-evidence,
+.acc-grp-m:not(.acc-grp-full) .accept-brief:has(> .acc-grp-evidence:only-child){display:none}
+.card.acc-grp-m[data-accept="1"] .cimgs{flex-direction:row}
+.card.acc-grp-m[data-accept="1"] .cimg{max-width:min(220px,100%)}
+.card.acc-grp-m[data-accept="1"] .cimg-i{max-height:150px}
+.acc-grp-more{display:block;text-align:left;font:inherit;font-size:12.5px;color:var(--ink-2);background:none;border:none;padding:0;margin:2px 0 4px;cursor:pointer}
+.acc-grp-more:hover{color:var(--ink);text-decoration:underline}
+.acc-grp-foot{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:12px}
+.acc-grp-all{font:inherit;font-size:14px;font-weight:600;color:var(--good);background:var(--good-soft);border:1px solid var(--good);border-radius:10px;padding:7px 18px;cursor:pointer}
+.acc-grp-all:hover{filter:brightness(.97)}
+.acc-grp-all:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+.acc-grp-hint{font-size:12.5px;color:var(--ink-2)}
+
+/* 12-07 板顶机器信息不给他看(负责人 12-07 截图示例-基建板顶:「这个东西是什么意思啊？……感觉和这个板的格格不入」)。
+   [data-row-alerts]「待接手 N 件:已 N 小时未更新」是给 AI 线的停滞提醒,wake-lines 照旧读它的 data-why 去叫主人线;
+   .eyebrow「workline:… · main:… · 第 vX 棒」是接班元数据。两者都留在 DOM 里给机器读,只是不显示。
+   否过什么、为什么:⛔ 再改措辞留在板顶 —— 12-04 已重排过一次(客户项目甲 红字墙坏例),他仍看不懂,因为这件事本来就不用他做;
+   ⛔ 从 HTML 里删掉 —— wake-lines、_row_alert_refresh、接班换板顶都按它读写。 */
+[data-row-alerts], .head .eyebrow { display: none !important; }

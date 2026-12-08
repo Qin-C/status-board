@@ -27,14 +27,13 @@
  *   · 不做 pretool 认不出卡就一律拦 —— 21 次 8 真 13 误,误的多是「卡已在、只差卡号」;改成认得出就代填卡号放行(出处:d28742ef 10-27)
  *   · 不做「群号识别只在正则前缀里补 do / then」(1117)—— `--chat-id $c`(for 循环、同命令里 C=oc_…)照样代不进去,heredoc 正文里写脚本的那串字
  *     照样误认(11-14 客户项目甲 线写 客户项目甲-sync.sh 那次,误报了 oc_a9451f…);改成按命令位置走一遍(shell-commands.js 的 shellCommands),7 天回放多认 3 条、少 1 条误认
+ *   · 12-03 代填卡号的待核对报警上板 2 次，核对 2/2 都对；改为只记日志(出处:状态板线 12-03)。
  */
 const fs = require('fs'), os = require('os'), path = require('path');
 const HOME = os.homedir();
 const DIR = process.env.ASK_NOB_DIR || path.join(HOME, '.status-board', 'ask-not-on-board');
 const LOG = process.env.ASK_NOB_LOG || path.join(HOME, '.status-board', 'ask-not-on-board.log');   // 自测别写进生产日志
 const WEB = process.env.ASK_NOB_WEB || path.join(HOME, '.claude', 'boards-web');
-const STATE = process.env.ASK_NOB_STATE || path.join(HOME, '.status-board', 'board-stop-hook', 'state.json');
-const WRITES = process.env.ASK_NOB_WRITES || path.join(HOME, '.status-board', 'board-stop-hook', 'writes.jsonl');
 
 // 要他「现在动手 / 拍板」的说法(收窄到具体动作;10-20 回放调过)
 const ASK = /(等你|要你|需要你|请你|得你|只能你|由你|你来|你先|麻烦你).{0,10}(拍|选|定|决定|点|扫|输|粘|删|装|登|回一句|回我|答|看一眼|看看|确认|过目|试|跑|改|开|关|停|给我|一句话)|(拍|选|点|扫|输|粘|删|确认).{0,6}(等你|要你)|等你(一句|一句话|点头|拍|选|答|确认|过目|扫|输)/;
@@ -45,15 +44,20 @@ const NOT = /「[^」]*(等你|要你)[^」]*」|要你的|要你知道|你要�
 const REF = /板上|卡上|这张卡|那张卡|ask-[0-9a-f]{8}|「要你的」|线(在|还在)?等你|它的板|那条线|挂(了|好)?卡|挂(到|进)(板|「?要你的)/;
 const FILL = /等你|要你|需要你|请你|麻烦你|你|我|的|了|一下|一句|还|在|这|那|件|事|和|是|要|先|再/g;
 
-const { isRetiredBoard } = require('./own-board');   // 1113:认板跳过已退场的板(见 own-board.js)
-function ownBoard(sid) {
-  if (!sid) return null;
-  try { const st = JSON.parse(fs.readFileSync(STATE, 'utf8')); for (const k of Object.keys(st)) if (k.startsWith(sid + '::') && st[k].own && !isRetiredBoard(st[k].own)) return st[k].own; } catch (_) {}
+// 依据: 1027 的历史配对阈值，未获定值批准；使用时记待核对件数与依据。
+const ASK_OVERLAP = 0.35;
+const RECENT_CARD_MIN = 30; // 依据: 1027 的历史配对窗口，未获定值批准；命中记待核对件数。
+const { createHash } = require('node:crypto');
+const { isRetiredBoard, ownBoard, reportBoardIssue } = require('./own-board');
+function ownBoardName(input) {
   try {
-    const lines = fs.readFileSync(WRITES, 'utf8').trim().split('\n');
-    for (let i = lines.length - 1; i >= 0; i--) { try { const e = JSON.parse(lines[i]); if (e.sid === sid && e.board && !isRetiredBoard(e.board)) return path.basename(e.board); } catch (_) {} }
-  } catch (_) {}
-  return null;
+    const board = path.basename(ownBoard(input.session_id, input.cwd, { transcriptPath: input.transcript_path }));
+    // 共享认板检查登记名。board.py path 可能解析到另一个板名，读镜像前再检查这个名字。
+    return isRetiredBoard(board) ? '' : board;
+  } catch (err) {
+    log('own-board: ' + err.message);
+    return '';
+  }
 }
 function zoneHtml(board) {
   let s; try { s = fs.readFileSync(path.join(WEB, board), 'utf8'); } catch (_) { return null; }
@@ -88,15 +92,17 @@ function zoneCards(board) {
   }
   return out;
 }
-function askCards(ask, board) {   // 收尾框这一问指的是哪几张卡:写了卡号 ⇒ 就是它们;没写 ⇒ 字面最像的那张(≥ 三成五)或 30 分钟内刚挂的唯一一张
+function askCards(ask, board, onMatch = () => {}) {   // 收尾框这一问指的是哪几张卡:写了卡号 ⇒ 就是它们;没写 ⇒ 字面最像的那张(≥ 三成五)或 30 分钟内刚挂的唯一一张
   const ids = [...new Set(String(ask).match(/ask-[0-9a-f]{8}/g) || [])];
   if (ids.length || !board) return ids;
   const cards = zoneCards(board) || [];
   let best = null, bs = 0;
   for (const c of cards) { const o = overlap(ask, c.text); if (o > bs) { bs = o; best = c; } }
-  if (best && bs >= 0.35) return [best.id];
-  const t = Date.now(), fresh = cards.filter((c) => { const at = new Date(c.since).getTime(); return !isNaN(at) && t - at <= 30 * 60e3; });
-  return fresh.length === 1 ? [fresh[0].id] : [];
+  if (best && bs >= ASK_OVERLAP) { onMatch('字面重合', [best.id]); return [best.id]; }
+  const t = Date.now(), fresh = cards.filter((c) => { const at = new Date(c.since).getTime(); return !isNaN(at) && t - at <= RECENT_CARD_MIN * 60e3; });
+  if (fresh.length !== 1) return [];
+  onMatch('近期唯一挂卡', [fresh[0].id]);
+  return [fresh[0].id];
 }
 function wrapRec(sid) { return path.join(DIR, String(sid).replace(/[^\w-]/g, '') + '.wrap.json'); }
 // 1027(Harness 判读 stop 第 17 次:他还在板上写、没交,模型被迫清了提问框)⇒ 只认交了的回答,与 board.py _ans_submitted / _ans_kept 同一条:
@@ -131,7 +137,7 @@ function segments(text) {
 }
 function candidates(text, zt) {
   const zb = bigrams(zt);
-  return segments(text).filter((p) => overlap(p, zt) < 0.35);   // 和「要你的」里的字重合不到三成五 ⇒ 板上多半没有
+  return segments(text).filter((p) => overlap(p, zt) < ASK_OVERLAP);   // 和「要你的」里的字重合不到三成五 ⇒ 板上多半没有
 }
 function rec(sid) { return path.join(DIR, String(sid).replace(/[^\w-]/g, '') + '.json'); }
 function log(l) { try { fs.mkdirSync(path.dirname(LOG), { recursive: true }); fs.appendFileSync(LOG, new Date().toISOString() + ' ' + l + '\n'); } catch (_) {} }
@@ -183,7 +189,7 @@ function turnChats(tp) {
 }
 function chatNote(input) {
   const sid = input.session_id; if (!sid || !input.transcript_path) return;
-  const board = ownBoard(sid); if (!board) return;
+  const board = ownBoardName(input); if (!board) return;
   let html; try { html = fs.readFileSync(path.join(WEB, board), 'utf8'); } catch (_) { return; }
   const f = chatsRec(sid); let r = {}; try { r = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_) {}
   const told = new Set(r.told || []), pending = new Set(r.pending || []);
@@ -243,25 +249,37 @@ function noteWrap(sid, ask, board) {
 }
 function onPreTool(input) {
   const ask = String(((input.tool_input || {}).ask) || '').trim();
-  const sid = input.session_id, board = ownBoard(sid);
+  const sid = input.session_id, board = ownBoardName(input);
   noteWrap(sid, ask, board);                                          // 1022:记下这一问指的是哪张卡(见 wrapStale)
   if (!ask || /ask-[0-9a-f]{8}/.test(ask)) return;
   let why, list = '';
+  const sidTag = String(sid || '').slice(0, 8);
+  const audit = (method, ids = []) => {
+    log(`pretool-unconfirmed sid=${sidTag} board=${board} method=${method} cards=${ids.join(',')} unconfirmed=1 ask=${JSON.stringify(ask)}`);
+  };
   if (!board) why = '本会话还没有状态板。先 `python3 ~/.claude/scripts/board.py new <线名>` 建板,再 `board.py ask` 把这件挂进「要你的」。';
   else {
-    const zt = zoneText(board); if (zt === null) return;                    // 读不出「要你的」(老方言)⇒ 不猜
+    const zt = zoneText(board);
+    if (zt === null) {                                               // 读不出「要你的」(老方言)⇒ 不猜
+      const method = '无法读取要你的区';
+      audit(method);
+      reportBoardIssue('ask-not-on-board', '桌面提问和状态板卡待核对',
+        `待核对的提问 1 件，板 ${board}，依据 ${method}，候选 无。原提问见 ask-not-on-board.log，会话 ${sidTag}。`,
+        { failed: false, dedupeKey: [board, sid, createHash('sha256').update(ask.normalize('NFC').replace(/\s+/g, ' ')).digest('hex')] });
+      return;
+    }
     // 1027:认得出是哪张卡(字面 ≥ 三成五 / 30 分钟内刚挂的唯一一张)⇒ 卡号代填进 ask 再放行(提问框和板上那张卡从此按卡号对上)
-    const ids = askCards(ask, board);
+    const ids = askCards(ask, board, audit);
     if (ids.length) {
       log(`pretool-fill sid=${String(sid || '').slice(0, 8)} board=${board} cards=${ids.join(',')}`);
       process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow',
         updatedInput: Object.assign({}, input.tool_input, { ask: ask + '(' + ids.join('、') + ')' }) } }));
       return;
     }
-    if (overlap(ask, zt) >= 0.35) return;
-    if (recentCard(board, 30)) { log(`pretool-allow sid=${String(sid || '').slice(0, 8)} board=${board} 30 分钟内刚挂过卡`); return; }
+    if (overlap(ask, zt) >= ASK_OVERLAP) { audit('整区字面重合'); return; }
+    if (recentCard(board, RECENT_CARD_MIN)) { audit('近期有挂卡'); return; }
     why = '板「' + board + '」的「要你的」里没认出这件事是哪张卡。';
-    const cs = (zoneCards(board) || []).slice(0, 8);
+    const cs = zoneCards(board) || [];
     if (cs.length) list = '\n板上现有的卡(是其中一张 ⇒ 在 ask 里带上它的卡号再调一次):\n'
       + cs.map((c) => '  · ' + c.id + ' ' + c.text.replace(/\s+/g, ' ').trim().slice(0, 50)).join('\n');
   }

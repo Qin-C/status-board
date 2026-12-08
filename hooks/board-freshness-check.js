@@ -18,7 +18,7 @@
  *
  * ⛔ 刻意做成与被删那两个不同类:
  *   · 文件年龄 + 转录中可见的新事实;不调模型
- *   · 确有未落板事实才阻止 Stop;出错一律静默(exit 0)
+ *   · 确有未落板事实才阻止 Stop;检查失败写报警并返回非零
  *   · 没有板 / 没写过板的线**完全静默**
  *   · 有节流(连续 N 轮 + 确实旧了 + 距上次提示够久)
  *
@@ -29,15 +29,29 @@
  *   · 不把 MISS_TURNS 降到 2 —— 打的是各线中位 5–9 分钟写一次板的那批,纯误伤(出处:77701968 09-03)
  *   · 不用纯板龄判 —— 会打到「醒来只答一句话」的休眠线(实测板龄 2511 分钟、miss=1)(出处:77701968 09-03)
  *   · 不留「miss>=2 且板龄>60 分钟」长尾分支(已撤)—— 10-27 复盘出现无新事实误拦,按它自己写的「判一次不该响就撤、别调参」撤掉(出处:e824cee0 10-27,卡 ask-00ee6e10;review-1027/nudge-hooks/report.md)
+ *   · 不直接覆盖 state.json —— 并发读取可见半截 JSON(出处:12-04 23:02 own-board 报警；本钩子并发自测)。
  *   · 不在没有新事实、只等原卡 / 后台时逼着 touch 板 —— touch 只是盖戳,不是保鲜(出处:e824cee0 10-27)
  */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('child_process');
+const { reportBoardIssue, drainBoardIssues, isRetiredBoard, ownBoard, readBoardStopState } = require('./own-board');
 
 const STATE_DIR = path.join(os.homedir(), '.status-board', 'board-stop-hook');
 const STATE = path.join(STATE_DIR, 'state.json');
+function saveState(state) {
+  const tmp = `${STATE}.${randomUUID()}.tmp`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    try { fs.writeFileSync(fd, JSON.stringify(state)); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, STATE);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  }
+}
 const MISS_TURNS = 3;
 // 未验证: 014fbcb51 引入20分钟板龄门槛但未记定值理由，下次保鲜钩子验收时回放误拦与漏拦。
 const STALE_SECS = 20 * 60;
@@ -50,9 +64,25 @@ function hit(m) {
 // 10-27 复盘已出现无新事实误拦，依原自我证伪条件撤掉两轮长尾分支。
 
 let input = '';
+function failed(hook, err) {
+  const detail = `cwd=${hook.cwd || process.cwd()} ${String(err.stderr || err.message).trim()}`;
+  hit(`verdict=error ${detail}`);
+  reportBoardIssue('board-freshness-check', '状态板保鲜检查失败', detail,
+    { dedupeKey: [hook.session_id, err.boardIssueKey || [err.stage, err.code || err.name, err.syscall]] });
+  process.exitCode = 1;
+}
 process.stdin.on('data', (c) => { input += c; });
-process.stdin.on('end', () => { try { run(JSON.parse(input || '{}')); } catch (_) {} process.exit(0); });
-setTimeout(() => { try { run({}); } catch (_) {} process.exit(0); }, 4000).unref();
+process.stdin.on('end', () => {
+  clearTimeout(inputTimer);
+  drainBoardIssues();
+  let hook = {};
+  try { hook = JSON.parse(input || '{}'); run(hook); } catch (err) { failed(hook || {}, err); }
+});
+// 依据: 继承原钩子等 stdin 的 4 秒预算，输不完就报失败。
+const inputTimer = setTimeout(() => {
+  failed({}, Object.assign(new Error('读取 hook 输入超时'), { stage: '读取 hook 输入' }));
+  process.stdin.destroy();
+}, 4000).unref();
 
 function readDeclaredOwn(cwd, since, sid) {
   // `board.py` 每次 touch/sync/lint 都会追加一行 {cwd, board, ts}。
@@ -97,20 +127,20 @@ function readDeclaredOwn(cwd, since, sid) {
         return e.board;
       } catch (_) {}
     }
-  } catch (_) {}
+  } catch (err) { if (err.code !== 'ENOENT') throw err; }
   return null;
 }
 
 // 声明的最后一个明确 sid 是当前板主;旧会话不能凭自己历史声明继续占板。
 function transferred(board, sid, root) {
-  const lines = fs.readFileSync(path.join(STATE_DIR, 'writes.jsonl'), 'utf8').trim().split('\n');
+  let lines;
+  try { lines = fs.readFileSync(path.join(STATE_DIR, 'writes.jsonl'), 'utf8').trim().split('\n'); }
+  catch (err) { if (err.code === 'ENOENT') return false; throw err; }
   for (let i = lines.length - 1; i >= 0; i--) {
     try {
       const e = JSON.parse(lines[i]);
       if (e.board !== board || !e.sid || !e.cwd) continue;
-      const common = execFileSync('git', ['-C', e.cwd, 'rev-parse', '--git-common-dir'],
-        { encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-      const ownerRoot = path.dirname(fs.realpathSync(path.resolve(e.cwd, common)));
+      const ownerRoot = gitRoot(e.cwd, 1000);
       if (ownerRoot === root) return e.sid !== sid;
     } catch (_) {}
   }
@@ -158,6 +188,13 @@ function boardsIn(dir) {
     .map((f) => path.join(dir, f));
 }
 
+function gitRoot(cwd, timeout = 5000) {
+  // 依据: 保鲜钩子的 Git 仓根查询沿用 5 秒预算。
+  const common = execFileSync('git', ['-C', cwd, 'rev-parse', '--git-common-dir'],
+    { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, LC_ALL: 'C' } }).trim();
+  return path.dirname(fs.realpathSync(path.resolve(cwd, common)));
+}
+
 function run(hook) {
   const cwd = hook.cwd || process.cwd();
   const sid = hook.session_id || 'unknown';
@@ -169,17 +206,41 @@ function run(hook) {
   let stale = null;
   const notes = [];
 
-  const common = execFileSync('git', ['-C', cwd, 'rev-parse', '--git-common-dir'],
-    { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  const root = path.dirname(fs.realpathSync(path.isAbsolute(common) ? common : path.join(cwd, common)));
-  const canonDir = path.join(root, '.claude', 'boards');
-  const boards = boardsIn(canonDir);
-  if (boards.length === 0) return;                       // 这条线没有板 —— 允许,静默
+  let root, rootError;
+  try { root = gitRoot(cwd); }
+  catch (err) {
+    if (!/not a git repository/.test(String(err.stderr)) || fs.existsSync(path.join(cwd, '.claude', 'boards'))) {
+      rootError = Object.assign(err, { stage: '查询仓根' });
+    }
+  }
+  let boards = root ? boardsIn(path.join(root, '.claude', 'boards')) : [];
+  let st = {};
+  try { st = readBoardStopState(STATE); }
+  catch (err) { if (err.code !== 'ENOENT') throw err; }
 
+  // cwd 可能已切到另一个仓。没有本会话在这里认领的板时，让共享认板器
+  // 用已登记的板名和转录重试。无归属记录时继续用本钩子的旧声明时间窗。
+  if (hook.transcript_path && (!boards.length || !boards.some(file => path.basename(file) === st[`${sid}::${root}`]?.own))) {
+    const board = ownBoard(hook.session_id, cwd, { transcriptPath: hook.transcript_path, report: false });
+    if (board && !boards.includes(board)) {
+      const dir = path.dirname(board);
+      const project = path.dirname(path.dirname(dir));
+      if (dir === path.join(project, '.claude', 'boards')) {
+        let ownerRoot;
+        try { ownerRoot = gitRoot(dir); }
+        catch (err) { if (!/not a git repository/.test(String(err.stderr))) throw err; }
+        if (ownerRoot === project) {
+          root = project;
+          boards = boardsIn(dir);
+          rootError = null;
+        }
+      }
+    }
+  }
+  if (rootError) throw rootError;
+  if (!boards.length) return;  // 这条线没有板 —— 允许，静默
   const now = Math.floor(Date.now() / 1000);
   fs.mkdirSync(STATE_DIR, { recursive: true });
-  let st = {};
-  try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (_) {}
   const key = `${sid}::${root}`;
   const p = st[key] || { seen: {}, own: null, miss: 0, lastNag: 0, lastDupNag: 0 };
   // 本 session 的起点。首次见到这条 session 时钉住 —— 之后只认晚于它的板声明。
@@ -216,19 +277,19 @@ function run(hook) {
   //   (规则明写「外壳别再手写,跑 board.py」),而猜错的代价是打扰**别人**。
   //   ⇒ 没有声明 = 静默。这与本 hook 开头写死的原则一致:宁可漏报,不可误报。
   const declared = readDeclaredOwn(cwd, p.since, sid);
-  if (declared && mt[declared] !== undefined && !require('./own-board').isRetiredBoard(declared)) {
+  if (declared && mt[declared] !== undefined && !isRetiredBoard(declared)) {
     if (p.own !== declared) { p.own = declared; p.miss = 0; }
   }
-  if (p.own && require('./own-board').isRetiredBoard(p.own)) { p.own = null; p.miss = 0; }   // 1113:学到的板退场了 ⇒ 忘掉,等下一次声明
+  if (p.own && isRetiredBoard(p.own)) { p.own = null; p.miss = 0; }   // 1113:学到的板退场了 ⇒ 忘掉,等下一次声明
   if (p.own) {
     const facts = transcriptFacts(hook.transcript_path, mt[p.own] || now);
     if (transferred(p.own, sid, root) || (facts && facts.released)) {
       p.own = null; p.miss = 0; st[key] = p;
-      fs.writeFileSync(STATE, JSON.stringify(st)); return;
+      saveState(st); return;
     }
     // 无法证明有未落板的新事实，只等原卡/后台，不靠 touch 制造“保鲜”。
     if (!facts || !facts.changed) {
-      p.miss = 0; st[key] = p; fs.writeFileSync(STATE, JSON.stringify(st)); return;
+      p.miss = 0; st[key] = p; saveState(st); return;
     }
   }
   if (p.own && touched.includes(p.own)) { p.miss = 0; }
@@ -263,7 +324,7 @@ function run(hook) {
   }
 
   st[key] = p;
-  fs.writeFileSync(STATE, JSON.stringify(st));
+  saveState(st);
   // ⭐⭐ 2026-08-28 负责人拍板:提醒必须送给**能执行它的那一方**,也就是 AI —— 不是他。
   //
   //   记忆助手线发现、iOS v4.1 从引擎自带 hook 文档核实:

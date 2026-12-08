@@ -3,6 +3,11 @@
   //   A 板点过的勾选会让 B 板的卡莫名折叠。派生自文件名,天然唯一。
   var SLUG = (location.pathname.split('/').pop() || 'board').replace(/\.html?$/i, '');
   var KEY = 'status-board-board:' + SLUG, ACK = KEY + ':ack';
+  var loadedRows = rowSnapshot(document);
+  Array.from(document.querySelectorAll('[data-codex-owner]')).forEach(function (hint) {
+    hint.style.color = 'var(--red,#b42318)';
+    hint.style.fontWeight = '700';
+  });
 
   // ⭐ 1110 面板归属(状态板线;负责人 11-09 一天问了 4 次「我根本找不到」):board.py 和面板检查钩子要核「**本会话**的面板此刻指向这块板」,
   //   而页面自己分不出属于哪个会话(userAgent 不带会话信息;localStorage 全机所有会话的面板共用一份)。
@@ -139,7 +144,7 @@
   //   「做完」全折进抽屉 —— 而结果区讲的就是做完了什么,折起来等于把重点藏了)。
   //   区的归属按文档顺序算:一张卡属于它前面最近的那个区标题。
   var zoneOf = new Map(), curZone = '';
-  document.querySelectorAll('.zone h2, .sec h2, .b-zone h2, .card').forEach(function (el) {
+  document.querySelectorAll('.zone h2, .sec h2, .b-zone h2, .card, div.empty').forEach(function (el) {
     if (el.tagName === 'H2') curZone = el.textContent || ''; else zoneOf.set(el, curZone);
   });
   // 符号在**全板**统一画(任何 .crow[data-status]),折叠 / 已读 / 弹回只在「你交代的」区。
@@ -454,6 +459,11 @@
         }
       }
       // ㊴ 原需求:没做完的行,标题下固定一行「你要做哪一类 · 预计 / 过了预计 · 挂了几天」,再一行卡在哪,再一行你要做什么
+      var live = row.getAttribute('data-live');
+      if (live) {
+        var proof = document.createElement('small'); proof.classList.add('live-proof');
+        proof.textContent = '线上读回 · ' + live; txtEl.appendChild(proof);
+      }
       if (f.open && !row.querySelector('.rnow')) {
         var rnow = document.createElement('span'); rnow.classList.add('rnow');
         var nchip = function (cls, text) { var c = document.createElement('span'); c.classList.add('rn'); c.classList.add(cls); c.textContent = text; rnow.appendChild(c); };
@@ -475,12 +485,15 @@
           var ek = document.createElement('span'); ek.classList.add('rt-eta'); ek.style.left = Math.min(100, (f.eta - sd) / span * 100) + '%';
           trk.appendChild(fl); trk.appendChild(ek); tbar.appendChild(trk);
           var tl = document.createElement('span'); tl.classList.add('rt-l'); if (left < 0) tl.classList.add('late'); else if (left === 0) tl.classList.add('due');
-          tl.textContent = left < 0 ? '过期 ' + (-left) + ' 天' : left === 0 ? '今天到期' : '还剩 ' + left + ' 天';
+          tl.textContent = f.st === 'watch' || isObserving(row, f) ? observationUntil(f)
+            : left < 0 ? '过期 ' + (-left) + ' 天' : left === 0 ? todayDelivery(row, f) : '还剩 ' + left + ' 天';
           tbar.appendChild(tl);
           tbar.title = '开始 ' + fmtMD(sd) + ' · 预计 ' + fmtMD(f.eta) + (f.age !== null ? ' · 挂了 ' + f.age + ' 天' : '');
           rnow.appendChild(tbar);
         } else {
-        if (f.late) nchip('rn-late', '过了预计 ' + f.late + ' 天'); else if (f.eta !== null) nchip('rn-eta', '预计 ' + fmtMD(f.eta));
+        if (f.st === 'watch' || isObserving(row, f)) nchip('rn-eta', observationUntil(f));
+        else if (f.late) nchip('rn-late', '过了预计 ' + f.late + ' 天');
+        else if (f.eta !== null) nchip('rn-eta', f.eta === today0() ? todayDelivery(row, f) : '预计 ' + fmtMD(f.eta));
         // 挂了几天:◎ 长期观察不标;排在别的事后面(写了在等什么)且没过预计的不标 —— 那是排队,不是被忘了(#4812);不用他做的一律灰,要他动的 ≥3 天才橙
         if (f.st !== 'watch' && f.age !== null && f.age >= 1 && !((f.waitFor || f.after) && !f.late)) nchip((f.you !== 'wait' && f.age >= 3) ? 'rn-aged' : 'rn-age', '挂了 ' + f.age + ' 天');
         }
@@ -493,6 +506,8 @@
           dn.parentNode.removeChild(dn);   // 画了时间条 ⇒ 开始日期在条的悬停里,不再单独出字
         }
         if (after) after.insertAdjacentElement('afterend', rnow); else txtEl.insertBefore(rnow, txtEl.firstChild);
+        var postponed = postponeLabel(row);
+        if (postponed) nchip('rn-eta', postponed);
         var tail = rnow;
         if (f.why) { tail.insertAdjacentElement('afterend', f.why); tail = f.why; }
         if (f.act) { tail.insertAdjacentElement('afterend', f.act); tail = f.act; }
@@ -716,10 +731,20 @@
         return;
       }
       var opts = card.querySelector('.opts'), steps = rows.filter(function (r) { return VZ_STEP.test(lab(r)); });
+      // ⭐ 1208 客户项目甲(负责人点名 ask-1701190d:「你这个话在哪啊？……让我能复制粘贴吗？」):
+      //   ① board.py 出的动手卡把四段步骤写成一行「要你做的步骤」+ 列表,上面那条 VZ_STEP 只认老写法(一段一行)⇒ 动手卡一直没出「✋ 要你动手」那块;
+      //   ② 复制块(--copy)排在卡底、答题框下面,长卡要往下翻才看到;
+      //   ③ 动手卡没有选项 ⇒ 只剩一个「直接写你的答复」框,他得自己打字说做完了。
+      //   ⇒ 认出「要你做的步骤」;复制块挪进卡顶那块(步骤后面、选项前面);没选项的动手卡给一个「做完了」,点一下就记下。
+      //   否过什么、为什么:不改 board.py 出的卡面(自检有逐字哈希、老卡也要一样显示)⇒ 只在显示时挪;
+      //     「做完了」不带「我的建议」标记(pick):一个选项谈不上建议,标了反而像在替他选。
+      var stepRow = rows.filter(function (r) { return lab(r) === '要你做的步骤' && r.querySelector('ul.sub > li'); })[0];
+      var copies = Array.prototype.slice.call(card.querySelectorAll('.otext.ocopy'));
+      var isDo = !opts && card.getAttribute('data-accept') !== '1' && !!(steps.length || stepRow);
       vzBig(card, checks, rows, lab);
-      if (!opts && !steps.length) return;
+      if (!opts && !steps.length && !stepRow && !copies.length) return;
       var box = document.createElement('div'); box.classList.add('vz-action');
-      var h = document.createElement('div'); h.classList.add('vz-a-h'); h.textContent = opts ? '☑ 要你选一个' : '✋ 要你动手'; box.appendChild(h);
+      var h = document.createElement('div'); h.classList.add('vz-a-h'); h.textContent = opts ? '☑ 要你选一个' : (isDo ? '✋ 要你动手 · 做完点「做完了」' : '✋ 要你复制下面这段'); box.appendChild(h);
       var meta2 = document.createElement('div'); meta2.classList.add('vz-meta');
       // ⛔ 0922 第一版从全卡文字里抠「约 N 分钟」当耗时,抠到了正文里一句无关的话 —— 靠文字猜必错;要花多久在「等多久」那一步里
       rows.forEach(function (r) { if (lab(r) === '不决定会卡住什么') { var c4 = document.createElement('span'); c4.classList.add('vz-chip'); c4.classList.add('warn'); c4.textContent = '不定会卡住:' + firstSentence(((r.querySelector('.res') || r.querySelector('.txt')).textContent || ''), 34); meta2.appendChild(c4); r.style.display = 'none'; } });
@@ -729,6 +754,20 @@
         steps.forEach(function (r, i) { var st = document.createElement('div'); st.classList.add('vz-step'); var em = document.createElement('em'); em.textContent = String(i + 1); st.appendChild(em);
           st.appendChild(document.createTextNode(firstSentence(r.querySelector('.txt').textContent.replace(VZ_STEP, '').replace(/^[:：\s]+/, ''), 60))); st.title = r.querySelector('.txt').textContent.trim(); sw.appendChild(st); r.style.display = 'none'; });
         box.appendChild(sw);
+      }
+      if (stepRow) {
+        var sw2 = document.createElement('div'); sw2.classList.add('vz-steps');
+        Array.prototype.forEach.call(stepRow.querySelectorAll('ul.sub > li'), function (li, i) {
+          var st = document.createElement('div'); st.classList.add('vz-step'); var em = document.createElement('em'); em.textContent = String(i + 1); st.appendChild(em);
+          st.appendChild(document.createTextNode((li.textContent || '').replace(/\s+/g, ' ').trim())); sw2.appendChild(st);   // 全文,不截:步骤里的界面名 / 动作截掉一半他就照不着做
+        });
+        box.appendChild(sw2); stepRow.style.display = 'none';
+      }
+      copies.forEach(function (c) { box.appendChild(c); });
+      if (isDo) {
+        opts = document.createElement('div'); opts.classList.add('opts'); opts.setAttribute('data-vz-do', '1');
+        var dn = document.createElement('div'); dn.classList.add('opt'); dn.setAttribute('data-vz-do', 'done'); dn.appendChild(document.createElement('b')).textContent = '做完了';
+        opts.appendChild(dn); card.setAttribute('data-do-card', '1');
       }
       if (opts) { var sel = opts.closest('.crow'); box.appendChild(opts); if (sel && !sel.querySelector('.opts')) sel.style.display = 'none'; }
       checks.insertBefore(box, checks.firstChild);
@@ -1086,6 +1125,9 @@
   // ⭐ 修法不是「加个延迟」,是**先问它到底变没变**:板绝大多数时候没变,
   //   他切回来就不该有任何抖动。`data-gen` 是机器在每次 touch 时更新的,正好当指纹,
   //   而且 lint 已经强制它必须跟着内容走。
+  function rowSnapshot(doc) {
+    return Array.from(doc.querySelectorAll('.crow[data-status], [data-row-alerts], [data-codex-owner], [data-first-screen-waits], [data-chat-watch-health]'), function (r) { return r.outerHTML; }).join('\n');
+  }
   function currentGen(){
     var e = document.querySelector('[data-gen]');
     return e ? e.getAttribute('data-gen') + ':' + (e.getAttribute('data-note-gen') || '') : null;
@@ -1093,7 +1135,7 @@
   // 有更新但此刻不宜换 ⇒ 记一笔,停手后自动换上(1020 晚起不再摆按钮)。
   // ⚠ 幂等:重复调用不会长出第二条。
   // ⭐⭐ 1020 晚 负责人:「既然每次都自动刷新中,那这玩意不就是白费吗?假设我有自动刷新,我就不应该要去点」
-  //   ⇒ 不再摆刷新按钮等他点:记一笔「有更新」,他停手 4 秒、且光标不在输入框里(框里的字失焦才存到伺服端)时自己换上,
+  //   ⇒ 不再摆刷新按钮等他点:记一笔「有更新」,通过下面的活动、布局和答卡检查后自己换上,
   //     换上前存滚动位置 + 视口顶上那张卡 / 那一行,换上后对回去(不是只回到同一个像素高度 —— 内容变了,像素会错位)。
   //   ⚠ 8/28 那块「白色区域拉下来挡住内容」是 reload 撞上他正在滚 —— 停手 4 秒这道闸就是为它留的,比原来的 1.5 秒宽。
   // 依据: 0c6ad940e 将闲置判定改为4秒，停手且未编辑输入框时自动换上更新。
@@ -1102,13 +1144,32 @@
     var a = document.activeElement;
     return !!(a && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && !/^(button|checkbox|radio|submit)$/i.test(a.type || '')) || a.isContentEditable));
   }
+  // 否过什么、为什么：只看焦点或停手时长会漏掉跨卡选项和已离焦的草稿。
+  // 12-05 示例业务基建 22:24:40 / 22:26:56 的 pending 探针还显示滚动位置 5180 / 9316，
+  // 提示后的重试也得检查滚动位置。面板隐藏仍可能留着草稿，后台路径也共用答卡闸。
+  function answeringNow() {
+    return (ANS_CARDS || []).some(function (rec) {
+      if (rec.saving || rec.clearDraft || rec.submitting || rec.submitError || rec.linkDraft) return true;
+      var choice = rec.pick || '', note = rec.note.value.trim();
+      if (ansSig(choice, note) === rec.skip) return false;
+      var ef = ansEff(rec), a = ef && ef.a, pending = a && !ansSubbed(a) && !a.copied;
+      if (!choice && !note) return !!(rec.localEdit && pending);
+      return !a || pending || choice !== (a.choice || '') || note !== String(a.note || '').trim();
+    });
+  }
   setInterval(function () {
-    if (!updPending || document.hidden || !layoutUsable() || editingNow() || Date.now() - lastAct < UPD_IDLE) return;
+    if (!updPending || document.hidden) return;
+    showUpdateHint();
+    if (answeringNow() || !layoutUsable() || window.scrollY > 120 || editingNow() || Date.now() - lastAct < UPD_IDLE) return;
     updPending = false; probe('reload', { m: 'pending' }); save(); location.reload();
   }, 1000);
   function showUpdateHint(){
     updPending = true;
-    var rt = document.getElementById('refresh-text'); if (rt) rt.textContent = '有更新 · 你停手几秒就自动换上';
+    var rt = document.getElementById('refresh-text');
+    var label = answeringNow() ? '有更新 · 你答完这张就换上'
+      : window.scrollY > 120 ? '有更新 · 回到顶部就自动换上' : '有更新 · 你停手几秒就自动换上';
+    if (rt && rt.textContent !== label) rt.textContent = label;
+    var rb = rt && rt.closest ? rt.closest('#refresh-badge') : null; if (rb) rb.classList.add('upd-pending');   // 从已有的 refresh-text 往上找,不新增按 id 找的元素(selftest「kit 按 id 找的元素」清单)   // 1203:窄屏平时只露一个点,有更新才露字(见 kit.css #refresh-badge)
   }
 
   // ⭐⭐ 2026-08-31 第二版修法(第一版的根因被两条线各自实测推翻,见下)。
@@ -1161,7 +1222,8 @@
         failStreak = 0;                        // 取到了 ⇒ 服务活着,清掉死活计数
         // 机器回填有自己的版本，同一秒写两份也能即时看到。
         var notes = t.match(/data-gen="[^"]+" data-note-gen="([0-9a-f]+)"/);
-        if (m[1] + ':' + (notes ? notes[1] : '') === currentGen()) return;     // ⭐ 没变 ⇒ 不 reload,这是绝大多数情况
+        if (m[1] + ':' + (notes ? notes[1] : '') === currentGen() &&
+            rowSnapshot(new DOMParser().parseFromString(t, 'text/html')) === loadedRows) return;     // ⭐ 没变 ⇒ 不 reload,这是绝大多数情况
         if (Date.now() - lastAct < 1500) return;  // 取回来的这段时间里他动了 ⇒ 让给他
         // ⛔⛔ 2026-08-30:负责人**又**撞到白块(同一句原话:「把上方的一个白色区域拉下来挡住所有内容」)。
         //   ⚠ 上面那道 1500ms 活动保护**没坏** —— 坏的是它守的那个前提。
@@ -1186,10 +1248,12 @@
         //   ⇒ **被测条件根本没成立,那个「0 次」什么都没证明。**(= 「检查总数 0 不是绿」。)
         //   ⇒ **这道闸守的是一个已证实存在的失效模式(clientWidth===0 时读数作废),留着是对的;
         //      但它【不是】「白屏已修」。** 白块的真根因仍未知。
-        // ⭐ 他看不见 ⇒ 那三道「别打断他」的闸一条都不适用(它们守的是「正在看的人」)。
-        //   ⚠ `save()` 在布局退化时会自己 no-op(v1 那道闸),所以不会存下一个假的滚动位置。
-        if (mode === 'background') { probe('reload', { m: mode }); save(); location.reload(); return; }
-        if (mode === 'hint-only' || !layoutUsable() || window.scrollY > 120) { probe('hint', { m: mode, lu: layoutUsable() ? 1 : 0 }); showUpdateHint(); return; }
+        // 否过什么、为什么：只在 pending 检查草稿会漏掉顶部的直接换页和面板收起后的后台换页。
+        var layout = layoutUsable();
+        var background = mode === 'background' && document.hidden;
+        if (answeringNow() || !layout || (!background && (mode === 'hint-only' || editingNow() || window.scrollY > 120))) {
+          probe('hint', { m: mode, lu: layout ? 1 : 0 }); showUpdateHint(); return;
+        }
         probe('reload', { m: mode });
         save(); location.reload();
       })
@@ -1398,8 +1462,6 @@
     document.querySelectorAll('.card').forEach(function (cd) { if (!firstYours && inYours(cd)) firstYours = cd; });
     if (firstYours) firstYours.parentNode.insertBefore(card, firstYours); else zy.parentNode.insertBefore(card, zy.nextSibling);
     var zh = zy.querySelector('h2'); zoneOf.set(card, (zh && zh.textContent) || '要你的');
-    // 区里的「此刻没有要你的」占位卡现在不对了 ⇒ 收起来。⛔ 1110:区头件数别在这里加 —— 只由 ansZoneHead 按真卡现算(这张也算一张)
-    document.querySelectorAll('.card').forEach(function (cd) { if (cd !== card && inYours(cd) && isYoursPlaceholder(cd)) cd.style.display = 'none'; });
   }
 
   // ⭐⭐ 0926(状态板 v1.3):「要你的」先看哪件由机器排 —— 替掉规则 R2.8「超过 3 张必须写死先看哪件」。
@@ -2086,7 +2148,7 @@
   //     GET  /_answers?page=<板文件名>  → {"answers": {<卡的 data-ack>: {q, choice, note, ts[, copied]}}}
   //     POST /_answer {page, id, q, choice, note, ts} 记一条(同 id 覆盖)· {page, id, clear:true} 撤回 · {page, copied:[id…], ts} 标「这几条他已复制」
   //   只管**作者写的卡**:机器生成的卡(等你的行 / 过期提醒 / 去催 / 卡在你身上 / 排队 / 主线 / 占位卡)不加 —— 那些卡没有一个「答案」可记,答的是它列的每一行。
-  //   真相只在伺服端,⛔ 不另存 localStorage(两份真相必漂);接口不在(404 / 没起 / file://)⇒ 板照常显示,点了只出一句「没记上」。
+  //   否过用 localStorage 当回答真相：它只兜还没收到存档确认的输入，交付状态从伺服端取。
   //   ⚠ 类名一律 classList.add 写全名(lint 的孤儿类检查只认这种写法);他输入的字只走 textContent / value,⛔ 不拼 innerHTML。
   //   ⚠ 「要你的 N 件」那个数不碰(和服务端检查绑着);已答的只在目录格小字里追加「· 已答 K」,并在 orderYours 排好的顺序上把已答的挪到最后。
   // ⭐ 1020 负责人:「我在状态板外面点了拆,然后在方案板里面点了其他…根本不同步…我在外面点的和里面点的一定应该是一样的」
@@ -2152,7 +2214,7 @@
   //   伺服端只记到他点「批准」那一下,打的字一个都没记上,浏览器里也没有草稿 ⇒ 找不回。
   //   原来只靠「停手 5 秒 / 失焦 / 收起面板」往伺服端记 —— 每一条都要页面还活着时走完一次网络来回;页面一跳
   //   (点进方案页、自动刷新、卡被这条线收走)就可能落空,而落空时什么都不剩。
-  //   ⇒ 每打一个字先存进浏览器本地(一块板一份);重载后框里自动回填并替他记上;卡已经不在板上的(被收走 / 撤了),
+  //   ⇒ 每打一个字先存进浏览器本地(一块板一份);重载只回填,等他点「记下」或选项;卡已经不在板上的(被收走 / 撤了),
   //     在「要你的」区头下单列「你写了还没交出去的字」,能复制、能丢掉。伺服端记上同一段字之后,本地那份才删。
   var DRAFT_KEY = 'status-board-ans-draft:' + ANS_PAGE, DRAFT_DAYS = 14;
   function draftKey(page) {   // 1110 子线投影:投影卡的草稿记在子板名下(和子板自己那页同一个键)
@@ -2162,31 +2224,50 @@
     try { var o = JSON.parse(localStorage.getItem(draftKey(page)) || '{}'); return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {}; } catch (e) { return {}; }
   }
   function draftPut(o, page) {
-    try { if (Object.keys(o).length) localStorage.setItem(draftKey(page), JSON.stringify(o)); else localStorage.removeItem(draftKey(page)); } catch (e) {}
+    try {
+      if (Object.keys(o).length) localStorage.setItem(draftKey(page), JSON.stringify(o));
+      else localStorage.removeItem(draftKey(page));
+      return true;
+    } catch (e) { return false; }
   }
   function draftSet(rec) {
     var o = draftAll(rec.page), v = rec.note.value;
-    if (v.trim()) o[rec.id] = { note: v, q: rec.q, t: Date.now() }; else delete o[rec.id];
-    draftPut(o, rec.page);
+    // 否过什么、为什么：只备份文字会漏掉尚在请求途中的选项，服务断连后也可能丢。
+    if (v.trim() || rec.pick) o[rec.id] = { note: v, choice: rec.pick || '', q: rec.q, t: Date.now() }; else delete o[rec.id];
+    // 否过静默吞掉写错：12-06 大扫除复核发现页面在网络回执前重载时会丢字。
+    var failed = !draftPut(o, rec.page);
+    if (failed !== !!rec.draftStorageFailure) {
+      rec.draftStorageFailure = failed;
+      ansHint(rec, '');
+    }
   }
-  function draftDrop(id, note, page) {   // note 给了 ⇒ 只在本地那份和它一样时删(他记完又接着打的,留着)
-    var o = draftAll(page);
-    if (o[id] && (note === undefined || String(o[id].note || '').trim() === String(note || '').trim())) { delete o[id]; draftPut(o, page); }
+  function draftDrop(id, note, page, choice) {   // 否过只比较文字：连续切换选项时，旧回包会删掉新草稿。
+    var o = draftAll(page), d = o[id];
+    if (d && (note === undefined || (String(d.note || '').trim() === note && (d.choice === undefined || d.choice === choice)))) {
+      delete o[id]; draftPut(o, page);
+    }
   }
   function ansDraftRestore(page) {
     var pg = page || ANS_PAGE, o = draftAll(pg), now = Date.now(), left = [], byId = {};
     ANS_CARDS.forEach(function (rec) { if ((rec.page || ANS_PAGE) === pg) byId[rec.id] = rec; });
     Object.keys(o).forEach(function (id) {
       var d = o[id];
-      if (!d || typeof d.note !== 'string' || !d.note.trim() || now - (+d.t || 0) > DRAFT_DAYS * 864e5) { delete o[id]; return; }
+      if (!d || typeof d.note !== 'string' || (!d.note.trim() && !d.choice) || now - (+d.t || 0) > DRAFT_DAYS * 864e5) { delete o[id]; return; }
       var rec = byId[id];
       if (!rec) { left.push({ id: id, d: d, page: pg }); return; }
-      var a = ANS[id], have = (a && typeof a === 'object') ? String(a.note || '') : '';
-      if (have.trim() === d.note.trim()) { delete o[id]; return; }
-      if (rec.note.value.trim() && rec.note.value.trim() !== have.trim()) return;   // 框里已经有他这一页新打的字 ⇒ 不动
+      // 否过什么、为什么：本地只补服务端未收到的输入，不能拿旧备份覆盖较新的回答或本页的新输入。
+      if (rec.localEdit) return;
+      var ef = ansEff(rec), a = ef && ef.a;
+      var acc = ansIsAccept(rec);
+      if ((a && Date.parse(a.ts) > d.t) || ((!acc || ansSubbed(a)) && rec.note.value.trim() === d.note.trim() &&
+           (d.choice === undefined || (rec.pick || '') === d.choice))) { delete o[id]; return; }
+      if (d.choice !== undefined) rec.pick = d.choice;
       rec.note.value = d.note;
-      ansSave(rec, true);
-      ansHint(rec, '上次写了没记上的这段已找回,正在替你记下');
+      rec.localEdit = true;
+      ansPaintOpts(rec);
+      // 否过恢复时沿用自动保存：12-06 大扫除复核发现验收卡会把未送达的意见直接交掉（6f4d697d）。
+      rec.draftNeedsClick = true;
+      ansHint(rec, acc ? '上次写的草稿已找回,点「记下」再交' : '上次写的草稿已找回,点「记下」保存');
     });
     draftPut(o, pg);
     DRAFT_LEFT[pg] = left;                        // 1110 子线投影:本板和各子板的「没交出去的字」合在一处摆
@@ -2207,12 +2288,12 @@
       var row = ansEl('div'); row.classList.add('ans-orphan');
       var t = ansEl('div', '〈' + (x.d.q || x.id) + '〉 · 写于 ' + ansWhen(new Date(+x.d.t).toISOString()));
       t.classList.add('ans-orphan-q'); row.appendChild(t);
-      var ta = ansEl('textarea'); ta.classList.add('ans-orphan-t'); ta.value = x.d.note; ta.setAttribute('readonly', ''); ta.rows = 3; row.appendChild(ta);
+      var ta = ansEl('textarea'); ta.classList.add('ans-orphan-t'); ta.value = [x.d.choice, x.d.note].filter(Boolean).join('\n'); ta.setAttribute('readonly', ''); ta.rows = 3; row.appendChild(ta);
       var foot = ansEl('div'); foot.classList.add('ans-foot');
       var cp = ansEl('button', '复制'); cp.type = 'button'; cp.classList.add('ans-save');
       var tip = ansEl('span'); tip.classList.add('ans-hint');
       cp.addEventListener('click', function () {
-        ansClip('〈' + (x.d.q || x.id) + '〉(卡 ' + x.id + ')我写的:\n' + x.d.note).then(function (ok) { tip.textContent = ok ? '已复制,粘到这条线的对话里发出去' : '复制没成,在上面框里手动全选复制'; });
+        ansClip('〈' + (x.d.q || x.id) + '〉(卡 ' + x.id + ')我写的:\n' + ta.value).then(function (ok) { tip.textContent = ok ? '已复制,粘到这条线的对话里发出去' : '复制没成,在上面框里手动全选复制'; });
       });
       var dr = ansEl('button', '不要了'); dr.type = 'button'; dr.classList.add('ans-undo');
       dr.addEventListener('click', function () { draftDrop(x.id, undefined, x.page); row.remove(); if (!box.querySelector('.ans-orphan')) box.remove(); });
@@ -2234,14 +2315,22 @@
     }
   }
   function ansHint(rec, text, fail) {
+    if (rec.submitError) { text = rec.submitError; fail = true; }
+    if (rec.submitStorageFailure) { text = (text || '没交完') + ' · 请在本页重交，换页无法保留'; fail = true; }
+    if (rec.draftStorageFailure) { text = (text ? text + ' · ' : '') + '这台机器存不了草稿,请先交'; fail = true; }
     rec.hint.textContent = text || '';
     if (fail) rec.hint.classList.add('ans-fail'); else rec.hint.classList.remove('ans-fail');
   }
   // 按伺服端那份把一张卡画成已答 / 未答。keepInput = 别动框里的字(他正在打字 / 撤回后留着的草稿)
   function ansPaintCard(rec, keepInput) {
+    // 否过什么、为什么：回包时只保护有焦点的文字，切卡后旧回包会覆盖还没发出的新文字或选项。
+    var pick = rec.pick, localEdit = rec.localEdit;
+    keepInput = keepInput || localEdit;
     var ef = ansEff(rec), a = ef && ef.a;
     if (a && typeof a === 'object') {
-      var choice = String(a.choice || ''), note = String(a.note || ''), cnt = ansCounted(a);
+      var choice = String(a.choice || ''), note = String(a.note || '');
+      // 否过什么、为什么：展示和换页由明确交付保护，服务端的到时处理仍沿用既有规则。
+      var cnt = ef.via ? ansCounted(a) : !!(ansSubbed(a) || a.copied);
       // 1026 晚:没交的(卡上「记下」了、或在方案页答了还没交)不算已答 —— 「要你的」照数、右下角按钮替他交(见 ansUnsub)
       if (cnt) rec.cd.classList.add('ans-done'); else rec.cd.classList.remove('ans-done');
       rec.cd.classList.remove('ans-viaprop'); if (rec.undo) rec.undo.hidden = false; rec.cntd = cnt;
@@ -2250,7 +2339,7 @@
       rec.sent = ansSig(choice, note) + (rec.small ? smallPaint(rec, a, keepInput) : ''); rec.skip = null; rec.subSig = (!ef.via && ansSubbed(a)) ? rec.sent : null;
       rec.keepSig = (!ef.via && a.keep && Date.parse(a.keep) >= Date.parse(a.ts)) ? rec.sent : null;
       var said = choice ? ((rec.lab && rec.lab[choice]) || choice) + (note ? '(另有补充)' : '') : (note.length > 20 ? note.slice(0, 20) + '…' : note);
-      rec.mark.textContent = '你 ' + ansWhen(a.ts) + (ef.via ? (cnt ? ' 答了(在' + ef.via + ')' : ' 在' + ef.via + '答了(还没发给 AI)') : cnt ? ' 交给这条线了' : ' 记下了(还没交)') + ':' + said;
+      rec.mark.textContent = '你 ' + ansWhen(a.ts) + (ef.via ? (cnt ? ' 答了(在' + ef.via + ')' : ' 在' + ef.via + '答了(还没发给 AI)') : cnt ? ' 交给这条线了' : ' 已存,还没交') + ':' + said;
       rec.copied.textContent = a.copied ? '这条线已处理 · ' + ansWhen(a.copied, true) : '';   // copied = 这条线 answers --mark / answer 收过(1115:原文「已复制去交给」是复制粘贴年代的说法)
       rec.copied.hidden = !a.copied;
       rec.head.hidden = false;
@@ -2262,7 +2351,9 @@
       if (pn) rec.cd.classList.remove('ans-done'); else rec.cd.classList.add('ans-done');
       rec.cd.classList.add('ans-viaprop'); rec.cntd = !pn;
       rec.pick = undefined; rec.sent = null;
-      rec.mark.textContent = '你 ' + ansWhen(ANS_PROP[rec.id].ts) + ' 已在方案页答了' + (ANS_PROP[rec.id].n > 1 ? ' ' + ANS_PROP[rec.id].n + ' 题' : '')
+      var prop = ANS_PROP[rec.id];
+      var summary = !rec.cd.querySelector('[data-proposal-answer]') && rec.planReplyText;
+      rec.mark.textContent = '你 ' + ansWhen(prop.ts) + (summary ? ' · ' + summary : ' 已在方案页答了')
         + (pn ? '(' + pn + ' 题还没发给 AI —— 点右下角「交给这条线」)' : ',等这条线处理');
       rec.copied.textContent = ''; rec.copied.hidden = true;
       if (rec.undo) rec.undo.hidden = true;
@@ -2273,8 +2364,16 @@
       if (!keepInput) rec.note.value = '';
       if (rec.small) smallPaint(rec, null, keepInput);             // 1116 小修卡:撤回 ⇒ 打回的框一起清
       rec.sent = null;
-      rec.skip = ansSig('', rec.note.value.trim());                // 撤回后框里留着的字不自动再记一遍(失焦 / 定时 / 收起面板都跳过);他再改、点选项或点「记下」才记
+      if (!localEdit) rec.skip = ansSig('', rec.note.value.trim()); // 撤回留下的字不自动再记；正在编辑时收到空映射也不能跳过新字
       rec.mark.textContent = ''; rec.copied.textContent = ''; rec.copied.hidden = true; rec.head.hidden = true;
+    }
+    if (localEdit) rec.pick = pick;
+    if (rec.retryInput && !keepInput) {
+      rec.pick = rec.retryInput.pick; rec.note.value = rec.retryInput.note;
+    }
+    if (rec.submitError) {
+      rec.cd.classList.remove('ans-done'); rec.cntd = false;
+      rec.mark.textContent = '还有回答没交上'; rec.head.hidden = false;
     }
     ansPaintOpts(rec);
   }
@@ -2295,15 +2394,82 @@
   }
   function ansZoneHead() {
     var zy = document.getElementById(['zone-', '要你的'].join(''));
-    var zn = zy && zy.querySelector('.n');
+    if (!zy) return;
+    var c = yoursHeadCount();
+    // 空态与区头共用画完后的卡数。静态模板看不到页面补画的卡和子板投影。
+    if (zy.parentNode) {
+      var blocks = Array.from(zy.parentNode.querySelectorAll('div.empty')).filter(function (el) {
+        return inYours(el) && /^\s*(?:✅\s*)?此刻没有(?:需要他的|要你的)/.test(el.textContent || '');
+      });
+      var cards = Array.from(zy.parentNode.querySelectorAll('.card')).filter(function (cd) {
+        return inYours(cd) && isYoursPlaceholder(cd);
+      });
+      var empty = blocks[0] || cards[0];
+      if (!empty && !c.real) {
+        empty = document.createElement('div');
+        empty.classList.add('empty');
+        var label = document.createElement('b');
+        label.textContent = '✅ 此刻没有需要他的';
+        empty.appendChild(label);
+        zy.parentNode.insertBefore(empty, zy.nextSibling);
+        zoneOf.set(empty, '要你的');
+        blocks.push(empty);
+      }
+      blocks.concat(cards).forEach(function (el) {
+        el.style.display = !c.real && el === empty ? '' : 'none';
+      });
+    }
+    var zn = zy.querySelector('.n');
     if (!zn) return;
     var raw = (zn.textContent || '').split(' · ')[0], m = /(\d+)/.exec(raw);
     if (!m) return;
-    var c = yoursHeadCount();
     var text = raw.replace(m[1], String(c.real - c.done));
-    zn.textContent = c.done ? text + ' · 已交 ' + c.done + ' 件,开着的话约 1 分钟接手' : text;
+    var wakeNote = wakeIsBad(WAKE_HEALTH) ? ' · 叫醒暂时故障，线可能还没接到，已自动报给状态板线' : ',开着的话约 1 分钟接手';
+    zn.textContent = c.done ? text + ' · 已交 ' + c.done + ' 件' + wakeNote : text;
     var zt = zy.querySelector('.hint');   // 1110 子线投影:本板自己没卡、只有投影卡时,区头那句「此刻没有要你…」跟着换(同 board.py 重建区头的那句);先比字再碰 PROJ_IDS —— ansZoneHead 第一次被调时 PROJ_* 还没赋值,自检的假环境里干脆没声明
     if (zt && /此刻没有/.test(zt.textContent || '') && c.real > 0 && typeof PROJ_IDS === 'object' && Object.keys(PROJ_IDS).length) zt.textContent = '点开每张卡,做完或先搁置都在卡上说一句。';
+  }
+  var WAKE_HEALTH;
+  function wakeIsBad(health) {
+    // 依据: 11-28 叫醒事故任务，连续失败 2 轮或上次成功距今超过 5 分钟即降级。
+    return !!(health && (health.fails >= 2 || (health.ok_ts > 0 && Date.now() / 1000 - health.ok_ts > 420)));
+  }
+  function loadWakeHealth() {
+    return fetch('/__wake_health', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; })
+      .then(function (health) { WAKE_HEALTH = health; ansZoneHead(); });
+  }
+  function paintRecentPasses() {
+    // 依据: 11-28 示例-运维 #c7e3，机器收卡后留痕 2 小时。
+    // ⭐ 12-04 负责人截图「要你的 1 件」问「为什么会有这么多乱七八糟的事项?」—— 区里排了 12 行「刚通过:…」,真要他做的那 1 件被淹没。
+    //   ⇒ 痕迹全部合成本区最底下一行灰字「刚通过 N 件(最早–最晚)」,点开才逐行列事名;最早那件满 2 小时就重排,最后一件满 2 小时整行消失。
+    //   区头「要你的 N 件」只数真卡,不算痕迹(ansZoneHead 本来就只数 .card)。
+    //   否过什么、为什么:⛔ 痕迹留在原位一件一行 —— 12-04 他判 bad case:收几张就多几行,每行占一整行高,把真卡挤出首屏。
+    var ttl = 2 * 60 * 60 * 1000, now = Date.now(), live = [];
+    document.querySelectorAll('[data-passed-at]').forEach(function (el) {
+      el.hidden = true;
+      var at = Number(el.getAttribute('data-passed-at')), age = now - at;
+      if (!Number.isFinite(at) || age < 0 || age >= ttl) return;
+      var title = (el.getAttribute('data-passed-title') || '').replace(/\s+/g, ' ').trim();
+      live.push({ at: at, name: title || (el.textContent || '').replace(/\s+/g, ' ').trim(), el: el });
+    });
+    var old = document.querySelector('details.passed-sum');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+    if (!live.length) return;
+    live.sort(function (a, b) { return a.at - b.at; });
+    var hm = function (t) { return ansWhen(new Date(t).toISOString(), true); };
+    var lo = hm(live[0].at), hi = hm(live[live.length - 1].at);
+    var box = document.createElement('details'), sm = document.createElement('summary');
+    box.className = 'passed-sum';
+    sm.textContent = '刚通过 ' + live.length + ' 件(' + (lo === hi ? lo : lo + '–' + hi) + ')';
+    box.appendChild(sm);
+    live.slice().reverse().forEach(function (x) { var p = document.createElement('p'); p.textContent = x.name; box.appendChild(p); });
+    // 放在本区最底下:紧跟本区最后一张卡;没卡就跟在区头后面(kit 会把台账、排队区挪到这一区后面,不能按「走到下一个区头」找)
+    var anchor = document.getElementById(['zone-', '要你的'].join('')) || live[live.length - 1].el;
+    document.querySelectorAll('.card').forEach(function (cd) { if (inYours(cd) && !cd.closest('details')) anchor = cd; });
+    anchor.parentNode.insertBefore(box, anchor.nextSibling);
+    setTimeout(paintRecentPasses, Math.max(1000, ttl - (now - live[0].at)));
   }
   function ansRefresh() { try { ansZoneHead(); } catch (e) {} try { paintToc(); } catch (e) {} try { ansBar(); } catch (e) {} try { paintFirstScreen(); } catch (e) {} try { ansFab(); } catch (e) {} }
   // ⭐ 1026 晚负责人:「我刚把一个事项回复完，我正准备回复下一个事项……点了一下那个交给这条线，它直接就去启动了。但实际上我希望的是
@@ -2314,9 +2480,13 @@
   var ANS_FAB = null;
   function ansUnsub() {
     return (ANS_CARDS || []).filter(function (rec) {
+      if (rec.submitError || rec.linkDraft) return true;
       if (ansIsAccept(rec)) return false;                          // 1114 第 2 步:验收卡一存就交,不进右下角「交给这条线」
+      if (rec.draftNeedsClick && (rec.pick || rec.note.value.trim())) return true;
       var a = ANS[rec.id], b = ANS_LINK[rec.id];
-      return (a && typeof a === 'object' && (a.choice || a.note) && !ansCounted(a)) || (b && !ansCounted(b)) || ansPropPend(rec.id) > 0;
+      // 否过只按到时计数隐藏按钮：卡上还留着未交输入时，他仍应能明确交付。
+      if (rec.cntd === false && a && !a.copied && !ansSubbed(a) && (rec.pick || rec.note.value.trim())) return true;
+      return (a && typeof a === 'object' && !a.copied && (a.choice || a.note) && !ansCounted(a)) || (b && !ansCounted(b)) || ansPropPend(rec.id) > 0;
     });
   }
   function ansFab() {
@@ -2330,7 +2500,7 @@
         try {
           ansPropFetch();
           var ch = false;
-          ANS_CARDS.forEach(function (rec) { var ef = ansEff(rec); if (ef && ef.a && rec.cntd === false && ansCounted(ef.a)) { ansPaintCard(rec, true); ch = true; } });
+          ANS_CARDS.forEach(function (rec) { var ef = ansEff(rec); if (ef && ef.a && rec.cntd === false && ef.via && ansCounted(ef.a)) { ansPaintCard(rec, true); ch = true; } });
           if (ch) ansRefresh(); else ansFab();
         } catch (e) {}
       }, 30000);
@@ -2338,28 +2508,132 @@
     if (ANS_FAB.busy) return;
     var n = ansUnsub().length;
     ANS_FAB.hidden = !n;
-    ANS_FAB.textContent = '交给这条线' + (n > 1 ? '(' + n + ' 条)' : '');
+    ANS_FAB.textContent = (ANS_CARDS.some(function (rec) { return rec.submitError || rec.linkDraft; }) ? '重交给这条线' : '交给这条线')
+      + (n > 1 ? '(' + n + ' 条)' : '');
   }
+  function ansSubmitState(rec, restore) {
+    var key = 'status-board-ans-submit:' + JSON.stringify([ANS_PAGE, rec.cd.getAttribute('data-proj-page'), rec.id,
+      rec.cd.getAttribute('data-since'), rec.lpage, rec.lq]);
+    try {
+      rec.submitStorageFailure = false;
+      var storage = window.sessionStorage;
+      if (restore) {
+        var state = JSON.parse(storage.getItem(key) || 'null');
+        if (state) {
+          rec.submitError = state.error; rec.submitRetry = state.retry;
+          rec.linkDraft = state.link; rec.retryInput = state.input;
+          ansHint(rec, rec.linkDraft ? '方案页 ' + rec.lpage + ' 没存上 · 点右下角重交' : '', !!rec.linkDraft);
+        }
+      } else if (rec.submitError || rec.linkDraft) {
+        storage.setItem(key, JSON.stringify({ error: rec.submitError, retry: rec.submitRetry,
+          link: rec.linkDraft, input: rec.retryInput }));
+      } else storage.removeItem(key);
+    } catch (e) {
+      // 当前页仍可重交。浏览器拒绝写会话存储时，明确提示会随换页丢失。
+      if (!restore && (rec.submitError || rec.linkDraft)) {
+        rec.submitStorageFailure = true;
+        ansHint(rec, rec.linkDraft ? '方案页 ' + rec.lpage + ' 没存上' : '', true);
+      }
+    }
+  }
+  // 否过什么、为什么：只看主板会漏掉子板和方案页；整批回滚会撤掉服务端已收的回答。
+  // 按页核返回的交付戳，只重交失败的目标。一个目标失败时，其余目标仍照常交。
   function ansSubmitAll() {
     if (!ANS_FAB || ANS_FAB.busy) return;
     ANS_FAB.busy = true; ANS_FAB.textContent = '正在交…';
-    ANS_CARDS.forEach(function (rec) { clearTimeout(rec.tm); if (rec.pick || rec.note.value.trim()) ansSave(rec); });   // 框里还没存的先存(排在交的前面)
-    ANS_CARDS.forEach(function (rec) { if (rec.lq && rec.lpage) ansPost({ submit: [rec.lq] }, rec.lpage); });
-    ANS_CARDS.forEach(function (rec) { var m = ANS_PROP_PEND[rec.id] || {}; Object.keys(m).forEach(function (pg) { ansPost({ submit: m[pg].slice() }, pg); }); });
-    projSubmitPages();                                  // 1110 子线投影:投影卡交到各自子板名下(同一条串行链,排在本板这份前面)
-    ansPost({ submit: ANS_CARDS.map(function (rec) { return rec.id; }) }).then(function (map) {
-      ANS_FAB.busy = false;
-      if (!map) { ANS_FAB.textContent = '没交上,再点一次'; return; }
-      ansAdopt(map); ANS_JUST = null;
-      ANS_CARDS.forEach(function (rec) {
-        if (!ANS[rec.id]) return;
-        ansPaintCard(rec, document.activeElement === rec.note);
-        ansHint(rec, ansSubbed(ANS[rec.id]) ? '已交给这条线 ' + ansWhen(ANS[rec.id].sub, true) + ' · 开着的话约 1 分钟自己接手,不用再说一句' : '');
+    var cards = ANS_CARDS.slice(), pages = new Map(), errors = new Map(), retries = new Map(), saveFailures = new Set();
+    function fail(rec, label) {
+      if (!errors.has(rec)) errors.set(rec, new Set());
+      errors.get(rec).add(label);
+    }
+    function retry(rec, target) {
+      if (!retries.has(rec)) retries.set(rec, []);
+      retries.get(rec).push(target);
+    }
+    function add(rec, pg, id, plan) {
+      if (!pages.has(pg)) pages.set(pg, { plan: plan, ids: new Map() });
+      var ids = pages.get(pg).ids;
+      if (!ids.has(id)) ids.set(id, new Set());
+      ids.get(id).add(rec);
+    }
+    function boardLabel(rec) {
+      return rec.page ? '子板 ' + (rec.cd.getAttribute('data-proj-from') || rec.page) : '主板';
+    }
+    var saves = cards.map(function (rec) {
+      clearTimeout(rec.tm);
+      rec.submitting = true;
+      return Promise.resolve(rec.pick || rec.note.value.trim() || rec.localEdit ? ansSave(rec, rec.draftNeedsClick) : rec.clearDraft || rec.saving).then(function (saved) {
+        if (saved === false) {
+          saveFailures.add(rec);
+          fail(rec, boardLabel(rec) + '（没存上新回答）');
+        } else rec.retryInput = null;
+        return Promise.resolve(rec.linkDraft ? ansSaveLink(rec) : true).then(function (linked) {
+          if (!linked) fail(rec, '方案页 ' + rec.lpage + '（没存上新回答）');
+          var pg = rec.page || ANS_PAGE, a = ANS[rec.id], b = ANS_LINK[rec.id];
+          if (saved !== false && a && (a.choice || a.note) && !ansSubbed(a)) add(rec, pg, rec.id, false);
+          if (linked && b && rec.lq && rec.lpage && !ansSubbed(b)) add(rec, rec.lpage, rec.lq, true);
+          var pending = ANS_PROP_PEND[rec.id] || {};
+          Object.keys(pending).forEach(function (page) {
+            pending[page].forEach(function (id) { add(rec, page, id, true); });
+          });
+          (rec.submitRetry || []).forEach(function (target) {
+            if (target.plan ? linked || target.id !== rec.lq : saved !== false)
+              add(rec, target.pg, target.id, target.plan);
+            else retry(rec, target);
+          });
+        });
       });
-      try { ansPropFetch(); } catch (e) {}   // 方案页那几份重新读回来(带上刚盖的交的时间)
-      ANS_FAB.hidden = false; ANS_FAB.textContent = '已交 ✓ 不用再说一句'; ANS_FAB.busy = true;   // 1105:88 次「看板」里 56 次写完 90 秒内就开口、8 次叫到了还说 —— 原来写「它下一轮办」,听不出它会自己接手
-      ansRefresh();                                   // 1109:点完当场刷新件数和首屏,别等 6 秒(他盯着看的就是这几秒)
-      setTimeout(function () { ANS_FAB.busy = false; ansRefresh(); }, 6000);
+    });
+    return Promise.all(saves).then(function () {
+      return Promise.all(Array.from(pages, function (entry) {
+        var pg = entry[0], target = entry[1];
+        var ids = Array.from(target.ids.keys());
+        var result = target.plan ? ansPost({ submit: ids }, pg) : projSubmitPages(pg, ids);
+        return result.then(function (map) {
+          target.ids.forEach(function (refs, id) {
+            var answer = map && map[id];
+            refs.forEach(function (rec) {
+              if (!ansSubbed(answer)) {
+                fail(rec, target.plan ? '方案页 ' + pg : boardLabel(rec));
+                retry(rec, { pg: pg, id: id, plan: target.plan });
+              } else if (target.plan) {
+                if (rec.lq === id && rec.lpage === pg && ANS_LINK[rec.id]) ANS_LINK[rec.id].sub = answer.sub;
+                var pending = ANS_PROP_PEND[rec.id] || {};
+                if (pending[pg]) pending[pg] = pending[pg].filter(function (k) { return k !== id; });
+              }
+            });
+          });
+        });
+      }));
+    }).then(function () {
+      ANS_JUST = null;
+      cards.forEach(function (rec) {
+        rec.submitting = false;
+        rec.submitRetry = retries.get(rec);
+        var missing = errors.get(rec);
+        rec.submitError = missing ? '没交上：' + Array.from(missing).join('、') + ' · 点右下角重交' : '';
+        if (!saveFailures.has(rec))
+          ansPaintCard(rec, document.activeElement === rec.note);
+        var a = ANS[rec.id];
+        if (typeof window !== 'undefined') ansSubmitState(rec, false);
+        ansHint(rec, ansSubbed(a) ? '已交给这条线 ' + ansWhen(a.sub, true) + ' · 开着的话约 1 分钟自己接手,不用再说一句' : '');
+      });
+      try { ansPropFetch(); } catch (e) {}
+      ANS_FAB.busy = !errors.size;
+      if (!errors.size) {
+        ANS_FAB.hidden = false; ANS_FAB.textContent = '已交 ✓ 不用再说一句';
+        setTimeout(function () { ANS_FAB.busy = false; ansRefresh(); }, 6000);
+      }
+      ansRefresh();                                   // 1109:点完当场刷新件数和首屏
+    }).catch(function (err) {
+      ANS_FAB.busy = false;
+      cards.forEach(function (rec) {
+        rec.submitting = false;
+        rec.submitError = '交付结果没核完：' + (err.message || String(err)) + ' · 点右下角重交';
+        if (typeof window !== 'undefined') ansSubmitState(rec, false);
+        ansHint(rec, '', true);
+      });
+      ansRefresh();
     });
   }
   // 补充里那句话像不像「同意照原文发」(1023):像 ⇒ 提示他点「发出去」;带着改 / 别发 / 自己来 ⇒ 不像(那是他自己的答复)
@@ -2396,8 +2670,11 @@
   function ansTypeTick(rec, now, save) {
     clearTimeout(rec.tm);
     if (!rec.dirtyAt) rec.dirtyAt = now;
-    if (now - rec.dirtyAt >= ANS_SAVE_MAX_MS) { rec.dirtyAt = 0; save(rec); return true; }
-    rec.tm = setTimeout(function () { rec.dirtyAt = 0; save(rec); }, ANS_SAVE_IDLE_MS);
+    var max = rec.saveDelay || ANS_SAVE_MAX_MS, idle = rec.saveDelay || ANS_SAVE_IDLE_MS;
+    var remaining = max - (now - rec.dirtyAt);
+    // 否过只延长防抖：不停打字也按最长等待时间存。旧调用保留原有 5 秒节奏。
+    if (remaining <= 0) { rec.dirtyAt = 0; save(rec); return true; }
+    rec.tm = setTimeout(function () { rec.dirtyAt = 0; save(rec); }, rec.saveDelay ? Math.min(idle, remaining) : idle);
     return false;
   }
   function ansAcceptHint(choice, note, ts, asked) {   // asked = 提问行的回答卡(1117:按钮写「看过了」,值是「通过」)
@@ -2407,76 +2684,139 @@
       : choice === '都通过' && !note ? ' · 一分半内没再改就机器收掉没打回的几件;打回的那几件交给那条线回去改'   // 1116 小修卡
       : ' · 停手一分半后叫那条线来办;这之前再补的字并进同一条');
   }
-  function ansSave(rec, explicit, submit, keep) {   // keep = 点的是卡上「记下」(1027:= 这张写完了,AI 看得到;不算交、不叫醒)   // explicit = 他亲手点的(选项 /「交给这条线」);失焦、停手 5 秒、收起面板是顺带记,不算。submit = 点的是「交给这条线」
-    rec.dirtyAt = 0;                                               // 1115 C8:任何一次存都重新起算「不停手」的 5 秒
+  function ansSaveLink(rec) {
+    var body = rec.linkDraft;
+    if (!body) return Promise.resolve(true);
+    if (rec.linkSaving && rec.linkSaving.body === body) return rec.linkSaving.result;
+    var choice = body.choice, note = body.note, ts = body.ts;
+    var result = ansPost({ id: rec.lq, q: rec.q, choice: choice || LINK_OTHER, note: note, ts: ts }, rec.lpage).then(function (map) {
+      var answer = map && map[body.id];
+      if (!answer || answer.choice !== body.choice || answer.note !== body.note) return false;
+      if (rec.linkDraft === body) {
+        rec.linkDraft = null;
+        ANS_LINK[rec.id] = { choice: body.choice === LINK_OTHER ? '' : body.choice, note: body.note, ts: answer.ts, sub: answer.sub };
+      }
+      return true;
+    }).finally(function () {
+      if (rec.linkSaving && rec.linkSaving.body === body) rec.linkSaving = null;
+    });
+    rec.linkSaving = { body: body, result: result };
+    return result;
+  }
+  function ansSave(rec, explicit, submit, keep) {   // keep = 「记下」; submit = 交; explicit = 他亲手点的
+    rec.dirtyAt = 0;                                               // 1115 C8:任何一次存都重新起算持续输入的保存时限
+    if (rec.draftNeedsClick && !explicit) return;
+    if (explicit) rec.draftNeedsClick = false;
+    // 否过撤回在途时顺带保存旧框：切后台或失焦会把刚撤回的回答写回来。
+    if (rec.clearDraft && !rec.localEdit && !explicit) return rec.clearDraft;
     var choice = rec.pick || '', note = rec.note.value.trim();
-    if (!choice && !note) {                                        // 空的不记 —— 想收回已记的那条,走「撤回」
-      if (ANS[rec.id]) ansHint(rec, '空的没记;想收回这条点上面的「撤回」');
+    if (!choice && !note) {
+      // 否过把清空当作无操作：旧草稿会在刷新后复活。显式已交的回答保留原来的撤回流程。
+      var old = ANS[rec.id];
+      if (rec.clearDraft) return rec.clearDraft;
+      if (rec.localEdit && !ansIsAccept(rec) && !ansSubbed(old) && !(old && old.copied) && (old || rec.saving)) return ansUndo(rec, true);
+      if (old) ansHint(rec, '空的没记;想收回这条点上面的「撤回」');
+      rec.localEdit = false;
       return;
     }
     var acc = ansIsAccept(rec);
     if (acc) submit = true;                                        // 1114 第 2 步:验收卡一存就是交(见 ansIsAccept 上面那段)
     var exc = rec.small ? smallExcept(rec) : null, sig = ansSig(choice, note) + (exc ? smallSig(exc) : '');   // 1116 小修卡:打回的几件也算内容
     if (!explicit && sig === rec.skip) return;
-    if (sig === rec.sent && !(submit && rec.subSig !== sig) && !(keep && rec.keepSig !== sig)) return;   // 和已记 / 正在发的那份一样 ⇒ 不重发;点「交给这条线」而这份还没交过 ⇒ 照发,带上 sub
+    if (sig === rec.sent && !(submit && rec.subSig !== sig) && !(keep && rec.keepSig !== sig)) {
+      if (!rec.saving) { rec.localEdit = false; draftDrop(rec.id, note, rec.page, choice); }
+      return rec.saving;
+    }
     rec.sent = sig; rec.skip = null;
     var ts = ansNow(), body = { id: rec.id, q: rec.q, choice: choice, note: note, ts: ts };
     if (exc) body.except = exc;                                    // 1116 小修卡:每次都带(空的也带 —— 伺服没带就留上次的,撤掉的打回会复活)
     if (submit) { body.sub = ts; rec.subSig = sig; } else if (rec.subSig !== sig) rec.subSig = null;
     if (keep) { body.keep = ts; rec.keepSig = sig; } else if (rec.keepSig !== sig) rec.keepSig = null;
-    ansPost(body, rec.page).then(function (map) {   // 1110 子线投影:投影卡记在子板名下(rec.page);本板的卡 rec.page 为空 = 本板
+    var saving = ansPost(body, rec.page).then(function (map) {   // 1110 子线投影:投影卡记在子板名下(rec.page);本板的卡 rec.page 为空 = 本板
       var typing = (document.activeElement === rec.note), draft = rec.note.value;
-      if (!map) {                                                  // 没记上:选中态退回已记的那份(别让它看起来像记上了),框里的字留着
+      var answer = map && map[rec.id];
+      if (!answer || (acc && (!ansSubbed(answer) || answer.choice !== choice || answer.note !== note))) {
+        // 验收回执应带这份意见和已交时间，沿用 6810644d 按实际回执判定。
         ansPaintCard(rec, true);
         rec.note.value = draft; rec.sent = null; rec.skip = null; rec.subSig = null;
-        ansHint(rec, ANS_FAIL, true);
-        return;
+        if (rec.submitting) {
+          rec.pick = choice; rec.retryInput = { pick: choice, note: draft }; ansPaintOpts(rec);
+        }
+        if (acc && rec.saving === saving) rec.draftNeedsClick = true;
+        ansHint(rec, acc ? '没交上,再点一次' : ANS_FAIL, true);
+        return false;
       }
+      rec.retryInput = null;
       ansAdopt(map, rec.page); ANS_JUST = null;
-      draftDrop(rec.id, note, rec.page);                                     // 1021 晚:伺服端已有同一段字 ⇒ 本地那份不用留了
+      if (rec.saving === saving && (rec.pick || '') === choice && draft.trim() === note) {
+        rec.localEdit = false;
+        rec.draftStorageFailure = false;
+      }
+      draftDrop(rec.id, note, rec.page, choice);                 // 服务端确认了同一份选项和文字才清本地备份
       if (rec.lq) {                                                // 1020:同一道题 ⇒ 方案页那一题也记成这一份
-        ANS_LINK[rec.id] = { choice: choice, note: note, ts: ts };
-        ansPost({ id: rec.lq, q: rec.q, choice: choice || LINK_OTHER, note: note, ts: ts }, rec.lpage);
+        rec.linkDraft = { id: rec.lq, choice: choice || LINK_OTHER, note: note, ts: ts };
+        if (typeof window !== 'undefined') ansSubmitState(rec, false);
+        if (!rec.submitting) ansSaveLink(rec).then(function (ok) {
+          if (!ok) ansHint(rec, '方案页 ' + rec.lpage + ' 没存上 · 点右下角重交', true);
+          if (typeof window !== 'undefined') ansSubmitState(rec, false);
+          ansRefresh();
+        });
       }
       ansPaintCard(rec, typing);                                   // 他还在框里打字 ⇒ 不动框里的字;rec.sent 已是刚记上的那份,再失焦时有改动才会再发
       ansHint(rec, submit ? '已交给这条线 ' + ansWhen(ts, true) + ' · 开着的话约 1 分钟自己接手,不用再说一句'
         : keep ? '已记下 ' + ansWhen(ts, true) + ' · 那条线干活时就能看到;都答完点右下角「交给这条线」叫它一起办'
         : '已存 ' + ansWhen(ts, true) + ' · 写完点「记下」,都答完点右下角「交给这条线」' + (note ? '(不点的话,停手 10 分钟也算交)' : '(不点的话,1 分钟没再动也算交)'));
       if (acc) ansHint(rec, ansAcceptHint(choice, note, ts, rec.cd.getAttribute('data-asked') === '1'));
-      // 1023(示例-基建转,负责人:「我前面就已经点过这个状态板…为什么没有处理？」):要发给真人的稿(卡里有「请你过目的原文」)
+      // 1023(示例-基建转,负责人:「我前面就已经点过这个状态板…为什么没有处理？」):要发给真人的稿（卡头有 data-ask-to 收件人）
       //   他在补充里写「没问题,直接发吧」、没点「发出去」⇒ 发消息闸不认(补充里常夹着要改稿)⇒ 只在他写的话像「同意发」时当场说一句。
       //   ⚠ 1023 午负责人:「如果不选任何选项,我直接打内容,它会选其他,结果它下面还是报了这样一个提醒」—— 他写「这个我自己去找吧」
       //     是正当的答复(选的就是「其他」),不能说他「没点选项」⇒ 话里不像同意发(或带着改 / 别发 / 自己来)就不提示。
-      if (!choice && rec.opts.length && rec.cd.querySelector('.otext') && ansSaysSend(note)) {
+      if (!choice && rec.opts.length && rec.cd.getAttribute('data-ask-to') && ansSaysSend(note)) {
         var go = null; rec.opts.forEach(function (o) { if (!go && /发/.test(o.title) && !/再改|别发|不发/.test(o.title)) go = o.title; });
         if (go) ansHint(rec, '你写的像是同意发,但选的是「其他」—— 这样这条稿子不会照原文发出去。要发就点上面的「' + go + '」', true);
       }
       ansRefresh();
-    });
+      return true;
+    }).finally(function () { if (rec.saving === saving) rec.saving = null; });
+    rec.saving = saving;
+    return saving;
   }
-  function ansUndo(rec) {
+  function ansUndo(rec, onlyDraft) {
     clearTimeout(rec.tm);
-    if (rec.lq) { delete ANS_LINK[rec.id]; ansPost({ id: rec.lq, clear: true }, rec.lpage); }   // 1020:两边一起撤
-    ansPost({ id: rec.id, clear: true }, rec.page).then(function (map) {
-      if (!map) { ansHint(rec, ANS_FAIL, true); return; }
+    if (rec.clearDraft) return rec.clearDraft;
+    rec.localEdit = false;
+    rec.draftNeedsClick = false;
+    rec.sent = null;                                            // 否过沿用旧签名：清空请求排队时，他可能重新输入同样的内容
+    // 否过自动清空时照搬手动撤回：它会一并撤掉已经交过的方案页回答。
+    if (rec.lq && (!onlyDraft || !ansSubbed(ANS_LINK[rec.id]))) {
+      delete ANS_LINK[rec.id]; ansPost({ id: rec.lq, clear: true }, rec.lpage);
+    }
+    rec.clearDraft = ansPost({ id: rec.id, clear: true }, rec.page).then(function (map) {
+      if (!map) { rec.localEdit = true; ansHint(rec, ANS_FAIL, true); return false; }
+      rec.linkDraft = null; rec.submitError = ''; rec.submitRetry = null; rec.retryInput = null;
+      if (typeof window !== 'undefined') ansSubmitState(rec, false);
       ansAdopt(map, rec.page); ANS_JUST = null;   // 撤回之后剪贴板里那段已经不准了 ⇒ 板顶不再写「已复制 N 件」
-      draftDrop(rec.id, undefined, rec.page);     // 1021 晚:撤回 = 不要它了,重载时别再替他记回去
+      if (!rec.localEdit) draftDrop(rec.id, undefined, rec.page); // 清空请求在途时新打的字仍要留着
       var left = rec.note.value.trim();
       ansPaintCard(rec, true);
       ansHint(rec, left ? '已撤回(框里的字还留着,没记)' : '已撤回');
       ansRefresh();
-    });
+      return true;
+    }).finally(function () { rec.clearDraft = null; });
+    return rec.clearDraft;
   }
   function ansPick(rec, title) {
+    rec.localEdit = true;                                        // 否过只追踪文本输入：选项本身也是未交输入
     rec.pick = title;
+    draftSet(rec);
     ansPaintOpts(rec);
     if (title === '') {
       try { rec.note.focus(); } catch (e) {}
       if (!rec.note.value.trim()) { ansHint(rec, ansIsAccept(rec) ? '写在下面的框里,写完停手就自己交' : '写在下面的框里;都答完点右下角「交给这条线」'); return; }
     }
-    ansSave(rec, true);
     // 1113 负责人第一次真点(AI Harness 报):验收卡点「通过」= 这件他认了,一下就算交、单独交,不被同板别的草稿压住(伺服那边同样先收,见 board.py cmd_wake_lines)。
     //   1114 第 2 步:通过 / 不通过都由上面这次 ansSave 带 sub 一起交(同一条 POST;投影卡也记在子板名下),这里不再另发 submit。
+    return ansSave(rec, true);
   }
   function ansWireOpt(rec, el, title) {
     el.classList.add('ans-opt');
@@ -2607,7 +2947,7 @@
   //   绿「做完了」/ 橙「没做完 · 还差 …」;na 或没有 ⇒ 不出。字与 board.py `_done_state_label` 同一句(自检逐条比两端);
   //   board.py 已写进卡面的那枚照属性重写一遍、挪到标题正上方(答题后那行「你 … 答了」排在牌子上面)。⛔ 不放进 h2.q:多处按它的字取标题。
   function doneStateLabel(st, left) {
-    if (st === 'partial') { var l = String(left || '').replace(/\s+/g, ' ').trim(); return l ? '没做完 · 还差 ' + l : '没做完'; }
+    if (st === 'partial') { var l = String(left || '').replace(/\s+/g, ' ').trim(); return l ? '没做完 · 还差：' + l : '没做完'; }
     return st === 'done' ? '做完了' : '';
   }
   function doneStateMark(cd, qel) {
@@ -2646,7 +2986,7 @@
       var live = rowEl2 ? acceptPlain(rowEl2.querySelector('.why') || rowEl2.querySelector('.res')) : '';   // 同上
       var doing2 = (live || (mDo ? mDo[1] : '')).replace(/展开[(（]还有\s*\d+\s*字[)）]/g, '').replace(/\s+/g, ' ').trim();
       var ck2 = cd.getAttribute('data-accept-check') || '';
-      var addSec = function (label, node) { var d = document.createElement('div'); d.classList.add('accept-brief-sec'); var h = document.createElement('b'); h.textContent = label; d.appendChild(h); d.appendChild(node); brief.appendChild(d); };
+      var addSec = function (label, node) { var d = document.createElement('div'); d.classList.add('accept-brief-sec'); if (label === '看什么') d.setAttribute('data-accept-brief-check', ''); var h = document.createElement('b'); h.textContent = label; d.appendChild(h); d.appendChild(node); brief.appendChild(d); };
       if (doing2) { var dn = acceptDoingNode(doing2, ck2, qel ? qel.textContent : ''); if (dn) addSec('做到哪', dn); }   // 1113 夜 #e4f1:去重 + 一句一条
       var st2 = ck2.split(/\s*(?:→|->|⇒|;|；|\n)\s*/).filter(function (x) { return x.trim(); });
       if (st2.length > 1) { var ol2 = document.createElement('ol'); st2.forEach(function (x) { var li = document.createElement('li'); li.textContent = x; ol2.appendChild(li); }); addSec('看什么', ol2); }
@@ -2666,6 +3006,8 @@
       if (aFmt2) acceptFmt2Order(cd, qel); else [cd.querySelector('.accept-brief'), cd.querySelector('.accept-open-link'), cd.querySelector('.cimgs')].forEach(function (n) {
         if (n && n.parentNode && prevA.parentNode) { prevA.parentNode.insertBefore(n, prevA.nextSibling); prevA = n; }
       });
+      // 老卡的入口和检查步骤在这里生成，分组可能已经先画过一次。
+      if (!aFmt2 && cd.classList.contains('acc-grp-m')) accGroupDetails(cd);
     }
     if (cd.getAttribute('data-accept') === '1' && qel && qel.parentNode) {   // 1113 夜 #e4f1:标题下那行和问题一字不差 ⇒ 藏掉(同一句卡上出现两遍)
       var ld0 = qel.parentNode.querySelector('.lede');
@@ -2694,7 +3036,7 @@
     var box = ansEl('div'); box.classList.add('ans-box');
     rec.note = ansEl('textarea'); rec.note.classList.add('ans-note');
     rec.note.rows = 2; rec.note.maxLength = 8000; rec.note.name = 'ans-note';
-    rec.note.placeholder = opts ? '想补一段、或者都不选自己说一个,就写在这里' : '直接写你的答复';
+    rec.note.placeholder = cd.getAttribute('data-do-card') === '1' ? '没做成、卡住了,写一句原因' : opts ? '想补一段、或者都不选自己说一个,就写在这里' : '直接写你的答复';
     rec.note.setAttribute('aria-label', rec.note.placeholder);
     box.appendChild(rec.note);
     var foot = ansEl('div'); foot.classList.add('ans-foot');
@@ -2713,7 +3055,7 @@
         ansWireOpt(rec, el, title);
       });
       rec.other = ansEl('div'); rec.other.classList.add('opt'); rec.other.classList.add('ans-other');
-      rec.other.appendChild(ansEl('b', '其他(我自己写)'));
+      rec.other.appendChild(ansEl('b', cd.getAttribute('data-do-card') === '1' ? '没做成(在下面写一句)' : '其他(我自己写)'));   // 1208:动手卡(见 vzAsks)
       opts.appendChild(rec.other);
       ansWireOpt(rec, rec.other, '');
       opts.parentNode.insertBefore(box, opts.nextSibling);
@@ -2727,18 +3069,22 @@
     });
     rec.note.addEventListener('blur', function () { clearTimeout(rec.tm); ansSave(rec); });
     ansDockWire(rec, box);
-    // 他写到一半走开:板会在没人看 / 闲着时自己刷新(reloadIfChanged),没记的字会跟着丢 ⇒ 停手 5 秒先记一次
+    // 否过只等失焦或停手 5 秒：用户可在第一个回包前重载。先落本地，再在 750ms 内发服务端。
+    rec.saveDelay = 750;
     rec.note.addEventListener('input', function () {
-      draftSet(rec);                                               // 1021 晚:先存本地,页面一跳也丢不了(见 ansDraftRestore)
+      rec.localEdit = true;
+      rec.skip = null;
       // 1113 负责人在验收卡上只写了反对意见、没点通过也没点不通过 ⇒ 写了差什么就记成「不通过」(要通过就点通过)
       if (!rec.pick && rec.note.value.trim() && rec.cd && rec.cd.getAttribute('data-accept') === '1') {
         if (rec.cd.getAttribute('data-drop') === '1') { rec.pick = '接着做'; ansPaintOpts(rec); ansHint(rec, '写了字 ⇒ 记成「接着做」,写完停手就自己交,那条线一分半后接着做;同意不做就点「同意不做」'); }   // 1115 sw-drop
         else if (rec.lab && rec.lab['不通过']) { rec.pick = '不通过'; ansPaintOpts(rec); ansHint(rec, '写了还想知道什么 ⇒ 记成「' + rec.lab['不通过'] + '」,写完停手就自己交,那条线一分半后回来补答;看过了就点「' + (rec.lab['通过'] || '通过') + '」'); }   // 1117 回答卡
         else { rec.pick = '不通过'; ansPaintOpts(rec); ansHint(rec, '写了差什么 ⇒ 记成「不通过」,写完停手就自己交,那条线一分半后回去改;要通过就点「通过」'); }
       }
-      ansTypeTick(rec, Date.now(), ansSave);                      // 1115 C8:停手 5 秒存;不停手每 5 秒也存一次
+      draftSet(rec);                                               // 验收卡推导出的选项也一同备份
+      ansTypeTick(rec, Date.now(), ansSave);
     });
     if (cd.getAttribute('data-small')) smallWire(rec);           // 1116 小修卡:每行「打回」、底部「都通过」
+    if (typeof window !== 'undefined') ansSubmitState(rec, true);
     return rec;
   }
   // 已答的排到「要你的」最后:在 orderYours 排好的顺序上做一次稳定的二分(未答在前、已答在后),各自内部的先后不动。
@@ -2809,15 +3155,40 @@
     });
     return pg;
   }
+  function ansProposalSummary(qs, answers, since) {
+    // 12-05：单题答复只能说明那一题。整页补充不计进题数，早于挂卡的答复是上一轮。
+    if (since === null) return '';
+    var results = [], choices = [];
+    qs.forEach(function (q) {
+      var a = answers[q.id], ts = a && Date.parse(a.ts);
+      if (!Number.isFinite(ts) || ts < since || !(a.copied || ansCounted(a))) return;
+      var choice = String(a.choice || '').trim(), note = String(a.note || '').trim();
+      if (!choice && !note) return;
+      var name = q.q.match(/^(?:首图|主图|详情)(?:\s*\d+)?(?=\s*[·:：]|$)/);
+      var title = name ? name[0] : q.q.length > 22 ? q.q.slice(0, 22) + '…' : q.q;
+      results.push(title + ' ' + (choice || '有补充') + (choice && note ? '（有补充）' : ''));
+      choices.push(choice);
+    });
+    if (!results.length) return '';
+    var complete = results.length === qs.length;
+    var same = complete && choices[0] && choices.every(function (choice) { return choice === choices[0]; });
+    return '方案页答了 ' + results.length + '/' + qs.length + ' 题:' + (same ? '全部' + choices[0] : results.join('、'));
+  }
   function ansQList(rec) { try {
     var pg = ansQPage(rec);
     if (!pg || !HTTP) return;
+    var badge = rec.cd.querySelector('[data-proposal-answer]');
     var paint = function (qs) {
-      if (!qs || (qs.length < 2 && !rec.lq)) return;
       fetch('/_answers?page=' + encodeURIComponent(pg), { cache: 'no-store' })
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (j) {
           var A = (j && j.answers && typeof j.answers === 'object' && !Array.isArray(j.answers)) ? j.answers : {};
+          var summary = ansProposalSummary(qs, A, stampMs(rec.cd.getAttribute('data-since')));
+          if (badge) badge.textContent = summary || '已在方案页答复';
+          if (summary !== rec.planReplyText) {
+            rec.planReplyText = summary;
+            if (ANS_PROP[rec.id]) ansPaintCard(rec, true);
+          }
           // 1027 晚(示例-投流达人转,负责人 18:3x:「状态板上显示 4 个问题都没答,但我点进完整方案里面……都答过了」):
           //   方案页的题答没答只看方案页上的回答,不按卡挂上的时间筛(卡常在他答完之后才挂);答了已收(copied)也算答了
           var left = 0;
@@ -2908,8 +3279,9 @@
   //   取子板带 ?proj=1:伺服认得这个标记,不把它记成「有人开着子板」(last-fetch / pane-fetch 都不写)。
   //   投影卡上答 = 本板的卡一样答(选项 / 补充 / 交给这条线),但记在子板名下(ansPost 带 page = 子板);已看过记子板的键。
   //   区头 / 目录条的数只经 ansZoneHead 一处(投影卡登记进 zoneOf 就数得进去)。
-  //   子板取不到 / 解析不了 ⇒ 本板照常,不报错;卡先整张做好再一起插,不留半张。子板内容变了 / 名单变了 ⇒ 走「有更新,停手几秒换上」。
-  //   ⛔ 被否:子线把卡写进父板文件(整文件读改写没有按板的锁;叫醒按最近写入者选人;子线归档后留下没主的卡);让子线直接收父板上的卡。
+  //   否过什么、为什么：取不到就留旧卡、不提示，会让旧卡看起来仍有效；直接清卡会丢上下文和正在写的字。
+  //   保留旧卡并标过期。名单或子板换版仍走「有更新，停手几秒换上」，保留现有编辑保护。
+  //   子线写进父板文件也否过：归档会留没主的卡，叫醒也会认错线。
   function ansAdopt(map, page) {
     if (!map || typeof map !== 'object') return;
     if (page && page !== ANS_PAGE) ANS_P[page] = map; else ANS_OWN = map;
@@ -2933,32 +3305,136 @@
   function projUrl(file) {
     return './' + encodeURIComponent(file) + '?proj=1';
   }
-  function projLoad(first) {
-    if (!HTTP) return Promise.resolve(0);
-    return fetch('./_children.json', { cache: 'no-store' })
-      .then(function (r) { return r.ok ? r.json() : null; })
+  function projLoad(first, budget) {
+    if (!HTTP) return Promise.resolve(null);
+    // 取数预算沿用每次投影轮询的间隔，避免一次半开的请求占住后续轮询。
+    var request = { cache: 'no-store' };
+    if (budget && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) request.signal = AbortSignal.timeout(budget);
+    return fetch('./_children.json', request)
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function (idx) {
-        if (!idx || typeof idx !== 'object') return 0;          // 名单取不到 ⇒ 什么都不动(别因为一次 404 就换页)
+        if (!idx || typeof idx !== 'object' || Array.isArray(idx) ||
+            (Object.prototype.hasOwnProperty.call(idx, ANS_PAGE) && !Array.isArray(idx[ANS_PAGE])))
+          throw new Error('名单格式无效');
         var mine = projMine(idx), sig = JSON.stringify(mine);
         if (!first && PROJ_SIG !== null && sig !== PROJ_SIG) {
           showUpdateHint();
-          mine.forEach(function (ent) { projRefreshStall(ent); });
-          return mine.length;
-        }
-        PROJ_SIG = sig;
-        mine.forEach(function (ent) {
-          fetch(projUrl(ent.file), { cache: 'no-store' })
-            .then(function (r) { return r.ok ? r.text() : null; })
-            .then(function (t) { if (t) projApply(ent, t); })
-            .catch(function () {});
-        });
-        return mine.length;
+          var drawn = new Set(JSON.parse(PROJ_SIG).map(function (ent) { return ent.file; }));
+          mine = mine.filter(function (ent) { return drawn.has(ent.file); });
+        } else PROJ_SIG = sig;
+        return Promise.all(mine.map(function (ent) {
+          return fetch(projUrl(ent.file), request)
+            .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+            .then(function (t) { return { ent: ent, applied: projApply(ent, t) }; })
+            .catch(function (e) { return { ent: ent, failure: e.message || String(e) }; });
+        })).then(function (children) { return { children: children }; });
       })
-      .catch(function () { return 0; });
+      .catch(function (e) { return { rosterFailure: e.message || String(e) }; });
   }
   function projStart() {
-    projLoad(true);
-    setInterval(function () { projLoad(false); }, PROJ_TICK);
+    if (!HTTP) return;
+    var active = false, roster = {}, health = new Map(), source = new Map(), alarms = new Map();
+    function poll(first) {
+      if (active) return;
+      active = true;
+      return projLoad(first, PROJ_TICK).then(function (report) {
+        roster.failure = report.rosterFailure;
+        if (!roster.failure) {
+          roster.last = ansNow();
+          report.children.forEach(function (attempt) {
+            var ent = attempt.ent, state = health.get(ent.file) || {};
+            state.title = ent.title; state.failure = attempt.failure;
+            if (!state.failure) {
+              state.last = ansNow();
+              if (attempt.applied.renderError) state.renderError = attempt.applied.renderError;
+              if (attempt.applied.expected) source.set(ent.file, attempt.applied.expected);
+            }
+            health.set(ent.file, state);
+          });
+        }
+        function paint() { projStatus(roster, health, alarms); }
+        projReconcile(source, alarms, paint);
+        paint();
+      }).catch(function (e) {
+        roster.failure = e.message || String(e);
+        projStatus(roster, health, alarms);
+      }).finally(function () { active = false; });
+    }
+    poll(true);
+    setInterval(function () { poll(false); }, PROJ_TICK);
+  }
+  function projStatus(roster, health, alarms) {
+    function last(state) {
+      return state.last ? '（上次成功 ' + ansWhen(state.last, true) + '）' : '（本次打开后还没成功过）';
+    }
+    function line(kind, text) {
+      var el = document.querySelector('[data-proj-status="' + kind + '"]');
+      if (!el && text) {
+        el = document.createElement('div');
+        el.setAttribute('data-proj-status', kind); el.setAttribute('role', 'status');
+        el.style.cssText = 'color:var(--red,#b42318);padding:6px 12px;font-weight:600';
+        document.body.insertBefore(el, document.body.firstChild);
+      }
+      if (el) { el.textContent = text; el.hidden = !text; }
+    }
+    var warnings = roster.failure ? ['子板名单没拉到' + last(roster)] : [];
+    health.forEach(function (state) {
+      if (state.failure) warnings.push('子板 ' + state.title + ' 没拉到' + last(state));
+      else if (state.renderError) warnings.push('子板 ' + state.title + ' 投影报错：' + state.renderError);
+    });
+    document.querySelectorAll('.card[data-proj-page]').forEach(function (cd) {
+      var state = health.get(cd.getAttribute('data-proj-page')) || {}, tag = cd.querySelector('[data-proj-stale]');
+      var stale = Boolean(roster.failure || state.failure);
+      if (stale && !tag) {
+        tag = document.createElement('span'); tag.setAttribute('data-proj-stale', '');
+        tag.style.cssText = 'color:var(--red,#b42318);font-weight:600;margin-right:8px';
+        (cd.querySelector('.chips') || cd).prepend(tag);
+      }
+      if (tag) {
+        tag.hidden = !stale;
+        tag.textContent = stale ? '已过期' + last(state) : '';
+      }
+    });
+    line('fetch', warnings.join('；'));
+    var differences = Array.from(alarms, function (entry) {
+      var page = entry[0], alarm = entry[1], state = health.get(page);
+      return '子板 ' + (state ? state.title : page) + '（' +
+        [alarm.missing.length ? '缺 ' + alarm.missing.join('、') : '',
+          alarm.extra.length ? '多 ' + alarm.extra.join('、') : '',
+          alarm.failed ? '报警没送达，下轮重试' : ''].filter(Boolean).join('；') + '）';
+    });
+    line('audit', differences.length ? '子卡对账不一致：' + differences.join('；') : '');
+  }
+  // 否过什么、为什么：只对内存中的 PROJ_IDS 会漏掉 DOM 插入失败或卡被移走；服务端独查源文件也看不到浏览器 DOM。
+  // 每次轮询投影后对账。同一组差异成功入队后不重复发，失败下轮重试，恢复后可报新的差异。
+  function projReconcile(source, alarms, paint) {
+    var actual = new Map();
+    document.querySelectorAll('.card[data-proj-page][data-ack]').forEach(function (cd) {
+      if (!inYours(cd) || cd.hidden) return;
+      var page = cd.getAttribute('data-proj-page');
+      if (!actual.has(page)) actual.set(page, new Set());
+      actual.get(page).add(cd.getAttribute('data-ack'));
+    });
+    new Set(Array.from(source.keys()).concat(Array.from(actual.keys()), Array.from(alarms.keys()))).forEach(function (page) {
+      var want = source.get(page) || new Set(), got = actual.get(page) || new Set();
+      var missing = Array.from(want).filter(function (id) { return !got.has(id); }).sort();
+      var extra = Array.from(got).filter(function (id) { return !want.has(id); }).sort();
+      if (!missing.length && !extra.length) { alarms.delete(page); return; }
+      var sig = JSON.stringify([missing, extra]), alarm = alarms.get(page);
+      if (!alarm || alarm.sig !== sig) {
+        alarm = { sig: sig, missing: missing, extra: extra };
+        alarms.set(page, alarm);
+      }
+      if (alarm.sent || alarm.sending) return;
+      alarm.sending = true;
+      var request = { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parent: ANS_PAGE, child: page, missing: missing, extra: extra }) };
+      if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) request.signal = AbortSignal.timeout(PROJ_TICK);
+      fetch('/_projection-issue', request)
+        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); alarm.sent = true; alarm.failed = false; })
+        .catch(function () { alarm.failed = true; })
+        .finally(function () { alarm.sending = false; if (alarms.get(page) === alarm) paint(); });
+    });
   }
   function projPick(doc) {   // 子板「要你的」里的真卡:有编号、不是机器卡、不是占位卡、不是卡里套的卡
     var zone = '', out = [];
@@ -2974,7 +3450,7 @@
     });
     return out;
   }
-  function projRowsGist(doc) {   // 一句进度:子板「你交代的」里没做完、最近动过的一行,取它 .why 的第一句(同首屏 fsFirst);没有 .why 取标题
+  function projRowsGist(doc) {   // 一句进度:取子板最近动过的未完成行的「现状:」栏
     var zone = '', best = null, bt = -1;
     Array.prototype.forEach.call(doc.querySelectorAll('.zone h2, .sec h2, .b-zone h2, .card'), function (el) {
       if (el.tagName === 'H2') { zone = el.textContent || ''; return; }
@@ -2987,8 +3463,11 @@
       });
     });
     if (!best) return { s: '', mv: { t: null, src: null } };
-    var b = best.r.querySelector('.txt > b');
-    return { s: fsFirst(best.r.querySelector('.why')) || ((b && b.textContent) || '').replace(/\s+/g, ' ').trim(), mv: best.mv };
+    // 1207 复核三轮 ①(负责人 12-07 18:5x:「都写的说这没写现状……那等于没有意义啊」):子板那行连第一整句都取不到(正文空 / 开头就是「下一步:」)
+    //   ⇒ 不再回「没写现状」—— 原来这句会以「子线·X:没写现状」原样上父板首屏。
+    //   1207 复核四轮 ①:也不拿 data-status 补「在做 / 还没开工」(status 常年不准,推错比不说更糟)⇒ 回空、带 open,
+    //   projSub 就不出这一句,父板那行退回用它自己的现状句(dgGist)。
+    return { s: ownNow(best.r.querySelector('.why')) || '', mv: best.mv, open: true };
   }
   function projStall(doc, session, now, edited) {
     var zone = '', rows = [], counts = {}, ri = 0, current = now === undefined ? Date.now() : now;
@@ -3021,17 +3500,18 @@
       try { paintFirstScreen(); } catch (e) {}
     }
   }
-  function projGist(s, n) {   // 有没交的投影卡 ⇒ 先说「等你定 N 件」;再接现状一句;都没有 ⇒「都做完了」
+  function projGist(s, n, open) {   // 有没交的投影卡 ⇒ 先说「等你定 N 件」;再接现状一句;都没有 ⇒「都做完了」;还有没做完的行却取不到现状句 ⇒ ''(不说)
     var g = n > 0 ? '等你定 ' + n + ' 件' : '';
     if (s) g = g ? g + ' · ' + s : s;
-    return g || '都做完了';
+    return g || (open ? '' : '都做完了');
   }
   function projSub(ack) {
     var p = ack && PROJ_ROWS && PROJ_ROWS[ack];
     if (!p) return '';
     var n = 0;
     ANS_CARDS.forEach(function (rec) { if (rec.page === p.page && !(rec.cd && rec.cd.classList && rec.cd.classList.contains('ans-done'))) n++; });
-    return p.title + ':' + (p.stall && p.stall.n ? p.stall.n + ' 件停着(' + p.stall.why + ')' : projGist(p.s, n));
+    var g = p.stall && p.stall.n ? p.stall.n + ' 件停着(' + p.stall.why + ')' : projGist(p.s, n, p.open);
+    return g ? p.title + ':' + g : '';
   }
   function projMv(r, mv) {   // 父板那一行「上次动」取父行和子板里晚的那个
     var p = (PROJ_ROWS || {})[(r && r.getAttribute && r.getAttribute('data-ack')) || ''];
@@ -3061,24 +3541,42 @@
     });
     cd.appendChild(btn);
   }
-  function projSubmitPages() {
-    var m = {};
-    ANS_CARDS.forEach(function (rec) { if (rec.page) (m[rec.page] = m[rec.page] || []).push(rec.id); });
-    Object.keys(m).forEach(function (pg) { ansPost({ submit: m[pg] }, pg).then(function (map) { if (map) ansAdopt(map, pg); }); });
+  function projSubmitPages(page, ids) {
+    function submit(pg, keys) {
+      return ansPost({ submit: keys }, pg).then(function (map) {
+        if (map) ansAdopt(map, pg);
+        return map;
+      });
+    }
+    if (page) return submit(page, ids);
+    var byPage = new Map();
+    ANS_CARDS.forEach(function (rec) {
+      if (!rec.page) return;
+      if (!byPage.has(rec.page)) byPage.set(rec.page, []);
+      byPage.get(rec.page).push(rec.id);
+    });
+    return Promise.all(Array.from(byPage, function (entry) { return submit(entry[0], entry[1]); }));
   }
   function projApply(ent, text) {
+    var doc = new DOMParser().parseFromString(text, 'text/html');
+    var gn = doc.querySelector('[data-gen]'), gen = gn && gn.getAttribute('data-gen');
+    if (!gen) throw new Error('子板页面缺少版本标记');
+    if (PROJ_GEN[ent.file] !== undefined && PROJ_GEN[ent.file] !== gen) {
+      showUpdateHint();
+      return {};   // 新版尚未投影，继续核这一版的 DOM。
+    }
+    var picked = projPick(doc);
+    var expected = new Set(picked.map(function (cd) { return cd.getAttribute('data-ack'); }));
     try {
-      var doc = new DOMParser().parseFromString(text, 'text/html');
-      var gn = doc.querySelector('[data-gen]'), gen = gn ? gn.getAttribute('data-gen') : String(text.length);
       if (PROJ_GEN[ent.file] !== undefined) {
-        if (PROJ_GEN[ent.file] !== gen) showUpdateHint(); else projRefreshStall(ent, doc);
-        return;
+        projRefreshStall(ent, doc);
+        return { expected: expected };
       }
       PROJ_GEN[ent.file] = gen;
-      if (ent.row) { var gi = projRowsGist(doc); PROJ_ROWS[ent.row] = { title: ent.title, page: ent.file, s: gi.s, mv: gi.mv, doc: doc, stall: projStall(doc, ent.session, undefined, ent.edited) }; }
+      if (ent.row) { var gi = projRowsGist(doc); PROJ_ROWS[ent.row] = { title: ent.title, page: ent.file, s: gi.s, mv: gi.mv, open: !!gi.open, doc: doc, stall: projStall(doc, ent.session, undefined, ent.edited) }; }
       var zy = document.getElementById(['zone-', '要你的'].join('')), zh = zy && zy.querySelector('h2');
       var built = [];
-      (zy ? projPick(doc) : []).forEach(function (src) {
+      (zy ? picked : []).forEach(function (src) {
         var id = src.getAttribute('data-ack');
         if (PROJ_IDS[id] !== undefined || document.getElementById(['ack-', id].join('')) || document.getElementById(['proj-', id].join(''))) return;
         var cd = document.importNode(src, true);
@@ -3108,7 +3606,6 @@
           });
           projAck(cd, ent.file, cd.getAttribute('data-ack'));
         });
-        ph.forEach(function (x) { x.style.display = 'none'; });
         try { vzAsks(); } catch (e) {}
         try { vzDropDates(); } catch (e) {}
         built.forEach(function (cd) {
@@ -3137,17 +3634,21 @@
       orderYours(); ansRefresh();
       var hs = (location.hash || '').slice(1);
       if (hs.indexOf('proj-') === 0) { var tg = document.getElementById(decodeURIComponent(hs)); if (tg) scrollPin(tg, 'start'); }   // 1114:载入时图还在路上,一次瞬时滚动会偏 ⇒ 走 scrollPin
-    } catch (e) {}
+      return { expected: expected };
+    } catch (e) { return { expected: expected, renderError: e.message || String(e) }; }
   }
   function initAnswers() { try {
     if (ANS_CARDS.length) return;
     document.querySelectorAll('.card').forEach(function (cd) {
       if (!ansIsAuthorCard(cd) || cd.hasAttribute('data-ans')) return;
+      // 旧版伺服标注只有选项汇总，等题目清单回来再显示实际答题进度。
+      var badge = cd.querySelector('[data-proposal-answer]');
+      if (badge) badge.textContent = '已在方案页答复';
       cd.setAttribute('data-ans', '1');
       try { ANS_CARDS.push(ansBuild(cd)); } catch (e) {}
     });
     if (!ANS_CARDS.length) { try { ansDraftRestore(); } catch (e) {} return; }   // 1021 晚:卡全被收走了,写了没交出去的字照样要摆出来
-    // 面板收起 / 切走那一刻,把写了没记的先记上(后台刷新会把没记的字冲掉)
+    // 面板收起时也立刻发未保存的字，少等一轮浏览器后台定时器。
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) ANS_CARDS.forEach(function (rec) { if (rec.page) return; try { clearTimeout(rec.tm); ansSave(rec); } catch (e) {} });   // 投影卡由 projApply 那份管
     });
@@ -3159,7 +3660,7 @@
         ansAdopt(j.answers);
         ANS_CARDS.forEach(function (rec) { ansPaintCard(rec, document.activeElement === rec.note && !!rec.note.value); });
         ansOrder();
-        try { ansDraftRestore(); } catch (e) {}                    // 1021 晚:上次写了没记上的字回填并替他记上;卡已不在的单列出来
+        try { ansDraftRestore(); } catch (e) {}                    // 1021 晚:上次写了没记上的字只回填;卡已不在的单列出来
         ansRefresh();
       })
       .catch(function () {});
@@ -3322,6 +3823,808 @@
       })
       .catch(function () { /* 取不到就不显示 —— 导航条错了比没有更糟 */ });
   }
+  // ⭐⭐ 1203 首屏分栏(负责人 12-03 11:17 在卡上选「按这个改,分两步」:「可以先这么改吧，先试一下吧……先优化一轮吧。」;
+  //   诊断 readability-1202/diag-opus.md 第 7 节「靠渲染改」那一列,示意 readability-1202/mock2 他批过)。第一步只改显示,写板闸另做。
+  //   「真卡着」「在等别人」「在推进的」每一行改成分栏:在推进 = 事名 / 现状 / 下一步 / 要你;卡着、在等 = 事名 / 卡在 / 等了 / 下一步 / 要你。
+  //   旧行没有分栏字段 ⇒ 从行里现成的东西取,取不到的栏照实写「没写」,不编:
+  //     现状 = 正文里下结论的那一句(按结果词打分挑,不死取第一句 —— 诊断:第一句多半是流水 / 背景,95 行里 60 行答非所问);
+  //     下一步 = 正文「下一步:」后那句,其次 data-eta-what;交付日不是今天就写「MM-DD 交」(诊断:6 行「今天交」写的其实是明天);
+  //     卡在 = data-wait-for;等了 = 机器从开始等的那天算(决定表第 5 项 / data-wait-first / data-fp0 取早的)+ 追过几次;
+  //     要你 = 作者写的 data-you(kit 写回的默认值不算)或正文「要你:」+ 对应的卡。
+  //   红色只给超期、等太久、要他出手三种,且只标在事名前一枚短标签上;今天到期不再整行标红。起点未核 / 原定 未记录 / 顺延次数不上首屏(留给写板提示与巡检)。
+  //   现状以「做完了 / 已结案 / 你定了暂缓」开头的,不再挂在三块里,收进页底一行「另有 N 件做完待你验收或已搁置 ▸」。
+  //   在等的是 Codex / 子线 / 本线 / 别的 AI 线的,不算「在等别人」,回到在推进。
+  //   ⚠ 只在画好的首屏上就地改(paintFirstScreen 的分块规则、计数、台账一个字不动);出错由调用处吞掉,退回原来的样子。
+  //   否过什么:⛔ 直接改 paintFirstScreen 里的 line() 调用处 —— 那几处被自检逐字钉着、又是分块规则的正本,改显示不该动分块;
+  //     ⛔ 按人名表认 AI 线 —— 线名都带「-」(示例-基建 / 客户项目甲-总控),加上 Codex / Claude / 子线 / 本线 几个词就够,新线不用维护表。
+  function fsCols(grid, cx) {
+    var now = cx.now, t0 = today0(), DAY = 864e5, SHOW = 3;
+    function el(tag, cls, txt) { var e = document.createElement(tag); if (cls) cls.split(' ').forEach(function (k) { e.classList.add(k); }); if (txt != null) e.textContent = txt; return e; }
+    function miss(t) { return el('span', 'nx-miss', t); }
+    function plain(node) {
+      if (!node) return '';
+      var c = (node.querySelector('.tame-full') || node).cloneNode(true);
+      Array.prototype.forEach.call(c.querySelectorAll('.rtl-more, .tame-more, .tame-sum, .xref-t, .rbaton, .rafter, .rchat, .rack, [data-wait-origin]'), function (x) { x.remove(); });
+      return (c.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+    // 事名:去掉出处前缀「MM-DD 你说 / 你问 / 你交代:」「(17:0x 问)」「X 转(…):」和句尾带时刻 / 出处的括号;CSS 截 1 行
+    function nxName(s) {
+      s = String(s || '').replace(/\s+/g, ' ').trim();
+      // 打头的日子 / 钟点只在后面紧跟出处(「你问:」「(…)」「经…线:」「X 转:」)时才算出处去掉;「12-04 周五约人走一遍」这种日子是事情本身
+      var pre = /^(?:\d{2}-\d{2}\s*)?(?:\d{1,2}:\d[\dx]\s*)?/.exec(s)[0], rest = s.slice(pre.length);
+      //   单独一个过去的日子(早于今天)打头 = 记下这件的日子,也去掉;今天及以后的日子是事情本身的日子,留着
+      var past = !!pre && !/:/.test(pre) && pre.trim() < fmtMD(t0);
+      var t = (past || pre && /^(?:[（(]|经|(?:你|他|负责人)?\s*(?:说|问|交代|定|要|提|报|追问|打回)\s*(?:[（(]|[:：])|[^\s:：（）()]{1,10}转)/.test(rest) ? rest : s)
+        // 1207 读不下去(readable1207,示例-运维 首屏):「经 AI平台 v2.4 线#3b71:写店慢…」首屏只剩「经 AI平台 v2.4 线#3b71」、「经 消息分发员(服务器/CI运维群 16:42):团队美国 VPN 很慢」
+        //   出处挤掉事名 —— 下面那条「经 … 线」要求「线」后紧跟冒号,「#编号」「(群 16:42)」括号里的钟点冒号都会让它失手。
+        //   ⇒ 先把「经 <到第一个括号外冒号为止>:」整段剥掉;出处那段得像出处(有 线 / 员 / 群 / 转 / # / 括号 / 版本号 / 空格),「经过两轮测试:…」不剥
+        .replace(/^经\s*((?:[^:：（）()「」『』]|[（(][^（）()]{0,80}[）)]){1,60}?)[:：]\s*(?=\S)/, function (m, src) { return /线|员|群|转|#|[（(]|v\d|\s/.test(src) ? '' : m; })
+        .replace(/^经\s*[^:：]{1,40}?线\s*(?:[（(][^（）()]{0,80}[）)])?\s*[:：]\s*/, '')   // 「经 示例-基建 v3.5 线:」「经 X v2.7 线(12-03 11:47 你在它板卡 … 问):」是从哪条线转来的,同属出处
+        .replace(/^经\s*[^\s:：（）()]{1,12}\s*[:：]\s*/, '')   // 「经示例-选品:」
+        .replace(/^[^:：（）()]{1,12}?转来?(?:\s*[（(][^（）()]{0,40}[）)])?\s*[:：]\s*/, '')   // 「AI 平台转来:」「财务线转(…):」
+        .replace(/^[（(][^（）()]{0,24}[）)]\s*/, '')
+        .replace(/^(?:经\S{1,8}转\s*)?(?:你|他|负责人)?\s*(?:说|问|交代|定|要|提|报|追问|打回)(?:\s*[（(][^（）()]{0,40}[）)])?\s*[:：]\s*/, '')
+        .replace(/^[^\s:：（）()]{1,10}转(?:\s*[（(][^（）()]{0,40}[）)])?\s*[:：]\s*/, '')
+        // 1207 客户项目甲:「经 X 线:你 12-02 17:4x 问「客户项目甲…」」剥掉「经 X 线:」后剩「你 12-02 17:4x 问…」,上面几条不认带日子 / 钟点的「你 … 问」⇒ 这里补剥
+        //   「你交代的（12-04 17:0x）：读…」也是出处(否则剥成「的：读…」);只有带日子 / 钟点、或后面跟冒号 / 引号时才剥 ——「你说的那个开关」是事情本身,不剥
+        .replace(/^(?:你|他|负责人)\s*(\d{2}-\d{2}\s*)?(\d{1,2}:\d[\dx]\s*)?(?:截图|当面|亲口|在群里|私聊|语音)?\s*(?:说|问|交代|让|要求|追问|打回)(的?\s*[（(][^（）()]{0,40}[）)]\s*[:：]|的\s*[:：]|了?\s*[:：]|了?\s*(?=[「“『]))?\s*/,
+          function (m, d, c, tail) { return d || c || tail ? '' : m; })
+        .replace(/\s*[（(][^（）()]{0,40}[）)]\s*$/, function (m) { return /\d{1,2}:\d|\d{2}-\d{2}|你|问|说|聊天|录音|转|经|线/.test(m) ? '' : m; })
+        .trim();
+      t = t || s;
+      // 1207 剥完只剩出处 / 编号(标题本身就只写了「经 X 线#3b71」)⇒ 写原因,不把编号当事名摆给他
+      var src0 = /^经\s*([^:：，,。；;]{1,24}?)\s*(?:v[\d.]+\s*)?(?:线|员|群)?\s*(?:[（(]?#[\w-]{2,12}[）)]?)?$/.exec(t);
+      if (src0 && /线|员|群|#/.test(t)) return src0[1].replace(/\s*v[\d.]+$/, '') + ' 转来的事(标题没写是哪件)';
+      if (/^(?:#?[0-9a-f]{4,8}|#\d{2,}|r\d{4}-[0-9a-f]{4}|ask-[0-9a-f]{4,12})$/i.test(t)) return '标题只写了编号,没写是哪件事';
+      // 事名只露一行:太长先去括号里的细节,还长且第一个逗号 / 冒号前那半句够说清(8–28 字)就只留那半句;全文在悬停提示和下面台账那一行里
+      if (Array.from(t).length > NAME_MAX) {
+        var np = t.replace(/\s*[（(][^（）()]*[）)]/g, '').trim() || t;
+        var hc = /^(.{8,36}?)\s*(?:[，,；;]|(?<!\d)[：:]|[：:](?![\dx]))/.exec(np);   // 1207 readable:28 → 36,事名在首屏可折两行(kit.css .fsx-dg-row .nx-t),不再省略号截半   // 1207:钟点里的冒号(17:4x)不是断句处,否则截成「你 12-02 17」
+        t = Array.from(np).length > NAME_MAX && hc ? hc[1] : np;
+      }
+      return t;
+    }
+    var NAME_MAX = 28;
+    // 1203 第二步:写板 --name 给的事名(落行上 data-name,≤24 字,作者亲手写)原样用;没有才从标题剥出处(旧写法的行照旧)
+    function rowName(r, full) { var nm = ((r && r.getAttribute('data-name')) || '').replace(/\s+/g, ' ').trim(); return nm || nxName(full); }
+    // 行里的卡号 / 行号 / 会话号 / 长串单号他看不懂(负责人 11-17:卡上不写卡号这类只有 AI 懂的指路)⇒ 首屏分栏的可见字换成人话或去掉;原文留在悬停提示和台账那一行
+    function deid(x) {
+      return String(x || '')
+        .replace(/(?:会话|session)\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '某条会话')
+        .replace(/\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '')
+        .replace(/(卡?)(\s*#?)ask-[0-9a-f]{4,12}\b/gi, function (m, k, sp, off, all) { return /[A-Za-z]/.test(all.charAt(off + k.length + sp.length - 1) || '') && !k && !sp ? m : '那张卡'; })
+        .replace(/#?(?:bk-|row-)?r\d{4}-[0-9a-f]{4}\b/g, '那一行')
+        .replace(/\s*(?:#\s*)?\d{12,}/g, '')
+        .replace(/\b20\d\d-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::\d\d)?(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?/g, '$1-$2 $3:$4')   // 机器时间戳「2026-11-30T09:47+08:00」→「11-30 09:47」
+        .replace(/\b20\d\d-(\d\d-\d\d)\b/g, '$1')
+        .replace(/[（(]\s*[）)]/g, '').replace(/[ \t]{2,}/g, ' ').trim();
+    }
+    function deidNode(root) {
+      var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), tn, all = [];
+      while ((tn = w.nextNode())) all.push(tn);
+      all.forEach(function (n) { var v = deid(n.data); if (v !== n.data.trim()) n.data = (/^\s/.test(n.data) ? ' ' : '') + v + (/\s$/.test(n.data) && v ? ' ' : ''); });
+    }
+    // 卡在 / 下一步栏:超过 30 字就去掉括号里的细节(示意里这两栏都是一句话;括号里的原文在台账那一行)
+    function noParen(x) { x = deid(x); if (Array.from(x).length <= 30) return x; var y = x.replace(/\s*[（(][^（）()]*[）)]/g, '').trim(); return y || x; }
+    var NEXT_RE = /(?:^|[\s。，；;、·,])下一步\s*[:：]\s*([^\n。；;]+)/, YOU_RE = /(?:^|[\s。，；;、·,])要你\s*[:：]\s*([^\n。；;]+)/;
+    // 切句:引号 / 括号里的句号不切(「从「…;…」中拆出」那种);写板命令追加的「· 预计改到 X:…」「· 并进了 N 件:…」不算正文
+    function sentences(t) {
+      var out = [], cur = '', depth = 0;
+      Array.from(String(t || '').replace(/(?:^|\s*·\s*)(?:预计改到|并进了)[^·]*/g, '')).forEach(function (ch) {
+        cur += ch;
+        if ('「『“（('.indexOf(ch) >= 0) depth++; else if ('」』”）)'.indexOf(ch) >= 0) depth = Math.max(0, depth - 1);
+        else if (!depth && '。；;!！?？'.indexOf(ch) >= 0) { out.push(cur); cur = ''; }
+      });
+      out.push(cur);
+      return out.map(function (x) { return x.trim(); }).filter(Boolean);
+    }
+    // 显示用:长句去掉括号里的细节;冒号前那半句就是结论的,只留那半句
+    function brief(s) {
+      if (Array.from(s).length > 30) s = s.replace(/\s*[（(][^（）()]*[）)]/g, '');
+      var c = /^([^：:]{4,24})[：:](.{20,})$/.exec(s);
+      if (c && RESULT_RE.test(c[1])) s = c[1] + '。';
+      return s.replace(/\s+/g, ' ').trim();
+    }
+    var RESULT_RE = /已|还没|没有|卡在|做好|装上|修好|查清|查明|结论|答案|核过|核对|通过|上线|完成|恢复|无误|对得上|改好|改成|发出|发不出|能用|不能|失败|跑通|跑过|在跑|合进|合并|默认|已是|根因/;
+    // 现状:按句打分挑下结论的那句(结果词加分;时刻开头 / 复述他的话 / 数字堆 / 残句减分;同分取靠前的)
+    function nxNow(txt) {
+      var best = null, bs = -99, own = null;
+      // 1203 第二步:分栏写法(board.py row --now)拼成「现状:…。下一步:…。要你:…。」,「现状:」那句是作者亲手写的结论 ⇒ 原样显示,不打分、不经 brief() 改写
+      own = ownNow(txt);
+      if (own !== null) return own;
+      sentences(txt).forEach(function (s0, i) {
+        var s = s0.replace(/^(?:现状|进展|结论)\s*[:：]\s*/, '').replace(/^经\s*[^:：]{1,40}?线\s*(?:[（(][^（）()]{0,80}[）)])?\s*[:：]\s*/, '');   // 正文开头「经 X 线:」也是出处,不进现状
+        if (/^(?:下一步|要你)\s*[:：]/.test(s) || s.length < 4 || /^从「.*」中?拆出/.test(s)) return;
+        var sc = /^(?:现状|结论)\s*[:：]/.test(s0) ? 5 : 0;
+        if (RESULT_RE.test(s)) sc += 2;
+        if (/^(?:\d{1,2}:\d|\d{2}-\d{2}\s*\d{1,2}:\d|在做\s*[:：]|①)/.test(s)) sc -= 1;
+        if (/你说|你问|负责人|打回|原话|之前一直|背景|出处|经\S{1,6}转|^你\s*\S{0,12}(?:批了|说了?|问了?|定了)/.test(s)) sc -= 3;
+        if ((s.match(/\d+(?:[.,]\d+)*/g) || []).length >= 5) sc -= 1;
+        if (s.length < 10) sc -= 2;
+        if (s.length > 80) sc -= 1;
+        if (sc > bs) { bs = sc; best = s; }
+      });
+      return best === null || bs <= -3 ? null : brief(best);
+    }
+    // 交付日:下一步里写了 MM-DD 取它;写了明早 / 明天取明天;都没有取预计日
+    function nxDay(text, f) {
+      var m = /(?:^|[^\d])(\d{1,2})-(\d{1,2})(?![\d])/.exec(text || '');
+      if (m) { var d = mdDate(m[1], m[2], 'near'); if (d !== null) return d; }
+      if (/明[早天晚]|明日/.test(text || '')) return t0 + DAY;
+      return f.eta;
+    }
+    function waitStart(r) {
+      var d = cx.classified && cx.classified[r.getAttribute('data-ack')];
+      var ts = [d && d.length > 4 ? stampMs(d[4]) : null, stampMs(r.getAttribute('data-wait-first')), stampMs(r.getAttribute('data-fp0'))].filter(function (t) { return t !== null; });
+      return ts.length ? Math.min.apply(null, ts) : null;
+    }
+    function youCard(r) {
+      var ack = r.getAttribute('data-ack') || '', id = r.getAttribute('data-you-card') || '', hit = null;
+      document.querySelectorAll('article.card').forEach(function (cd) {
+        if (hit || cd.classList.contains('ans-done') || cd.closest('.fsx-grid')) return;
+        if (/^(stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-)/.test(cd.getAttribute('data-ack') || '')) return;
+        if ((id && cd.getAttribute('data-ack') === id) || (ack && ((cd.getAttribute('data-accept-rows') || '').split(/\s+/).indexOf(ack) >= 0
+          || Array.prototype.some.call(cd.querySelectorAll('a[href^="#row-"]'), function (a) { return a.getAttribute('href') === '#row-' + ack; })))) hit = cd;
+      });
+      return hit;
+    }
+    var YOU_K = { decide: '要你定', 'do': '要你做', nudge: '要你去催', stuck: '要你出手' };
+    function nxYou(r, txt) {
+      var ys = r.getAttribute('data-you-src'), yr = ys === null ? r.getAttribute('data-you') : (ys === '' ? null : ys);
+      var ym = YOU_RE.exec(txt), said = ym ? ym[1].trim() : '';
+      var dd = el('dd', 'nx-you');
+      if (YOU_K[yr]) {
+        dd.appendChild(el('span', 'nx-y1', YOU_K[yr]));
+        var card = youCard(r);
+        if (said && !/^(?:无|不用|没有)/.test(said)) dd.appendChild(document.createTextNode(':' + said));
+        if (card) {
+          var go = el('span', 'nx-go', '→ 去那张卡');
+          go.setAttribute('role', 'link');
+          go.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); for (var d = card.parentNode; d; d = d.parentNode) { if (d.tagName === 'DETAILS') d.open = true; } scrollPin(card, 'start'); });
+          dd.appendChild(document.createTextNode(' ')); dd.appendChild(go);
+        } else if (!said) { dd.appendChild(document.createTextNode(':')); dd.appendChild(miss('没写定什么、也没挂卡')); }
+      } else if (yr === 'wait' || /^(?:无|不用|没有|不需要)/.test(said)) dd.appendChild(el('span', 'nx-y0', '不用'));
+      else if (said) dd.textContent = said;
+      else dd.appendChild(miss('没写'));
+      return dd;
+    }
+    function isCols(txt) { return /^(?:现状|下一步|要你)\s*[:：]/.test(String(txt || '').trim()); }   // 分栏写法拼出来的现状以栏名打头
+    function nxNext(r, f, txt, wantDay, watch) {
+      var dd = el('dd'), m = NEXT_RE.exec(txt);
+      var s = (m ? m[1].split(/\s*(?:[，,·]|\s)\s*要(?:不要)?你\s*[:：]/)[0] : (r.getAttribute('data-eta-what') || '')).replace(/\s*·\s*(?:预计改到|并进了)[\s\S]*$/, '').trim();
+      var day = nxDay(s, f);
+      // 折叠里「修完了等到点自动核」「定了日子到时再看」的行:没写下一步时,盯的那天就是下一步,不写「没写」
+      if (!s && watch && day !== null) { dd.textContent = (day === t0 ? '今天' : fmtMD(day)) + ' 到点再看'; return dd; }
+      if (s) dd.appendChild(document.createTextNode(isCols(txt) ? s : noParen(s))); else dd.appendChild(miss('没写'));
+      if (wantDay) {
+        if (day === null) { if (s) { dd.appendChild(document.createTextNode(' ')); dd.appendChild(miss('没写哪天')); } }
+        else if (day >= t0) { dd.appendChild(document.createTextNode(' ')); dd.appendChild(el('span', 'nx-when', day === t0 ? '今天交' : fmtMD(day) + ' 交')); }
+      }
+      return dd;
+    }
+    // 红色:只给超期、等太久、要他出手;其余机器标签(今天到期、没写在等谁、群里有新回复……)用中性色,数据质量标签不上首屏
+    function nxTag(it) {
+      var f = it.f, c0 = String(it.chip || '').split(' · ')[0], m;
+      if (it.youIdle) return ['red', c0 || '等你,还没挂卡'];
+      if (f.open && f.late > 0) return ['red', '超期 ' + f.late + ' 天'];
+      if ((m = /日子 \S+ 过了 (\d+) 天没核|过了预计 (\d+) 天/.exec(String(it.chip || '')))) return ['red', '超期 ' + (m[1] || m[2]) + ' 天'];
+      if (it.chase && /^等了 |没人追|没结果/.test(c0)) return ['red', c0];
+      if (!c0 || /起点未核|原定|顺延|^在等 |^排在「|^观察到|^待处理$|^等(?!了)|^今天交|^上次动|^也等你|^子线在做|^已等|^已追/.test(c0)) return null;
+      return ['', c0.length > 18 ? Array.from(c0).slice(0, 17).join('') + '…' : c0];
+    }
+    function doneLike(s) { return /^(?:做完了|已做完|已完成|已结案|结案了|已经结案|已搁置|先搁着|你定了?(?:先)?(?:暂缓|搁置|不做)|按(?:你|负责人)\S{0,6}(?:决定|定的)\S{0,2}暂缓|你说(?:先)?(?:搁着|后面再谈|暂缓))/.test(s || ''); }
+    function isAiWho(w, wf) { return /codex|claude|harness|子线|本线|^AI|AI平台/i.test(w || '') || /\S-\S/.test(w || '') || ((!w || w === '其它') && /codex|claude|子线|本线/i.test(wf || '')); }
+    function colRow(it, kind) {
+      var r = it.r, f = it.f, txt = plain(f.why) || plain(f.act);
+      var a = el('a', 'fsx-row nx-row'); a.href = '#' + (r.id || '');
+      a.addEventListener('click', function (ev) { ev.preventDefault(); jumpToRow(r); });
+      var full = it.title || rowTitleText(r); a.title = full;
+      var t = el('span', 'nx-t'), tag = nxTag(it);
+      if (tag) t.appendChild(el('span', tag[0] === 'red' ? 'nx-tag nx-red' : 'nx-tag', tag[1]));
+      t.appendChild(document.createTextNode(rowName(r, full)));
+      a.appendChild(t);
+      var kv = el('dl', 'nx-kv');
+      function put(k, dd) { kv.appendChild(el('dt', '', k)); kv.appendChild(dd); }
+      if (kind === 'doing' || kind === 'watch') {
+        var ps = projSub(r.getAttribute('data-ack') || ''), nw = ps || ownNow(plain(f.why)), d1 = el('dd');   // 1207:只认「现状:」那栏,见 ownNow
+        if (nw) { d1.textContent = nw; put('现状', d1); }   // 1207 readable:「没写现状」是给 AI 的提示,他看到没意义 ⇒ 没写就不画这一栏(写板那边拒写缺现状)
+        put('下一步', nxNext(r, f, txt, true, kind === 'watch'));
+      } else {
+        var d2 = el('dd'), wf = (f.waitFor || '').replace(/^\s*日子\s*[:：]\s*/, '日子:');
+        var qm = /^排在「[^」]*」后面[^·]*/.exec(String(it.chip || ''));
+        if (it.who && it.who !== '其它' && wf.indexOf(it.who) < 0) wf = it.who + (wf ? ':' + wf : '');
+        if (wf) d2.textContent = isCols(txt) ? wf : noParen(wf); else if (qm) d2.textContent = qm[0]; else d2.appendChild(miss('没写'));
+        put('卡在', d2);
+        var st = waitStart(r), n = parseInt(r.getAttribute('data-chase-n') || '0', 10) || 0, d3 = el('dd');
+        if (st === null) d3.appendChild(miss('没写从哪天开始等'));
+        else {   // 按工作日数(周六日不计;和「等了 N 个工作日没结果」同一个 workdaysBetween):开始等那天到今天跨过几个工作日。日历天会把 12-01 起写成「1 天」(按满 24 小时取整),和括号里的日子对不上
+          var sd0 = new Date(st); sd0.setHours(0, 0, 0, 0);
+          var dn = sd0.getTime() >= t0 ? 0 : workdaysBetween(sd0.getTime(), t0);
+          d3.textContent = sd0.getTime() >= t0 ? '今天开始等' : (dn ? dn + ' 个工作日' : '不到 1 个工作日') + '(' + fmtMD(st) + ' 起)';
+        }
+        if (n > 0) d3.appendChild(document.createTextNode(' · 追过 ' + n + ' 次'));
+        put('等了', d3);
+        put('下一步', nxNext(r, f, txt, false));
+      }
+      put('要你', nxYou(r, txt));
+      a.appendChild(kv);
+      var foot = [];
+      if (it.pj) foot.push('子线在做');
+      if (it.mv && it.mv.t !== null) foot.push('上次动 ' + movedLabel(it.mv));
+      if (kind === 'wait' && it.chaseOn) foot.push(it.chaseOn.slice(5) + ' 追问');
+      if (kind === 'wait' && f.eta !== null && !(f.late > 0)) foot.push('预计 ' + fmtMD(f.eta));
+      if (foot.length) a.appendChild(el('span', 'nx-foot', foot.join(' · ')));
+      deidNode(a);
+      a.fsIt = it; a.nxRed = !!(tag && tag[0] === 'red');
+      return a;
+    }
+    var B = { wait: cx.b3, external: cx.bExternal, doing: cx.b4 }, its = { wait: [], external: [], doing: [] }, out = [];
+    ['wait', 'external', 'doing'].forEach(function (k) {
+      var b = B[k], list = b && b.querySelector(':scope > .fsx-list'); if (!list) return;
+      list.querySelectorAll('a.fsx-row').forEach(function (a) {
+        if (a.classList.contains('fsx-grp-h') || !a.fsIt || !a.fsIt.r) return;
+        var it = a.fsIt, txt = plain(it.f.why);
+        if (doneLike(txt) || doneLike(nxNow(txt))) { out.push(it); return; }
+        if (k === 'external' && isAiWho(it.who, it.f.waitFor)) { it.nxMoved = true; its.doing.push(it); return; }
+        if (k === 'wait' && /codex|claude|子线/i.test((it.who || '') + ' ' + (it.f.waitFor || ''))) { it.nxMoved = true; its.doing.push(it); return; }   // 卡着的若是在等 Codex / 子线:同上,不算卡着(排在本线别的事后面的仍留在卡着,示意图 客户项目甲 1739 / 9aa6 即如此)
+        its[k].push(it);
+      });
+    });
+    // 从卡着 / 在等别人挪进来的行(等 AI 的)排在在推进原有各行之后:原块的次序是 kit 自己排的,不打乱;也不整批堆在最前
+    its.doing = its.doing.filter(function (it) { return !it.nxMoved; }).concat(its.doing.filter(function (it) { return it.nxMoved; }));
+    var OPEN_K = 'fsx-open|' + location.pathname + '|';
+    function oGet(k) { try { return localStorage.getItem(OPEN_K + k) === '1'; } catch (e) { return false; } }
+    function oSet(k, v) { try { if (v) localStorage.setItem(OPEN_K + k, '1'); else localStorage.removeItem(OPEN_K + k); } catch (e) {} }
+    ['wait', 'external', 'doing'].forEach(function (k) {
+      var b = B[k]; if (!b) return;
+      var rows = its[k].map(function (it) { return colRow(it, k === 'doing' ? 'doing' : 'wait'); });
+      rows = rows.filter(function (a) { return a.nxRed; }).concat(rows.filter(function (a) { return !a.nxRed; }));
+      Array.prototype.forEach.call(b.querySelectorAll(':scope > .fsx-list, :scope > .fsx-more, :scope > .fsx-empty'), function (x) { x.remove(); });
+      b.classList.remove('fsx-open', 'fsx-wnew');
+      var hasFold = !!b.querySelector(':scope > .fsx-wfold'), red = rows.some(function (a) { return a.nxRed; });
+      var num = b.querySelector('.fsx-num'), hs = b.querySelector('.fsx-ht strong'), hn = b.querySelector('.fsx-ht small');
+      if (num) num.textContent = rows.length;
+      if (k === 'wait' && hs) { hs.textContent = '真卡着 ' + rows.length + ' 件' + (cx.obs ? ' · 观察中 ' + cx.obs : ''); if (hn) hn.textContent = ''; }
+      if (k === 'external' && hs) { hs.textContent = '在等别人 ' + rows.length + ' 件'; if (hn) hn.textContent = ''; }
+      if (k !== 'doing') {
+        b.classList.remove('fsx-red', 'fsx-amber', 'fsx-teal', 'fsx-hot');
+        b.classList.add(red ? 'fsx-red' : (k === 'wait' ? 'fsx-amber' : 'fsx-teal')); if (red) b.classList.add('fsx-hot');
+      }
+      if (rows.length) b.classList.remove('fsx-zero'); else if (!hasFold || k !== 'doing') b.classList.add('fsx-zero');
+      var anchor = b.querySelector(':scope > .fsx-wfold');
+      // 折叠里的行(「N 件修完了、等到点自动核」「定了日子、到时再看的 N 件」)点开也是分栏,不再露旧样子的「已顺延 N 次,原定 未记录」
+      Array.prototype.forEach.call(b.querySelectorAll(':scope > .fsx-wfold > .fsx-wfold-l > a.fsx-row'), function (a0) {
+        if (!a0.fsIt || !a0.fsIt.r || a0.classList.contains('nx-row')) return;
+        try { a0.parentNode.replaceChild(colRow(a0.fsIt, 'watch'), a0); } catch (e) { try { console.warn('fsCols fold', e); } catch (_) {} }
+      });
+      if (!rows.length) {
+        b.insertBefore(el('div', 'fsx-empty', k === 'wait' ? (cx.obs ? '没有真卡着的事。' : '没有卡着的事。') : k === 'external' ? '没有在等别人的事。' : (hasFold ? '此刻没有正在动的事。' : '此刻没有在推进、也没有定了日子再做的事。')), anchor);
+        return;
+      }
+      var list = el('div', 'fsx-list');
+      rows.forEach(function (a, i) { if (i >= SHOW) a.classList.add('fsx-over'); list.appendChild(a); });
+      b.insertBefore(list, anchor);
+      if (rows.length > SHOW) {
+        var more = el('button', 'fsx-more'); more.type = 'button';
+        var setO = function (o) { if (o) b.classList.add('fsx-open'); else b.classList.remove('fsx-open'); more.textContent = o ? '收起' : '再看 ' + (rows.length - SHOW) + ' 件'; more.setAttribute('aria-expanded', o ? 'true' : 'false'); };
+        setO(oGet(k));
+        more.addEventListener('click', function (ev) { ev.preventDefault(); var o = !b.classList.contains('fsx-open'); setO(o); oSet(k, o); });
+        b.insertBefore(more, anchor);
+      }
+    });
+    if (out.length) {
+      var sec = el('section', 'fsx-blk fsx-zero nx-out'), fd = el('div', 'fsx-wfold'), oh = el('button', 'fsx-wfold-h nx-out-h'), ol = el('div', 'fsx-wfold-l');
+      oh.type = 'button';
+      out.forEach(function (it) {
+        var a = el('a', 'fsx-row nx-row nx-out-row'); a.href = '#' + (it.r.id || ''); a.title = rowTitleText(it.r);
+        a.addEventListener('click', function (ev) { ev.preventDefault(); jumpToRow(it.r); });
+        a.appendChild(el('span', 'nx-t', rowName(it.r, it.title || rowTitleText(it.r))));
+        var s = ownNow(plain(it.f.why));   // 1207:只认「现状:」那栏,见 ownNow
+        if (s) a.appendChild(el('span', 'nx-foot', s));   // 1207 readable:没写现状就只露事名,不画「没写现状」
+        deidNode(a);
+        ol.appendChild(a);
+      });
+      var setF = function (o) { if (o) fd.classList.add('fsx-wfold-open'); else fd.classList.remove('fsx-wfold-open'); oh.textContent = '另有 ' + out.length + ' 件做完待你验收或已搁置 ' + (o ? '▴' : '▸'); oh.setAttribute('aria-expanded', o ? 'true' : 'false'); };
+      setF(false);
+      oh.addEventListener('click', function (ev) { ev.preventDefault(); setF(!fd.classList.contains('fsx-wfold-open')); });
+      fd.appendChild(oh); fd.appendChild(ol); sec.appendChild(fd); grid.appendChild(sec);
+    }
+    // ⭐⭐ 1205 首屏进展收成一句话(负责人 12-04 23:0x 两处原话 —— 客户项目甲-总控:「我问你的问题，从来状态板上都没有结论……这个状态板上这件事情是不是腐烂了」;
+    //   示例-选品:「很多事情我回复了，好像也没有进展啊」「什么18个推进的，5个在等别人的……一下子给我写个十八九个，我觉得这个也太难看懂了」)。
+    //   以他 12-04 这两句为准,改掉 11-16 他在复盘页选的「真卡着 N · 观察中 M」块头(那是当时他选的,现在他嫌难懂)。
+    //   首屏 = 左「要你做的」(不动,11-13 / 11-14 定的)+ 右「进展」一块:
+    //     ① 一句人话:「手上在办 N 件。最近 3 小时 X 件有新进展,最新 HH:MM;今天做完 D 件;Y 件拖久了,标红排在最前。」不出现 真卡着 / 观察中 / 在推进 这类计数术语;
+    //     ② 标红的(超期 / 等太久 / 要你出手,同 nxTag 的红,一个不藏)排最前,按原来的分栏画;
+    //     ③ 最近动过的(rowMovedAt / projMv:data-txt-at → data-upd,子线投影取子板里晚的;只是首次记账 fp0 不算进展)按时间新的在前,一行一件:
+    //        标签 + 事名 + 现状那一句。3 小时内动的标「新进展 · HH:MM」(青),更早的标「今天 18:52」(灰)——永远露最新的 5 件,3 小时内超过 5 件就全列、多的收在「再看另 N 件」;
+    //        3 小时一件都没有 ⇒ 那句话照实写「最近 3 小时没有新进展,最近一次是 …」(12-04 那 4 小时空档就会这样摆在他眼前,而不是什么都不显示);
+    //     ④ 其余(没露出来的、不标红的)连同原来三块整个收进一行「其余 N 件照常在办 —— 按卡着 / 在等别人 / 在推进分开看 ▸」,点开就是原来三块,一字不少。
+    //   ⏳ 未验证:3 小时是估的(依据只有 12-04 那次 4 小时没看到进展);12-11 看各板这句话的读数,常年 0 或常年等于在办件数就调。
+    //   「进展」= 各线 row --say / --ack 写进行上的时间(board.py touch 记的 data-txt-at / data-upd),和「上次动」同一个数,不另记一套已读 / 看过。
+    //   只改显示:分块规则、计数、台账不动;出错由调用处吞掉,退回 1203 分栏的样子。暂停的线不画(照旧「这条线暂停了」一句)。
+    //   否过什么:
+    //     ⛔ 按「他上次看板」算新旧(localStorage 记上次打开时间)—— 面板常开、自动刷新,判不了他看没看(1020 撤「你上次发话」同一个理由);
+    //        面板被桌面端回收重建 localStorage 也会丢(0907 已读丢失同一个坑)。按钟点算,谁打开都是同一个答案。
+    //     ⛔ 按「今天动过」算(第一版)—— 客户项目甲 板 12-04 23:13 实测:在办 58 件里 55 件今天动过,「今天 55 件有新进展」等于没说;
+    //     ⛔ 只列 3 小时内的 —— 早上开板一件都没有,读着像全线停了;所以列表永远露最新 5 件,窗口只管标签和那句话里的数。
+    //     ⛔ 把做完的行也列进「新进展」—— 1113 定了首屏不画最近做完(验收卡在「要你的」);做完的只在那句话里带一句「今天做完 N 件」,行在台账里。
+    //     ⛔ 直接删掉三块 —— 他点开还要能按卡着 / 在等别人分开看;三块整个挪进折叠,不重画、不丢行。
+    //     ⛔ 把三块嵌进「进展」那一块里 —— `.fsx-blk:not(.fsx-open) .fsx-over` 会被外层没展开的块藏掉里层的行;折叠放在块外面。
+    if (cx.b1 && !cx.paused) fsDigest();
+    function fsDigest() {
+      var DG_MS = 18e5, KEY = OPEN_K + 'digest-rest';
+      var seenR = typeof Set === 'function' ? new Set() : null, all = [];
+      [['wait', B.wait], ['external', B.external], ['doing', B.doing]].forEach(function (p) {
+        var b = p[1]; if (!b) return;
+        Array.prototype.forEach.call(b.querySelectorAll('a.fsx-row'), function (a) {
+          if (a.classList.contains('fsx-grp-h')) return;
+          var it = a.fsIt; if (!it || !it.r || (seenR && seenR.has(it.r))) return;
+          if (seenR) seenR.add(it.r);
+          var inFold = !!(a.closest && a.closest('.fsx-wfold-l'));
+          all.push({ it: it, grp: inFold ? 'watch' : p[0] });   // 1207:红不再沿用分块的 nxRed(那里含「等太久」),见下面 dgRed
+        });
+      });
+      if (!all.length) return;
+      var moved = function (x) { var mv = x.it.mv; return mv && mv.t !== null && mv.src !== 'fp0' ? mv.t : null; };
+      var now = cx.now;
+      // ⭐ 1207 复核四轮 ②(独立冷读:三问能答 16/28):「等你」只认「要你的」里真有一张没点的卡挂着这一行 ——
+      //   卡用「#row-<行号>」/ data-accept-rows 链着它、行上 data-you-card 点名它、或 --wait-for 里写了它的卡号(内容助理板那种)。
+      //   键:行号 / 'card:'+卡号 → 卡的种类(accept 验收卡 / asked 回答卡 / ask 要你定的卡),种类只决定下面那句写「要你验收 / 看回答 / 定」。
+      //   否过什么:⛔ 行上 data-you=定 / 做 / 催 就算「等你」(原来的做法)—— 冷读实测有 --you 却没挂卡的行,首屏写「等你定」他去「要你的」找不到卡;
+      //     这种行不标,交那条线补卡或改字段(见 readable-1207 rewrite-list)。⛔ 只认作者挂的卡、不认验收 / 回答卡 —— 那两种也是摆在他面前没点的,同样在等他。
+      var onCard = {};
+      Array.prototype.forEach.call(document.querySelectorAll('article.card'), function (cd) {
+        var ck = cd.getAttribute('data-ack') || '';
+        if (!inYours(cd) || cd.classList.contains('ans-done') || cd.getAttribute('data-drop') === '1'
+          || /^(stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-|yours-empty)/.test(ck)) return;
+        var kind = cd.getAttribute('data-accept') === '1' ? 'accept' : cd.getAttribute('data-asked') === '1' ? 'asked' : 'ask';
+        var put = function (k) { if (k && !onCard[k]) onCard[k] = kind; };
+        Array.prototype.forEach.call(cd.querySelectorAll('a[href^="#row-"]'), function (a) { put(a.getAttribute('href').slice(5)); });
+        (cd.getAttribute('data-accept-rows') || '').split(/\s+/).forEach(put);
+        if (ck) put('card:' + ck);
+      });
+      function cardOf(it) {   // 这一行挂在「要你的」哪种卡上;没有 ⇒ ''
+        var f = it.f, r = it.r; if (!f.open) return '';
+        var k = onCard[r.getAttribute('data-ack') || ''] || onCard['card:' + (r.getAttribute('data-you-card') || '')];
+        if (k) return k;
+        var wk = (f.waitFor || '').match(/ask-[0-9a-f]{8}/g) || [];
+        for (var i = 0; i < wk.length; i++) if (onCard['card:' + wk[i]]) return onCard['card:' + wk[i]];
+        return '';
+      }
+      // 1207 红只给两种:要他动手 / 过了预计日(见下面 1207 那段)
+      function dgRed(it) {
+        var f = it.f, m, ck = cardOf(it);
+        if (ck) return { you: 1, label: ck === 'accept' ? '要你验收' : ck === 'asked' ? '要你看回答' : (BALL_HIS[f.you || ''] && YOU_K[f.you || '']) || '要你看卡' };
+        // ⭐ 1208 机器报警行(ntc-,机器自己写、要你:不用)球不在他身上 ⇒ 不标红(负责人 12-08:四条「收到一条待核对的报警」全标红「过了预计 1 天」,
+        //   全是机器误报)。报警真要他管时机器会挂卡,上面 cardOf 那条照样标红。
+        //   否过什么、为什么:⛔ 只把晚上报的预计日改到次日 —— 第二天没人收照样红,红的仍是他管不了的事。
+        if (/^ntc-/.test(it.r.getAttribute('data-ack') || '') && !BALL_HIS[f.you || '']) return null;
+        var wd = /^日子\s*[:：]\s*(\d{1,2})-(\d{1,2})/.exec(f.waitFor || ''), wdt = wd ? mdDate(wd[1], wd[2], 'near') : null;
+        // ⭐ 1208 等的日子早于预计日 = 挪预计日时漏改的旧日子(负责人 12-08 本线 r1128-c9ab:等 12-06、预计 12-12,标「过了预计 2 天」)⇒ 按预计日判。
+        //   否过什么、为什么:⛔ 取两个日子里早的那个 —— 就是这次的错;写板端(board.py _wait_day_stale)同时改掉 / 拒写,lint 报存量。
+        if (wdt !== null && f.eta !== null && f.eta > wdt) wdt = null;
+        // 1207 复核 ⑥:行上写着「12-05 再看」(--wait-for 日子:12-05 …)而 12-05 已过 ⇒ 也算过了预计 —— 首屏那一行显示的就是这个日子,
+        //   不红就是头部说「没有过了预计的事」、下面一行却摆着过去的日子。放在「观察中」之前:观察中只看预计日,预计日写晚了也挡不住这条。
+        if (f.open && wdt !== null && wdt < t0) { var wl = Math.max(1, Math.round((t0 - wdt) / DAY_MS)); return { late: wl, label: '过了预计 ' + wl + ' 天' }; }
+        // 观察中(稳定运行、等到点自动核)、在等一个还没到的日子(--wait-for 日子:MM-DD …)⇒ 不红,哪怕预计日写早了
+        if (isObserving(it.r, f)) return null;
+        if (wdt !== null && wdt >= t0) return null;
+        if (f.open && f.late > 0) return { late: f.late, label: '过了预计 ' + f.late + ' 天' };
+        if ((m = /日子 \S+ 过了 (\d+) 天没核|过了预计 (\d+) 天/.exec(String(it.chip || '')))) return { late: +(m[1] || m[2]), label: '过了预计 ' + (m[1] || m[2]) + ' 天' };
+        return null;
+      }
+      // ⭐⭐ 1205 他亲口说的排最前(负责人 12-04 23:5x 在 客户项目甲-总控:「我到现在都不知道，到底快速模式这个事情现在是关了吗……
+      //   在推进的有34项，我怎么可能34条一个个去读呢」)。⇒ 「最近的进展」里,他亲口交代 / 提问的行排在其他行前面;
+      //   他说了超过 2 小时、这一行既没做完、也没有挂到「要你的」的卡(回答卡 / 验收卡 / 要他定的卡)⇒ 标红「你 HH:MM 说的,还没结论」。
+      //   认法(只读行上现成的):data-asked="1"(board.py 记的「你问的」)或标题里有「你(日子)(钟点)说 / 问 / 截图问 / 交代 / 让 / 要求」
+      //   (「12-04 15:4x 你说:」「经 X 线:你 12-02 17:4x 问」「你问的」「你交代的」都是这个形状;「录屏里说」「刘童反馈」不是他说的,不算)。
+      //   说的时刻:标题里写了钟点就照抄那几个字(「15:4x」),没写取 data-created(没有退 data-fp0);算「超过 2 小时」用 data-created / data-fp0
+      //   (落行一定晚于他说的那一刻 ⇒ 只会少标、不会错标)。不是今天的前面带日子(「你 12-03 14:30 说的」)。
+      //   「有卡」= 「要你的」里作者挂的卡(不算机器汇总卡)用 data-accept-rows 或「#row-<行号>」链着这一行,或行上 data-you-card。
+      //   总露出 ≤ DG_VIS 7 行(1207 起:标红的全部先露 → 他说的 → 最近进展),多的收进「其余 N 件」。
+      //   否过什么:
+      //     ⛔ 「有现状 / 有下一步就算有结论」—— 他 12-04 那句话就是现状写了一大堆、他仍不知道「关了没」;结论 = 做完或把卡摆到他面前。
+      //     ⛔ 把「在等你定」的行(data-you=decide)也标「还没结论」—— 挂了要他定的卡就是 AI 这边给了结论、球在他那边,卡在「要你做的」里。
+      //     ⛔ 靠标题前缀「你问的 / 你交代的」猜 —— 实测 客户项目甲 / 示例-选品两块板没有一行以它打头;data-asked 是 board.py 记的,优先用它,标题只补没记的老行。
+      //     ⛔ 他说的行全部露出 —— 客户项目甲 实测 20 多件,全露等于把台账搬上首屏;按「还没结论的在前、新说的在前」露前几件,其余收着、件数写进那句话。
+      var HIS_MS = 2 * 36e5, DG_VIS = 7;
+      var HIS_RE = /(?:^|[\s:：,，、;；(（「])你\s*(?:(\d{2}-\d{2})\s*)?(\d{1,2}:\d[\dx])?\s*(?:截图|当面|亲口|在群里|私聊|语音)?(说|问|交代|让|要求)/;
+      var HIS_PRE = /(?:(\d{2}-\d{2})\s*)?(\d{1,2}:\d[\dx])[^:：「」]{0,12}?你\s*(?:截图|当面|亲口|在群里|私聊|语音)?(?:说|问|交代|让|要求)/;
+      var carded = typeof Set === 'function' ? new Set() : null;
+      if (carded) Array.prototype.forEach.call(document.querySelectorAll('article.card'), function (cd) {
+        if (!inYours(cd) || /^(stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-|yours-empty)/.test(cd.getAttribute('data-ack') || '')) return;
+        (cd.getAttribute('data-accept-rows') || '').split(/\s+/).forEach(function (k) { if (k) carded.add(k); });
+        Array.prototype.forEach.call(cd.querySelectorAll('a[href^="#row-"]'), function (a) { carded.add(a.getAttribute('href').slice(5)); });
+      });
+      // ⭐ 1207 复核 ③(独立冷读判「你说 / 你问」标错):事名后的小灰字只按行上真实字段标 ——
+      //   data-asked="1"(board.py row --asked 记的)才写「你问」;标题以他交代的形状打头(「你说 / 你交代 / 你让 / 你要求」,board.py _HIS_SAY_TITLE 同族)写「你说」;
+      //   别线转来的(标题「经 X 线:」「MM-DD 某某私聊·经 X:」「X 转述 / 转来」)写「经 X」;都取不到 ⇒ 不标。
+      //   否过什么:⛔ 标题里「你 … 问」就写「你问」(原来的做法)—— 12-07 客户项目甲 / 示例-选品 有 data-asked 的行标题写「你说」、标题写「你问」的行又没记 --asked,
+      //     两套对不上就是冷读说的「标错」;以字段为准,字段没有的不猜。
+      //   1207 复核四轮 ⑧:「你说」也撤 —— 行上没有记「他说的」字段,标题形状是作者随手写的(冷读仍判标错);只剩 data-asked 的「你问」和标题里写明的「经 X」。
+      var SRC_VIA = /^(?:\d{2}-\d{2}\s*)?(?:\d{1,2}:\d[\dx]\s*)?(?:[^:：·・]{0,12}[·・])?经\s*([^:：(（#【\s][^:：(（#【]{0,23})/;
+      var SRC_FWD = /^[（(]?([^\s:：（）()#]{2,10}?)(?:转述|转来)/;
+      function srcOf(r) {
+        if (r.getAttribute('data-asked') === '1') return '你问';
+        var title = rowTitleText(r).replace(/^\s+/, ''), m;
+        if ((m = SRC_VIA.exec(title)) || (m = SRC_FWD.exec(title))) {
+          var x = m[1].replace(/\s*v\d+(?:\.\d+)*[\s\S]*$/, '').replace(/\s*线\s*$/, '').trim();
+          return x && Array.from(x).length <= 12 && !/^r\d{4}-/.test(x) ? '经 ' + x : '';   // 「经 X」照旧空一格(与事名分开);整体不折行见 kit.css .fsx-dg-when
+        }
+        return '';
+      }
+      function hisOf(r) {
+        var title = rowTitleText(r), m = HIS_RE.exec(title), asked = r.getAttribute('data-asked') === '1';
+        if (!m && !asked) return null;
+        var at = stampMs(r.getAttribute('data-created')); if (at === null) at = stampMs(r.getAttribute('data-fp0'));
+        var pre = m && !m[2] ? HIS_PRE.exec(title) : null;   // 「12-04 15:4x 你说」「11:17 会上提到、你说」:钟点写在「你」前面
+        if (pre) m = [m[0], pre[1], pre[2], m[3]];
+        var md = m && m[1] ? m[1] : (at !== null ? fmtMD(at) : ''), clock = m && m[2] ? m[2] : (at !== null ? hm(at) : '');
+        // 1207 复核四轮 ④:时间格不出「18:1x」这种模糊钟点 —— 模糊的只写日子(今天也写 12-07);日子统一 MM-DD
+        if (/x/.test(clock)) clock = '';
+        md = padMD(md);
+        var when = md && (md !== fmtMD(t0) || !clock) ? md : clock;   // 不是今天(或钟点模糊)写日子,今天写钟点
+        var ack = r.getAttribute('data-ack') || '';
+        var hasCard = !!r.getAttribute('data-you-card') || !!(carded && ack && carded.has(ack));
+        return { at: at, when: when.trim(), md: md, verb: (m ? m[3] : '问') === '问' ? '问' : '说',
+          open: !hasCard && at !== null && now - at > HIS_MS && r.getAttribute('data-status') !== 'watch' };
+      }
+      var hm = function (t) { var d = new Date(t); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); };
+      all.forEach(function (x) { x.his = hisOf(x.it.r); x.red = dgRed(x.it); });
+      // ⭐⭐⭐ 1207 「最近的进展」改成一眼读得懂(负责人 12-07 15:2x 在示例-选品:「你这个最近的进展啊，这个也太多太多……这都什么玩意？……
+      //   你这玩意能是你人能看的东西吗？」)。12-07 那块板的四处毛病和这里的改法:
+      //   ① 头部一段塞了 6 个数(在办 / 你说过 / 过 2 小时 / 3 小时 / 今天做完 / 拖久)⇒ 只留一句:有标红的写「先看「哪件」:为什么红」,
+      //      没有写「没有要你动手、也没有过了预计的事」+ 最近一次进展的钟点;左边那个大数字一并去掉。
+      //   ② 7 行全标红「你 X 问的,还没结论」,最老到 11-28 ⇒ 红只给两种:要他动手(行上标着要你定 / 做 / 去催 / 出手,或等他却没挂卡)
+      //      和过了预计日(rowFacts 的 late,或机器标的「日子 X 过了 N 天没核」「过了预计 N 天」);他说过的照旧排在前面,标签灰底。
+      //   ③ 每行下面那句是从行文字里按分数挑的一句、常和标题对不上 ⇒ 只认作者写的「现状:」那栏(ownNow)+ 行上的在等谁(data-wait-for);
+      //      没写现状就照实写「没写现状」,不挑句。
+      //   ④ 「再看另 N 件」套「其余 N 件照常在办」套三块各自的「再看 N 件」⇒ 只剩一层「其余 N 件 ▸」,点开一次全露,按卡着 / 在等别人 / 在推进 / 定了日子分段。
+      //   原来三块(卡着 / 在等别人 / 在推进)照旧生成、藏起来不显示(别处代码还按 id 找它们;暂停的板照旧画三块)。
+      //   否过什么:
+      //     ⛔ 只把「还没结论」改成灰色、别的不动 —— 头部 6 个数和截句才是「读不出该看哪件」的主因,单改颜色不解决;
+      //     ⛔ 「他说过超过 2 小时」也算红 —— 12-07 那 7 行就是这样红的,红色失去意义;结论没给但没过预计、也不要他动手,不该红;
+      //     ⛔ 拿 data-eta-what(下一步交什么)顶替现状 —— 那是「要交什么」不是「现在到哪」,混着显示他分不清做没做到;
+      //     ⛔ 把三块整个删掉 —— 别的函数还按 #fsx-host-wait / -doing 取块,且暂停的板只画三块;只藏不删。
+      var reds = all.filter(function (x) { return x.red; }).sort(function (a, b) {
+        return ((b.red.you || 0) - (a.red.you || 0)) || ((b.his ? 1 : 0) - (a.his ? 1 : 0)) || ((b.red.late || 0) - (a.red.late || 0));
+      });
+      var his = all.filter(function (x) { return !x.red && x.his; }).sort(function (a, b) { return (b.his.open - a.his.open) || ((b.his.at || 0) - (a.his.at || 0)); });
+      var calm = all.filter(function (x) { return !x.red && !x.his && moved(x) !== null; }).sort(function (a, b) { return moved(b) - moved(a); });
+      var vis = [], inVis = typeof Set === 'function' ? new Set() : null;
+      var take = function (x) { if (vis.length >= DG_VIS || (inVis && inVis.has(x))) return; vis.push(x); if (inVis) inVis.add(x); };
+      // 1207 复核:头部写「标红的共 10 件」、列表只露 4 件红的,另 6 件折进「其余 30 件」,他找不到 ⇒ 红行全部先露(到 DG_VIS 为止),再放他说过的非红行;
+      //   红行超过 DG_VIS 时头部明说「标红 N 件,这里先列 M 件」(M = 实际露出的红行数)。否过:⛔ 红行单独再给一个上限(原 RED_SHOW 4)—— 头部的数和看得见的红行对不上
+      reds.forEach(take); his.forEach(take); calm.forEach(take); all.forEach(take);   // 最后一轮补没记过动静的,别让列表空着
+      var redVis = vis.filter(function (x) { return x.red; }).length;
+      var say;
+      if (reds.length) {
+        var r0 = reds[0], n0 = rowName(r0.it.r, r0.it.title || rowTitleText(r0.it.r));
+        say = '先看「' + n0 + '」:' + redSay(r0) + (reds.length > redVis ? '(标红 ' + reds.length + ' 件,这里先列 ' + redVis + ' 件)'
+          : reds.length > 1 ? '(标红的共 ' + reds.length + ' 件)' : '') + '。';
+      } else say = null;   // 见下面 shownLatest:列表画完再填
+      // 头部和每行的状态字同一口径(1207 复核 ②⑥):红的只有「等你」和过了预计;头部写「等你定 / 等你做」,行上状态字写「等你」、下面一句写「要你定」
+      function redSay(x) { return x.red.you ? '等' + String(x.red.label || '要你看卡').replace(/^要?你/, '你') : x.red.label; }
+      // 1207 复核四轮 ⑦:模板拼「在等 / 等 / 经」后面接中文不留空格(「在等状态板」);接英文、数字照旧空一格(「在等 PR #5736」)
+      function cjkJoin(a, b) { return a + (/[\u4e00-\u9fff]$/.test(a) && /^[\u4e00-\u9fff「『“（(]/.test(b) ? '' : ' ') + b; }
+      // 1207 复核四轮 ④:日子统一写成 MM-DD(看板现行主流 12-07)。只改像日子的「12-7」;后面跟量词的是范围(「3-5 个」「8-10 天」),不动
+      function padMD(t) {
+        return String(t || '').replace(/(^|[^\d\w#.\/-])(\d{1,2})-(\d{1,2})(?![\d%.\-:])(?!\s*(?:个|件|天|次|元|块|号|小时|分钟|周|月|年|人|条|张|款|份|倍|行|页|万|千|百|岁|折|[kKwWmM]))/g, function (all, p, mm, dd) {
+          var M = +mm, D = +dd; if (M < 1 || M > 12 || D < 1 || D > 31) return all;
+          return p + ('0' + M).slice(-2) + '-' + ('0' + D).slice(-2);
+        });
+      }
+      // ⭐ 1207 复核 ①:等日子的尾巴统一成「M-D 再看:<为什么>」。日子先取 --wait-for「日子:MM-DD …」打头的那个,没有就取预计日 data-eta
+      //   (board.py 的写法本来就是 --wait-for "日子:<为什么>" 配 --eta);两个都取不到 ⇒ 这一段不显示。原因里再出现今天 / 明天 / 昨天的日子改成字,
+      //   不把两个日子连着写(12-07 客户项目甲「定了日子:12-08 12-07 晚上…」「定了日子:客户 17:30 …」)。
+      //   否过什么:⛔ 原样显示「定了日子:」+ 原文 —— 原文没日子就成了「定了日子:17:30」,原文以日子打头就成了两个日子连写;
+      //     ⛔ 取不到日子写「日子未定」—— 那是给写板的人看的毛病,他看到没用;缺日子由写板拒写管。
+      function dayParts(it) {   // --wait-for「日子:」⇒ { tag: '12-08 再看', why, full };不是等日子或取不到日子 ⇒ null
+        var f = it.f, wf = (f.waitFor || '').trim();
+        if (!/^日子\s*[:：]/.test(wf)) return null;
+        wf = wf.replace(/^\s*日子\s*[:：]\s*/, '');
+        var m = /^(\d{1,2})-(\d{1,2})(?![\d:])\s*/.exec(wf), d = null;
+        if (m) { d = mdDate(m[1], m[2], 'near'); wf = wf.slice(m[0].length); }
+        if (d !== null && f.eta !== null && f.eta > d) d = f.eta;   // 1208:等的日子早于预计日 = 漏改的旧日子,显示预计日(和 dgRed 同一判法)
+        if (d === null) d = f.eta;
+        if (d === null) return null;
+        var rel = function (t) { var k = Math.round((t - t0) / DAY_MS); return k === 0 ? '今天' : k === 1 ? '明天' : k === -1 ? '昨天' : null; };
+        var why = noParen(humanWait(wf.replace(/^[\s,，:：、·]+/, ''))).replace(/(^|[^\d])(\d{1,2})-(\d{1,2})(?![\d:])\s*/g, function (all, p, mm, dd) {
+          var t = mdDate(mm, dd, 'near'), w = t === null ? null : rel(t); return w ? p + w : all;
+        }).replace(/^[\s,，:：、·]+/, '').trim();
+        var pre = /^(?:之前|以前|前)\s*/.exec(why);   // 「日子:12-11 前再定…」⇒「12-11 前再看:再定…」,不写成「12-11 再看:前再定…」
+        if (pre) why = why.slice(pre[0].length);
+        why = padMD(why);
+        var tag = fmtMD(d) + (pre ? ' 前再看' : ' 再看');
+        return { tag: tag, why: why, full: tag + (why ? ':' + why : '') };
+      }
+      function waitTxt(it) {   // --wait-for 里等的是什么(不带「在等」);没写、或是等日子 ⇒ ''
+        var wf = (it.f.waitFor || '').trim();
+        if (!wf || /^日子\s*[:：]/.test(wf)) return '';
+        var hw = noParen(humanWait(wf.replace(/^在?等(?![到了待])\s*/, '')));
+        //   等自己的子线 / Codex 而话里没写「AI 帮手」⇒ 补一句是 AI 帮手在做(1207 复核 ② 三轮:话里已有就不叠)
+        if (isAiWho('', wf) && !/AI 帮手/.test(hw)) hw = 'AI 帮手在做:' + hw;
+        return padMD(hw);
+      }
+      // ⭐⭐ 1207 复核四轮 ①(独立冷读:三问能答 16/28,标签推错是主因):事名前的标签只留推得准的四种,全从行上的真字段来 ——
+      //   等你(「要你的」里有一张没点的卡挂着这一行,见 cardOf)· 过了预计 N 天(预计日 / 再看的日子已过)·
+      //   等 X(--wait-for 写了等谁)· MM-DD 再看(--wait-for「日子:」)。推不出 ⇒ 不加标签。头部那句和这里同一个 x.red。
+      //   下面那句的灰尾巴只补标签没说完的(等的那件事 / 为什么那天再看 / 要你定还是验收),标签说过的不再说。
+      //   否过什么:⛔「在修 / 好了 / 坏着 / 等日子」从 data-status 推(二、三轮的做法)—— 行的 status 常年不准:做完的、在等人的、停下的都标在做(doing),
+      //     冷读看到「在修」、正文却是「已合入」,推错比不标更糟;「还没开工」(todo)同理,一并撤。
+      //     ⛔ 标签写「等别人」—— 不说等谁他还得读下一行;--wait-for 有就写出来(太长的写「在等」+ 尾巴)。
+      function tagOf(x) {
+        var it = x.it, wt, dp, m;
+        if (x.done) return { tag: '', wait: '' };
+        if (x.red && x.red.you) return { tag: '等你', wait: x.red.label };
+        wt = waitTxt(it); dp = dayParts(it);
+        if (x.red && x.red.late) return { tag: x.red.label, wait: dp ? dp.full : wt ? cjkJoin('在等', wt) : '', wf: dp ? '' : wt };
+        if (dp) return { tag: dp.tag, wait: dp.why };
+        if (!wt) return { tag: '', wait: '' };
+        if (Array.from(wt).length <= 8) return { tag: cjkJoin('等', wt), wait: '' };
+        //   「同事：货损流程图和看板方案」⇒ 标签「等同事」、尾巴「货损流程图和看板方案」;冒号前是钟点(「16:37 …」)不拆
+        if ((m = /^([^:：\s]{0,7}[^\d:：\s])\s*[:：]\s*(\S[\s\S]*)$/.exec(wt)) && !/AI 帮手/.test(m[1])) return { tag: cjkJoin('等', m[1]), wait: m[2], wf: wt };
+        return { tag: '在等', wait: wt, wf: wt };
+      }
+      // ⭐⭐ 1207 读不下去(readable1207;负责人 12-07 17:3x 看 示例-运维 首屏:「可读性很差……一旦差了以后,我就不想去看这些内容」)。
+      //   同一天下午那版(只取「现状:」整栏)他仍判坏例:整栏 100–200 字的流水被 CSS 两行截成「…」、没写现状的行摆一个虚线框「没写现状」、
+      //   7 行里 5 行顶着青色「新进展 · 17:12」。⇒ 每行只给一句他扫一眼就懂的:
+      //   ① 结论 = 「现状:」那栏 ≤ DG_NOW_MAX 字整栏照抄;更长 ⇒ 取它第一句(句号 / 分号为界,括号里的不算)≤ DG_NOW_MAX 整句;
+      //      还长 ⇒ 「X 已 Y:细节」取冒号前那半句结论;都不行 ⇒ 不出结论,只出状态(长句留在台账那一行,点这一行跳过去看)。
+      //      打头的「12-07 15:3x」是记账时刻,不是结论,去掉。
+      //   ② 状态 = 在等谁(data-wait-for)/ 定了哪天再看;没有结论也没在等 ⇒ 「下一步:」(data-eta-what)/ 状态词。在等自己的 AI 帮手写「AI 帮手在…」。
+      //   ③ 不截成半句:两行 clamp 撤掉(kit.css .fsx-dg-now),长度由 ① 管。
+      //   否过什么:⛔ 继续 clamp 两行 —— 就是截图里的「…」,结论常在第三行之后;
+      //     ⛔ 按字数硬截加省略号 —— 同一个毛病;⛔ 从整段里打分挑一句(nxNow)—— 12-02 诊断 95 行 60 行答非所问;
+      //     ⛔ 没写现状照实写「没写现状」(12-07 下午版)—— 那是给 AI 的提示,他看到没意义;缺现状由写板拒写管(board.py row --now)。
+      var DG_NOW_MAX = 60;   // 依据: 面板约 460px 宽、12.5px 字一行约 30 字,两行放得下;写板 --now 上限 40(board.py ROW_COL_MAX)给旧行留余量
+      function dgGist(it) {
+        var r = it.r, s = projSub(r.getAttribute('data-ack') || '') || ownNow(plain(it.f.why)) || '';
+        if (s === '没写现状') s = '';   // 子线投影取不到「现状:」时回的占位,不当结论
+        s = s.replace(/^\d{2}-\d{2}\s+\d{1,2}:\d[\dx]\s*/, '')
+          .replace(/^按?(?:你|负责人)\s*(?:\d{2}-\d{2}\s*)?(?:\d{1,2}:\d[\dx]\s*)?(?:问|说|定|交代)的?「[^」]{0,60}」\s*[，,]\s*/, '')   // 「(按)你 12-02 问的「…」，」是复述他的话,不是结论(board.py _row_now_shown 同一条)
+          .replace(/\s+/g, ' ').trim();
+        if (!s) return '';
+        var len = function (x) { return Array.from(x).length; };
+        if (len(s) <= DG_NOW_MAX) return s;
+        var first = (sentences(s)[0] || '').replace(/[。；;！!？?\s]+$/, '');
+        //   「返工版已推上:后端单测拆两片,…,测试数 8191 条一条不少」—— 冒号前那半句就是结论、后面是过程和数字 ⇒ 第一句超过一栏(40 字)时只留冒号前那半句
+        //   冒号前那半句不以数字结尾(「已推 16:4x 那版:」里的「16:4x」是时刻不是冒号);1207 三轮:「起步包做好:29 个文件…」原来因冒号后是数字认不出
+        var c = /^([^：:]{3,23}[^\d\s：:])[：:]/.exec(first);
+        if (c && (RESULT_RE.test(c[1]) || /做出来|做完|开通|好了/.test(c[1])) && len(first) > 40) return c[1];
+        if (len(first) > DG_NOW_MAX) first = first.replace(/\s*[（(][^（）()]*[）)]/g, '').trim();
+        if (first && len(first) <= DG_NOW_MAX) return first;
+        // 1207 复核三轮(全机核对:修后 9 行因第一句超 60 字整句不出,只剩「还没开工 / 下一步」,比急修后还少 —— 负责人 12-07 18:5x「那等于没有意义」):
+        //   ⇒ 按逗号分句,从头取完整的分句,凑到不超过 DG_NOW_MAX 为止(在分句边界停,不截半句、不加「…」);第一个分句就超 ⇒ 不出。
+        //   否过什么:⛔ 原样放整句(急修那样)—— 90 字一句在 460px 面板里占三四行,12-07 17:3x 他就是读这种读不下去;⛔ CSS 截两行加「…」—— 截在半句。
+        var parts = [], buf = '', dp = 0;
+        Array.from(first).forEach(function (ch) {
+          if ('「『“（('.indexOf(ch) >= 0) dp++; else if ('」』”）)'.indexOf(ch) >= 0) dp = Math.max(0, dp - 1);
+          if (!dp && '，,'.indexOf(ch) >= 0) { parts.push(buf); buf = ''; } else buf += ch;
+        });
+        parts.push(buf);
+        var got = '';
+        for (var i = 0; i < parts.length; i++) {
+          var nx = got ? got + '，' + parts[i].trim() : parts[i].trim();
+          if (len(nx) > DG_NOW_MAX) break;
+          got = nx;
+        }
+        return len(got) >= 6 ? got : '';
+      }
+      function humanWait(x) {   // 在等 / 下一步里给他看的说法:自己的 AI 帮手不写工具名,「本线」不写
+        return String(x || '').replace(/(?:本线)?(?:派的?|的)?\s*(?:Codex|子代理|subagent)(?![A-Za-z])\s*/gi, function (m, off, str) {   // 前面是数字 / 字母(「16:37 Codex」)留个空格,不粘成「16:37AI」
+            return (off > 0 && /[0-9A-Za-z]/.test(str.charAt(off - 1)) ? ' ' : '') + 'AI 帮手'; })
+          .replace(/^本线\s*/, '').replace(/^子线\s*[·・]\s*/, '').replace(/^(\d{2}-\d{2})\s*(?=[\u4e00-\u9fff])/, '$1 ')
+          .replace(/\s*#(?=[0-9]*[a-f])[0-9a-f]{4}(?![0-9A-Za-z])(?:\s*[（(]在它信箱[）)])?/g, '').trim();   // 「状态板 #7c2e(在它信箱)」:跨线消息编号他看不懂
+      }
+      // 1207 复核 ⑤⑥:行上没有任何字段说球在他那边(不是「等你」),「下一步 / 现状」里却写着「你点了当轮… / 等你定」⇒ 那句是旧的
+      //   (12-07 示例-基建 三行:卡早收了,data-eta-what 还写「你点了当轮私信 / 照办」)。首屏不放这句,免得和头部「没有等你的」打架;
+      //   该改的行进 rewrite-list 交那条线改字段。与 board.py _ROW_YOU_SAID 同一套说法。
+      var YOU_SAID = /(?:等|请|要|需要|还要)你\S{0,4}?(?:定|拍|批|看|点|确认|验收|说|回|选|动手|决定|签|付|填|登)|卡在「要你的」|挂(?:了)?卡|卡已挂|你点|等你\s*[:：]/;
+      //   「跑通后我挂卡 / 到时挂卡让你定 / 还没放行就挂卡给你看」是以后的打算,不是现在要他 ⇒ 照常显示
+      var YOU_LATER = /(?:后|到时|就|再|会|才)\S{0,3}挂(?:了)?卡/;
+      function youNow(t) { return YOU_SAID.test(t || '') && !YOU_LATER.test(t || ''); }
+      function stateOf(it, S, mine) {   // 没有结论时:标签没说完的那段 / 下一步 / 排在别的事后面
+        if (S.wait) return S.wait;
+        // 1207 复核 ⑤:下一步先取正文里作者最近一次写的「下一步:」,没有才退 data-eta-what —— --eta-what 是单独的属性,改 --say 时常不跟着改;
+        //   12-07 示例-基建「同事本周落地短信和AI外呼」正文已写「16:09 已按原文私信同事…下一步:同事在任务卡上回进度」,
+        //   data-eta-what 还停在「12-07 挂发她的原文卡，你点了当轮私信」⇒ 首屏读着像要他今天去点,和头部「没有等你的」打架。
+        var nm = NEXT_RE.exec(plain(it.f.why)), nx0 = nm ? nm[1].split(/\s*(?:[，,·]|\s)\s*要(?:不要)?你\s*[:：]/)[0].replace(/\s*·\s*(?:预计改到|并进了)[\s\S]*$/, '').trim() : '';
+        var nx = humanWait(nx0 || it.r.getAttribute('data-eta-what') || '');
+        if (!mine && youNow(nx)) nx = '';
+        if (nx) return '下一步:' + padMD(noParen(nx));
+        // 1207 复核四轮 ①:不再补「还没开工」(data-status=todo 同样不准);data-after 是写板 --after 记的真字段,照旧
+        return it.f.after ? '排在别的事后面' : '';
+      }
+      // ⭐ 1207 复核五轮 ①②(并排冷读:四轮去重太狠 —— 客户项目甲「客户岗位图」只剩「在等」,丢了在等知识库线;
+      //   示例-基建「售后表做唯一事实源」正文「…做完通知我们」后面又拼一段「· 做完通知」):按分句去重,同一分句只出一次 ——
+      //   ① 尾巴按逗号 / 分号 / 顿号 / 「·」切成分句,一个分句整段原样出现在正文那句里(去掉空格标点后比)才省这一分句;
+      //      分句里只要有一截正文没说过(「知识库线」),整个分句照写,等谁不丢。分句都省光 ⇒ 尾巴不写。
+      //   ② 正文那句自己也按分句去重:后一个分句整段已在前面出现过 ⇒ 不再写(行文里「A · A 的一半」这种拼接)。
+      //   ③ 尾巴过长(> DG_WAIT_MAX 字)⇒ 从头取整分句收短,第一个分句(通常写着等谁)再长也整句留着,不截半句。
+      //   否过什么:⛔ 连着七成相同就整段省(四轮)—— 「知识库线按已有材料改完 PR #218」跟正文「按已有材料改完 PR #218」七成相同,
+      //     等谁被一起省掉;⛔ 正文里出现了尾巴开头那个对象就砍掉开头(四轮 trimDup)—— 砍出「做完通知」这种半句,跟正文重复。
+      var DG_WAIT_MAX = 30;   // 依据:尾巴跟在结论后面,约占一行(460px 面板一行约 30 字)
+      function clauseNorm(t) { return String(t || '').replace(/[\s，,。.;；:：、·・「」『』“”"'()（）]/g, ''); }
+      function clausesOf(t) {   // 按逗号 / 分号 / 顿号 / 「·」切分句;引号括号里的不切
+        var out = [], buf = '', dp = 0;
+        Array.from(String(t || '')).forEach(function (ch) {
+          if ('「『“（('.indexOf(ch) >= 0) dp++; else if ('」』”）)'.indexOf(ch) >= 0) dp = Math.max(0, dp - 1);
+          if (!dp && '，,;；、·・。'.indexOf(ch) >= 0) { out.push(buf); out.push(ch); buf = ''; } else buf += ch;
+        });
+        out.push(buf);
+        return out;   // 分句和分隔符交替:[句, 符, 句, 符, 句…]
+      }
+      function joinClauses(cs) {   // 把留下的分句拼回去,分隔符跟前一个分句走;开头结尾的分隔符去掉
+        var s = '';
+        for (var i = 0; i < cs.length; i += 2) {
+          if (!cs[i].trim()) continue;
+          if (s) s += cs[i - 1] === '·' || cs[i - 1] === '・' ? ' · ' : (cs[i - 1] || '，');
+          s += cs[i].trim();
+        }
+        return s;
+      }
+      function dedupeGist(g) {   // ② 正文自己的分句去重
+        var cs = clausesOf(g), seen = '', keep = [], drop = false;
+        for (var i = 0; i < cs.length; i += 2) {
+          var n = clauseNorm(cs[i]);
+          if (n && n.length >= 2 && seen.indexOf(n) >= 0) { drop = true; keep.push('', cs[i + 1] || ''); continue; }
+          seen += n + '\u0000'; keep.push(cs[i], cs[i + 1] || '');
+        }
+        return drop ? joinClauses(keep) : g;
+      }
+      function trimDup(g, w) {   // ① + ③
+        var G = clauseNorm(g), cs = clausesOf(w), kept = [];
+        if (G && clauseNorm(w) && G.indexOf(clauseNorm(w)) >= 0) return '';
+        for (var i = 0; i < cs.length; i += 2) {
+          var n = clauseNorm(cs[i]);
+          kept.push(n && G.indexOf(n) >= 0 ? '' : cs[i], cs[i + 1] || '');
+        }
+        var out = joinClauses(kept), len = function (x) { return Array.from(x).length; };
+        if (len(out) <= DG_WAIT_MAX) return out;
+        var ks = clausesOf(out), got = '';
+        for (var j = 0; j < ks.length; j += 2) {
+          var nx = joinClauses(ks.slice(0, j + 1));
+          if (got && len(nx) > DG_WAIT_MAX) break;
+          got = nx;
+        }
+        return got;
+      }
+      function nowLine(x, S) {   // 一句结论 · 标签没说完的那段;没有结论 ⇒ 只出那段(见上面 1207 readable)
+        var it = x.it, mine = !!(x.red && x.red.you), d = el('span', 'fsx-dg-now'), g = dedupeGist(padMD(dgGist(it)));
+        if (!mine && youNow(g)) g = '';
+        var w = g ? S.wait : stateOf(it, S, mine), parts = [];
+        if (g && w && w === S.wait && !mine) { var w2 = trimDup(g, w); if (w2 !== w) { w = w2; S = { tag: S.tag, wait: S.wait }; } }   // 改过的不参加「同上」
+        x.shownG = g;
+        if (g) parts.push(document.createTextNode(g));
+        if (w) {
+          var ws = el('span', 'fsx-dg-wait'), dm = /^(\d{2}-\d{2}) /.exec(w);   // 「12-09 再看」的日子不在「12-」处折行(460 宽实拍折过)
+          if (dm) { ws.appendChild(el('span', 'fsx-dg-day', dm[1])); ws.appendChild(document.createTextNode(w.slice(dm[1].length))); } else ws.textContent = w;
+          if (S.wf && w === S.wait) ws.setAttribute('data-wf', w);   // 只有 --wait-for 来的那段参加「同上」(见 dedupeWaits)
+          parts.push(ws);
+        }
+        parts.forEach(function (p, i) { if (i) d.appendChild(document.createTextNode(' · ')); d.appendChild(p); });
+        return d;
+      }
+      function dgRow(x) {
+        var it = x.it, r = it.r, h = x.his, full = it.title || rowTitleText(r), tg = null;
+        var a = el('a', 'fsx-row nx-row fsx-dg-row'); a.href = '#' + (r.id || ''); a.title = full;
+        if (x.red) a.classList.add('fsx-dg-red');
+        if (h) a.classList.add('fsx-dg-his');
+        a.addEventListener('click', function (ev) { ev.preventDefault(); jumpToRow(r); });
+        var t = el('span', 'nx-t');
+        // 1207 复核四轮 ①:标签见 tagOf;红只给等你和过了预计,其余灰;推不出 ⇒ 不出标签。
+        //   1207 readable:「新进展 · 17:12」「今天 18:52」不出 —— 7 行里 5 个青色胶囊,吵且不告诉他哪件好了;列表本来就按最近动过排,最近一次的钟点头部说一次
+        var S = tagOf(x);
+        if (S.tag) {
+          tg = el('span', 'nx-tag fsx-dg-st', S.tag);
+          if (x.red) tg.classList.add('nx-red');
+          t.appendChild(tg);
+        }
+        t.appendChild(document.createTextNode(rowName(r, full)));
+        // 1207 复核五轮 ③(并排冷读:「你说 / 你问」署名不一致):行尾不再写「你问 / 你说」这类署名,他问的那件只留提问那天的日期小灰字
+        //   (他问的事看标题本身是问句就认得出);别线转来的「经 X」照旧(那是出处,不是署名)。
+        //   否过什么:⛔ 按 data-asked 写「你问」(四轮)—— 只有一部分行记了 --asked,同样是他问的,有的标有的不标,读着不一致。
+        var src = srcOf(r);
+        x.shownW = src === '你问' ? (h && h.md) || '' : src;   // 日期统一 MM-DD;今天问的也写日期,不写钟点
+        if (x.shownW) t.appendChild(el('span', 'fsx-dg-when', x.shownW));
+        a.appendChild(t); a.appendChild(nowLine(x, S));
+        deidNode(a); a.fsIt = it; a.nxRed = !!x.red;
+        return a;
+      }
+      // ⭐ 1207 复核四轮 ③:头部「最近一次进展在 HH:MM」取看得见的那几行里最新的时间 —— 行上记的动静(data-txt-at / data-upd)
+      //   和行上写出来的今天的钟点(事名后「18:29 你问」、现状那句里「19:2x 已交 Codex」)一起比,取最晚的;
+      //   模糊钟点(19:2x)按那十分钟的最后一分算、不超过现在 —— 头部永远不早于任何一行显示的时间(冷读:头部写 19:09、下面一行写 19:2x 已交)。
+      //   否过什么:⛔ 取全部在办行里最新的动静(原来的做法)—— 列表外的行他看不见,而且作者写进正文的钟点不进 data-txt-at;
+      //     ⛔ 定好的钟点也算(「每个工作日 18:00 自动出日报」「17:30 下班后」)—— 那是以后的事:前后带「前 / 后 / 起 / 每天 / 预计」的不算,也不扫灰尾巴。
+      var CLK = /(?:(\d{1,2})-(\d{1,2})\s*)?(?<![\d:])(\d{1,2}):([0-5])([\dx])(?!\d)/g;
+      function shownLatest() {
+        var best = null, put = function (t) { if (t !== null && t <= now && (best === null || t > best)) best = t; };
+        vis.forEach(function (x) {
+          put(moved(x));
+          [x.shownG || '', x.shownW || ''].forEach(function (s) {
+            var m; CLK.lastIndex = 0;
+            while ((m = CLK.exec(s))) {
+              var before = s.slice(Math.max(0, m.index - 6), m.index), after = s.slice(m.index + m[0].length, m.index + m[0].length + 4);
+              if (/(?:预计|每天|每日|工作日|定在|约在|到)\s*$/.test(before) || /^\s*(?:前|后|以前|之前|起|开始|下班|截止|准时|自动|再)/.test(after)) continue;
+              if (m[1] && mdDate(m[1], m[2], 'near') !== t0) continue;
+              if (+m[3] > 23) continue;
+              var lo = t0 + (+m[3]) * 36e5 + ((+m[4]) * 10 + (m[5] === 'x' ? 0 : +m[5])) * 6e4;
+              if (lo > now) continue;
+              put(m[5] === 'x' ? Math.min(lo + 9 * 6e4, now) : lo);
+            }
+          });
+        });
+        return best;
+      }
+      var blk = el('section', 'fsx-blk fsx-digest ' + (reds.length ? 'fsx-red' : 'fsx-teal')); blk.id = 'fsx-host-digest';
+      var h = el('div', 'fsx-h'), ht = el('div', 'fsx-ht');
+      ht.appendChild(el('strong', '', '最近的进展'));
+      var sayEl = el('small', 'fsx-dg-say', say || ''); ht.appendChild(sayEl);
+      h.appendChild(ht); deidNode(h); blk.appendChild(h);
+      // ⭐ 1207 复核 ④:同一段 --wait-for 文字在一张列表里出现第二次起 —— 紧挨着上一行 ⇒ 写「同上」,隔开了 ⇒ 省掉(状态字还在)。
+      //   12-07 示例-运维 两行都是「AI 帮手在改杭州重活最多 3 份」。只管 data-wait-for 来的那段(打了 data-wf),「要你定」「下一步:」不算。
+      function dedupeWaits(list) {
+        var seen = {}, prev = null;
+        Array.prototype.forEach.call(list.querySelectorAll(':scope > a.fsx-row'), function (a) {
+          var ws = a.querySelector('.fsx-dg-wait[data-wf]'), k = ws ? ws.getAttribute('data-wf') : null;
+          if (k && seen[k]) {
+            if (prev === k) ws.textContent = '同上';
+            else {
+              var sep = ws.previousSibling, nx2 = ws.nextSibling;
+              if (sep && sep.nodeType === 3 && sep.nodeValue === ' · ') sep.remove(); else if (nx2 && nx2.nodeType === 3 && nx2.nodeValue === ' · ') nx2.remove();
+              ws.remove();
+            }
+          }
+          if (k) seen[k] = 1;
+          prev = k;
+        });
+      }
+      var list = el('div', 'fsx-list');
+      vis.forEach(function (x) { list.appendChild(dgRow(x)); });
+      dedupeWaits(list);
+      if (say === null) {   // 没有标红的:最近一次进展的钟点要等列表画完、知道每行显示了什么时间才定(见 shownLatest)
+        var lt = shownLatest();
+        say = '没有等你的、也没有过了预计的事' + (lt !== null ? ',最近一次进展在' + movedLabel({ t: lt, src: 'shown' }) : '') + '。';
+        sayEl.textContent = say;
+      }
+      blk.appendChild(list);
+      // ④ 其余只有一层:按原来的分块分段列出,点开一次全露;做完待验收 / 已搁置的排最后
+      var restX = all.filter(function (x) { return inVis ? !inVis.has(x) : vis.indexOf(x) < 0; });
+      var GRP = [['wait', '卡着的'], ['external', '在等别人'], ['doing', '在推进'], ['watch', '定了日子、到点再看']];
+      var rest = el('div', 'fsx-dg-rest'), rh = el('button', 'fsx-dg-rest-h'), rl = el('div', 'fsx-dg-rest-l'), rb = el('section', 'fsx-blk fsx-teal fsx-dg-restblk');
+      rh.type = 'button';
+      GRP.forEach(function (g) {
+        var xs = restX.filter(function (x) { return x.grp === g[0]; }); if (!xs.length) return;
+        rb.appendChild(el('div', 'fsx-dg-grp-h', g[1] + ' ' + xs.length + ' 件'));
+        var l = el('div', 'fsx-list'); xs.forEach(function (x) { l.appendChild(dgRow(x)); }); dedupeWaits(l); rb.appendChild(l);
+      });
+      if (out.length) {
+        rb.appendChild(el('div', 'fsx-dg-grp-h', '做完待你验收或已搁置 ' + out.length + ' 件'));
+        var lo = el('div', 'fsx-list'); out.forEach(function (it) { lo.appendChild(dgRow({ it: it, his: null, red: null, done: true })); }); dedupeWaits(lo); rb.appendChild(lo);
+      }
+      rl.appendChild(rb);
+      var keep = el('div', 'fsx-dg-keep'); keep.hidden = true;   // 原来三块 + 「另有 N 件做完」:只藏不删(见上面「否过什么」)
+      [B.wait, B.external, B.doing, grid.querySelector(':scope > .nx-out')].forEach(function (b) { if (b) keep.appendChild(b); });
+      var rGet = function () { try { return Date.now() - (parseInt(localStorage.getItem(KEY), 10) || 0) < DG_MS; } catch (e) { return false; } };
+      var rSet = function (o) { try { if (o) localStorage.setItem(KEY, String(Date.now())); else localStorage.removeItem(KEY); } catch (e) {} };
+      var setR = function (o) {
+        if (o) rest.classList.add('fsx-dg-rest-open'); else rest.classList.remove('fsx-dg-rest-open');
+        rh.textContent = (restX.length ? '其余 ' + restX.length + ' 件' : '另有 ' + out.length + ' 件做完待你验收或已搁置') + ' ' + (o ? '▴' : '▸');
+        rh.setAttribute('aria-expanded', o ? 'true' : 'false');
+      };
+      setR(rGet());
+      rh.addEventListener('click', function (ev) { ev.preventDefault(); var o = !rest.classList.contains('fsx-dg-rest-open'); setR(o); rSet(o); });
+      if (restX.length || out.length) { rest.appendChild(rh); rest.appendChild(rl); }
+      rest.appendChild(keep);
+      // 左列只留「要你做的」,右列 = 进展 + 其余;窄屏叠成一列(同原来两列的排法)
+      Array.prototype.slice.call(grid.children).forEach(function (c) { grid.removeChild(c); });
+      var cl = el('div', 'fsx-col'), cr = el('div', 'fsx-col');
+      cl.appendChild(cx.b1); cr.appendChild(blk); cr.appendChild(rest);
+      grid.appendChild(cl); grid.appendChild(cr);
+      grid.classList.add('fsx-dg-on');
+    }
+  }
   // ⭐⭐⭐ 1013 负责人(状态板 v1.6)首屏四块 —— 他回来开板只问三件:「当前什么事情被卡着,什么事情在推进…还有什么事情需要我去做」
   //   「下一次来的时候,我肯定要能大概提醒我该验收哪些事情」。样板他 10-13 看过,定了全部板直接换上。
   //   ① 要你做的(= 原有「要你的」区,不动)② 待你验收(做完了要他点「通过」的;1114 起并进「要你的」,见下面 1114 第 3 步那段)
@@ -3342,6 +4645,177 @@
     var t = (c.textContent || '').replace(/\s+/g, ' ').trim();
     var m = /^.{6,}?[。;；!！?？]/.exec(t); t = m ? m[0] : t;
     return t.length > FS_CUT ? t.slice(0, FS_CUT) + '…' : t;
+  }
+  // ⭐⭐ 1207 「现在到哪」只认作者写的那一栏(负责人 12-07 15:2x 在示例-选品:「你这玩意能是你人能看的东西吗？」——
+  //   首屏「最近的进展」每行下面那句是从行文字里按分数挑出来的一句,常和标题对不上:『游戏机两店所有款备货天数改 7 天』下面写『报告已入资产仓。』)。
+  //   ⇒ 只取 `board.py row --now` 拼进 .why 的「现状:…」那一栏(到「下一步:」「要你:」「· 预计改到」为止,一字不截);
+  //   没有这一栏 ⇒ 12-07 晚急修起退回取正文第一整句(见函数里那段),取不到才返回 null;不再从自由文字里按分数挑一句冒充现状。
+  //   否过什么:⛔ 继续打分挑句(nxNow)—— 95 行里 60 行答非所问是 12-02 诊断量过的,打分只是把错句挑得更像结论;
+  //     ⛔ 退回取第一句(fsFirst)—— 第一句多半是流水 / 背景,同一个毛病(12-07 晚改判:只认「现状:」整块板都成了「没写现状」更没用,
+  //        没写那一栏时退回第一整句;写板那边 board.py 用同一个取句规则查这句够不够短、有没有行话);⛔ 另读 data-now 属性 —— board.py 没有这个属性(见 board.py ROW_COLS 上方「否过什么」)。
+  function ownNow(x) {
+    var t = typeof x === 'string' ? x : '';
+    if (x && typeof x !== 'string') {
+      var c = (x.querySelector('.tame-full') || x).cloneNode(true);
+      Array.prototype.forEach.call(c.querySelectorAll('.rtl-more, .tame-more, .tame-sum, .xref-t, .rbaton, .rafter, .rchat, .rack, [data-wait-origin]'), function (y) { y.remove(); });
+      t = c.textContent || '';
+    }
+    t = t.replace(/\s+/g, ' ').trim();
+    // 1207 读不下去(readable1207):「经 示例-基建 17:1x 急报(15 个 PR 卡着):现状:…」—— 现状栏前面是出处加冒号,原来只认句首 / 句号后 ⇒ 写了现状也认不出
+    // ⚠ 1207 复核三轮:写板一侧 board.py `_row_now_read` 是这个函数的逐行移植(拒写「现状太长 / 有行话 / 缺 --now」查的就是这里取出的那一句),
+    //   board-tests/test_reject_preview.py 的 test_now_read_matches_kit 把两边对同一批正文的结果逐条比对 —— 改一边必须改另一边。
+    var m = /(?:^|[。；;!！?？:：）)]\s*)现状\s*[:：]\s*/.exec(t);
+    // 12-07 负责人在示例-基建板:「都写的说这没写现状……那等于没有意义啊」。各线 --say 多半没写「现状:」栏,
+    //   只认「现状:」会让几乎每行显示「没写现状」。⇒ 没有「现状:」栏时退回取正文第一整句(到「下一步: / 要你:」或句号为止)。
+    //   否过什么、为什么:只认「现状:」—— 写入端还没要求这一栏,整块板失效;从任意位置挑一句 —— 会和标题对不上。
+    if (!m) {
+      var head = t.replace(/^(?:下一步|要你)\s*[:：].*$/, '');
+      var cut = head.search(/[。；;]?\s*(?:下一步|要你)\s*[:：]/);
+      if (cut >= 0) head = head.slice(0, cut);
+      var stop = head.search(/[。!！?？]/);
+      head = (stop >= 0 ? head.slice(0, stop) : head).replace(/[。；;\s]+$/, '').trim();
+      return head || null;
+    }
+    var rest = t.slice(m.index + m[0].length), end = rest.search(/[。；;]?\s*(?:下一步|要你)\s*[:：]|\s*·\s*(?:预计改到|并进了)/);
+    if (end < 0) {   // 后面没有「下一步: / 要你:」栏 ⇒ 到「现状:」那句的句号为止(整句,不在分号处截),后面的细节不算现状
+      for (var i = 0, dp = 0; i < rest.length; i++) { var ch = rest.charAt(i); if ('「『“（('.indexOf(ch) >= 0) dp++; else if ('」』”）)'.indexOf(ch) >= 0) dp = Math.max(0, dp - 1); else if (!dp && '。!！?？'.indexOf(ch) >= 0) { end = i; break; } }
+    }
+    var s = (end >= 0 ? rest.slice(0, end) : rest).replace(/[。；;\s]+$/, '').trim();
+    return s || null;
+  }
+  // ⭐⭐ 1205 一批验收卡合成一张(负责人 12-04 23:5x 在 客户项目甲-总控:「过很长一段时间以后……你突然给我蹦出一大堆这个验收卡……需要很体系化的优化一下」)。
+  //   同一条线(投影卡按 data-proj-from,本板的卡按本板线名)、挂出时间(data-since)前后不超过 ACC_GRP_MS 2 小时的待验收卡 ≥ ACC_GRP_MIN 3 张
+  //   ⇒ 页面上合成一张组卡:标题「<线名> 这批 N 件改动等你验收」,里面一件一段(那张卡的标题 = 一句结论,原来的选项 / 补充框照旧逐张点),
+  //   底部「都通过」= 对还没答的每一张,照他亲手点那张卡的「通过」走同一条路(ansPick → ansSave → POST /_answer,带 sub,与单张点通过逐字节同形),不新造接口。
+  //   <3 张照旧单张。首屏「要你做的」里这一批只占一行,点了跳到组卡(11-13 定的「一行点进去看卡」不变)。
+  //   只改显示:卡还是原来那几张卡(data-ack / 答案 / 收卡都不变),只是页面上挪进一个外壳、默认收起验收证据;源文件不动。
+  //   参与合并的只限「改动等验收」那种卡:data-accept=1、不是回答卡(data-asked)、不是「想不做」(data-drop)、不是小修卡(data-small,它自己已是一张合卡)、
+  //   不是「没做完」(data-done-state=partial)、卡上有「通过」这一项。
+  //   否过什么:
+  //     ⛔ 在 board.py 生成时就合卡 —— 只许改页面端;且合卡后答案要按每张卡号分别记,board.py 那边收卡 / 打回逻辑一行都不用动才稳。
+  //     ⛔ 「都通过」把已答「不通过」的那张也改成通过 —— 他点过的就是他的意思,只替还没答的点。
+  //     ⛔ 回答卡(你问的)也并进来 —— 那是答案不是改动,「都通过」= 「看过了」会把没细看的回答也收掉;另算。
+  //     ⛔ 合组后只露标题 —— 12-06 负责人在示例项目板指出，每张都得点「看细节」才能知道做了什么。
+  //     ⛔ 按日历日合(「今天的验收」)—— 早上挂一张、晚上挂两张不是「一批」;按挂出时间相邻 2 小时算才是他说的「突然蹦出一大堆」。
+  //   ⏳ 未验证:2 小时 / 3 张是派活方给的数(状态板线 12-05),12-12 看各板组卡出现次数和他点「都通过」的次数再调。
+  var ACC_GRP_MS = 2 * 36e5, ACC_GRP_MIN = 3, ACC_GRP_SIG = '';
+  function accOwnLine() { return String(document.title || '').replace(/\s*状态板\s*$/, '').trim() || '本线'; }
+  function accPassable(cd) {
+    if (cd.getAttribute('data-accept') !== '1' || cd.getAttribute('data-asked') === '1' || cd.getAttribute('data-drop') === '1' || cd.getAttribute('data-small')) return false;
+    if (cd.getAttribute('data-done-state') === 'partial') return false;
+    return Array.prototype.some.call(cd.querySelectorAll('.opts > .opt'), function (o) { var b = o.querySelector('b'); return (o.getAttribute('data-val') || (b ? b.textContent : '')).trim() === '通过'; });
+  }
+  function accGroups(cards, now) {
+    var byLine = new Map(), out = { byCard: new Map(), list: [] };
+    cards.forEach(function (cd) {
+      if (!accPassable(cd)) return;
+      var t = stampMs(cd.getAttribute('data-since')); if (t === null) return;
+      var ln = cd.getAttribute('data-proj-from') || accOwnLine();
+      if (!byLine.has(ln)) byLine.set(ln, []);
+      byLine.get(ln).push({ cd: cd, t: t });
+    });
+    byLine.forEach(function (xs, ln) {
+      xs.sort(function (a, b) { return a.t - b.t; });
+      var cur = [];
+      var flush = function () {
+        if (cur.length >= ACC_GRP_MIN) {
+          var g = { line: ln, cards: cur.map(function (x) { return x.cd; }), first: cur[0].t, key: ln + '|' + cur.map(function (x) { return x.cd.getAttribute('data-ack'); }).join(',') };
+          g.title = ln + ' 这批 ' + g.cards.length + ' 件改动等你验收';
+          out.list.push(g); g.cards.forEach(function (cd) { out.byCard.set(cd, g); });
+        }
+        cur = [];
+      };
+      xs.forEach(function (x) { if (cur.length && x.t - cur[0].t > ACC_GRP_MS) flush(); cur.push(x); });
+      flush();
+    });
+    return out;
+  }
+  function accRecOf(cd) { for (var i = 0; i < ANS_CARDS.length; i++) if (ANS_CARDS[i].cd === cd) return ANS_CARDS[i]; return null; }
+  function accAllPass(g, hint) {
+    var skip = 0, miss = 0, saves = [];
+    hint.textContent = '正在交验收意见…';
+    g.cards.forEach(function (cd) {
+      var rec = accRecOf(cd); if (!rec) { miss++; return; }
+      var a = ANS[rec.id];
+      if ((a && (a.choice || a.note)) || (rec.localEdit && rec.pick && rec.pick !== '通过')) { skip++; return; }
+      var o = rec.opts.find(function (x) { return x.title === '通过'; });
+      if (!o) { miss++; return; }
+      // 否过点一下就加成功数：3810e553 在请求失败时也会报通过，沿用单卡的提交结果。
+      saves.push(ansPick(rec, o.title));
+    });
+    return Promise.all(saves).then(function (results) {
+      var n = results.filter(function (ok) { return ok === true; }).length, failed = results.length - n;
+      var messages = [];
+      if (n) messages.push('已替你逐张点了 ' + n + ' 件「通过」');
+      if (skip) messages.push('你答过的 ' + skip + ' 件照你答的');
+      if (failed) messages.push(failed + ' 件没交上,在那张卡上再点一次');
+      if (miss) messages.push(miss + ' 件没点上,在那张卡上自己点');
+      hint.textContent = messages.join(';');
+    });
+  }
+  function accGroupDetails(cd) {
+    var q = cd.querySelector('h2.q');
+    if (!q || !q.parentNode) return;
+    var evidence = Array.prototype.filter.call(
+      cd.querySelectorAll('.accept-how, .accept-entry, .accept-open-link, [data-accept-brief-check]'),
+      function (el) {
+        return !el.closest('[hidden]') && (el.textContent.trim() || el.matches('a[href]') || el.querySelector('a[href]'));
+      });
+    if (!evidence.length) return;
+    evidence.forEach(function (el) { el.classList.add('acc-grp-evidence'); });
+    if (cd.querySelector('.acc-grp-more')) return;
+
+    var mb = document.createElement('button');
+    mb.type = 'button'; mb.classList.add('acc-grp-more'); mb.textContent = '看细节 ▸';
+    mb.setAttribute('aria-expanded', 'false');
+    mb.addEventListener('click', function () {
+      var open = cd.classList.toggle('acc-grp-full');
+      mb.textContent = open ? '收起细节 ▴' : '看细节 ▸';
+      mb.setAttribute('aria-expanded', String(open));
+    });
+    q.parentNode.insertBefore(mb, q.parentNode.querySelector(':scope > .checks, :scope > .opts, :scope > .ans-box'));
+  }
+  function accGroupDom(groups) {
+    var sig = groups.list.map(function (g) { return g.key; }).join('/');
+    if (sig === ACC_GRP_SIG && groups.list.every(function (g) { return g.cards.every(function (cd) { return cd.parentNode && cd.parentNode.classList && cd.parentNode.classList.contains('acc-grp-l'); }); })) {
+      groups.list.forEach(function (g) { g.host = g.cards[0].parentNode.parentNode; });
+      return;
+    }
+    // 成员变了(投影卡后到 / 收走了卡)才重排 —— 每次刷新都挪,他正在补充框里打字的那张卡会丢焦点
+    Array.prototype.forEach.call(document.querySelectorAll('section.acc-grp'), function (w) {
+      var l = w.querySelector('.acc-grp-l');
+      if (l) Array.prototype.slice.call(l.children).forEach(function (cd) {
+        cd.classList.remove('acc-grp-m', 'acc-grp-full');
+        var mb = cd.querySelector('.acc-grp-more'); if (mb) mb.remove();
+        cd.querySelectorAll('.acc-grp-evidence').forEach(function (el) { el.classList.remove('acc-grp-evidence'); });
+        w.parentNode.insertBefore(cd, w);
+      });
+      w.remove();
+    });
+    ACC_GRP_SIG = sig;
+    groups.list.forEach(function (g, gi) {
+      var w = document.createElement('section'); w.classList.add('acc-grp'); w.id = 'acc-grp-' + gi;
+      var h = document.createElement('div'); h.classList.add('acc-grp-h');
+      var ht = document.createElement('strong'); ht.classList.add('acc-grp-t'); ht.textContent = g.title; h.appendChild(ht);
+      var hs = document.createElement('small'); hs.classList.add('acc-grp-sub'); hs.textContent = '一件一段:每件可以单独点「通过 / 不通过」、写补充;都看过没问题就点底部「都通过」'; h.appendChild(hs);
+      var l = document.createElement('div'); l.classList.add('acc-grp-l');
+      var first = g.cards[0]; first.parentNode.insertBefore(w, first);
+      g.cards.forEach(function (cd) {
+        cd.classList.add('acc-grp-m'); l.appendChild(cd);
+        accGroupDetails(cd);
+      });
+      var f = document.createElement('div'); f.classList.add('acc-grp-foot');
+      var all = document.createElement('button'); all.type = 'button'; all.classList.add('acc-grp-all'); all.textContent = '都通过';
+      var hint = document.createElement('span'); hint.classList.add('acc-grp-hint'); hint.setAttribute('aria-live', 'polite');
+      all.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        all.disabled = true;
+        accAllPass(g, hint).finally(function () { all.disabled = false; });
+      });
+      f.appendChild(all); f.appendChild(hint);
+      w.appendChild(h); w.appendChild(l); w.appendChild(f);
+      g.host = w;
+    });
   }
   function paintFirstScreen() { try {
     // 依据: 11-23 核实报告 ② 和巡检故障补充，判据与 board.py _stuck_escalation 一致。
@@ -3378,10 +4852,24 @@
     });
     var pz = boardPaused(), paused = !!pz;
     var saidMs = FS_SAID ? stampMs(FS_SAID) : null, since = saidMs !== null ? saidMs : now - 864e5;
+    var awaitingReview = new Set();
+    YOURS_ORDER.forEach(function (cd) {
+      if (cd.getAttribute('data-accept') !== '1' || cd.getAttribute('data-proj-from') || cd.getAttribute('data-drop') === '1') return;
+      if (cd.getAttribute('data-done-state') !== 'done' && !cd.getAttribute('data-small')) return;
+      (cd.getAttribute('data-accept-rows') || '').split(/\s+/).forEach(function (ack) {
+        if (ack) awaitingReview.add(ack);
+      });
+      cd.querySelectorAll('a[href^="#row-"]').forEach(function (a) {
+        awaitingReview.add(a.getAttribute('href').slice(5));
+      });
+    });
+    var waitStamp = typeof document.querySelector === 'function' ? document.querySelector('[data-first-screen-waits]') : null;
+    var classified = waitStamp ? JSON.parse(waitStamp.getAttribute('data-first-screen-waits')) : null;
     var fresh = [], waiting = [], idle = [], doing = [], watch = [], obs = [], nDone = 0, nWatch = 0;
+    var external = [], queued = [];
     rows.forEach(function (r) {
       var f = rowFacts(r), mv = rowMovedAt(r), his = f.open && !!BALL_HIS[f.you || ''];
-      var it = { r: r, f: f, mv: projMv(r, mv), pj: !!(PROJ_ROWS || {})[r.getAttribute('data-ack') || ''] };   // 1110 子线投影:这一行有子线在做 ⇒ 上次动取子板里最近那次
+      var it = { r: r, f: f, mv: projMv(r, mv), pj: !!(PROJ_ROWS || {})[r.getAttribute('data-ack') || ''], postponed: postponeLabel(r) };   // 1110 子线投影:这一行有子线在做 ⇒ 上次动取子板里最近那次
       // ⭐ 1020 负责人(板上答「按这个改」):「做完了」= 最近 24 小时做完的、只是告诉你一声;要你看结果 / 审核的挂「要你的」卡。
       //   ⛔ 不再按「你上次发话」算 —— 那判不了他看没看。
       // ⭐ 1110 负责人(方案页 fable-audit-plan-1110 题 ack-button,看着前后对比图选「按建议改」):每件的「知道了」撤掉 ——
@@ -3389,6 +4877,50 @@
       //   整块只露一行,点区头才展开(foldBlock)。台账里那一行的已读记录照旧,不归这里管。
       if (f.st === 'done') { nDone++;
         if (mv.t !== null && mv.t > now - 864e5) fresh.push(it); return; }
+      var ack = r.getAttribute('data-ack');
+      if (classified) {
+        var decision = Object.prototype.hasOwnProperty.call(classified, ack) && classified[ack];
+        if (decision) {
+          var kind = decision[0];
+          if (kind === 'duplicate') return;
+          if (decision[3]) {
+            it.origin = decision[3];
+            var origin = r.querySelector('[data-wait-origin]'), body = r.querySelector('.txt');
+            if (!origin && body) {
+              origin = document.createElement('span'); origin.classList.add('chip');
+              origin.setAttribute('data-wait-origin', ''); body.appendChild(origin);
+            }
+            if (origin) origin.textContent = it.origin;
+          }
+          if (kind === 'observe') { it.chip = observationUntil(f); obs.push(it); return; }
+          if (kind === 'external') {
+            it.who = decision[1]; it.chaseOn = decision[2]; external.push(it); return;
+          }
+          it.chip = decision[1];
+          if (kind === 'queue') { queued.push(it); return; }
+          if (kind === 'pending' || kind === 'progress') {
+            it.pending = kind === 'pending'; it.progress = kind === 'progress'; doing.push(it); return;
+          }
+          it.hot = it.escalation = true;
+          if (r.getAttribute('data-chat-new')) {
+            it.chat = true; it.chip = chatChip(r); it.sub = '「' + (r.getAttribute('data-chat-say') || '') + '」';
+          }
+          waiting.push(it);
+          return;
+        }
+        if (awaitingReview.has(ack) || (his && f.st !== 'doing')) return;
+        if (f.st === 'watch') {
+          nWatch++;
+          it.chip = observationUntil(f) + (f.late ? ' · 已过 ' + f.late + ' 天' : '');
+          it.hot = !!f.late || !f.er;
+          watch.push(it);
+        } else if (f.open) {
+          it.pending = f.st !== 'doing';
+          doing.push(it);
+        }
+        return;
+      }
+      if (awaitingReview.has(ack)) return;
       var escalation = stuckEscalation(r, f, now, paused);
       if (escalation) { it.chip = escalation; it.hot = true; it.escalation = true; waiting.push(it); return; }
       // 1023 晚:登记的对方群里有人说了新的、这一行还没重判 ⇒ 不管球在谁那边,都进「卡着的」最前面、标红(见 paintRowChat)
@@ -3421,15 +4953,19 @@
       //   1021 晚(示例-投流转负责人 16:2x:「这种事情为什么会定在10月28号做?……不是今天就应该解决的吗」):原写「定在 X 做」,
       //   读起来像「排到那天才动手」,而 watch 是「在做 / 在等别的事发生,我盯着,到那天出结论」⇒ 写「盯到 X」。
       if (f.st === 'watch') { nWatch++;
-        it.chip = f.late ? '盯到 ' + f.er + ' · 已过 ' + f.late + ' 天' : (f.er ? '盯到 ' + f.er : '一直盯着,没写到哪天');
+        it.chip = observationUntil(f) + (f.late ? ' · 已过 ' + f.late + ' 天' : '');
         if (his) it.chip += ' · 也等你';
+        if (!his && /^等(?!到)/.test(f.waitFor)) {
+          it.chip += ' · ' + f.waitFor.slice(0, 24) + ' · ' + ago(mv);
+          it.ownSummary = true;
+        }
         it.hot = !!f.late || !f.er; watch.push(it); return; }
       // ⭐ 1020 负责人:「卡着的几件事情…会跟要你的里面…重复…本质一定是两件事情」⇒ 卡在他身上的只在「要你的」(机器卡列这些行)
       // ⭐ 1105 负责人(经 AI平台 v2.0):「我就不应该翻你任何的聊天记录」。Image 2.6 那行在做,只是多挂了一张「2.5 要不要保留」的卡,整行从「在推进的」消失,像这件事没了。
       //   ⇒ 只有真卡着的才只留在「要你的」;在做 / 盯着的 AI 这边还有活,留在「在推进的」,标「也等你」(同 board.py `_recheck_rows` 的口径:status=doing 就是还有活)。
       if (his && f.st !== 'doing') return;
       // ⭐ 1117 J6:观察中(等的日子没到)不进真卡着、折在块底;日子过了没核 ⇒ 真卡着、标红(见 isObserving / obsLateDays)
-      if (isObserving(r, f)) { it.chip = '等到 ' + f.er + ' 自动核'; obs.push(it); return; }
+      if (isObserving(r, f)) { it.chip = observationUntil(f); obs.push(it); return; }
       var odl = obsLateDays(r, f);
       if (odl) { it.chip = '日子 ' + f.er + ' 过了 ' + odl + ' 天没核'; it.hot = true; it.sub = '在等 ' + f.waitFor.replace(/^\s*日子\s*[:：]\s*/, '').slice(0, 30); waiting.push(it); return; }
       if (f.st === 'blocked') { it.chip = f.waitFor ? '在等 ' + f.waitFor.slice(0, 24) : '卡住'; waiting.push(it); return; }
@@ -3449,15 +4985,89 @@
     var STALE_D = 3, staleDays = function (it) { return it.mv.t === null ? 0 : Math.floor((now - it.mv.t) / 864e5); };
     var chkDays = function (it) { var c = rowCheckedAt(it.r); return c.t === null ? 0 : Math.floor((now - c.t) / 864e5); };
     var dueToday = function (it) { return it.f.open && it.f.eta !== null && it.f.eta === today0(); };
-    doing = doing.filter(function (it) {
+    if (!classified) doing = doing.filter(function (it) {
       if (staleDays(it) < STALE_D) return true;
       it.chip = '标着在做,但 ' + staleDays(it) + ' 天没动'; it.hot = true; waiting.push(it); return false;
     });
+
+    // 依据: board.py _chain_wait_target / _stuck_split；按板内行号传递卡着原因。
+    if (!classified) {
+    var chainId = /^(?:#?row-)?(r[0-9]+(?:-[A-Za-z0-9]+)*)(?![A-Za-z0-9_-])$/, chainText = /(?:排在|等(?:待)?)\s*[「『【“"']?\s*(?:#?row-)?(r[0-9]+(?:-[A-Za-z0-9]+)*)(?![A-Za-z0-9_-])/;
+    var chainBy = new Map(), chainEdges = new Map(), chainWaitingOn = new Map();
+    rows.forEach(function (r) {
+      var ack = (r.getAttribute('data-ack') || '').trim();
+      if (ack && !chainBy.has(ack)) chainBy.set(ack, {r: r, f: rowFacts(r)});
+    });
+    chainBy.forEach(function (it, ack) {
+      var f = it.f;
+      if (!f.open || awaitingReview.has(ack)) return;
+      var why = f.why ? f.why.textContent : '';
+      var m = chainId.exec(f.waitFor) || chainText.exec(f.waitFor) || chainText.exec(why);
+      var target = f.after || (m && m[1]);
+      if (!target) return;
+      chainEdges.set(it.r, target);
+      if (!chainBy.has(target) || !chainBy.get(target).f.open) return;
+      if (!chainWaitingOn.has(target)) chainWaitingOn.set(target, []);
+      chainWaitingOn.get(target).push(it);
+    });
+    var chainBase = new Set(waiting.concat(idle).map(function (it) { return it.r; }));
+    function chainCaption(target, reason) {
+      var title = rowTitleText(chainBy.get(target).r) || target, chars = Array.from(title);
+      if (chars.length > 16) {
+        var cut = chars.slice(0, 16).join('');
+        title = (cut.replace(/[（(][^）)]*$/, '').trimEnd() || cut) + '…';
+      }
+      var ending = reason === '卡着' ? '还卡着' : (reason || '').replace(/^(\d)/, ' $1');
+      return '排在「' + title + '」后面' + (ending ? '，那件' + ending : '');
+    }
+    var chainRot = new Map(), chainQueue = [], chainInherited = new Map();
+    chainWaitingOn.forEach(function (followers, ack) {
+      var it = chainBy.get(ack), f = it.f, r = it.r, at = rowMovedAt(r).t;
+      var days = at === null ? 0 : Math.floor((now - at) / 864e5);
+      var pushed = (r.getAttribute('data-eta-n') || '').trim();
+      var reason = f.late ? '过了预计 ' + f.late + ' 天'
+        : days >= 3 ? days + ' 天没动'
+        : /^[0-9]+$/.test(pushed) && +pushed >= 2 ? '把预计日推了 ' + (+pushed) + ' 次'
+        : f.you === 'stuck' || (chainBase.has(r) && !chainEdges.has(r)) ? '卡着' : '';
+      if (reason) { chainRot.set(ack, reason); chainQueue.push(ack); }
+    });
+    for (var ci = 0; ci < chainQueue.length; ci++) {
+      var target = chainQueue[ci];
+      (chainWaitingOn.get(target) || []).forEach(function (it) {
+        var r = it.r, ack = (r.getAttribute('data-ack') || '').trim();
+        if (chainInherited.has(r)) return;
+        it.chip = chainCaption(target, chainRot.get(target));
+        it.mv = projMv(r, rowMovedAt(r));
+        it.hot = it.escalation = it.chainWait = true;
+        chainInherited.set(r, it);
+        if (!chainRot.has(ack)) { chainRot.set(ack, '卡着'); chainQueue.push(ack); }
+      });
+    }
+    chainEdges.forEach(function (target, r) {
+      var next = chainBy.get(target);
+      var it = chainBy.get(r.getAttribute('data-ack'));
+      if (!it.f.after || !next || !next.f.open) return;
+      var inherited = chainInherited.get(r);
+      it.mv = rowMovedAt(r);
+      it.chip = inherited ? inherited.chip : chainCaption(target);
+      it.hot = !!inherited;
+      queued.push(it);
+      chainInherited.delete(r);
+    });
+    var queuedRows = new Set(queued.map(function (it) { return it.r; }));
+    function directlyWaiting(it) { return !chainEdges.has(it.r) || (it.f.after && !queuedRows.has(it.r)); }
+    waiting = waiting.filter(directlyWaiting).concat(Array.from(chainInherited.values()));
+    idle = idle.filter(directlyWaiting);
+    function stays(it) { return !queuedRows.has(it.r) && !chainInherited.has(it.r); }
+    doing = doing.filter(stays);
+    watch = watch.filter(stays);
+    obs = obs.filter(stays);
+    }
     waiting.concat(idle).forEach(function (it) {
       var d = chkDays(it);
       if (d >= STALE_D && it.chip.indexOf('天没动') < 0 && !it.late && !it.youIdle && !it.escalation) { it.chip += ' · ' + d + ' 天没核'; it.hot = true; }
     });
-    waiting.concat(idle, doing, watch).forEach(function (it) { if (dueToday(it)) { if (it.youIdle) return; it.chip = (it.chip ? it.chip + ' · ' : '') + '今天到期'; it.hot = true; it.due = true; } });
+    waiting.concat(idle, doing, watch).forEach(function (it) { if (dueToday(it)) { if (it.youIdle) return; if (it.f.st !== 'watch') it.chip = (it.chip ? it.chip + ' · ' : '') + todayDelivery(it.r, it.f); it.hot = true; it.due = true; } });
     var staleFirst = function (a, b) { var ca = (a.chat ? 2 : 0) + (a.chase ? 1 : 0), cb = (b.chat ? 2 : 0) + (b.chase ? 1 : 0), ha = a.chip.indexOf('等你') === 0 ? 1 : 0, hb = b.chip.indexOf('等你') === 0 ? 1 : 0, da = a.due ? 1 : 0, db = b.due ? 1 : 0; return (cb - ca) || (hb - ha) || (db - da) || (chkDays(b) - chkDays(a)); };   // 1104:今天到期的排在群里有新回复 / 等你的之后   // 群里有新回复的最前,等你的其次
     waiting.sort(staleFirst);
     fresh.sort(function (a, b) { return b.mv.t - a.mv.t; });
@@ -3467,7 +5077,28 @@
     var openCards = YOURS_ORDER.filter(function (cd) { return !isYoursPlaceholder(cd) && !cd.classList.contains('ans-done'); });
     // ⭐ 1114 第 3 步(负责人 11-14 00:0x 批「照做」):首屏只留「要你做的」一块 —— 验收卡本来就是「要你的」区里的一种卡,
     //   不再另起「待你验收」一块;验收的那几件行首带「待验收」小标签,和普通卡按 YOURS_ORDER 同一套顺序混排。
-    var yoursLive = openCards, nYours = yoursLive.length;
+    var yoursLive = openCards;
+    if (classified) {
+      var representatives = new Set(Object.values(classified).filter(function (d) { return d[0] === 'duplicate'; })
+        .map(function (d) { return d[1]; }));
+      var seenActions = new Set();
+      yoursLive = openCards.filter(function (card) {
+        var linked = new Set((card.getAttribute('data-accept-rows') || '').split(/\s+/).filter(Boolean));
+        card.querySelectorAll('a[href^="#row-"]').forEach(function (a) { linked.add(a.getAttribute('href').slice(5)); });
+        if (linked.size !== 1 || card.getAttribute('data-proj-from')) return true;
+        var ack = linked.values().next().value, decision = classified[ack];
+        var key = decision && decision[0] === 'duplicate' ? decision[1] : ack;
+        var title = card.querySelector('h2.q');
+        if (!representatives.has(key) || !title) return true;
+        var choices = Array.from(card.querySelectorAll('.opt'), function (el) { return el.textContent.trim(); });
+        key = JSON.stringify([key, title.textContent.trim(), choices,
+          card.getAttribute('data-accept'), card.getAttribute('data-asked'), card.getAttribute('data-drop')]);
+        if (seenActions.has(key)) return false;
+        seenActions.add(key);
+        return true;
+      });
+    }
+    var nYours = yoursLive.length;
 
     var HOST = ['fsx', 'host'].join('-'), LED = ['fsx', 'ledger'].join('-'), FS_SHOW = 3;
     // 依据: 负责人 11-14 19:04 在卡 ask-a00f1d4b 选「放宽到 6 件」—— 「要你做的」并进了原「待你验收」(合并前两块各露 3 件),这一块单独露 6 件;其余几块照旧 FS_SHOW。
@@ -3492,37 +5123,39 @@
       var sp = document.createElement('span'); sp.classList.add('fsx-age'); sp.textContent = s; c.appendChild(sp);
     }
     function line(it, meta, tone, sub, go) {
-      if (!it.youIdle && it.f && it.f.open && it.r && it.r.getAttribute) { var ps = projSub(it.r.getAttribute('data-ack') || ''); if (ps) sub = ps; }   // 1110 子线投影:只放一句「子线·X:现状」,不列子项
-      var a = document.createElement('a'); a.classList.add('fsx-row'); a.href = '#' + (it.r.id || '');
+      if (!it.ownSummary && !it.youIdle && it.f && it.f.open && it.r && it.r.getAttribute) { var ps = projSub(it.r.getAttribute('data-ack') || ''); if (ps) sub = ps; }   // 1110 子线投影:只放一句「子线·X:现状」,不列子项
+      var a = document.createElement('a'); a.classList.add('fsx-row'); a.href = '#' + (it.r.id || ''); a.fsIt = it;   // 1203 首屏分栏(fsCols)按这一行重画
       a.addEventListener('click', function (ev) { ev.preventDefault(); (go || jumpToRow)(it.r); });
       var t = document.createElement('span'); t.classList.add('fsx-t'); t.textContent = it.title || rowTitleText(it.r); a.title = t.textContent; a.appendChild(t);
       if (it.tag) { var tg = document.createElement('span'); tg.classList.add('fsx-tag-accept'); tg.textContent = it.tag; t.insertBefore(tg, t.firstChild); }   // 1114 第 3 步:验收件行首「待验收」
       var c = document.createElement('span'); c.classList.add('fsx-meta');
       if (tone === 'red') c.classList.add('fsx-m-red'); else if (tone === 'amber') c.classList.add('fsx-m-amber');
       else if (tone === 'teal') c.classList.add('fsx-m-teal'); else if (tone === 'green') c.classList.add('fsx-m-green');
-      c.textContent = meta; a.appendChild(c);
+      c.textContent = it.postponed ? [meta, it.postponed].filter(Boolean).join(' · ') : meta; a.appendChild(c);
       try { if (go === goCard && !it.noAge) ageTag(c, it.r); } catch (e) {}   // 1117 挂了多久(首屏「要你做的」里没写等了多久的行;验收 / 回答 / 想不做那几行自己带「已等你 …」,见 acceptLine)
       if (sub) { var s = document.createElement('span'); s.classList.add('fsx-sub'); var pp = it.r && PROJ_ROWS[it.r.getAttribute('data-ack') || '']; if (pp && pp.stall && pp.stall.n) s.classList.add('fsx-child-stall'); s.textContent = sub; a.appendChild(s); }
       return a;
     }
-    function block(key, n, head, note, lines, empty, tone, hot) {
+    function block(key, n, head, note, lines, empty, tone, hot, itemCount) {
       var b = document.createElement('section'); b.classList.add('fsx-blk'); b.id = HOST + '-' + key;
       if (tone === 'red') b.classList.add('fsx-red'); else if (tone === 'amber') b.classList.add('fsx-amber');
       else if (tone === 'teal') b.classList.add('fsx-teal'); else b.classList.add('fsx-green');
       if (!lines.length) b.classList.add('fsx-zero'); if (hot) b.classList.add('fsx-hot');
       var h = document.createElement('div'); h.classList.add('fsx-h');
-      // 1110 负责人(方案页 fable-audit-plan-1110 选「照做」,审计清单第 10 条):块头的数只从清单现算 —— 显示的数永远等于下面列出来的条数。
-      //   传进来的 n 只留给调用处读着方便;和清单对不上就是调用处写错了,在控制台报出来,显示以清单为准。
+      // 普通块按清单条数显示，分组块传入组内的真卡件数。
       if (n !== lines.length && window.console && console.warn) console.warn('[fsx] ' + key + ' 块头的数 ' + n + ' 和清单 ' + lines.length + ' 条对不上');
-      var nb = document.createElement('b'); nb.classList.add('fsx-num'); nb.textContent = lines.length; h.appendChild(nb);
+      var nb = document.createElement('b'); nb.classList.add('fsx-num'); nb.textContent = itemCount == null ? lines.length : itemCount; h.appendChild(nb);
       var ht = document.createElement('div'); ht.classList.add('fsx-ht');
       var hs = document.createElement('strong'); hs.textContent = head; ht.appendChild(hs);
       var hn = document.createElement('small'); hn.textContent = note; ht.appendChild(hn);
       h.appendChild(ht); b.appendChild(h);
       if (!lines.length) { var e = document.createElement('div'); e.classList.add('fsx-empty'); e.textContent = empty; b.appendChild(e); return b; }
       var list = document.createElement('div'); list.classList.add('fsx-list');
-      var show = key === 'you' ? FS_SHOW_YOU : FS_SHOW;   // 1114:「要你做的」露 6 件,见 FS_SHOW_YOU
-      lines.forEach(function (x, i) { if (i >= show) x.classList.add('fsx-over'); list.appendChild(x); });
+      var show = itemCount == null ? (key === 'you' ? FS_SHOW_YOU : FS_SHOW) : lines.length;   // 1114:「要你做的」露 6 件,见 FS_SHOW_YOU
+      lines.forEach(function (x, i) {
+        if (i >= show) x.classList.add('fsx-over');
+        list.appendChild(x);
+      });
       b.appendChild(list);
       if (lines.length > show) {
         var more = document.createElement('button'); more.type = 'button'; more.classList.add('fsx-more');
@@ -3598,35 +5231,72 @@
       var ln = line({ r: cd, title: q ? (q.textContent || '').replace(/\s+/g, ' ').trim() : '(这张卡没写问题)' }, '去回答 ↓', 'red', null, goCard); return projTag(ln, cd);
     }
     // ⭐ 1114 第 3 步:一块装两种行 —— 验收件 = acceptLine(事名 + 等了多久,行首「待验收」),普通件 = yoursLine;块头的数由 block 按清单现算
-    var b1 = block('you', nYours, '要你做的', '拍板、动手或验收;点一件跳到那张卡',
-      yoursLive.map(function (cd) { return cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd); }),
-      '此刻没有要你做的。', 'red', nYours > 0);
+    //   1205:同一条线 2 小时内挂出 ≥3 张的验收卡合成一张组卡(见 accGroups),首屏只出一行「<线名> 这批 N 件改动等你验收」,点了跳到组卡。
+    var accG = { byCard: new Map(), list: [] };
+    // 按含已答的卡分组:他答了一张,组卡不能散(散了正在点的那张会跳走)
+    // typeof:board.py 自检只切出 paintFirstScreen 这一段放进 node 假 DOM 画,上面的 acc* 助手不在那段里 ⇒ 没有就照旧单张(组卡由 kit.test.js 浏览器用例管)。
+    //   否过:把助手挪进 paintFirstScreen —— ACC_GRP_SIG 要跨重画留着,挪进去每次重画都清零、每次都重排卡,他打字的补充框会丢焦点。
+    if (typeof accGroups === 'function') try { accG = accGroups(YOURS_ORDER.filter(function (cd) { return !isYoursPlaceholder(cd); }), now); accGroupDom(accG); } catch (e) { try { console.warn('accGroups', e); } catch (_) {} }
+    // 先照旧一张卡一行(按卡数,不按行数 —— 1116 定的),再把同一批的几行换成一行组卡行;没有组 ⇒ 与改前逐行相同。
+    var perCard = yoursLive.map(function (cd) { return cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd); });
+    var b1Lines = [];
+    yoursLive.forEach(function (cd, i) {
+      var g = accG.byCard.get(cd);
+      if (g) { if (!g.lined) { g.lined = true; b1Lines.push(accGroupLine(g, g.cards.filter(function (c) { return yoursLive.indexOf(c) >= 0; }).length)); } return; }
+      b1Lines.push(perCard[i]);
+    });
+    var b1 = block('you', b1Lines.length, '要你做的', '拍板、动手或验收;点一件跳到那张卡',
+      b1Lines, '此刻没有要你做的。', 'red', nYours > 0);
+    function accGroupLine(g, live) {   // live = 这批里还没答的张数;答了一部分 ⇒ 标题后写「还剩 N 件」
+      var hours = Math.max(0, (now - g.first) / 36e5);
+      var tone = hours >= ACCEPT_RED_HOURS ? 'red' : hours >= ACCEPT_AMBER_HOURS ? 'amber' : '';
+      var meta = (hours < 1 ? '刚交来 · ' : hours >= 48 ? '已等你 ' + Math.floor(hours / 24) + ' 天 · ' : '已等你 ' + Math.floor(hours) + ' 小时 · ') + '去验收 ↓';
+      var ln = line({ r: g.host, title: g.title + (live < g.cards.length ? '(还剩 ' + live + ' 件没答)' : ''), tag: '待验收', noAge: true }, meta, tone, null, goCard);
+      ln.classList.add('fsx-accept-line');
+      return ln;
+    }
     // ⭐ 1120 卡着按在等谁合成一行(见 stuckWho):≥2 件等同一个人 / 同一条线 ⇒ 一行,排在其中第一件原来的位置;点开列每一件(开着的状态同块底折叠只记 30 分钟)。
     //   最久 N 天 = 组里最早一件从 data-wait-first / data-fp0(取早的)到今天;上次追 = 追过(data-chase-n ≥1)的那几件 data-wait-since 最晚的那天(--chase 会把它重置到追的那一刻)。
-    function stuckGroupLines(its) {
-      var by = {}, seen = {}, out = [];
-      its.forEach(function (x) { var w = stuckWhoOf(x.it.r, x.it.f); if (w) (by[w] = by[w] || []).push(x); });
+    function noticeGroup(r) {
+      if (!/^ntc-[0-9a-f]{6,}(?:-[0-9]+)?$/.test(r.getAttribute('data-ack') || '')) return null;
+      var title = rowTitleText(r).replace(/\s*(?:[·｜|]\s*)?第\s*[0-9]+\s*次报\s*$/, '').trim();
+      return title ? { key: JSON.stringify([r.getAttribute('data-work-source') || '', title]), title: title } : null;
+    }
+    function stuckGroupLines(its, category) {
+      var by = new Map(), seen = new Set(), out = [];
       its.forEach(function (x) {
-        var w = stuckWhoOf(x.it.r, x.it.f);
-        if (!w || by[w].length < 2) { out.push(x.el); return; }
-        if (seen[w]) return;
-        seen[w] = 1; out.push(stuckGroupLine(w, by[w]));
+        var n = x.notice = noticeGroup(x.it.r);
+        var w = x.who = x.it.chainWait ? '' : stuckWhoOf(x.it.r, x.it.f);
+        x.key = n ? n.key : w && 'who|' + w;
+        if (x.key) {
+          if (!by.has(x.key)) by.set(x.key, []);
+          by.get(x.key).push(x);
+        }
+      });
+      its.forEach(function (x) {
+        var w = x.key;
+        if (!w || by.get(w).length < 2) { out.push(x.el); return; }
+        if (seen.has(w)) return;
+        seen.add(w);
+        var xs = by.get(w);
+        var title = x.notice ? x.notice.title + ' · ' + xs.length + ' 条提醒' : '等' + x.who + ' ' + xs.length + ' 件';
+        out.push(stuckGroupLine(category + '|' + w, title, xs));
       });
       return out;
     }
-    function stuckGroupLine(who, xs) {
+    function stuckGroupLine(key, title, xs) {
       var oldest = null, chased = null;
       xs.forEach(function (x) {
-        var r = x.it.r, ts = [stampMs(r.getAttribute('data-wait-first')), stampMs(r.getAttribute('data-fp0'))].filter(function (t) { return t !== null; });
-        if (ts.length) { var t = Math.min.apply(null, ts); if (oldest === null || t < oldest) oldest = t; }
+        var r = x.it.r, t = wOldest(r);
+        if (t !== null && (oldest === null || t < oldest)) oldest = t;
         var cs = (parseInt(r.getAttribute('data-chase-n') || '0', 10) || 0) > 0 ? stampMs(r.getAttribute('data-wait-since')) : null;
         if (cs !== null && (chased === null || cs > chased)) chased = cs;
       });
       var md = function (t) { var d = new Date(t); return ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); };
       var meta = (oldest !== null ? '最久 ' + Math.max(0, Math.floor((now - oldest) / 864e5)) + ' 天' : '') + (chased !== null ? (oldest !== null ? ' · ' : '') + '上次追 ' + md(chased) : '');
-      var key = 'grp|' + who, g = document.createElement('div'), l = document.createElement('div');
+      var g = document.createElement('div'), l = document.createElement('div');
       g.classList.add('fsx-grp'); l.classList.add('fsx-grp-l');
-      var head = line({ r: xs[0].it.r, title: '等' + who + ' ' + xs.length + ' 件' }, meta, xs.some(function (x) { return x.it.hot; }) ? 'red' : 'amber', null,
+      var head = line({ r: xs[0].it.r, title: title }, meta, xs.some(function (x) { return x.it.hot; }) ? 'red' : 'amber', null,
         function () { var o = !g.classList.contains('fsx-grp-open'); set(o); foldSet(key, o); });
       head.classList.add('fsx-grp-h'); head.setAttribute('href', '#'); head.setAttribute('role', 'button');   // href 只留「#」:页面上「跳到那一行会先打开台账」那个监听不碰它
       var mEl = head.children[1];
@@ -3638,14 +5308,101 @@
       g.appendChild(head); g.appendChild(l); set(foldGet(key));
       return g;
     }
-    var nChase = waiting.filter(function (it) { return it.chase; }).length;
     obs.sort(function (a, b) { return (a.f.eta || 9e15) - (b.f.eta || 9e15); });   // 1117 J6:日子近的在前
-    var wIts = idle.map(function (it) { return { it: it, el: line(it, it.chip + ' · ' + ago(it.mv), 'red', fsFirst(it.f.why)) }; })
-      .concat(waiting.map(function (it) { return { it: it, el: line(it, it.chip, it.hot ? 'red' : 'amber', it.late || it.youIdle ? '' : (it.sub || fsFirst(it.f.act || it.f.why))) }; }));
-    var wLines = stuckGroupLines(wIts), nStuck = wIts.length;   // 1120:块头的数按组算(一组算 1),小字写「共 N 件」
-    var b3 = block('wait', wLines.length, '真卡着 ' + wLines.length + ' · 观察中 ' + obs.length, (wLines.length < nStuck ? '共 ' + nStuck + ' 件 · ' : '') + (nChase ? '红字 = 到点叫过那条线、还没处理' + (idle.length ? ';或没写在等谁' : '') : idle.length ? '红字 = 没写在等谁,按规矩现在就该在做' : '每件写明在等谁、等什么'),
-      wLines,
-      obs.length ? '没有真卡着的事。' : '没有卡着的事。', 'amber', idle.length > 0 || waiting.some(function (it) { return it.chat || it.chase || it.escalation; }));   // 1023 晚:群里有新回复的也让这一块亮
+    function waitLine(it, meta, tone, sub) {
+      it.ownSummary = true;
+      return { it: it, el: line(it, wMeta([meta, it.origin].filter(Boolean).join(' · ')), tone, sub) };
+    }
+    function waitCategory(it) {
+      var wf = it.f.waitFor;
+      if (namedWaitPlatform(wf) || genericWaitPlatform(wf)) return 'platform';
+      if (it.chat || stuckWhoOf(it.r, it.f)) return 'people';
+      return 'other';
+    }
+    var bins = { people: [], platform: [], other: [], queue: [] };
+    idle.forEach(function (it) {
+      bins.other.push(waitLine(it, it.chip + ' · ' + ago(rowMovedAt(it.r)), 'red', fsFirst(it.f.why)));
+    });
+    waiting.forEach(function (it) {
+      bins[waitCategory(it)].push(waitLine(it, it.chip, it.hot ? 'red' : 'amber',
+        it.late || it.youIdle ? '' : (it.sub || fsFirst(it.f.why || it.f.act))));
+    });
+    queued.forEach(function (it) {
+      bins.queue.push(waitLine(it, it.chip, it.hot ? 'red' : 'teal', fsFirst(it.f.why)));
+    });
+    var categories = [['people', '等人（可催）'], ['platform', '等平台'], ['other', '待处理'], ['queue', '排在本线后（前一件卡着）']];
+    // ⭐ 1201 负责人打回「分行分组一塌糊涂、看不清」:真卡着按组重排 —— 分组规则不变,只改呈现(B 版:每组一行、点开看)。
+    //   块头和各组按件计数。一个人等着回四件时，算四件。
+    function wMeta(s) { s = String(s || '').replace(/^在等\s*(?:等\s*)?/, '等'); return /^在等|^等/.test(String(s)) ? s.replace(/^等\s*/, '等').replace(/^等(?=[A-Za-z0-9])/, '等 ') : s; }
+    function wOldest(r) {
+      var decision = classified && classified[r.getAttribute('data-ack')];
+      if (decision && decision.length > 4) return stampMs(decision[4]);
+      var ts = [stampMs(r.getAttribute('data-wait-first')), stampMs(r.getAttribute('data-fp0'))].filter(function (t) { return t !== null; });
+      return ts.length ? Math.min.apply(null, ts) : null;
+    }
+    var WT = { people: 'fsx-wt-amber', platform: 'fsx-wt-teal', other: 'fsx-wt-red', queue: 'fsx-wt-gray' };
+    function wShort(s) { var chars = Array.from(s); return chars.length > 16 ? chars.slice(0, 15).join('') + '…' : s; }
+    var wCats = categories.map(function (c) {
+      var xs = bins[c[0]], lines = stuckGroupLines(xs, c[0]), old = null, hot = false, who = new Map();
+      xs.forEach(function (x) {
+        var t = wOldest(x.it.r); if (t !== null && (old === null || t < old)) old = t;
+        var isIdle = idle.indexOf(x.it) >= 0;
+        if (x.it.hot || isIdle) hot = true;
+        var w;
+        if (c[0] === 'other') {
+          w = isIdle ? '没写在等谁' : wShort(rowTitleText(x.it.r).replace(/^(?:\d{2}-\d{2}\s+)?(?:你说[:：]\s*)?/, '').replace(/\s*[（(]\d{2}-\d{2}[）)]$/, ''));
+        } else {
+          w = x.who || stuckWho(x.it.f.waitFor) || '';
+          var qm = c[0] === 'queue' && String(x.it.chip || '').match(/「(?:你说[:：])?([^」]*)」/);
+          if (qm) w = '跟在「' + qm[1] + '」后面';
+          else if (!w || w === '平台') w = wShort(wMeta(String(x.it.chip || '').split(' · ')[0]).replace(/^等\s*/, ''));
+        }
+        who.set(w, (who.get(w) || 0) + 1);
+      });
+      return { key: c[0], label: c[1], toneClass: WT[c[0]], lines: lines, n: xs.length,
+        days: old === null ? null : Math.max(0, Math.floor((now - old) / 864e5)), hot: hot,
+        who: Array.from(who.entries()).sort(function (a, b) { return b[1] - a[1]; }) };
+    }).filter(function (c) { return c.n; });
+    var nItems = wCats.reduce(function (s, c) { return s + (c.key === 'queue' ? 0 : c.n); }, 0);
+    var nStuck = classified ? nItems : wCats.reduce(function (s, c) { return s + (c.key === 'queue' ? 0 : c.lines.length); }, 0);   // 台账沿用合并后的条数
+    function wEl(tag, cls, txt) { var e = document.createElement(tag); if (cls) cls.split(' ').forEach(function (k) { e.classList.add(k); }); if (txt !== undefined) e.textContent = txt; return e; }
+    function wWho(c) { return c.who.map(function (p) { return p[1] > 1 || p[0] === '没写在等谁' ? p[0] + ' ' + p[1] + ' 件' : p[0]; }).join(' · '); }
+    function renderWaitGroup(c) {
+      var g = wEl('div', 'fsx-wg ' + c.toneClass), h = wEl('button', 'fsx-wg-h'), l = wEl('div', 'fsx-wg-l');
+      h.type = 'button';
+      h.appendChild(wEl('b', 'fsx-wg-n', c.n));
+      var mid = wEl('span', 'fsx-wg-t'); mid.appendChild(wEl('strong', '', c.label)); mid.appendChild(wEl('small', '', wWho(c))); h.appendChild(mid);
+      var caption = c.caption || (c.days !== null ? '最久 ' + c.days + ' 天' : '');
+      var age = wEl('span', 'fsx-wg-age' + (c.hot ? ' fsx-wg-hot' : ''), caption); h.appendChild(age);
+      var car = wEl('span', 'fsx-wg-car'); h.appendChild(car);
+      c.lines.forEach(function (x) { l.appendChild(x); });
+      var st = function (o) { if (o) g.classList.add('fsx-wg-open'); else g.classList.remove('fsx-wg-open'); car.textContent = o ? '▴' : '▸'; h.setAttribute('aria-expanded', o ? 'true' : 'false'); };
+      st(foldGet('wg|' + c.key));
+      h.addEventListener('click', function (ev) { ev.preventDefault(); var o = !g.classList.contains('fsx-wg-open'); st(o); foldSet('wg|' + c.key, o); });
+      g.appendChild(h); g.appendChild(l); return g;
+    }
+    var waitGroups = wCats.map(renderWaitGroup);
+    var byWho = new Map();
+    external.forEach(function (it) {
+      if (!byWho.has(it.who)) byWho.set(it.who, []);
+      byWho.get(it.who).push(it);
+    });
+    var externalGroups = Array.from(byWho, function (entry) {
+      var who = entry[0], items = entry[1];
+      var earliest = items.map(function (it) { return it.chaseOn; }).filter(Boolean).sort()[0];
+      return {key: 'external|' + who, label: who === '其它' ? who : '等 ' + who, toneClass: 'fsx-wt-teal', n: items.length,
+        days: null, caption: earliest ? '最早 ' + earliest.slice(5) + ' 追问' : '追问日待定', who: [],
+        lines: items.map(function (it) {
+          return line(it, [it.chaseOn ? it.chaseOn.slice(5) + ' 追问' : '', it.origin].filter(Boolean).join(' · '), 'teal', fsFirst(it.f.why));
+        })};
+    }).sort(function (a, b) { return a.caption.localeCompare(b.caption); }).map(renderWaitGroup);
+    var bExternal = externalGroups.length ? block('external', externalGroups.length, '在等别人 ' + external.length + ' 件',
+      '', externalGroups, '', 'teal', false, external.length) : null;
+    if (bExternal) bExternal.classList.add('fsx-external');
+    var b3 = block('wait', waitGroups.length, '真卡着 ' + nItems + ' 件' + (obs.length ? ' · 观察中 ' + obs.length : ''),
+      waitGroups.length ? '点一组展开看每件' : '', waitGroups, obs.length ? '没有真卡着的事。' : '没有卡着的事。', classified && nItems ? 'red' : 'amber',
+      idle.length > 0 || waiting.some(function (it) { return it.chat || it.chase || it.escalation; }), nItems);
+    if (waitGroups.length) b3.classList.add('fsx-wnew');
     if (obs.length) {   // ⭐ 1117 J6:观察中的折在块底一句,点开才列;不标红(开着的状态同「定了日子、到时再看的」只记 30 分钟)
       var ofd = document.createElement('div'); ofd.classList.add('fsx-wfold');
       var oh = document.createElement('button'); oh.type = 'button'; oh.classList.add('fsx-wfold-h');
@@ -3664,8 +5421,8 @@
     //   ⇒ 块头的数只数此刻真在动的;定了日子、到时再看的收成块底一行,点开才列(开着的状态同样只记 30 分钟)。
     //   盯的日子已经过了、今天到期、或压根没写盯到哪天的,不收 —— 那几件是要人管的,照旧红字露在上面。
     var watchHot = watch.filter(function (it) { return it.hot; }), watchCalm = watch.filter(function (it) { return !it.hot; });
-    var b4 = block('doing', doing.length + watchHot.length, '在推进的', watchHot.length ? '此刻真在动的,和盯的日子到了的' : '此刻真在动的',
-      doing.map(function (it) { return line(it, (it.pj ? '子线在做 · ' : '') + ago(it.mv) + (BALL_HIS[it.f.you || ''] ? ' · 也等你' : '') + (it.due ? ' · 今天到期' : ''), it.due ? 'red' : 'teal', fsFirst(it.f.why)); })
+    var b4 = block('doing', doing.length + watchHot.length, '在推进的', (watchHot.length ? '此刻真在动的,和盯的日子到了的' : '此刻真在动的') + (doing.some(function (it) { return it.pending; }) ? ' · 含本线待处理' : ''),
+      doing.map(function (it) { return line(it, (it.progress || it.pending ? (it.chip || '待处理') + ' · ' : '') + (it.pj ? '子线在做 · ' : '') + ago(it.mv) + (BALL_HIS[it.f.you || ''] ? ' · 也等你' : '') + (it.due ? ' · ' + todayDelivery(it.r, it.f) : ''), it.due ? 'red' : 'teal', fsFirst(it.f.why)); })
         .concat(watchHot.map(function (it) { return line(it, it.chip, 'red', fsFirst(it.f.why)); })),
       watchCalm.length ? '此刻没有正在动的事。' : '此刻没有在推进、也没有定了日子再做的事。', 'teal', false);
     if (watchCalm.length) {
@@ -3695,11 +5452,12 @@
       var pt = document.createElement('div'); pt.textContent = '⏸ ' + '这条线暂停了' + ':' + (pz.days === null ? '很久' : pz.days + ' 天') + '没动,还挂着 ' + nOpen + ' 件。过期和没核先不报,哪天重开会逐条拉回来。';
       bp.appendChild(pt);
       var pb = document.createElement('button'); pb.type = 'button'; pb.classList.add('fsx-more'); pb.textContent = '看这 ' + nOpen + ' 件';
-      var pOn = false, pSet = function () { [b3, b4].forEach(function (x) { if (pOn) x.classList.remove('fsx-paused-off'); else x.classList.add('fsx-paused-off'); }); pb.textContent = pOn ? '收起' : '看这 ' + nOpen + ' 件'; };
+      var pOn = false, pSet = function () { [b3, bExternal, b4].filter(Boolean).forEach(function (x) { if (pOn) x.classList.remove('fsx-paused-off'); else x.classList.add('fsx-paused-off'); }); pb.textContent = pOn ? '收起' : '看这 ' + nOpen + ' 件'; };
       pb.addEventListener('click', function (ev) { ev.preventDefault(); pOn = !pOn; pSet(); });
       bp.appendChild(pb); pSet();
     }
-    (paused ? [[b1, bp, b3, b4], []] : [[b1, b3], [b4]]).forEach(function (pair) { var col = document.createElement('div'); col.classList.add('fsx-col'); pair.forEach(function (x) { col.appendChild(x); }); grid.appendChild(col); });
+    (paused ? [[b1, bp, b3, bExternal, b4], []] : [[b1, b3, bExternal], [b4]]).forEach(function (pair) { var col = document.createElement('div'); col.classList.add('fsx-col'); pair.filter(Boolean).forEach(function (x) { col.appendChild(x); }); grid.appendChild(col); });
+    if (typeof fsCols === 'function') try { fsCols(grid, { now: now, classified: classified, b3: b3, bExternal: bExternal, b4: b4, obs: obs.length, b1: b1, paused: paused, fresh: fresh }); } catch (e) { try { console.warn('fsCols', e); } catch (_) {} }   // 1203 首屏分栏,见 fsCols
     wrap.insertBefore(grid, zq);
 
     var led = document.getElementById(LED);
@@ -3716,7 +5474,10 @@
     //   区头和「今天动过」由 kit.css 按位置藏(「今天动过」会被后面重画,打类会被冲掉)
     var ledCards = Array.prototype.filter.call(led.querySelectorAll(':scope > .card'), function (c) { return !!c.querySelector('.crow'); });
     if (ledCards.length === 1) Array.prototype.forEach.call(ledCards[0].querySelectorAll(':scope > .body > .top, :scope > .ack'), function (e) { e.classList.add('fsx-trim'); });
-    led.querySelector('summary').textContent = '全部台账 ' + rows.length + ' 件(做完 ' + nDone + ' · 长期看着 ' + nWatch + ' · 真卡着 ' + (waiting.length + idle.length) + (obs.length ? ' · 观察中 ' + obs.length : '') + ' · 在推进 ' + doing.length + ')—— 要查某件旧事再点开';
+    // ⭐ 1205 台账那一行改人话(负责人 12-04 23:5x:「在推进的有34项……就等于没有任何意义了」;rotfix-1205 记下「真卡着 0 · 观察中 3」也是他看不懂的那类数)。
+    //   文案与 board.py selftest 对齐(rowfric-1205「台账文案」一节:三条断言改核总件数和做完件数)。
+    //   ⛔ 否过:保留「真卡着 / 观察中 / 在推进」分项 —— 这几类首屏「其余 N 件」点开就是按它分开的块,台账这一行再列一遍只是一串他读不懂的数。
+    led.querySelector('summary').textContent = '全部台账 ' + rows.length + ' 件，其中做完 ' + nDone + ' 件';
     document.body.classList.add('fsx-on');
   } catch (e) { try { console.warn('paintFirstScreen', e); } catch (_) {} } }
   // ⭐ 1116 等外部总时长(AI Harness #9b59):board.py 到点叫过「换一条路」、给行记 data-stall-due=<那天 YYYY-MM-DD>;次日起还在等外部
@@ -3753,15 +5514,27 @@
   //     ⛔ 动作字在名字第一个字就断 —— 「示例-上架」「你在…」会断成空 / 断错,所以每段(「-」分段)第一个字不断。
   // 实测: 11-20 全机真板 data-wait-for 去重 70 条里,人名 / 线名最长是「示例-基建」5 字;8 字起都是没断开的一句话(「用户重新进入第三方授权…」)⇒ 上限 7
   var WHO_MAX = 7;
-  var WHO_STOP = '回补改做给的在签发下上查答看把说定跑交收拿填传审测修换对核写问开登和跟再先还已要会能确处后';
+  var WHO_STOP = '回补改做给的在签发下上查答看把说定跑交收拿填传审测修换对核写问开登和跟再先还已要会能确处后按报';
   var WHO_PUNCT = ':：,，。.、;；()（）「」『』【】[]"\'“”‘’·/—!！?？<>《》#&+=|~';
+  function namedWaitPlatform(wf) {
+    var m = /^(?:等(?:待)?\s*)?(示例平台(?:\s*平台)?|阿里云)(?=$|[\s:：，、（(]|平台|审核|复核|恢复|限速|回|处)/i.exec(wf);
+    return m ? (/^示例平台/i.test(m[1]) ? '示例平台 平台' : m[1]) : '';
+  }
+  function genericWaitPlatform(wf) {
+    return /^(?:等(?:待)?\s*)?(?:平台|官方审核|系统审核)/.test(wf);
+  }
   function stuckWho(wf) {
     var s = String(wf || '').trim();
     if (/^\s*日子\s*[:：]/.test(s)) return '';
-    s = s.replace(/^等\s*/, '');
+    if (/^(?:等(?:待)?\s*)?(?:各条(?:工作线|线)?|各线|相关(?:人员?|方)|有关(?:人员?|方)|对方|大家|他们|她们|某人|别人|其他人|各方|各团队|排查暂缓|后续证据|用户(?=重新|回话|回复)|(?:新|旧)设计(?=接入|接进|上线))/.test(s)) return '';
+    var platform = namedWaitPlatform(s);
+    if (platform) return platform;
+    s = s.replace(/^等(?:待)?\s*/, '');
+    if (/^AI Harness(?=$|[\s:：])/i.test(s)) return 'AI Harness';
     var cs = Array.from(s), out = [], seg = 0;
     for (var i = 0; i < cs.length; i++) {
       var c = cs[i];
+      if (i >= 2 && (cs[i] === '找' || /^(?:帮忙|安排|装上|反查)$/.test(cs[i] + (cs[i + 1] || '')))) break;
       if (/\s/.test(c) || WHO_PUNCT.indexOf(c) >= 0) break;
       if (c === '-') { out.push(c); seg = out.length; continue; }
       if (out.length - seg >= 1 && WHO_STOP.indexOf(c) >= 0) break;
@@ -3774,9 +5547,20 @@
   var WHO_HIS = { decide: 1, 'do': 1, nudge: 1, stuck: 1 };
   function stuckWhoOf(r, f) {
     if (!f || !f.open || WHO_HIS[f.you || ''] || (r && r.getAttribute && r.getAttribute('data-chat-new'))) return '';
-    return stuckWho(f.waitFor);
+    return genericWaitPlatform(f.waitFor) && !namedWaitPlatform(f.waitFor) ? '' : stuckWho(f.waitFor);
   }
   // ⭐ 1120 在等谁 结束
+  function deliveryWhat(r, f) {
+    var say = f.why ? f.why.textContent : '';
+    var next = /(?:^|[\s。，；;、·,])下一步\s*[:：]\s*([^\n。；;]+)/.exec(say);
+    return (r.getAttribute('data-eta-what') || (next ? next[1].split(/\s*(?:[，,·]|\s)\s*要(?:不要)?你\s*[:：]/)[0] : '')).trim();
+  }
+  function todayDelivery(r, f) { return '今天交:' + (deliveryWhat(r, f) || '未写交付物'); }
+  function observationUntil(f) { return '观察到 ' + (f.er || f.waitFor || '待填日期或条件'); }
+  function postponeLabel(r) {
+    var n = Number(r.getAttribute('data-eta-n'));
+    return n > 0 ? '已顺延 ' + n + ' 次,原定 ' + (r.getAttribute('data-eta-original') || '未记录') : '';
+  }
   // 台账收着的时候,页面里别处点「跳到那一行」(#row-… 的链接)也要能到:先把台账打开
   document.addEventListener('click', function (ev) { try {
     var a = ev.target && ev.target.closest ? ev.target.closest('a[href^="#"]') : null; if (!a) return;
@@ -3810,7 +5594,7 @@
   } catch (e) { try { console.warn('foldMainQueue', e); } catch (_) {} } }
   foldMainQueue();
   // ⭐ 1020 负责人(经 Harness v2.5):checkpoint 生成的「/compact <指令>」那一行要挂到板上,「他要把整行粘进那条会话」
-  //   ⇒ 卡上「请你过目的原文」每一块配一个「复制」:按节点拼回原文(文字照抄、<br> = 换行),⛔ 不用 innerText
+  //   ⇒ 卡上背景或稿件原文的每一块配一个「复制」:按节点拼回原文(文字照抄、<br> = 换行),⛔ 不用 innerText
   //   (卡被收起时 innerText 会丢换行);剪贴板不给就把原文摆成一个选好的文本框让他手动复制。
   function otextRaw(el) {
     var out = '';
@@ -3854,6 +5638,25 @@
     }
     if (fragment.querySelector('table')) b.replaceChildren(fragment);
   }
+  // ⭐ 1208 负责人 12:34:多行命令点「复制」粘进 Windows 管理员终端,十几条挤成一行(「0.0.1.0Set-Service…」连在一起)。
+  //   根因不在取字:raw 由 otextRaw 把 <br> 还原成 \n,和写卡时的 --copy 原串逐字相同(kit.test copycard1208 锁着)。
+  //   丢在 Windows 老控制台(cmd / PowerShell 的 conhost):粘贴时只有 CR 算回车,单独的 LF 不换行
+  //   (microsoft/terminal src/interactivity/win32/Clipboard.cpp:CR 后的 LF 跳过,非 VT 输入模式下 LF 原样当一个字符)⇒ 只用 \n 必挤成一行。
+  //   ⇒ 要粘进 Windows 的块复制成 \r\n:① 打开板的这台是 Windows;② 块里是 PowerShell(Verb-Noun 命令 / $env:);
+  //      ③ 卡上写明 Windows / PowerShell / 命令提示符 / cmd.exe(他常在 Mac 上复制、经远程桌面粘到 Windows,①认不出)。其余照旧 \n。
+  //   否过什么、为什么:一律 \r\n —— 本机实测 zsh 粘贴 \r\n 会在 heredoc 里每行多插一个空行(写密钥 / 配置文件会写坏),Mac 上的块不能跟着换;
+  //   在卡上加第二个「给 Windows 复制」按钮 —— 多一个要他判断的按钮,而写卡时已经知道目标是 Windows。
+  var OTEXT_WIN_RE = /\b(?:Get|Set|New|Add|Remove|Start|Stop|Restart|Write|Invoke|Test|Enable|Disable|Import|Install)-[A-Z][A-Za-z]+\b|\$env:/;
+  function otextEol(b, raw) {
+    if (raw.indexOf('\n') < 0) return raw;
+    var ua = '';
+    try { ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || ''; } catch (e) {}
+    var card = b.closest('article') || b.parentNode, head = '';
+    try { head = Array.prototype.map.call(card.querySelectorAll('h2.q, .otext-h, ul.sub li, .vz-step'), function (x) { return x.textContent; }).join(' '); } catch (e) {}
+    var win = /\bWin(?:dows|32|64)\b/.test(ua) ||   // ⛔ 不加 i:「Darwin」里也有 win
+       OTEXT_WIN_RE.test(raw) || /Windows|PowerShell|命令提示符|cmd\.exe/i.test(head);
+    return win ? raw.replace(/\r?\n/g, '\r\n') : raw;
+  }
   function wireOtextCopy() { try {
     document.querySelectorAll('.otext-b').forEach(function (b) {
       if (b.hasAttribute('data-copy')) return; b.setAttribute('data-copy', '1');
@@ -3862,7 +5665,7 @@
       var btn = document.createElement('button'); btn.type = 'button'; btn.classList.add('otext-copy'); btn.textContent = '复制';
       btn.addEventListener('click', function (ev) {
         ev.preventDefault(); ev.stopPropagation();
-        ansClip(raw).then(function (ok) {
+        ansClip(otextEol(b, raw)).then(function (ok) {
           if (ok) { btn.textContent = '已复制'; setTimeout(function () { btn.textContent = '复制'; }, 2500); return; }
           var ta = b.parentNode.querySelector('textarea.otext-manual');
           if (!ta) { ta = document.createElement('textarea'); ta.classList.add('otext-manual'); ta.setAttribute('readonly', ''); b.parentNode.insertBefore(ta, b.nextSibling); }
@@ -3885,6 +5688,12 @@
   })();
 
   paintPeers(); setInterval(paintPeers, 60000);
+  paintRecentPasses();
+  if (HTTP) {
+    loadWakeHealth();
+    setInterval(loadWakeHealth, 30000);   // 依据: 跟方案页现有的 30 秒提交提示刷新同频。
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) loadWakeHealth(); });
+  }
   // ⚠ 同上:回流之前重建同侪条 = 在一个假布局上排版,他展开面板时会看到它再跳一次。
   document.addEventListener('visibilitychange', function(){
     if (!document.hidden) afterReflow(paintPeers);
@@ -3892,6 +5701,9 @@
 
   var b = document.getElementById('refresh-text');
   if (b) setInterval(function(){
+    // 否过让加载计时照写：它每 5 秒会盖掉答卡期间的更新提示。
+    var badge = b.closest('#refresh-badge');
+    if (badge && badge.classList.contains('upd-pending')) return;
     var s = Math.round((Date.now()-loadedAt)/1000);
     b.textContent = '自动刷新中 · ' + (s<60 ? s+'s' : Math.round(s/60)+' 分钟') + '前载入';
   }, 5000);

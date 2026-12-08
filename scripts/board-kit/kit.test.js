@@ -1,0 +1,1747 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const kit = fs.readFileSync(process.env.KIT_TEST_SOURCE || path.join(__dirname, 'kit.js'), 'utf8');
+
+function load(context, names) {
+  vm.createContext(context);
+  for (const name of names) {
+    const match = kit.match(new RegExp('\\n  function ' + name + '\\(.*?\\n  \\}\\n', 's'));
+    assert.ok(match, name);
+    vm.runInContext(match[0], context, { filename: 'kit.js' });
+  }
+  return context;
+}
+
+function flush() {
+  return new Promise(setImmediate);
+}
+
+function submissions() {
+  const main = 'main.html', child = 'child.html', plan = 'plan.html';
+  const at = '2026-12-03T15:30:00+08:00';
+  const answer = () => ({ choice: '同意', ts: at });
+  const own = { id: 'ask-main', lq: 'decision', lpage: plan, note: { value: '' }, hint: node('span'), cd: node('article') };
+  const projected = { id: 'ask-child', page: child, note: { value: '' }, hint: node('span'), cd: node('article') };
+  projected.cd.setAttribute('data-proj-from', '测试子板');
+  const maps = { [main]: { [own.id]: answer() }, [child]: { [projected.id]: answer() }, [plan]: { decision: answer(), extra: answer() } };
+  const requests = [], faults = new Map(), session = new Map();
+  const ctx = load({
+    window: { sessionStorage: { getItem: key => session.get(key), setItem: (key, value) => session.set(key, value),
+      removeItem: key => session.delete(key) } },
+    HTTP: true, ANS_CHAIN: Promise.resolve(), ANS_PAGE: main, ANS_FAB: { busy: false, hidden: false },
+    ANS_CARDS: [own, projected], ANS_OWN: maps[main], ANS_P: { [child]: maps[child] }, PROJ_IDS: { [projected.id]: child },
+    ANS: { ...maps[main], ...maps[child] }, ANS_LINK: { [own.id]: answer() }, ANS_PROP_PEND: { [own.id]: { [plan]: ['extra'] } },
+    ANS_JUST: null, ANS_SUB_CHOICE_MS: Infinity, ANS_SUB_NOTE_MS: Infinity,
+    clearTimeout() {}, setTimeout() {}, ansPaintCard() {}, ansPropFetch() {}, ansWhen: () => '15:30',
+    ansIsAccept: () => false, ansPropPend: id => (ctx.ANS_PROP_PEND[id]?.[plan] || []).length,
+    ansRefresh() { ctx.ansFab(); }, document: { activeElement: null },
+    async fetch(url, opts) {
+      assert.equal(url, '/_answer');
+      const body = JSON.parse(opts.body);
+      requests.push(body);
+      const fault = faults.get(body.page);
+      if (fault === '503') return { ok: false };
+      for (const id of body.submit) {
+        if (id !== fault && maps[body.page][id]) maps[body.page][id].sub = at;
+      }
+      return { ok: true, json: async () => ({ answers: structuredClone(maps[body.page]) }) };
+    }
+  }, ['ansPost', 'ansSubbed', 'ansCounted', 'ansAdopt', 'ansHint', 'ansUnsub', 'ansFab', 'projSubmitPages', 'ansSubmitAll']);
+  if (kit.includes('function ansSubmitState(')) load(ctx, ['ansSubmitState']);
+  return { ctx, own, projected, main, child, plan, requests, faults };
+}
+
+test('批量交：分处失败写到对应卡，恢复后只重交失败目标', async () => {
+  const { ctx, own, projected, main, child, plan, requests, faults } = submissions();
+  faults.set(child, '503');
+  faults.set(plan, '503');
+  await ctx.ansSubmitAll();
+  await flush();
+  assert.match(own.hint.textContent, /没交上：方案页 plan\.html/);
+  assert.match(projected.hint.textContent, /没交上：子板 测试子板/);
+  assert.match(ctx.ANS_FAB.textContent, /重交/);
+  assert.equal(ctx.ANS_FAB.hidden, false);
+  assert.ok(ctx.ansSubbed(ctx.ANS[own.id]), main);
+  for (const rec of [own, projected]) {
+    // 重新建卡后，从同一面板的会话存储恢复失败、重交按钮和目标。
+    rec.submitError = ''; rec.submitRetry = null;
+    ctx.ansSubmitState(rec, true);
+    assert.match(rec.hint.textContent, /没交上/);
+    assert.ok(rec.submitRetry.length);
+  }
+  faults.clear();
+  requests.length = 0;
+  await ctx.ansSubmitAll();
+  await flush();
+  assert.deepEqual(requests.map(body => body.page).sort(), [child, plan].sort());
+  assert.match(ctx.ANS_FAB.textContent, /^已交/);
+  assert.doesNotMatch(own.hint.textContent, /没交上/);
+  assert.doesNotMatch(projected.hint.textContent, /没交上/);
+});
+
+test('批量交：HTTP 200 少一题，仍提示且只补这一题', async () => {
+  const { ctx, own, plan, requests, faults } = submissions();
+  faults.set(plan, 'extra');
+  await ctx.ansSubmitAll();
+  await flush();
+  assert.match(own.hint.textContent, /没交上：方案页 plan\.html/);
+  assert.doesNotMatch(ctx.ANS_FAB.textContent, /^已交/);
+  faults.clear();
+  requests.length = 0;
+  await ctx.ansSubmitAll();
+  await flush();
+  assert.deepEqual(requests, [{ submit: ['extra'], page: plan }]);
+  assert.match(ctx.ANS_FAB.textContent, /^已交/);
+});
+
+function node(tag) {
+  const attrs = new Map(), classes = new Set();
+  return {
+    tagName: tag.toUpperCase(), textContent: '', style: {}, children: [],
+    classList: { add: name => classes.add(name), remove: name => classes.delete(name), contains: name => classes.has(name) },
+    setAttribute: (key, value) => attrs.set(key, value),
+    getAttribute: key => attrs.get(key) ?? null,
+    removeAttribute: key => attrs.delete(key),
+    prepend(el) { this.children.unshift(el); },
+    insertBefore(el) { this.prepend(el); },
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+}
+
+function projection() {
+  const child = 'child.html', parent = 'main.html';
+  const top = [], cards = [], alarms = [], polls = [];
+  const host = node('div'), zone = node('section');
+  host.insertBefore = cd => cards.push(cd);
+  zone.parentNode = host;
+  let at = '2026-12-03T15:30:00+08:00';
+  let rosterOk = true, childResponse = 'board', wanted = ['ask-child'], alarmOk = true;
+  function card(id) {
+    const cd = node('article'), chips = node('div');
+    cd.setAttribute('data-ack', id);
+    cd.querySelector = sel => sel === '.chips' ? chips : chips.children.find(el => el.getAttribute('data-proj-stale') !== null);
+    return cd;
+  }
+  function gen(html) {
+    const marker = node('span');
+    marker.setAttribute('data-gen', '1');
+    return {
+      querySelector: sel => html === 'board' && sel === '[data-gen]' ? marker : null,
+      querySelectorAll: () => [Object.assign(node('h2'), { textContent: '要你的' }), ...wanted.map(card)]
+    };
+  }
+  const context = {
+    HTTP: true, ANS_PAGE: parent, PROJ_TICK: 60000, PROJ_SIG: null, PROJ_GEN: {}, PROJ_IDS: {},
+    ANS_MACHINE: /^machine/, ANS_CARDS: [], PROJ_VIS: false, LINK_TICK: false, location: { hash: '' },
+    setInterval: cb => polls.push(cb), ansNow: () => at, ansWhen: stamp => stamp.slice(11, 16),
+    DOMParser: class { parseFromString(html) { return gen(html); } },
+    ansBuild: cd => ({ id: cd.getAttribute('data-ack') }), projAck() {}, vzAsks() {}, vzDropDates() {},
+    ansPropFetch() {}, ansRefresh() {}, orderYours() {}, projRefreshStall() {}, showUpdateHint() {},
+    zoneOf: new WeakMap(), inYours: cd => context.zoneOf.has(cd), isYoursPlaceholder: () => false,
+    document: {
+      body: { insertBefore: el => top.unshift(el) },
+      createElement: node, importNode: cd => card(cd.getAttribute('data-ack')),
+      getElementById: id => id === 'zone-要你的' ? zone : null,
+      addEventListener() {},
+      querySelector: sel => top.find(el => sel === '[data-proj-status="' + el.getAttribute('data-proj-status') + '"]'),
+      querySelectorAll: () => cards
+    },
+    async fetch(url, opts) {
+      if (url === './_children.json') return { ok: rosterOk, status: 503, json: async () => ({ [parent]: [{ file: child, title: '测试子板' }] }) };
+      if (url.includes('?proj=1')) return { ok: childResponse !== null, status: 503, text: async () => childResponse };
+      if (url === '/_projection-issue') {
+        alarms.push(JSON.parse(opts.body));
+        return { ok: alarmOk, status: alarmOk ? 200 : 503 };
+      }
+      assert.match(url, /^\/_answers\?/);
+      return { ok: true, json: async () => ({ answers: {} }) };
+    }
+  };
+  const names = ['projMine', 'projUrl', 'projLoad', 'projStart', 'projPick', 'projApply'];
+  for (const optional of ['projStatus', 'projReconcile']) {
+    if (kit.includes('function ' + optional + '(')) names.push(optional);
+  }
+  const ctx = load(context, names);
+  return {
+    ctx, cards, alarms, card, child, parent,
+    status: kind => top.find(el => el.getAttribute('data-proj-status') === kind)?.textContent || '',
+    poll: async () => { polls[0](); await flush(); },
+    setRoster: ok => { rosterOk = ok; }, setChild: html => { childResponse = html; },
+    setWanted: ids => { wanted = ids; }, setTime: value => { at = value; }, setAlarm: ok => { alarmOk = ok; }
+  };
+}
+
+test('子板拉取：首次失败可见，后续失败标旧卡，恢复清除提示', async () => {
+  const p = projection();
+  p.setChild(null);
+  p.ctx.projStart();
+  await flush();
+  assert.match(p.status('fetch'), /子板 测试子板 没拉到（本次打开后还没成功过）/);
+  assert.equal(p.cards.length, 0);
+  p.setChild('board');
+  await p.poll();
+  assert.equal(p.status('fetch'), '');
+  assert.equal(p.cards.length, 1);
+  p.setTime('2026-12-03T15:31:00+08:00');
+  p.setChild('malformed');
+  await p.poll();
+  assert.match(p.status('fetch'), /子板 测试子板 没拉到（上次成功 15:30）/);
+  assert.match(p.cards[0].querySelector('[data-proj-stale]').textContent, /已过期.*15:30/);
+  p.setRoster(false);
+  await p.poll();
+  assert.match(p.status('fetch'), /子板名单没拉到（上次成功 15:31）/);
+  p.setRoster(true);
+  p.setChild('board');
+  await p.poll();
+  assert.equal(p.status('fetch'), '');
+  assert.equal(p.cards[0].querySelector('[data-proj-stale]').hidden, true);
+  assert.equal(p.alarms.length, 0);
+});
+
+test('子卡对账：实际 DOM 缺卡多卡，报警失败重试，入队后去重', async () => {
+  const p = projection();
+  p.ctx.projStart();
+  await flush();
+  assert.equal(p.cards.length, 1);
+  p.cards.splice(0, 1);
+  const extra = p.card('ask-extra');
+  extra.setAttribute('data-proj-page', p.child);
+  p.ctx.zoneOf.set(extra, '要你的');
+  p.cards.push(extra);
+  p.setAlarm(false);
+  await p.poll();
+  assert.match(p.status('audit'), /缺 ask-child；多 ask-extra；报警没送达/);
+  assert.deepEqual(p.alarms, [{ parent: p.parent, child: p.child, missing: ['ask-child'], extra: ['ask-extra'] }]);
+  p.setAlarm(true);
+  await p.poll();
+  await p.poll();
+  assert.equal(p.alarms.length, 2);
+  assert.doesNotMatch(p.status('audit'), /报警没送达/);
+  extra.setAttribute('data-ack', 'ask-child');
+  await p.poll();
+  assert.equal(p.status('audit'), '');
+});
+
+test('报警转接：回环实测，复用既有行号格式和同日去重', () => {
+  const { spawnSync } = require('node:child_process');
+  const marker = process.env.BOARD_HOOK_SELFTEST_MARKER || require('node:crypto').randomUUID();
+  const server = path.join(__dirname, '..', 'boards-server.py');
+  const fixture = String.raw`
+import datetime, hashlib, base64, http.server, importlib.util, json, os, pathlib, sys, threading
+import urllib.error, urllib.request
+marker, server = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("projection_server", server)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), module.Handler) as service:
+    origin = f"http://127.0.0.1:{service.server_port}"
+    threading.Thread(target=service.serve_forever, daemon=True).start()
+    try:
+        parent, child = marker + ".html", "测试子板.html"
+        payload = {"parent": parent, "child": child, "missing": ["ask-b", "ask-a"], "extra": []}
+        def post(data, headers=None):
+            headers = {"Origin": origin, "Content-Type": "application/json", **(headers or {})}
+            request = urllib.request.Request(origin + "/_projection-issue", json.dumps(data).encode(), headers)
+            try:
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as response:
+                    return response.status, response.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read()
+        assert post(payload, {"Origin": "https://external.invalid"})[0] == 403
+        assert post(payload, {"Host": "external.invalid"})[0] == 403
+        assert post(payload, {"Content-Type": "text/plain"})[0] == 415
+        assert post(dict(payload, child="../bad.html"))[0] == 400
+        assert post(dict(payload, missing=["ask-a"], extra=["ask-a"]))[0] == 400
+        assert post(dict(payload, missing=[{}]))[0] == 400
+        queue = pathlib.Path(os.environ["BOARD_HOOK_ALARM_DIR"])
+        assert not queue.exists()
+        outcome = post(payload)
+        assert outcome[0] == 200, outcome
+        assert post(dict(payload, missing=["ask-a", "ask-b", "ask-a"]))[0] == 200
+        title = "子卡投影对账不一致"
+        evidence = [datetime.date.today().isoformat(), parent, child, ["ask-a", "ask-b"], []]
+        content = json.dumps(["board-projection", title, evidence], ensure_ascii=False, separators=(",", ":"))
+        ack = "ntc-" + base64.urlsafe_b64encode(hashlib.sha256(content.encode()).digest()).decode().rstrip("=")
+        assert [p.name for p in queue.glob("*.json")] == [ack + ".json"]
+        contents = json.loads((queue / (ack + ".json")).read_text())
+        # 1208:报警排队记录后来加了 display_title、now(给他看的标题和现状)⇒ 原有字段逐个相等,新字段只核在且非空,不整份相等
+        expected = dict(hook="board-projection", title=title, detail=f"{parent} → {child}，缺：ask-a、ask-b；多：无",
+                        daily=True, selftest_run=marker)
+        assert {k: contents.get(k) for k in expected} == expected, contents
+        assert all(isinstance(contents.get(k), str) and contents[k].strip() for k in ("display_title", "now")), contents
+        assert pathlib.Path(os.environ["BOARD_HOOK_WAKE_LOG"]).read_text().count(marker) == 2
+        assert pathlib.Path(os.environ["BOARD_HOOK_WAKE_LOG"]).read_text().count("board-projection") == 1
+        print(ack, marker)
+    finally:
+        service.shutdown()
+`;
+  const directory = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'projection-issue-'));
+  try {
+    const env = {
+      PATH: process.env.PATH,
+      HOME: directory, TMPDIR: directory, PYTHONDONTWRITEBYTECODE: '1',
+      BOARD_HOOK_SELFTEST: '1', BOARD_HOOK_SELFTEST_MARKER: marker,
+      BOARD_HOOK_ALARM_DIR: path.join(directory, 'state', 'hook-alarms'),
+      BOARD_HOOK_WAKE_LOG: path.join(directory, 'state', 'board-wake.log')
+    };
+    const result = spawnSync('python3', ['-c', fixture, marker, server], { env, encoding: 'utf8', timeout: 20000 });
+    assert.equal(result.status, 0, [result.error, result.stdout, result.stderr].filter(Boolean).join('\n'));
+    console.log(result.stdout.trim());
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('刚通过合成一行：区底只多一行灰字，满两小时整行消失', () => {
+  const hour = 3600e3;
+  let now = Date.parse('2026-12-04T14:30:00+08:00');
+  class FakeDate extends Date { static now() { return now; } }
+  const inserted = [], timers = [];
+  const el = (tag) => ({ tagName: tag, children: [], hidden: false, textContent: '', className: '',
+    appendChild(c) { this.children.push(c); return c; } });
+  const zone = { parentNode: { insertBefore(box) { inserted.push(box); } }, nextSibling: null };
+  const receipts = [0.2, 0.5, 1.4, 2.5].map((h, i) => {
+    const r = el('P'); r.textContent = '事' + i; r.hidden = true;
+    const at = String(now - h * hour);
+    r.getAttribute = name => name === 'data-passed-at' ? at : null;
+    return r;
+  });
+  const ctx = load({
+    Date: FakeDate, Number, Math,
+    ansWhen: (iso) => new Date(iso).toISOString().slice(11, 16),
+    inYours: () => false,
+    setTimeout: (fn, ms) => timers.push(ms),
+    document: {
+      querySelectorAll: (sel) => sel === '[data-passed-at]' ? receipts : [],
+      querySelector: () => null,
+      getElementById: () => zone,
+      createElement: el
+    }
+  }, ['paintRecentPasses']);
+  ctx.paintRecentPasses();
+  assert.equal(inserted.length, 1);
+  assert.equal(inserted[0].className, 'passed-sum');
+  assert.match(inserted[0].children[0].textContent, /^刚通过 3 件\(\d\d:\d\d–\d\d:\d\d\)$/);
+  assert.deepEqual(inserted[0].children.slice(1).map(p => p.textContent), ['事0', '事1', '事2']);
+  assert.ok(receipts.every(r => r.hidden), '原位痕迹一律不显示');
+  assert.equal(Math.round(timers[0] / 60e3), 36, '最早那件满两小时时重排');
+  now += 2 * hour;
+  ctx.paintRecentPasses();
+  assert.equal(inserted.length, 1, '全部满两小时后不再出这一行');
+});
+
+test('刚通过明细显示行标题，旧留痕和空标题沿用卡问题', () => {
+  const now = Date.parse('2026-12-04T14:30:00+08:00');
+  const receipts = ['月度导出加上核对汇总', null, '  '].map((title, i) => ({
+    textContent: ['这份样例可以验收了吗？', '旧卡问题', '无标题的卡问题'][i],
+    getAttribute(name) {
+      return name === 'data-passed-at' ? String(now - (i + 1) * 1000) : title;
+    }
+  }));
+  const el = () => ({ children: [], appendChild(child) { this.children.push(child); } });
+  let details;
+  const zone = { parentNode: { insertBefore(box) { details = box; } } };
+  const ctx = load({
+    Date: class extends Date { static now() { return now; } },
+    ansWhen: () => '14:29',
+    setTimeout() {},
+    document: {
+      querySelectorAll: selector => selector === '[data-passed-at]' ? receipts : [],
+      querySelector: () => null,
+      getElementById: () => zone,
+      createElement: el
+    }
+  }, ['paintRecentPasses']);
+  ctx.paintRecentPasses();
+  assert.deepEqual(details.children.slice(1).map(row => row.textContent),
+    ['月度导出加上核对汇总', '旧卡问题', '无标题的卡问题']);
+});
+
+test('补充像同意发送时，只在有收件人的稿卡提醒点选项', async () => {
+  const messages = [];
+  const context = load({
+    document: { activeElement: null }, ansIsAccept: () => false,
+    ansSig: (choice, note) => JSON.stringify([choice, note]), ansNow: () => '2026-12-04T18:00:00',
+    ansPost: async body => ({ [body.id]: body }), ansAdopt() {}, draftDrop() {},
+    ansPaintCard() {}, ansWhen: () => '18:00', ansRefresh() {},
+    ansHint: (_, message, alert) => { if (alert) messages.push(message); }
+  }, ['ansSave', 'ansSaysSend']);
+  vm.runInContext(kit.match(/  var ANS_SEND_NO[^\n]*\n  var ANS_SEND_YES[^\n]*/)[0], context);
+  const record = (to, note) => {
+    const cd = node('article');
+    if (to) cd.setAttribute('data-ask-to', to);
+    cd.querySelector = selector => selector === '.otext' ? {} : null;
+    return { id: 'ask-asktext1204', cd, note: { value: note }, opts: [{ title: '发出去' }, { title: '再改' }] };
+  };
+  await context.ansSave(record('', '直接发吧'), true);
+  assert.deepEqual(messages, []);
+  await context.ansSave(record('样例组', '先别发'), true);
+  assert.deepEqual(messages, []);
+  await context.ansSave(record('样例组', '直接发吧'), true);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /要发就点上面的「发出去」/);
+});
+
+test('要你的空态随静态卡、机器卡和异步投影卡切换', { timeout: 30000 }, async t => {
+  let playwright;
+  try {
+    playwright = require(process.env.KIT_TEST_PLAYWRIGHT || 'playwright');
+  } catch (error) {
+    if (process.env.KIT_TEST_PLAYWRIGHT || error.code !== 'MODULE_NOT_FOUND') throw error;
+    return t.skip('安装 Playwright 后运行浏览器用例');
+  }
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const css = fs.readFileSync(path.join(path.dirname(process.env.KIT_TEST_SOURCE || __filename), 'kit.css'), 'utf8');
+  const marker = 'zonefix2x1204';
+  const card = id => `<article class="card" data-ack="${id}">
+    <div class="body"><div class="top"><h2 class="q">确认测试事项</h2></div></div>
+  </article>`;
+  const waitingRow = `<div class="zone"><h2>你交代的</h2></div>
+    <article class="card" data-ack="ledger"><div class="body"><div class="checks">
+      <div class="crow" data-status="waiting-you" data-you="decide" data-ack="r1204-test">
+        <span class="mk"></span><span class="txt"><b>选择样例格式</b></span>
+      </div>
+    </div></div></article>`;
+  const board = (content, ledger = '') => `<!doctype html><html lang="zh"><meta charset="utf-8">
+    <link rel="stylesheet" href="/kit.css"><main class="wrap">
+      <p data-gen="${Math.floor(Date.now() / 1000)}">${marker}</p>
+      ${ledger}
+      <div class="zone"><h2>要你的</h2><span class="n">0 件</span></div>
+      ${content}
+      <div class="empty" id="yours-empty">✅ 此刻没有需要他的</div>
+      <div class="empty" id="yours-note">样例核对已取消</div>
+      <div class="zone"><h2>排队中的活</h2></div>
+      <div class="empty" id="queue-empty">队列为空</div>
+    </main><script src="/kit.js"></script></html>`;
+  let releaseChild;
+  const childReady = new Promise(resolve => { releaseChild = resolve; });
+  await page.route('**/*', async route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/own.html') return route.fulfill({ contentType: 'text/html', body: board(card('ask-own')) });
+    if (pathname === '/machine.html') return route.fulfill({ contentType: 'text/html', body: board('', waitingRow) });
+    if (pathname === '/main.html') return route.fulfill({ contentType: 'text/html', body: board('') });
+    if (pathname === '/_children.json') {
+      return route.fulfill({ json: { 'main.html': [{ file: 'child.html', title: '测试子板' }] } });
+    }
+    if (pathname === '/child.html') {
+      await childReady;
+      return route.fulfill({ contentType: 'text/html', body: board(card('ask-child')) });
+    }
+    return route.fulfill({ json: {} });
+  });
+  const placeholder = page.locator('#yours-empty');
+  const display = () => placeholder.evaluate(el => getComputedStyle(el).display);
+  try {
+    await page.goto(`https://${marker}.test/own.html`);
+    assert.equal(await page.locator('#zone-要你的 .n').textContent(), '1 件');
+    assert.equal(await display(), 'none');
+    assert.equal(await page.locator('#queue-empty').isVisible(), true);
+    assert.equal(await page.locator('#yours-note').isVisible(), true);
+
+    await page.goto(`https://${marker}.test/machine.html`);
+    assert.equal(await page.locator('#ack-rows-on-you').isVisible(), true);
+    assert.equal(await page.locator('#zone-要你的 .n').textContent(), '1 件');
+    assert.equal(await display(), 'none');
+
+    const requestedChild = page.waitForRequest(req => req.url().includes('/child.html?proj=1'));
+    await page.goto(`https://${marker}.test/main.html`);
+    await requestedChild;
+    assert.equal(await page.locator('#zone-要你的 .n').textContent(), '0 件');
+    assert.notEqual(await display(), 'none');
+    assert.equal(await placeholder.isVisible(), true);
+    releaseChild();
+    await page.locator('[data-proj-from="测试子板"][data-ack="ask-child"]').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#zone-要你的 .n').textContent(), '1 件');
+    assert.equal(await display(), 'none');
+    assert.deepEqual(errors, []);
+  } finally {
+    releaseChild();
+  }
+});
+
+test('首屏进展:现状刚改的露在「最近的进展」,其余和做完的默认收起、点开能看', { timeout: 60000 }, async t => {
+  let playwright;
+  try {
+    playwright = require(process.env.KIT_TEST_PLAYWRIGHT || 'playwright');
+  } catch (error) {
+    if (process.env.KIT_TEST_PLAYWRIGHT || error.code !== 'MODULE_NOT_FOUND') throw error;
+    return t.skip('安装 Playwright 后运行浏览器用例');
+  }
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const css = fs.readFileSync(path.join(path.dirname(process.env.KIT_TEST_SOURCE || __filename), 'kit.css'), 'utf8');
+  const marker = 'rotfix1205';
+  const stamp = ms => { const d = new Date(ms), p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
+  const md = ms => { const d = new Date(ms); return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  const now = Date.now(), H = 36e5;
+  const row = (ack, st, at, title, why) => `<div class="crow" data-status="${st}" data-ack="${ack}" data-eta="${md(now + 864e5)}" data-you="wait"
+    data-fp0="${stamp(now - 5 * 864e5)}" data-upd="${stamp(at)}" data-txt-at="${stamp(at)}"><span class="mk"></span><span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
+  const board = fresh => {
+    const rows = [];
+    if (fresh) rows.push(row('r1205-0new', 'doing', now - 10 * 60e3, `刚改的事 ${marker}`, '现状:接口已改好。下一步:明天换上'));
+    for (let i = 0; i < 7; i++) rows.push(row(`r1205-old${i}`, 'doing', now - (8 + i) * H, `早先的事${i} ${marker}`, '现状:在跑。下一步:明天看结果'));
+    rows.push(row('r1205-done', 'done', now - 5 * 60e3, `做完的事 ${marker}`, '已做完'));
+    return `<!doctype html><html lang="zh"><meta charset="utf-8"><title>测试 状态板</title>
+    <link rel="stylesheet" href="/kit.css"><main class="wrap">
+      <p data-gen="${Math.floor(now / 1000)}">${marker}</p>
+      <div class="zone"><h2>要你的</h2><span class="n">0 件</span></div>
+      <div class="empty" id="yours-empty">✅ 此刻没有需要他的</div>
+      <div class="zone"><h2>你交代的</h2></div>
+      <article class="card" data-ack="ledger"><div class="body"><div class="checks">${rows.join('\n')}</div></div></article>
+      <div class="zone"><h2>排队中的活</h2></div>
+      <div class="empty" id="queue-empty">队列为空</div>
+    </main><script src="/kit.js"></script></html>`;
+  };
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1400 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', async route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/fresh.html') return route.fulfill({ contentType: 'text/html', body: board(true) });
+    if (pathname === '/quiet.html') return route.fulfill({ contentType: 'text/html', body: board(false) });
+    return route.fulfill({ json: {} });
+  });
+  // 计算态:元素真被画出来(不在收起的 details / display:none 里),且落在首屏
+  const shown = sel => page.locator(sel).first().evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return el.checkVisibility({ checkVisibilityCSS: true }) && r.height > 0 && r.top < innerHeight && r.bottom > 0;
+  });
+  const visibleByText = text => page.evaluate(([text]) => Array.from(document.querySelectorAll('a.fsx-row, .crow'))
+    .filter(el => el.textContent.includes(text) && el.checkVisibility({ checkVisibilityCSS: true })).length, [text]);
+
+  await page.goto(`https://${marker}.test/fresh.html`);
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  // 1207 readable:刚改的那件排第一、首屏看得见;不再顶「新进展 · HH:MM」胶囊(最近一次的钟点只在头部说一次)
+  assert.equal(await shown('#fsx-host-digest a.fsx-row'), true, '刚改的那件首屏看得见');
+  assert.match(await page.locator('#fsx-host-digest a.fsx-row').first().textContent(), /刚改的事/);
+  assert.equal(await page.locator('#fsx-host-digest .fsx-dg-new, #fsx-host-digest a.fsx-row .nx-tag:not(.fsx-dg-st), #fsx-host-digest .nx-tag.nx-red').count(), 0, '不红的行只有灰的状态字,不出别的胶囊(1207 复核 ②)');
+  assert.doesNotMatch(await page.locator('#fsx-host-digest .fsx-list').innerText(), /新进展/);
+  // 1207:头部只留一句(没有标红的 ⇒「没有等你的、也没有过了预计的事」(1207 复核起)+ 最近一次进展的钟点),不再并列 6 个数
+  assert.match(await page.locator('.fsx-dg-say').textContent(), /^没有等你的、也没有过了预计的事,最近一次进展在今天 \d\d:\d\d。$/);
+  assert.equal(await page.locator('#fsx-host-digest .fsx-num').count(), 0, '块头不再放大数字');
+  assert.doesNotMatch(await page.locator('#fsx-host').innerText(), /真卡着|观察中|在推进的/, '首屏(看得见的字)不出现计数术语');
+  // 1207:露 7 件(1 件新进展 + 6 件最近动过的),其余 1 件收在唯一一层「其余 N 件」里;原来三块只藏不画
+  assert.equal(await page.locator('#fsx-host-digest a.fsx-row').count(), 7);
+  assert.equal(await visibleByText('早先的事6'), 0, '没露出来的默认收起');
+  assert.equal(await shown('.fsx-dg-rest-h'), true);
+  assert.match(await page.locator('.fsx-dg-rest-h').textContent(), /^其余 1 件 ▸$/);
+  assert.equal(await page.locator('#fsx-host-doing').evaluate(el => el.checkVisibility({ checkVisibilityCSS: true })), false);
+  await page.locator('.fsx-dg-rest-h').click();
+  assert.ok(await visibleByText('早先的事6') >= 1, '点开「其余」一次就能看,不用再点第二层');
+  assert.equal(await page.locator('#fsx-host-doing').evaluate(el => el.checkVisibility({ checkVisibilityCSS: true })), false, '原来三块只藏不画');
+  assert.equal(await page.evaluate(() => Array.from(document.querySelectorAll('.fsx-dg-rest-l button, .fsx-dg-rest-l .fsx-more'))
+    .filter(el => el.checkVisibility({ checkVisibilityCSS: true })).length), 0, '「其余」里面没有第二层折叠');
+  assert.doesNotMatch(await page.locator('#fsx-host').innerText(), /真卡着|观察中/, '点开后的块头也是人话');
+  // 做完的:不进首屏,默认收在台账里,点开台账能看
+  assert.equal(await page.locator('#fsx-host').evaluate(el => el.textContent.includes('做完的事')), false);
+  const doneRow = page.locator('.crow[data-ack="r1205-done"]');
+  assert.equal(await doneRow.evaluate(el => el.checkVisibility({ checkVisibilityCSS: true })), false, '做完的默认折叠');
+  await page.locator('#fsx-ledger > summary').click();
+  // 台账里做完的行再收在「做完的」抽屉里(0918):逐层点开它外面还收着的折叠,像他点的那样点 summary
+  for (let i = 0; i < 4; i++) {
+    const closed = await doneRow.evaluate(el => { const d = el.parentElement && el.parentElement.closest('details:not([open])'); if (!d) return null; d.setAttribute('data-t-open', '1'); return true; });
+    if (!closed) break;
+    await page.locator('details[data-t-open="1"]:not([open]) > summary').first().click();
+    await page.evaluate(() => document.querySelectorAll('[data-t-open]').forEach(d => d.removeAttribute('data-t-open')));
+  }
+  assert.equal(await doneRow.evaluate(el => el.checkVisibility({ checkVisibilityCSS: true })), true, '点开台账能看做完的');
+
+  // 3 小时内一件没动 ⇒ 照实写,列表仍露最近的几件(标钟点,不标「新进展」)
+  await page.evaluate(() => { try { localStorage.clear(); } catch (e) {} });
+  await page.goto(`https://${marker}.test/quiet.html`);
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  assert.match(await page.locator('.fsx-dg-say').textContent(), /^没有等你的、也没有过了预计的事,最近一次进展在(?:今天|昨天) \d\d:\d\d。$/);
+  assert.equal(await page.locator('#fsx-host-digest .fsx-dg-new').count(), 0);
+  assert.equal(await shown('#fsx-host-digest a.fsx-row'), true);
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1205 他说的排最前 + 一批验收卡合成一张(hisfirst1205)。全取计算态:checkVisibility、视口位置、getComputedStyle。
+function hf1205Setup() {
+  let playwright;
+  try {
+    playwright = require(process.env.KIT_TEST_PLAYWRIGHT || 'playwright');
+  } catch (error) {
+    if (process.env.KIT_TEST_PLAYWRIGHT || error.code !== 'MODULE_NOT_FOUND') throw error;
+    return null;
+  }
+  const css = fs.readFileSync(path.join(path.dirname(process.env.KIT_TEST_SOURCE || __filename), 'kit.css'), 'utf8');
+  const p = n => String(n).padStart(2, '0');
+  const stamp = ms => { const d = new Date(ms); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
+  const md = ms => { const d = new Date(ms); return `${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
+  const hm = ms => { const d = new Date(ms); return `${p(d.getHours())}:${p(d.getMinutes())}`; };
+  const shell = (yours, rows, now) => `<!doctype html><html lang="zh"><meta charset="utf-8"><title>测试 状态板</title>
+    <link rel="stylesheet" href="/kit.css"><main class="wrap">
+      <p data-gen="${Math.floor(now / 1000)}">hisfirst1205</p>
+      <div class="zone"><h2>要你的</h2><span class="n">0 件</span></div>
+      ${yours}
+      <div class="empty" id="yours-empty">✅ 此刻没有需要他的</div>
+      <div class="zone"><h2>你交代的</h2></div>
+      <article class="card" data-ack="ledger"><div class="body"><div class="checks">${rows.join('\n')}</div></div></article>
+      <div class="zone"><h2>排队中的活</h2></div>
+      <div class="empty" id="queue-empty">队列为空</div>
+    </main><script src="/kit.js"></script></html>`;
+  return { playwright, css, stamp, md, hm, shell };
+}
+
+test('他说的排最前:他亲口说的行排在「最近的进展」首位;没过预计、不要他动手的不标红(1207)', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, hm, shell } = s;
+  const now = Date.now(), H = 36e5;
+  const row = (ack, at, created, title, extra = '') => `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(now + 864e5)}" data-you="wait"
+    data-created="${stamp(created)}" data-fp0="${stamp(created)}" data-upd="${stamp(at)}" data-txt-at="${stamp(at)}" ${extra}><span class="mk"></span>
+    <span class="txt"><b>${title}</b><span class="why">现状:在做。下一步:明天交</span></span></div>`;
+  const rows = [
+    row('r1205-fresh', now - 2 * 60e3, now - 3 * 864e5, '最新动过的别的事 hisfirst1205'),
+    row('r1205-asked', now - 4 * H, now - 5 * H, '快速模式现在关了吗 hisfirst1205', 'data-asked="1"'),
+    row('r1205-said', now - 20 * 60e3, now - 30 * 60e3, `${hm(now - 30 * 60e3).slice(0, 4)}x 你说:刚交代的事 hisfirst1205`),
+    row('r1205-carded', now - 4 * H, now - 6 * H, '你问:已挂回答卡的事 hisfirst1205', 'data-asked="1"'),
+  ];
+  for (let i = 0; i < 6; i++) rows.push(row(`r1205-o${i}`, now - (10 + i) * 60e3, now - 9 * 864e5, `别的线上的事${i} hisfirst1205`));
+  const card = `<article class="card" data-ack="ask-hf1205c" data-since="${stamp(now - H)}" data-accept="1" data-asked="1" data-done-state="done">
+    <div class="body"><div class="top"><h2 class="q">已挂回答卡的事</h2><a href="#row-r1205-carded">那一行</a>
+    <div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts">
+    <div class="opt" data-val="通过"><b>看过了</b></div><div class="opt" data-val="不通过"><b>没答到点上</b></div></div></span></div></div></div></div></article>`;
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1400 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/his.html') return route.fulfill({ contentType: 'text/html', body: shell(card, rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://hisfirst1205.test/his.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const digest = await page.evaluate(() => Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row'))
+    .filter(a => a.checkVisibility({ checkVisibilityCSS: true }))
+    .map(a => { const r = a.getBoundingClientRect(), tag = a.querySelector('.nx-tag');
+      const probe = document.createElement('span'); probe.style.color = 'var(--crit)'; document.body.appendChild(probe);
+      const crit = getComputedStyle(probe).color; probe.remove();
+      const when = a.querySelector('.fsx-dg-when');
+      return { text: a.textContent, tag: tag ? tag.textContent : '', when: when ? when.textContent : '', top: r.top, onScreen: r.height > 0 && r.top < innerHeight && r.bottom > 0,
+        tagRed: !!tag && getComputedStyle(tag).color === crit && tag.checkVisibility({ checkVisibilityCSS: true }) }; }));
+  // ① 他说的 3 行排在最前(哪怕「最新动过的别的事」2 分钟前刚动、比它们都新)
+  assert.ok(digest.length <= 7, '总露出不超过 7 行');
+  assert.match(digest[0].text, /快速模式现在关了吗/, '说了超过 2 小时、没挂卡的那件排第一');
+  assert.ok(digest[0].top < digest[1].top && digest[0].onScreen);
+  const firstOther = digest.findIndex(x => /最新动过的别的事|别的线上的事/.test(x.text));
+  assert.equal(firstOther, 2, '他说的(没挂卡的)2 件都排在别的行前面');
+  // ② 1207:说了超过 2 小时没卡、但没过预计也不要他动手 ⇒ 不标红、不出标签,只在事名后一个日期小灰字(1207 复核五轮 ③:不写「你问」署名、不写钟点);
+  //    不再有「你 X 问的,还没结论」前缀(12-07 示例-选品 7 行全红、客户项目甲-总控 前缀占半行)
+  assert.equal(digest[0].tag, '', '他问的行:没在等谁、没卡、没过预计 ⇒ 不出标签(1207 复核四轮 ①:不从 data-status 推「在修」)');
+  assert.match(digest[0].when, /^\d\d-\d\d$/);
+  assert.equal(digest.some(x => /你问|你说/.test(x.when)), false, '行尾不出「你问 / 你说」署名');
+  assert.equal(digest[0].tagRed, false, '没过预计、不要他动手的不标红');
+  assert.equal(digest.some(x => /还没结论/.test(x.text)), false, '不再写「还没结论」');
+  // ③ 刚说的(半小时)和已挂回答卡的:排在前面但不标红
+  const said = digest.find(x => /刚交代的事/.test(x.text));
+  assert.equal(said.when, '', '1207 复核四轮 ⑧:「你说」行上没有字段,标题写了也不标'); assert.equal(said.tagRed, false);
+  // 已挂回答卡的那件:不标「还没结论」(它在「要你做的」里等他看回答,不在进展里重复)
+  assert.equal(digest.some(x => /已挂回答卡的事/.test(x.text) && /还没结论/.test(x.tag)), false);
+  assert.match(await page.locator('.fsx-dg-say').textContent(), /^没有等你的、也没有过了预计的事/);
+  // ④ 台账那一行是人话
+  assert.match(await page.locator('#fsx-ledger > summary').textContent(), /^全部台账 10 件，其中做完 0 件$/);
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 「最近的进展」一眼读得懂(recent1207):头部一句、红只给要他动手 / 过了预计、每行一句「现状 · 等谁」(没写就写「没写现状」)、其余只一层。全取计算态。
+test('recent1207 最近的进展:头部一句话,红只给要你动手和过了预计,没写现状照实写,其余只一层', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), H = 36e5, D = 864e5;
+  const row = (ack, st, eta, title, why, extra = '') => `<div class="crow" data-status="${st}" data-ack="${ack}" data-eta="${md(eta)}" ${/data-you=/.test(extra) ? '' : 'data-you="wait"'}
+    data-created="${stamp(now - 3 * D)}" data-fp0="${stamp(now - 3 * D)}" data-upd="${stamp(now - H)}" data-txt-at="${stamp(now - H)}" ${extra}><span class="mk"></span>
+    <span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
+  const rows = [
+    // 没写现状:正文是一段流水,只有在等谁 ⇒ 显示「没写现状 · 在等 …」,不截「报告已入资产仓」那半句;他问过 3 天、没挂卡,但没过预计 ⇒ 不红
+    row('r1207-nonow', 'blocked', now + D, '游戏机备货天数改 7 天 recent1207',
+      '同事 12-05 回了电池容量,三处对不上;报告已入资产仓。还差她确认哪个对', 'data-asked="1" data-wait-for="同事确认电池容量"'),
+    // 过了预计:预计是昨天 ⇒ 红「过了预计 1 天」,现状取「现状:」那栏
+    row('r1207-late', 'doing', now - D, '接口改造 recent1207', '现状:接口改好了,在等部署。下一步:明天看结果。要你:不用。'),
+    // 要他动手:标着要你做 ⇒ 红「要你做」,等谁写「等你」
+    row('r1207-you', 'doing', now + D, '要你签字的事 recent1207', '现状:草稿写好了。下一步:你签了就发。要你:看一眼草稿。', 'data-you="do"'),
+  ];
+  for (let i = 0; i < 8; i++) rows.push(row(`r1207-o${i}`, 'doing', now + D, `别的事${i} recent1207`, '现状:在跑。下一步:明天看结果'));
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1400 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/r.html') return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://recent1207.test/r.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const got = await page.evaluate(() => {
+    const probe = document.createElement('span'); probe.style.color = 'var(--crit)'; document.body.appendChild(probe);
+    const crit = getComputedStyle(probe).color; probe.remove();
+    return Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
+      const tag = a.querySelector('.nx-tag'), sub = a.querySelector('.fsx-dg-now');
+      return { text: a.textContent, tag: tag ? tag.textContent : '', sub: sub ? sub.textContent : '',
+        red: !!tag && getComputedStyle(tag).color === crit && tag.checkVisibility({ checkVisibilityCSS: true }) };
+    });
+  });
+  // ① 头部只一句:最该看的那件(要你动手排在过了预计前面)+ 标红件数;没有大数字
+  // 1207 复核四轮 ②:「要你签字的事」行上 data-you=do 但「要你的」里没有挂它的卡 ⇒ 不算等你、不红;只剩过了预计那件红
+  assert.equal(await page.locator('.fsx-dg-say').textContent(), '先看「接口改造 recent1207」:过了预计 1 天。');
+  assert.equal(await page.locator('#fsx-host-digest .fsx-num').count(), 0);
+  // ② 红只给要你动手 + 过了预计:恰好 2 行红,且就是那两行
+  assert.deepEqual(got.filter(x => x.red).map(x => x.tag), ['过了预计 1 天'], '红的只有过了预计那件,标签直接写过了几天');
+  const nonow = got.find(x => /游戏机备货天数/.test(x.text));
+  assert.ok(nonow, '他问过的那件露在首屏');
+  assert.equal(nonow.red, false, '他问过、没过预计、不要他动手 ⇒ 不红');
+  // ③ 每行下面那句 = 「现状:」那栏 · 等谁;没写现状照实写,不截正文
+  assert.equal(nonow.sub, '同事 12-05 回了电池容量,三处对不上;报告已入资产仓', '没写「现状:」栏 ⇒ 取正文第一整句(12-07 基建板「没写现状」坏例)');
+  assert.equal(nonow.tag, '等同事确认电池容量', '在等的短 ⇒ 整个放进标签,尾巴不再说一遍');
+  assert.equal(got.find(x => /接口改造/.test(x.text)).sub, '接口改好了,在等部署');
+  const you = got.find(x => /要你签字/.test(x.text));
+  assert.equal(you.sub, '草稿写好了', '没挂卡 ⇒ 不写「要你做」');
+  assert.equal(you.tag, ''); assert.equal(you.red, false);
+  assert.equal(got.some(x => /^(?:报告已入资产仓|三处对不上)/.test(x.sub)), false, '取整句,不从中间截半句');
+  // ④ 其余只一层:一个按钮,点开一次全露,里面没有第二层折叠
+  const restN = 11 - got.length;
+  assert.equal(await page.locator('.fsx-dg-rest-h').textContent(), `其余 ${restN} 件 ▸`);
+  await page.locator('.fsx-dg-rest-h').click();
+  assert.equal(await page.evaluate(() => Array.from(document.querySelectorAll('.fsx-dg-rest-l a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).length), restN);
+  assert.equal(await page.evaluate(() => Array.from(document.querySelectorAll('.fsx-dg-rest-l button, .fsx-dg-rest-l .fsx-more'))
+    .filter(el => el.checkVisibility({ checkVisibilityCSS: true })).length), 0);
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 读不下去(readable1207):负责人 12-07 17:3x 看 示例-运维 首屏「可读性很差……一旦差了以后,我就不想去看这些内容」。
+//   锁住:① 事名剥掉「经 X 线#编号:」「经 X(群 16:42):」;只有出处 ⇒ 写原因不写编号 ② 每行一句结论,不两行截「…」;长现状取第一句 / 冒号前的结论
+//   ③ 没有「新进展」胶囊 ④ 不对他显示「没写现状」:没写 ⇒ 状态(在等 / 下一步)⑤ 在等自己的 AI 帮手不写「本线派的 Codex」⑥「急报(…):现状:」也认得出现状
+//   ⑦ 没标「现状:」但写成「结果。下一步:…」(--say 说明的写法)⇒ 第一句就是现状。
+test('readable1207 最近的进展:事名不只剩出处编号,每行一句结论不截半句,没有新进展胶囊和没写现状', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), D = 864e5;
+  const row = (ack, mins, title, why, extra = '') => `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(now + D)}" data-you="wait"
+    data-created="${stamp(now - 3 * D)}" data-fp0="${stamp(now - 3 * D)}" data-upd="${stamp(now - mins * 60e3)}" data-txt-at="${stamp(now - mins * 60e3)}" ${extra}><span class="mk"></span>
+    <span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
+  const rows = [
+    row('rd-src', 1, '经 AI平台 v2.4 线#3b71:写店慢根治单四项检查被环境挂,要补跑时间并清锁 readable1207',
+      '现状:查清那 6 次失败都卡在拉代码,是 16:2x 杭州挤满时被打断的作业留下的 Git 锁文件,08:59Z 前已自己解开,格子已正常跑完一份;其余格子扫过无残留。下一步:今天派人加自动清锁',
+      'data-eta-what="本线今天派人让格子每次开工前自动清旧锁"'),
+    row('rd-grp', 2, '经 消息分发员(服务器/CI运维群 16:42):团队美国 VPN 很慢 readable1207', '现状:没断,一直连得上;16:37–16:41 打开网页要 10–11 秒,16:49 已回到约 1.2 秒,慢是杭州整机被挤满拖的。下一步:晚上再看'),
+    row('rd-only', 3, '经 AI平台 v2.4 线#3b71', '已回 AI平台,对方说今晚改。下一步:明天看'),   // 没标「现状:」:--say 写法「先写结果，再写下一步:」
+    row('rd-colon', 4, '杭州晚高峰内存挤满 readable1207', '现状:返工版已推上:后端单测在杭州拆成两片(各约 1 分钟测试),字体安装改成缓存,时限仍 10 分钟、仍只落杭州,测试数 8191 条一条不少;正在跑 CI。下一步:明天合',
+      'data-wait-for="本线派的 Codex 在改杭州重活最多 3 份(12-07 15:0x 开工)"'),
+    row('rd-src2', 5, '合并别再拖慢上线 readable1207', '经 示例-基建 17:1x 急报(15 个自动合并 PR 卡着):现状:格子都在线,最老排队约 40 分钟。下一步:明天看高峰'),
+    row('rd-nonow', 6, '电池容量核对 readable1207', '同事 12-05 回了电池容量,三处对不上;报告已入资产仓。', 'data-eta-what="本线今天派人核对三处容量"'),
+    row('rd-stamp', 7, '高峰排队 readable1207', '现状:12-07 15:3x CI 高峰排队最久约 26 分钟,无卡死。下一步:明天看'),
+  ];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 460, height: 1600 } });   // 他在约 460 宽的侧栏里看
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/rd.html') return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://readable1207.test/rd.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const got = await page.evaluate(() => Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
+    const name = a.querySelector('.nx-t'), sub = a.querySelector('.fsx-dg-now'), st = a.querySelector('.fsx-dg-st');
+    const cut = el => !!el && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1);
+    const bare = name ? name.cloneNode(true) : null; if (bare) bare.querySelectorAll('.fsx-dg-st, .fsx-dg-when').forEach(x => x.remove());   // 事名本身:去掉状态字和「经 X / 你问」小灰字
+    return { name: bare ? bare.textContent : '', src: (a.querySelector('.fsx-dg-when') || {}).textContent || '', sub: sub ? sub.textContent : '', cut: cut(name) || cut(sub),
+      tags: a.querySelectorAll('.nx-tag:not(.fsx-dg-st), .nx-tag.nx-red').length };
+  }));
+  const by = k => got.find(x => x.name.includes(k) || x.sub.includes(k));
+  assert.equal(got.length, rows.length);
+  // ① 事名:出处整段剥掉;只有出处 ⇒ 写原因,不露编号
+  assert.match(by('写店慢根治单').name, /^写店慢根治单四项检查被环境挂/);
+  assert.match(by('团队美国 VPN').name, /^团队美国 VPN 很慢/);
+  assert.equal(got.some(x => /^经 |#3b71|消息分发员/.test(x.name)), false, `事名不剩出处编号:${got.map(x => x.name).join(' | ')}`);
+  assert.equal(by('转来的事').name, 'AI平台 转来的事(标题没写是哪件)');
+  assert.equal(by('团队美国 VPN').src, '经 消息分发员', '出处剥出事名后,在事名后面用小灰字「经 X」说一次(1207 复核 ③)');
+  // ② 一句结论,整句不截(没有「…」、没有被 CSS 藏掉的字)
+  assert.equal(got.some(x => x.cut || /…$/.test(x.sub)), false, '没有被截的行');
+  assert.equal(by('团队美国 VPN').sub, '没断,一直连得上');                       // 长现状 ⇒ 第一句
+  assert.equal(by('杭州晚高峰').sub, '返工版已推上 · AI 帮手在改杭州重活最多 3 份');   // 冒号前那半句结论 + 等 AI 帮手
+  assert.equal(by('合并别再拖慢').sub, '格子都在线,最老排队约 40 分钟');             // 「急报(…):现状:」认得出
+  assert.equal(by('高峰排队').sub, 'CI 高峰排队最久约 26 分钟,无卡死');              // 打头的记账时刻去掉
+  assert.equal(by('转来的事').sub, '已回 AI平台,对方说今晚改');                    // 没标「现状:」、第一句紧跟「下一步:」⇒ 那一句(board.py 同判)
+  // ④ 没写「现状:」⇒ 取正文第一整句(12-07 急修的兜底,board.py _row_now_read 同判);现状太长取不出一句 ⇒ 只出状态;都不出「没写现状」
+  assert.equal(by('电池容量核对').sub, '同事 12-05 回了电池容量,三处对不上;报告已入资产仓');
+  // 1207 复核三轮:现状栏第一句超 60 字 ⇒ 取完整分句凑到 60 字内(原来整句不出、只剩下一步;负责人 12-07 18:5x「那等于没有意义」)
+  assert.equal(by('写店慢根治单').sub, '查清那 6 次失败都卡在拉代码，是 16:2x 杭州挤满时被打断的作业留下的 Git 锁文件，08:59Z 前已自己解开');
+  assert.doesNotMatch(await page.locator('#fsx-host').innerText(), /没写现状|新进展|本线派的|Codex/);
+  // ③ 不红的行没有胶囊(灰的状态字除外,1207 复核 ②)
+  assert.equal(got.reduce((n, x) => n + x.tags, 0), 0);
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 客户项目甲-总控 补充(fde1207):负责人 12-07 15:4x「这里面感觉一大堆问题啊……感觉一堆都是 bad case」。
+//   ① 头部的数和列表 / 其余同一口径 ② 事名不在时刻冒号处截成「你 12-02 17」③ 现状取整句(分号不截)④ 等日子 / 观察中的不红 ⑤ 没有「你 X 问的」前缀
+test('fde1207 最近的进展:件数同口径、事名不截半截、现状整句、等日子不红', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), H = 36e5, D = 864e5;
+  const row = (ack, st, eta, title, why, extra = '') => `<div class="crow" data-status="${st}" data-ack="${ack}" data-eta="${md(eta)}" data-you="wait"
+    data-created="${stamp(now - 3 * D)}" data-fp0="${stamp(now - 3 * D)}" data-upd="${stamp(now - H)}" data-txt-at="${stamp(now - H)}" ${extra}><span class="mk"></span>
+    <span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
+  const rows = [
+    // ② + ③:标题是「经 X 线：你 MM-DD HH:Mx 问「…」」、没给 --name;现状里带分号
+    row('f1207-name', 'doing', now + D, '经 AI Harness v3.5 线：你 12-02 17:4x 问「客户项目甲 录像怎么从 WiFi 电脑传到服务器」 fde1207',
+      '现状:录像传服务器已通；剩最后一步验收。下一步:明天看。', 'data-asked="1"'),
+    // ④ 在等一个还没到的日子,预计日却写早了(昨天)⇒ 不红
+    row('f1207-date', 'doing', now - D, '日报定时发 fde1207', '现状:工作日 18 时定时发。下一步:到点核群回执。', `data-wait-for="日子:${md(now + 2 * D)} 核第一份日报"`),
+    // ④ 观察中(卡着、等日子、预计还没到)⇒ 不红
+    row('f1207-obs', 'blocked', now + 2 * D, '稳定运行观察 fde1207', '现状:已上线,看三天。下一步:到点核。', `data-wait-for="日子:${md(now + 2 * D)} 核三天数据"`),
+    // 真过了预计(没在等日子)⇒ 红,给头部的数一个对照
+    row('f1207-late', 'doing', now - 2 * D, '过了预计的事 fde1207', '现状:还在改。下一步:今天交。'),
+    // ③ 没有「下一步:」栏 ⇒ 现状到那句句号为止,分号不截
+    row('f1207-semi', 'doing', now + D, '只写了现状的事 fde1207', '现状:接口已通；页面在改。后面是细节流水。'),
+    // ② 「你交代的（日子 钟点）：」也是出处,剥干净;「你说的那个…」是事情本身,不剥
+    row('f1207-jd', 'doing', now + D, '你交代的（12-04 17:0x）：读会议妙记并转给相关线 fde1207', '现状:读完了。下一步:转给相关线。'),
+    row('f1207-sd', 'doing', now + D, '你说的那个开关要默认关 fde1207', '现状:改好了。下一步:换上。'),
+    // 1208:机器报警行(ntc-,要你:不用)预计日已过 ⇒ 不红;在等的日子早于预计日(挪预计日漏改)⇒ 按预计日判,不红
+    row('ntc-f1208-alarm', 'todo', now - D, '板上回答转给各线时连续出错 fde1207', '现状:叫醒连出错 2 轮,没有回答丢。下一步:机器复核。要你:不用。'),
+    row('f1208-stale', 'watch', now + 3 * D, '攒满一周再比 fde1207', '现状:在攒数据。下一步:到点比。', `data-wait-for="日子:${md(now - 2 * D)} 要攒满一周"`),
+  ];
+  for (let i = 0; i < 7; i++) rows.push(row(`f1207-o${i}`, 'doing', now + D, `别的事${i} fde1207`, '现状:在跑。下一步:明天看结果'));
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1400 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/f.html') return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://fde1207.test/f.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const read = sel => page.evaluate(sel => {
+    const probe = document.createElement('span'); probe.style.color = 'var(--crit)'; document.body.appendChild(probe);
+    const crit = getComputedStyle(probe).color; probe.remove();
+    return Array.from(document.querySelectorAll(sel)).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
+      const tag = a.querySelector('.nx-tag'), sub = a.querySelector('.fsx-dg-now'), name = a.querySelector('.nx-t');
+      return { text: a.textContent, name: name ? name.textContent.slice(tag ? tag.textContent.length : 0) : '', tag: tag ? tag.textContent : '', sub: sub ? sub.textContent : '',
+        red: !!tag && getComputedStyle(tag).color === crit && tag.checkVisibility({ checkVisibilityCSS: true }) };
+    });
+  }, sel);
+  const vis = await read('#fsx-host-digest a.fsx-row');
+  const say = await page.locator('.fsx-dg-say').textContent();
+  // ① 同一口径:露出的 + 「其余 N 件」= 在办的总数;头部写的标红件数 = 露出 + 其余里实际标红的行数;没有另一个大数字
+  assert.equal(await page.locator('#fsx-host-digest .fsx-num').count(), 0, '不再有和列表对不上的大数字');
+  const restText = await page.locator('.fsx-dg-rest-h').textContent();
+  const restN = +((/^其余 (\d+) 件/.exec(restText) || [])[1]);
+  assert.equal(vis.length + restN, rows.length, `露出 ${vis.length} + 其余 ${restN} 应等于在办 ${rows.length}`);
+  await page.locator('.fsx-dg-rest-h').click();
+  const restRows = await read('.fsx-dg-rest-l a.fsx-row');
+  assert.equal(restRows.length, restN, '「其余 N 件」点开正好 N 行');
+  const all = vis.concat(restRows), redAll = all.filter(x => x.red);
+  assert.equal(say, `先看「过了预计的事 fde1207」:过了预计 2 天${redAll.length > 1 ? `(标红的共 ${redAll.length} 件)` : ''}。`);   // 只红 1 件时不另写件数
+  assert.deepEqual(redAll.map(x => x.name.replace(/\s*fde1207[\s\S]*$/, '')), ['过了预计的事'], '只有真过了预计的那件红');
+  assert.equal(redAll[0].tag, '过了预计 2 天', '1207 复核四轮 ①:过了预计写在标签上'); assert.equal(redAll[0].sub, '还在改');
+  assert.ok(vis.some(x => x.red), '唯一那件红的露在首屏,不折进其余');
+  // 1208:机器报警行不红;等的日子早于预计日 ⇒ 不红,尾巴写预计日
+  assert.ok(all.some(x => x.text.includes('板上回答转给各线时连续出错')) && !all.find(x => x.text.includes('板上回答转给各线时连续出错')).red, '机器报警行(要你:不用)不红');
+  const st8 = all.find(x => x.text.includes('攒满一周再比'));
+  assert.ok(st8 && !st8.red && st8.text.includes(md(now + 3 * D).replace(/^0/, '')) && !st8.text.includes(md(now - 2 * D) + ' 再看'), `漏改的旧日子不按它标过期:${st8 && st8.text}`);
+  // ② 事名:不截成「你 12-02 17」,不带「经 X 线：」「你 … 问」前缀
+  const nm = all.find(x => x.text.includes('录像怎么从'));
+  assert.ok(nm, '那一行在');
+  assert.doesNotMatch(nm.name, /你 12-02 17|经 AI Harness|^\s*你/, `事名:${nm.name}`);
+  assert.match(nm.name, /客户项目甲 录像怎么从 WiFi 电脑传到服务器/);
+  assert.match(all.find(x => x.text.includes('读会议妙记')).name, /^读会议妙记并转给相关线 fde1207/);
+  assert.match(all.find(x => x.text.includes('那个开关')).name, /^你说的那个开关要默认关 fde1207/);
+  // ③ 现状整句:分号不截
+  assert.equal(nm.sub, '录像传服务器已通；剩最后一步验收');
+  assert.equal(all.find(x => x.text.includes('只写了现状的事')).sub, '接口已通；页面在改');
+  // ④ 等日子 / 观察中的不红
+  for (const k of ['日报定时发', '稳定运行观察']) assert.equal(all.find(x => x.text.includes(k)).red, false, `${k} 不红`);
+  // ⑤ 没有「你 X 问的 / 说的,还没结论」前缀
+  assert.equal(all.some(x => /问的|说的|还没结论/.test(x.tag) || /^你 \d|还没结论/.test(x.name)), false);   // 「你说的那个开关」是事名本身,不算前缀
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 复核二轮(follow1207):独立冷读只看 after 图判四块板都不过,显示层六处:
+//   ① 等日子的尾巴统一「M-D 再看:<为什么>」,取不到日子不显示,不连写两个日子 ② 事名前一个状态字(好了 / 在修 / 坏着 / 等你 / 等别人 / 等日子),
+//   只由字段推;等你和过了预计红、好了绿、其余灰 ③「你问」只认 data-asked,他交代的写「你说」,别线转来的写「经 X」,取不到不标
+//   ④ 同一段 --wait-for 文字紧挨着重复 ⇒「同上」⑤ data-eta-what 停在「你点了当轮…」而行上没有任何字段说要他 ⇒ 不放那句,下一步取正文里最新的
+//   ⑥ 头部那句和每一行不矛盾。全取计算态。
+test('follow1207 最近的进展:状态字、再看日子、你问你说经 X、同上、旧的要你那句不上首屏、头部不矛盾', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), D = 864e5;
+  let k = 0;
+  const row = (ack, st, title, why, extra = '', eta = md(now + D)) => `<div class="crow" data-status="${st}" data-ack="${ack}" ${eta ? `data-eta="${eta}"` : ''} ${/data-you=/.test(extra) ? '' : 'data-you="wait"'}
+    data-created="${stamp(now - 3 * D)}" data-fp0="${stamp(now - 3 * D)}" data-upd="${stamp(now - (60 - ++k) * 60e3)}" data-txt-at="${stamp(now - (60 - k) * 60e3)}" ${extra}><span class="mk"></span>
+    <span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
+  const rows = [
+    row('fw-d1', 'blocked', '今晚换版 follow1207', '现状:准备全过。下一步:换上后约你跑一轮', 'data-wait-for="日子:客户 17:30 下班后才能停服换版"'),
+    row('fw-d2', 'doing', '建档只让一人审批 follow1207', '现状:代码缺口修好了。下一步:排进下一批', `data-wait-for="日子:${md(now + D)} ${md(now)} 晚上这批换版切完后排下一批"`),
+    row('fw-d3', 'blocked', '没写日子的等待 follow1207', '现状:已上线。下一步:到点核', 'data-wait-for="日子:看一周数据"', ''),
+    // 1208:预计日和再看的日子同一天(写板端已保证不会早于预计日;早于时按预计日判,见 fde1207 的 f1208-stale)
+    row('fw-d4', 'blocked', '再看日子已过 follow1207', '现状:已上线。下一步:到点核', `data-wait-for="日子:${md(now - 2 * D)} 核一次"`, md(now - 2 * D)),
+    row('fw-you', 'doing', '港口查询改自己做 follow1207', '现状:两条路都试过了。下一步:你定了就开工', 'data-you="decide"'),
+    row('fw-ok', 'doing', '验收中的事 follow1207', '现状:改好了。下一步:等你验收'.replace('等你验收', '交验收')),
+    row('fw-other', 'blocked', '等同事报价 follow1207', '现状:问过了。下一步:报价回来就下单', 'data-wait-for="同事回报价"'),
+    row('fw-ai', 'doing', '自己的帮手在改 follow1207', '现状:方案定了。下一步:改完合并', 'data-wait-for="本线派的 Codex 在改重活上限"'),
+    row('fw-broke', 'blocked', '定时任务一直没跑 follow1207', '现状:查到是机器挂了。下一步:换机器'),
+    row('fw-todo', 'todo', '还没开工的事 follow1207', '现状:排好了。下一步:明天开工'),
+    row('fw-asked', 'doing', '12-03 你说:字段记了提问 follow1207', '现状:在查。下一步:明天交', 'data-asked="1"'),
+    row('fw-asktitle', 'doing', '12-03 你问:标题写问却没记字段 follow1207', '现状:在查。下一步:明天交'),
+    row('fw-said', 'doing', '你交代的（12-07）：给同事加两件事 follow1207', '现状:已私信同事。下一步:同事回进度'),
+    row('fw-via', 'doing', '经 示例业务-财务 v1.0 线【急#d81e】：核账推送被草稿堵死 follow1207', '现状:草稿已清。下一步:明天看回执'),
+    row('fw-stale', 'doing', '旧交付说明还写着要你点 follow1207',
+      '12-07 16:09 已按原文私信同事（误发了两遍，内容相同），短信自动发和 AI 打电话这周五前要能用，并问发货监控做到哪。下一步:同事在任务卡上回进度',
+      'data-eta-what="本线 12-07 挂发她的原文卡，你点了当轮私信"'),
+    row('fw-stale2', 'todo', '只剩旧交付说明 follow1207', '', 'data-eta-what="你点了当轮照办"'),
+    row('fw-later', 'doing', '以后才挂卡的事 follow1207', '下一步:周五试跑跑通后我挂卡让你定发送方式', 'data-eta-what="本线周三交第一步"'),
+    row('fw-dup1', 'doing', '高峰内存挤满 follow1207', '现状:返工版已推上。下一步:明天合', 'data-wait-for="本线派的 Codex 在改杭州重活最多 3 份"'),
+    row('fw-dup2', 'doing', '合并别再拖慢上线 follow1207', '现状:格子都在线。下一步:明天看', 'data-wait-for="本线派的 Codex 在改杭州重活最多 3 份"'),
+  ];
+  const card = `<article class="card" data-ack="ask-fw1207a" data-since="${stamp(now - 36e5)}" data-accept="1" data-accept-rows="fw-ok">
+    <div class="body"><div class="top"><h2 class="q">验收中的事改好了</h2>
+    <div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts">
+    <div class="opt" data-val="通过"><b>通过</b></div><div class="opt" data-val="不通过"><b>不通过</b></div></div></span></div></div></div></div></article>`;
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 460, height: 1600 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/fw.html') return route.fulfill({ contentType: 'text/html', body: shell(card, rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://follow1207.test/fw.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const rest = page.locator('.fsx-dg-rest-h');
+  if (await rest.count()) await rest.click();
+  const read = () => page.evaluate(() => {
+    const color = v => { const p = document.createElement('span'); p.style.color = `var(${v})`; document.body.appendChild(p); const c = getComputedStyle(p).color; p.remove(); return c; };
+    const crit = color('--crit'), good = color('--good'), ink2 = color('--ink-2');
+    const lists = Array.from(document.querySelectorAll('#fsx-host-digest .fsx-list, .fsx-dg-rest-l .fsx-list'));
+    return lists.map(l => Array.from(l.querySelectorAll(':scope > a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
+      const st = a.querySelector('.fsx-dg-st'), sub = a.querySelector('.fsx-dg-now'), src = a.querySelector('.fsx-dg-when');
+      const c = st ? getComputedStyle(st).color : '';
+      return { ack: (a.getAttribute('href') || '').replace(/^#(?:row-|bk-)?/, ''), st: st ? st.textContent : '', tone: !st ? '' : c === crit ? 'red' : c === good ? 'green' : c === ink2 ? 'grey' : c,
+        src: src ? src.textContent : '', sub: sub ? sub.textContent : '', red: a.classList.contains('fsx-dg-red') };
+    }));
+  });
+  const lists = await read(), all = lists.flat(), by = a => all.find(x => x.ack === a) || assert.fail(`${a} 不在列表里:${all.map(x => x.ack).join(' ')} 头部:${say}`);
+  const say = await page.locator('.fsx-dg-say').textContent();
+  const today = md(now), tomorrow = md(now + D);
+  // ① 等日子:「M-D 再看:为什么」;原文没日子 ⇒ 取预计日;原文以日子打头 ⇒ 不把两个日子连写(今天写成「今天」);两个都没有 ⇒ 不显示这段
+  //   1207 复核四轮 ①:「M-D 再看」进标签,尾巴只写为什么
+  assert.equal(by('fw-d1').st, `${tomorrow} 再看`); assert.equal(by('fw-d1').sub, '准备全过 · 客户 17:30 下班后才能停服换版');
+  assert.equal(by('fw-d2').st, `${tomorrow} 再看`); assert.equal(by('fw-d2').sub, '代码缺口修好了 · 今天晚上这批换版切完后排下一批');
+  assert.equal(by('fw-d3').sub, '已上线', '取不到日子 ⇒ 不显示等日子那段'); assert.equal(by('fw-d3').st, '', '取不到日子 ⇒ 不出标签');
+  assert.equal(all.some(x => /定了日子|\d{2}-\d{2}\s+\d{2}-\d{2}/.test(x.sub)), false, '没有「定了日子:」,没有两个日子连写');
+  // 再看的日子已过 ⇒ 算过了预计(红),否则头部「没有过了预计」和这一行打架
+  assert.equal(by('fw-d4').red, true); assert.equal(by('fw-d4').st, '过了预计 2 天'); assert.equal(by('fw-d4').tone, 'red');
+  assert.equal(by('fw-d4').sub, `已上线 · ${md(now - 2 * D)} 再看:核一次`);
+  // ② 标签(1207 复核四轮 ①):只留 等你(有卡)/ 过了预计 N 天 / 等 X(--wait-for)/ MM-DD 再看;从 data-status 推的「在修 / 好了 / 坏着」不出
+  //   fw-you 行上 data-you=decide 但「要你的」里没有挂它的卡 ⇒ 不标等你(四轮 ②);fw-ok 挂着验收卡 ⇒ 等你、红
+  const want = { 'fw-d1': [`${tomorrow} 再看`, 'grey'], 'fw-d3': ['', ''], 'fw-you': ['', ''], 'fw-ok': ['等你', 'red'], 'fw-other': ['等同事回报价', 'grey'],
+    'fw-ai': ['在等', 'grey'], 'fw-broke': ['', ''], 'fw-todo': ['', ''], 'fw-asked': ['', ''] };
+  for (const [a, [w, tone]] of Object.entries(want)) assert.deepEqual([by(a).st, by(a).tone], [w, tone], a);
+  assert.equal(all.filter(x => x.tone === 'red').every(x => x.red), true, '红字的行就是标红的行');
+  // ③ 1207 复核五轮 ③:不写「你问 / 你说」署名;记了 --asked 的只留日期小灰字;别线转来的「经 X」;取不到不标
+  assert.match(by('fw-asked').src, /^\d\d-\d\d$/, '字段记了提问 ⇒ 只写日期(不写「你问」)');
+  assert.equal(all.some(x => /你问|你说/.test(x.src)), false, '没有一行写「你问 / 你说」署名');
+  assert.equal(by('fw-asktitle').src, '', '标题写「你问」但没记 --asked ⇒ 不标');
+  assert.equal(by('fw-said').src, '', '1207 复核四轮 ⑧:「你说」没有字段 ⇒ 不标');
+  assert.equal(by('fw-ok').sub, '改好了 · 要你验收'); assert.equal(by('fw-ai').sub, '方案定了 · AI 帮手在改重活上限');
+  assert.equal(by('fw-via').src, '经 示例业务-财务');
+  assert.equal(by('fw-todo').src, '');
+  // ④ 同一段等待文字紧挨着 ⇒ 第二行写「同上」
+  const L = lists.find(l => l.some(x => x.ack === 'fw-dup2'));
+  const i2 = L.findIndex(x => x.ack === 'fw-dup2'), i1 = L.findIndex(x => x.ack === 'fw-dup1');
+  assert.equal(Math.abs(i2 - i1), 1, '两行紧挨着');
+  const [first, second] = i1 < i2 ? [L[i1], L[i2]] : [L[i2], L[i1]];
+  assert.match(first.sub, / · AI 帮手在改杭州重活最多 3 份$/);
+  assert.match(second.sub, / · 同上$/);
+  // ⑤ 行上没有字段说要他,旧的「你点了当轮…」不上首屏;正文第一整句是现状(去掉打头的记账时刻)
+  assert.equal(by('fw-stale').sub, '已按原文私信同事（误发了两遍，内容相同），短信自动发和 AI 打电话这周五前要能用，并问发货监控做到哪');
+  assert.equal(by('fw-stale').red, false);
+  assert.equal(by('fw-stale2').sub, '', '正文空、预计那句是旧的「你点了」⇒ 不出那句;四轮起也不补 data-status 推的「还没开工」');
+  assert.equal(by('fw-later').sub, '下一步:周五试跑跑通后我挂卡让你定发送方式', '「跑通后我挂卡」是以后的打算,照常显示;正文里的下一步先于 data-eta-what(1207 复核 ⑤)');
+  // ⑥ 头部和每一行不矛盾:头部点名的就是红行里最该看的那件;没有一行在不红的情况下写着要他
+  assert.match(say, /^先看「验收中的事 follow1207」:等你验收\(标红的共 2 件\)。$/);
+  assert.equal(all.filter(x => x.red).length, 2);
+  for (const x of all) if (!x.red) assert.doesNotMatch(x.sub, /你点|要你|等你/, `${x.ack} 不红却写着要他:${x.sub}`);
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 复核三轮 ④ 全机核对:第一句超 60 字的行原来整句不出(只剩「还没开工 / 下一步」),急修后又整句原样放(三四行)。
+//   ⇒ 冒号前是结论的取冒号前;否则按逗号取完整分句凑到 60 字内;复述他原话「你 15:5x 说「…」，」不算结论。都不截半句、不加「…」
+test('longgist1207 第一句太长 ⇒ 取完整分句,不空着也不整段放', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), D = 864e5;
+  let k = 0;
+  const row = (ack, why, extra = '') => `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(now + D)}" data-you="wait" ${extra}
+    data-created="${stamp(now - D)}" data-fp0="${stamp(now - D)}" data-upd="${stamp(now - (30 - ++k) * 60e3)}" data-txt-at="${stamp(now - (30 - k) * 60e3)}"><span class="mk"></span>
+    <span class="txt"><b>${ack} longgist1207</b><span class="why">${why}</span></span></div>`;
+  const rows = [
+    row('lg-colon', '12-07 18:55 起步包做好:29 个文件,含总规则、七个岗位各自的说明和记忆、交接和检查点两个技能、同事信箱约定、统一清单、配置示例、五步安装说明;本机实测派活都走通'),
+    row('lg-semi', '某店乙 8 个品佣金已降好，表里目标也改好并核对；某店甲 同款 5 个佣金比新目标高，今晚对齐会列出来问你；3 个提价在平台审核'),
+    row('lg-quote', '你 15:5x 说「那就给他单独开个账号吧，速度搞完」，香港专用收件账号已开通：只能往净利润那一个文件夹写月合计，用本机钥匙试过，其他命令一律被拒'),
+    row('lg-wait', '还没开工', 'data-wait-for="16:37 Codex 额度恢复"'),   // 全机核对 Mac-本机板:原来粘成「16:37AI 帮手」
+    row('lg-comma', '停每日测试定时那件:19:1x 已交帮手按审查意见改好登记文字、逐条回应,检查全过就合并,合后核主干里定时已删,再回头看告警每天汇总是不是只剩一条'),
+  ];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 460, height: 1600 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/lg.html') return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://longgist1207.test/lg.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const subs = await page.evaluate(() => Object.fromEntries(Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row'))
+    .map(a => [(a.getAttribute('href') || '').replace(/^#(?:row-|bk-)?/, ''), ((a.querySelector('.fsx-dg-now') || {}).textContent || '').trim()])));
+  assert.equal(subs['lg-colon'], '起步包做好', '冒号前是结论(冒号后是数字也认)');
+  assert.equal(subs['lg-semi'], '某店乙 8 个品佣金已降好，表里目标也改好并核对', '分号前那一句');
+  assert.equal(subs['lg-quote'], '香港专用收件账号已开通：只能往净利润那一个文件夹写月合计，用本机钥匙试过，其他命令一律被拒', '去掉复述他的原话,剩下不超 60 字整句给');
+  assert.equal(subs['lg-comma'], '停每日测试定时那件:19:1x 已交帮手按审查意见改好登记文字、逐条回应，检查全过就合并，合后核主干里定时已删');
+  assert.equal(subs['lg-wait'], '还没开工 · 16:37 AI 帮手额度恢复', '1207 复核四轮 ①:「在等」进标签,尾巴只写等的是什么');
+  for (const [a, x] of Object.entries(subs)) {
+    assert.ok(Array.from(x).length <= 60, `${a} 超 60 字:${x}`);
+    assert.doesNotMatch(x, /…$/);
+  }
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 复核三轮 ④ 全机核对(内容助理板):卡没链回这一行,但 --wait-for 里点名了还没点的卡号「等你点板上…那张卡(ask-…)」
+//   ⇒ 和卡链着行一样算「等你」、标红;头部不再说「没有等你的」而下面这行写着等你点卡
+test('wcard1207 在等里点名了没点的卡 ⇒ 算等你,头部不矛盾', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), D = 864e5;
+  const row = (ack, why, wf) => `<div class="crow" data-status="todo" data-ack="${ack}" data-eta="${md(now + D)}" data-you="wait" ${wf ? `data-wait-for="${wf}"` : ''}
+    data-created="${stamp(now - D)}" data-fp0="${stamp(now - D)}" data-upd="${stamp(now - 6e5)}" data-txt-at="${stamp(now - 6e5)}"><span class="mk"></span>
+    <span class="txt"><b>${ack} wcard1207</b><span class="why">${why}</span></span></div>`;
+  const card = id => `<article class="card" data-ack="${id}" data-since="${stamp(now - 36e5)}">
+    <div class="body"><div class="top"><h2 class="q">第 7 篇用 A 版还是 B 版发？</h2>
+    <div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts">
+    <div class="opt" data-val="A"><b>A</b></div><div class="opt" data-val="B"><b>B</b></div></div></span></div></div></div></div></article>`;
+  const rows = [row('wc-named', '现状:A 版写好了', '第 7 篇选版发布:等你点板上那张卡(ask-f1207b0b)'),
+    row('wc-gone', '现状:B 版写好了', '第 8 篇选版:等你点那张卡(ask-0000dead)'),   // 卡号不在板上(早收了)⇒ 不算
+    row('wc-plain', '现状:在写', '同事回报价'),
+    // 1207 复核四轮 ②:行上 data-you-card 点名一张还在「要你的」的卡 ⇒ 等你;只写了 --you=decide、「要你的」里没有它的卡 ⇒ 不标、不红、下面不写「要你定」
+    row('wc-ycard', '现状:两版都写好了', '').replace('data-you="wait"', 'data-you="decide" data-you-card="ask-f1207c0c"'),
+    row('wc-nocard', '现状:三版都写好了', '').replace('data-you="wait"', 'data-you="decide"')];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 460, height: 1600 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/wc.html') return route.fulfill({ contentType: 'text/html', body: shell(card('ask-f1207b0b') + card('ask-f1207c0c'), rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://wcard1207.test/wc.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const got = await page.evaluate(() => Object.fromEntries(Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row'))
+    .map(a => [(a.getAttribute('href') || '').replace(/^#(?:row-|bk-)?/, ''), { red: a.classList.contains('fsx-dg-red'), st: ((a.querySelector('.fsx-dg-st') || {}).textContent || ''),
+      sub: ((a.querySelector('.fsx-dg-now') || {}).textContent || '') }])));
+  assert.deepEqual({ red: got['wc-named'].red, st: got['wc-named'].st }, { red: true, st: '等你' });
+  //   (data-you-card 点名卡的行多半已经摆在左边「要你做的」里、不进「最近的进展」;进了就必须是等你)
+  if (got['wc-ycard']) assert.deepEqual(got['wc-ycard'], { red: true, st: '等你', sub: '两版都写好了 · 要你定' }, 'data-you-card 点名的卡在「要你的」⇒ 等你');
+  if (got['wc-nocard']) assert.deepEqual(got['wc-nocard'], { red: false, st: '', sub: '三版都写好了' }, '只有 --you、没卡 ⇒ 不标等你');   // 「要你的」没卡 ⇒ 左边会提醒补卡,进展这里不标等你(recent1207 那件同理、必在列表里)
+  assert.equal(got['wc-gone'].red, false, '点名的卡不在板上 ⇒ 不算');
+  assert.equal(got['wc-plain'].red, false);
+  assert.match(await page.locator('.fsx-dg-say').textContent(), got['wc-ycard'] ? /^先看「wc-(?:named|ycard) wcard1207」/ : /^先看「wc-named wcard1207」/);
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 复核四轮(独立冷读三问能答 16/28,显示层 ③④⑤⑥⑦):
+//   ③ 头部「最近一次进展在 HH:MM」不早于任何一行显示的钟点(现状里写的「HH:MM 已合入」也算)④ 日子统一 MM-DD,事名后的时间格不出「18:1x」
+//   ⑤ 灰尾巴等的那件事正文已说过 ⇒ 不重复 ⑥「经 X」「MM-DD 你问」不折行 ⑦「在等 / 等」接中文不留空格。全取计算态。
+test('tag1207r4 最近的进展:标签只留推得准的、头部钟点不早于行、日子一种写法、尾巴不重复', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, hm, shell } = s;
+  const now = Date.now(), D = 864e5, M = 6e4;
+  let k = 0;
+  const row = (ack, title, why, extra = '') => `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(now + D)}" data-you="wait" ${extra}
+    data-created="${stamp(now - D)}" data-fp0="${stamp(now - D)}" data-upd="${stamp(now - (40 + ++k) * M)}" data-txt-at="${stamp(now - (40 + k) * M)}"><span class="mk"></span>
+    <span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
+  const late = hm(now - 2 * M), fz = hm(now - 3 * 36e5).slice(0, 4) + 'x';
+  const rows = [
+    row('r4-clock', '合并上线 tag1207r4', `现状:${late} 已合入主干。下一步:明天看`),   // 作者写进正文的钟点比 data-txt-at 晚
+    row('r4-short', '坏例子 tag1207r4', '现状:坏例子状态板线已改好', 'data-wait-for="状态板"'),
+    row('r4-long', '审稿页排版 tag1207r4', '现状:手机宽样张已看过', 'data-wait-for="PR #5736 检查合入"'),
+    row('r4-head', '审稿页修复 tag1207r4', '现状:审稿页修复 PR #5736 手机宽样张已看过', 'data-wait-for="PR #5736 再跑一次检查"'),   // 与上一行等的不同,不走「同上」
+    row('r4-who', '货损验收页 tag1207r4', '现状:不追她，等她主动交方案', 'data-wait-for="同事：货损流程图和看板方案"'),
+    row('r4-dup', '岗位图 tag1207r4', '现状:岗位图按已有材料改完 PR #218 就收', 'data-wait-for="知识库线按已有材料改完 PR #218"'),
+    row('r4-date', '日报 tag1207r4', '现状:12-7 日报已自动发，3-5 个群都收到'),
+    row('r4-asked', `${fz} 你问:快速模式关了吗 tag1207r4`, '现状:还开着', 'data-asked="1"'),
+    row('r4-via', '经 示例-基建 v3.5 线:写店慢 tag1207r4', '现状:查清了'),
+  ];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 460, height: 1600 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/r4.html') return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://tag1207r4.test/r4.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const say = await page.locator('.fsx-dg-say').textContent();
+  if (await page.locator('.fsx-dg-rest-h').count()) await page.locator('.fsx-dg-rest-h').click();   // 9 行:后两行在「其余」里
+  const got = await page.evaluate(() => Object.fromEntries(Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row, .fsx-dg-rest-l a.fsx-row')).map(a => {
+    const w = a.querySelector('.fsx-dg-when');
+    return [(a.getAttribute('href') || '').replace(/^#(?:row-|bk-)?/, ''), { st: ((a.querySelector('.fsx-dg-st') || {}).textContent || ''),
+      sub: ((a.querySelector('.fsx-dg-now') || {}).textContent || ''), when: w ? w.textContent : '', ws: w ? getComputedStyle(w).whiteSpace : '' }];
+  })));
+  // ⑦ + ①:短的「等X」整个进标签、接中文不空格;长的标签「在等」、尾巴写等什么;「X：…」拆成「等X」+ 尾巴
+  assert.deepEqual([got['r4-short'].st, got['r4-short'].sub], ['等状态板', '坏例子状态板线已改好']);
+  assert.deepEqual([got['r4-long'].st, got['r4-long'].sub], ['在等', '手机宽样张已看过 · PR #5736 检查合入']);
+  assert.deepEqual([got['r4-who'].st, got['r4-who'].sub], ['等同事', '不追她，等她主动交方案 · 货损流程图和看板方案']);
+  assert.equal(Object.values(got).some(x => /^(?:在等|等) [\u4e00-\u9fff]/.test(x.st) || /(?:^| · )在等 [\u4e00-\u9fff]/.test(x.sub)), false, '「在等 / 等」后面接中文没有空格');
+  // ⑤ → 1207 复核五轮 ①:尾巴整段原样在正文里才省;只是一大半相同 / 开头的对象相同 ⇒ 照写,等谁不丢(四轮在这里丢了「知识库线」)
+  assert.deepEqual([got['r4-dup'].st, got['r4-dup'].sub], ['在等', '岗位图按已有材料改完 PR #218 就收 · 知识库线按已有材料改完 PR #218']);
+  assert.deepEqual([got['r4-head'].st, got['r4-head'].sub], ['在等', '审稿页修复 PR #5736 手机宽样张已看过 · PR #5736 再跑一次检查'], '开头的对象正文里有,尾巴也不砍半截');
+  // ④ 日子统一 MM-DD;「3-5 个」是范围不动;模糊钟点的「你问」只写日子
+  assert.equal(got['r4-date'].sub, '12-07 日报已自动发，3-5 个群都收到');
+  assert.equal(got['r4-asked'].when, md(now - D), '标题钟点模糊(HH:Mx)⇒ 时间格只写日子(标题没写日子,取落行那天);五轮 ③ 不写「你问」');
+  assert.equal(Object.values(got).some(x => /\d:\dx/.test(x.when)), false, '时间格不出模糊钟点');
+  // ⑥ 来源整体不折行
+  assert.equal(got['r4-via'].when, '经 示例-基建'); assert.equal(got['r4-via'].ws, 'nowrap');
+  // ③ 头部的钟点不早于行上显示的(正文里的「${late} 已合入」比所有行记的动静都晚)
+  if (md(now - 2 * M) === md(now)) assert.equal(say, `没有等你的、也没有过了预计的事,最近一次进展在今天 ${late}。`);
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 复核五轮(并排冷读 r3 vs r4 的三处显示层回归):
+//   ① 灰尾巴整段原样在正文里才省,否则照写(过长从头取整分句收短,第一个分句再长也留着)—— 四轮按七成相同整段省,客户项目甲「客户岗位图」丢了在等知识库线;
+//   ② 分句级去重:尾巴里原样出现在正文的分句省掉、正文里重复的分句只出一次;示例-基建「售后表做唯一事实源」四轮砍出半截「做完通知」拼在「…做完通知我们」后面;
+//   ③ 行尾不写「你问 / 你说」署名,他问的只留日期小灰字。全取计算态。
+test('tag1207r5 最近的进展:尾巴整段重复才省、分句只出一次、不写你问署名', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), D = 864e5, M = 6e4;
+  let k = 0;
+  const row = (ack, title, why, extra = '') => `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(now + D)}" data-you="wait" ${extra}
+    data-created="${stamp(now - 2 * D)}" data-fp0="${stamp(now - 2 * D)}" data-upd="${stamp(now - (40 + ++k) * M)}" data-txt-at="${stamp(now - (40 + k) * M)}"><span class="mk"></span>
+    <span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
+  const rows = [
+    row('r5-same', '香港机锁 tag1207r5', '现状:已交运维线，运维线把香港机的锁清掉', 'data-wait-for="运维线把香港机的锁清掉"'),
+    row('r5-clause', '补跑检查 tag1207r5', '现状:已交运维线，运维线把香港机的锁清掉', 'data-wait-for="运维线把香港机的锁清掉，再补跑四项检查"'),
+    row('r5-splice', '售后表 tag1207r5', '现状:17:4x已私信同事：售后表按录音由她那边主导做，做完通知我们 · 你定了不对分工，由同事那边按录音主导做', 'data-wait-for="同事那边按录音做完通知"'),
+    row('r5-gdup', '合并 tag1207r5', '现状:已合入，做完通知我们 · 做完通知我们'),
+    row('r5-long', '装机 tag1207r5', '现状:查清了', 'data-wait-for="运维线把香港机的旧锁文件全部清掉并补跑时间，然后合并装到杭州和美国两台机器"'),
+    row('r5-asked', '你问:快速模式关了吗 tag1207r5', '现状:还开着', 'data-asked="1"'),
+  ];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 460, height: 1600 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/r5.html') return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://tag1207r5.test/r5.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  if (await page.locator('.fsx-dg-rest-h').count()) await page.locator('.fsx-dg-rest-h').click();
+  const got = await page.evaluate(() => Object.fromEntries(Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row, .fsx-dg-rest-l a.fsx-row')).map(a => {
+    const w = a.querySelector('.fsx-dg-when');
+    return [(a.getAttribute('href') || '').replace(/^#(?:row-|bk-)?/, ''), { st: ((a.querySelector('.fsx-dg-st') || {}).textContent || ''),
+      sub: ((a.querySelector('.fsx-dg-now') || {}).textContent || ''), when: w ? w.textContent : '' }];
+  })));
+  // ① 整段原样在正文里 ⇒ 省;过长 ⇒ 从头取整分句(等谁在第一个分句里)
+  assert.deepEqual([got['r5-same'].st, got['r5-same'].sub], ['在等', '已交运维线，运维线把香港机的锁清掉']);
+  assert.deepEqual([got['r5-long'].st, got['r5-long'].sub], ['在等', '查清了 · 运维线把香港机的旧锁文件全部清掉并补跑时间']);
+  // ② 分句级:尾巴里正文说过的那个分句省掉,没说过的照写;正文里重复的分句只出一次;不砍出半截分句
+  assert.equal(got['r5-clause'].sub, '已交运维线，运维线把香港机的锁清掉 · 再补跑四项检查');
+  assert.equal(got['r5-gdup'].sub, '已合入，做完通知我们');
+  assert.equal(got['r5-splice'].sub, '17:4x已私信同事：售后表按录音由她那边主导做，做完通知我们 · 你定了不对分工，由同事那边按录音主导做 · 同事那边按录音做完通知',
+    '四轮砍出的半截「做完通知」不再出现;等谁(同事那边)整句照写');
+  for (const [a, x] of Object.entries(got)) {
+    const cs = x.sub.split(/\s*[，,;；、·]\s*/).map(c => c.replace(/\s+/g, '')).filter(Boolean);
+    assert.equal(new Set(cs).size, cs.length, a + ' 同一分句只出一次:' + x.sub);
+  }
+  // ③ 不写署名,只留日期
+  assert.equal(got['r5-asked'].when, md(now - 2 * D));
+  assert.equal(Object.values(got).some(x => /你问|你说/.test(x.when)), false);
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 复核三轮 ①(负责人 12-07 18:5x 在示例-基建板:「都写的说这没写现状……那等于没有意义啊」):首屏任何一处都不再出「没写现状」。
+//   子线投影那一行:子板最近动的那行连第一整句都取不到(开头就是「下一步:」)⇒ 原来父板首屏写「子线·测试:没写现状」;三轮写 status 推的「在做」,四轮起不说子线那句、退回父行自己的现状句(同板另一条子线有现状 ⇒ 照常说,作对照)
+test('nowfb1207 子线投影取不到现状句 ⇒ 父板首屏不出「没写现状」,也不拿 status 补「在做」', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), D = 864e5;
+  const row = (ack, why) => `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(now + D)}" data-you="wait"
+    data-created="${stamp(now - D)}" data-fp0="${stamp(now - D)}" data-upd="${stamp(now - 6e5)}" data-txt-at="${stamp(now - 6e5)}"><span class="mk"></span>
+    <span class="txt"><b>子线在做的事 nowfb1207</b><span class="why">${why}</span></span></div>`;
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 460, height: 1600 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/main.html') return route.fulfill({ contentType: 'text/html', body: shell('', [row('r-sub', '交给子线做了'), row('r-sub2', '交给另一条子线了')], now) });
+    if (pathname === '/_children.json') return route.fulfill({ json: { 'main.html': [{ file: 'child.html', title: '子线·测试', row: 'r-sub' }, { file: 'child2.html', title: '子线·对照', row: 'r-sub2' }] } });
+    if (pathname === '/child.html') return route.fulfill({ contentType: 'text/html', body: shell('', [row('c-1', '下一步:明天开工')], now) });
+    if (pathname === '/child2.html') return route.fulfill({ contentType: 'text/html', body: shell('', [row('c-2', '现状:样张出好了。下一步:明天交')], now) });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://nowfb1207.test/main.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  //   对照那条子线的现状上了首屏 = 子板都拉回来、首屏已按投影重画过
+  await page.waitForFunction(() => /子线·对照:样张出好了/.test(document.querySelector('#fsx-host-digest') ? document.querySelector('#fsx-host-digest').innerText : ''), null, { timeout: 15000 });
+  const sub = await page.locator('#fsx-host-digest a.fsx-row[href$="r-sub"] .fsx-dg-now').textContent();
+  //   1207 复核四轮 ①:也不拿 data-status 说「在做」(status 常年不准)⇒ 不出子线那句,退回父行自己的现状句
+  assert.equal(sub, '交给子线做了', '取不到现状句 ⇒ 不说子线那句,也不补状态');
+  assert.doesNotMatch(await page.locator('body').innerText(), /没写现状/, '页面上看得见的字里没有「没写现状」');
+  assert.deepEqual(errors, []);
+});
+
+// ⭐ 1207 复核(redsfirst1207):头部写「标红的共 10 件」、列表只露 4 件红的,另 6 件折进「其余」⇒ 他找不到。
+//   锁住:红行全部先露(到可见上限 7 为止),再放他说过的非红行;头部说的红件数 = 看得见的红行数,超过上限时明说「这里先列 M 件」且 M = 实际露出的红行数。
+test('redsfirst1207 最近的进展:红行全部先露,头部的红件数和看得见的红行对得上', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), H = 36e5, D = 864e5;
+  const row = (ack, eta, title, extra = '') => `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(eta)}" data-you="wait"
+    data-created="${stamp(now - 3 * D)}" data-fp0="${stamp(now - 3 * D)}" data-upd="${stamp(now - H)}" data-txt-at="${stamp(now - H)}" ${extra}><span class="mk"></span>
+    <span class="txt"><b>${title}</b><span class="why">现状:在改。下一步:明天交。</span></span></div>`;
+  const build = (nRed, nHis, nOther) => {
+    const rows = [];
+    for (let i = 0; i < nRed; i++) rows.push(row(`rf-late${i}`, now - D, `过了预计的事${i} redsfirst1207`));
+    for (let i = 0; i < nHis; i++) rows.push(row(`rf-his${i}`, now + D, `他问过的事${i} redsfirst1207`, 'data-asked="1"'));
+    for (let i = 0; i < nOther; i++) rows.push(row(`rf-o${i}`, now + D, `别的事${i} redsfirst1207`));
+    return rows;
+  };
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const errors = [];
+  const render = async (rows, name) => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 1400 } });
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+      if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+      if (pathname === `/${name}.html`) return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(`https://redsfirst1207.test/${name}.html`);
+    await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+    const vis = await page.evaluate(() => {
+      const probe = document.createElement('span'); probe.style.color = 'var(--crit)'; document.body.appendChild(probe);
+      const crit = getComputedStyle(probe).color; probe.remove();
+      return Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
+        const tag = a.querySelector('.nx-tag');
+        return { text: a.textContent, red: !!tag && getComputedStyle(tag).color === crit && tag.checkVisibility({ checkVisibilityCSS: true }) };
+      });
+    });
+    const say = await page.locator('.fsx-dg-say').textContent();
+    await page.close();
+    return { vis, say, redVis: vis.filter(x => x.red).length };
+  };
+  // 头部说的红件数必须 ≤ 看得见的红行数,或者明说「这里先列 M 件」且 M = 看得见的红行数
+  const lock = ({ say, redVis }) => {
+    const part = /标红 (\d+) 件,这里先列 (\d+) 件/.exec(say), all = /标红的共 (\d+) 件/.exec(say);
+    if (part) { assert.equal(+part[2], redVis, `头部说先列 ${part[2]} 件,看得见 ${redVis} 件`); assert.ok(+part[1] > redVis); }
+    else if (all) assert.ok(+all[1] <= redVis, `头部说标红 ${all[1]} 件,看得见只有 ${redVis} 件`);
+    else assert.ok(redVis <= 1 && (redVis === 1) === /^先看/.test(say), say);
+  };
+  // A:5 件红(超过原来的上限 4)+ 3 件他问过的 ⇒ 5 件红全露在最前,接着是他问过的,头部「标红的共 5 件」
+  const a = await render(build(5, 3, 4), 'a');
+  lock(a);
+  assert.equal(a.vis.length, 7);
+  assert.deepEqual(a.vis.map(x => x.red), [true, true, true, true, true, false, false]);
+  assert.ok(a.vis.slice(5).every(x => x.text.includes('他问过的事')), '红行之后放他说过的非红行');
+  assert.match(a.say, /\(标红的共 5 件\)。$/);
+  // B:9 件红,可见上限 7 ⇒ 7 行全红,头部明说「标红 9 件,这里先列 7 件」
+  const b = await render(build(9, 2, 2), 'b');
+  lock(b);
+  assert.equal(b.vis.length, 7); assert.equal(b.redVis, 7);
+  assert.match(b.say, /\(标红 9 件,这里先列 7 件\)。$/);
+  assert.deepEqual(errors, []);
+});
+
+test('一批验收卡合成一张:同线 2 小时内 3 张合成组卡,「都通过」走单张点通过的同一接口;2 张不合', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), M = 60e3;
+  const fullFace = `<div class="accept-see"><b>去哪看:</b><span class="accept-see-v">测试页 grpface1206</span></div>
+    <div class="accept-how">检查步骤 grpface1206</div>
+    <div class="accept-got">改了测试开关 → 页面出现结果 grpface1206</div>
+    <div class="accept-entry"><a href="/grpface1206.html">验收链接</a></div>
+    <div class="cimgs"><a class="cimg" href="/grpface1206.svg"><img class="cimg-i" src="/grpface1206.svg" alt="结果截图"></a></div>`;
+  const acc = (id, since, title, face = '') => `<article class="card" data-ack="${id}" data-since="${stamp(since)}" data-accept="1" data-accept-fmt="2" data-done-state="done">
+    <div class="stripe s-warn"></div><div class="body"><div class="top"><div class="chips"><span class="chip">${id}</span></div>
+    <h2 class="q">${title}</h2>${face}
+    <div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts">
+    <div class="opt pick"><b>通过</b><small>以后就这样</small></div><div class="opt"><b>不通过</b><small>补充里写差什么</small></div></div></span></div></div></div></div></article>`;
+  const rows = [`<div class="crow" data-status="doing" data-ack="r1205-x" data-eta="${md(now + 864e5)}" data-you="wait" data-fp0="${stamp(now - 864e5)}" data-upd="${stamp(now - 5 * M)}" data-txt-at="${stamp(now - 5 * M)}"><span class="mk"></span><span class="txt"><b>一件在做的事</b><span class="why">现状:在做</span></span></div>`];
+  const three = [acc('ask-hf-a', now - 100 * M, '改动甲已上线，请验收', fullFace), acc('ask-hf-b', now - 60 * M, '改动乙已上线，请验收',
+    '<div class="accept-see">另一处入口</div><div class="accept-got">结果已上线</div>'), acc('ask-hf-c', now - 10 * M, '改动丙已上线，请验收')].join('\n');
+  const two = [acc('ask-hf-a', now - 100 * M, '改动甲已上线，请验收', fullFace), acc('ask-hf-b', now - 60 * M, '改动乙已上线，请验收',
+    '<div class="accept-see">另一处入口</div><div class="accept-got">结果已上线</div>')].join('\n');
+  const legacy = [acc('ask-old-a', now - 40 * M, '旧卡有进展和检查步骤',
+    '<p class="lede">已经交付 grpface1206</p><div class="crow"><span class="txt"><b>前因后果</b><span class="res">做到哪:已经交付。验收看什么:核对两个位置</span></span></div>')
+    .replace('data-accept-fmt="2"', 'data-accept-check="步骤一 → 步骤二"'),
+    acc('ask-old-b', now - 30 * M, '旧卡只有检查步骤').replace('data-accept-fmt="2"', 'data-accept-check="核对一处"'),
+    acc('ask-old-c', now - 20 * M, '第三张旧卡')].join('\n');
+  const answers = {}, posts = [];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1400 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const req = route.request(), { pathname } = new URL(req.url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/grpface1206.svg') return route.fulfill({ contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320"><rect width="640" height="320" fill="green"/></svg>' });
+    if (pathname === '/three.html') return route.fulfill({ contentType: 'text/html', body: shell(three, rows, now) });
+    if (pathname === '/legacy.html') return route.fulfill({ contentType: 'text/html', body: shell(legacy, rows, now) });
+    if (pathname === '/two.html') return route.fulfill({ contentType: 'text/html', body: shell(two, rows, now) });
+    if (pathname === '/_answers') return route.fulfill({ json: { answers } });
+    if (pathname === '/_answer' && req.method() === 'POST') {   // 截下每一次提交,原样记进「伺服」
+      const body = JSON.parse(req.postData()); posts.push(body);
+      if (body.clear) delete answers[body.id]; else answers[body.id] = { choice: body.choice, note: body.note, ts: body.ts, sub: body.sub };
+      return route.fulfill({ json: { answers } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://hisfirst1205.test/three.html');
+  const grp = page.locator('section.acc-grp');
+  await grp.waitFor({ state: 'visible' });
+  assert.equal(await grp.locator('.acc-grp-t').textContent(), '测试 这批 3 件改动等你验收');
+  assert.equal(await grp.locator('article.card').count(), 3, '三张卡都在组卡里');
+  await t.test('grpface1206 合组卡直接露结果、去哪看和缩略图，仅有证据才给看细节', async () => {
+    const first = grp.locator('article[data-ack="ask-hf-a"]');
+    const visible = locator => locator.evaluate(el => el.offsetParent !== null && getComputedStyle(el).display !== 'none');
+    const thumbnail = first.locator('img.cimg-i');
+    await thumbnail.evaluate(img => img.decode());
+    assert.deepEqual({
+      result: await visible(first.locator('.accept-got')),
+      destination: await visible(first.locator('.accept-see')),
+      screenshot: await visible(thumbnail),
+      titleOnlyButtons: await grp.locator('article[data-ack="ask-hf-c"] .acc-grp-more').count(),
+      resultOnlyButtons: await grp.locator('article[data-ack="ask-hf-b"] .acc-grp-more').count(),
+    }, { result: true, destination: true, screenshot: true, titleOnlyButtons: 0, resultOnlyButtons: 0 });
+    assert.ok(await thumbnail.evaluate(img => img.clientWidth < img.naturalWidth));
+    assert.equal(await thumbnail.locator('..').getAttribute('href'), '/grpface1206.svg');
+    assert.equal(await visible(first.locator('.ans-note')), true);
+    const more = first.getByRole('button', { name: '看细节 ▸' });
+    for (const selector of ['.accept-how', '.accept-entry']) assert.equal(await visible(first.locator(selector)), false);
+    await more.click();
+    for (const selector of ['.accept-how', '.accept-entry', '.accept-got', '.accept-see', 'img.cimg-i']) {
+      assert.equal(await visible(first.locator(selector)), true);
+    }
+    await first.getByRole('button', { name: '收起细节 ▴' }).click();
+    assert.equal(await visible(first.locator('.accept-entry')), false);
+    assert.equal(await visible(thumbnail), true);
+  });
+  // 首屏「要你做的」这一批只占一行
+  const youRows = await page.evaluate(() => Array.from(document.querySelectorAll('#fsx-host-you a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => a.textContent));
+  assert.equal(youRows.length, 1); assert.match(youRows[0], /测试 这批 3 件改动等你验收/);
+  // 单张点「不通过」(他亲手点的那条路)
+  await grp.locator('article[data-ack="ask-hf-b"] .opt.ans-opt', { hasText: '不通过' }).click();
+  await page.waitForFunction(() => document.querySelector('article[data-ack="ask-hf-b"] .ans-head') && !document.querySelector('article[data-ack="ask-hf-b"] .ans-head').hidden);
+  assert.equal(posts.length, 1);
+  const single = posts[0];
+  // 「都通过」:只替没答的两张点「通过」,答过「不通过」的那张不动
+  await grp.locator('.acc-grp-all').click();
+  await page.waitForFunction(() => /已替你逐张点了 2 件/.test((document.querySelector('.acc-grp-hint') || {}).textContent || ''));
+  await page.waitForFunction(() => document.querySelectorAll('section.acc-grp .ans-head:not([hidden])').length === 3);
+  const bulk = posts.slice(1);
+  assert.deepEqual(bulk.map(b => b.id).sort(), ['ask-hf-a', 'ask-hf-c']);
+  for (const b of bulk) {
+    assert.equal(b.choice, '通过'); assert.ok(b.sub, '和单张点一样带 sub(=交)');
+    assert.deepEqual(Object.keys(b).sort(), Object.keys(single).sort(), '和单张点通过同一形状的请求,同一接口 /_answer');
+  }
+  assert.equal(answers['ask-hf-b'].choice, '不通过');
+  assert.equal(posts.every(b => b.page === 'three.html'), true);
+
+  // 2 张不合:照旧单张(先清掉上一页答过的,不然两张都算已答、不上「要你做的」)
+  for (const k of Object.keys(answers)) delete answers[k];
+  await page.goto('https://hisfirst1205.test/two.html');
+  await page.locator('#fsx-host-you').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('section.acc-grp').count(), 0);
+  const youTwo = await page.evaluate(() => Array.from(document.querySelectorAll('#fsx-host-you a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).length);
+  assert.equal(youTwo, 2);
+
+  await t.test('grpface1206 旧卡生成检查步骤后也能单独展开证据', async () => {
+    await page.goto('https://hisfirst1205.test/legacy.html');
+    const withResult = grp.locator('[data-ack="ask-old-a"]');
+    const checkOnly = grp.locator('[data-ack="ask-old-b"]');
+    await withResult.locator('[data-accept-brief-check]').waitFor({ state: 'attached' });
+    assert.equal(await withResult.locator('.accept-pts').isVisible(), true);
+    assert.equal(await withResult.locator('[data-accept-brief-check]').isVisible(), false);
+    assert.equal(await checkOnly.locator('.accept-brief').isVisible(), false);
+    await withResult.getByRole('button', { name: '看细节 ▸' }).click();
+    assert.equal(await withResult.locator('[data-accept-brief-check]').isVisible(), true);
+    await checkOnly.getByRole('button', { name: '看细节 ▸' }).click();
+    assert.equal(await checkOnly.locator('[data-accept-brief-check]').isVisible(), true);
+  });
+  assert.deepEqual(errors, []);
+});
+
+async function sweepkit1206Board(t, { ids = ['a'], answers = {}, draft = {}, writeFails = false, failId } = {}) {
+  const setup = hf1205Setup();
+  if (!setup) { t.skip('安装 Playwright 后运行浏览器用例'); return null; }
+  const { playwright, css, stamp, shell } = setup;
+  const now = Date.now(), board = 'sweepkit1206.html';
+  const cards = ids.map((id, i) => `<article class="card" data-ack="${id}" data-since="${stamp(now - (10 + i) * 60e3)}" data-accept="1" data-done-state="done">
+    <div class="body"><h2 class="q">改动 ${id.toUpperCase()} 已上线，请验收</h2>
+    <div class="opts"><div class="opt"><b>通过</b></div><div class="opt"><b>不通过</b></div></div></div></article>`);
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1000, height: 1250 } });
+  const posts = [];
+  await page.addInitScript(({ key, draft, writeFails }) => {
+    if (!sessionStorage.getItem(key)) {
+      localStorage.setItem(key, JSON.stringify(draft));
+      sessionStorage.setItem(key, '1');
+    }
+    if (writeFails) {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (name, value) {
+        if (this === localStorage && name === key) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        return setItem.call(this, name, value);
+      };
+    }
+  }, { key: 'status-board-ans-draft:' + board, draft, writeFails });
+  await page.route('**/*', route => {
+    const req = route.request(), { pathname } = new URL(req.url());
+    if (pathname === '/' + board) return route.fulfill({ contentType: 'text/html', body: shell(cards.join(''), [], now) });
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_answers') return route.fulfill({ json: { answers } });
+    if (pathname === '/_answer' && req.method() === 'POST') {
+      const body = JSON.parse(req.postData());
+      posts.push(body);
+      if (body.id === failId) return route.fulfill({ status: 503, json: { error: 'sweepkit1206' } });
+      answers[body.id] = body;
+      return route.fulfill({ json: { answers } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://sweepkit1206.test/' + board);
+  return { page, posts, card: id => page.locator(`article[data-ack="${id}"]`) };
+}
+
+test('sweepkit1206 组卡等两张的提交回执，失败保留原答', { timeout: 30000 }, async t => {
+  const ts = new Date().toISOString();
+  const note = 'sweepkit1206 补充：验收记录已核对';
+  const fixture = await sweepkit1206Board(t, {
+    ids: ['a', 'b', 'c'], answers: { c: { choice: '不通过', ts, sub: ts } },
+    draft: { b: { choice: '通过', note, t: Date.now() } }, failId: 'b'
+  });
+  if (!fixture) return;
+  const { page, posts, card } = fixture;
+  const group = page.locator('.acc-grp');
+  await page.waitForFunction(() => document.querySelector('[data-ack="c"]').classList.contains('ans-done'));
+  assert.equal(await card('b').locator('.ans-note').inputValue(), note);
+  await group.getByRole('button', { name: '都通过' }).click();
+  await page.waitForFunction(() => /已替你逐张点了/.test(document.querySelector('.acc-grp-hint')?.textContent));
+  assert.match(await group.locator('.acc-grp-hint').textContent(), /已替你逐张点了 1 件「通过」.*1 件没交上/);
+  assert.deepEqual(posts.map(p => p.id).sort(), ['a', 'b']);
+  assert.equal(posts.find(p => p.id === 'b').note, note);
+  assert.equal(await card('b').locator('.ans-note').inputValue(), note);
+  assert.equal(await card('b').getByRole('radio', { name: /^通过/ }).getAttribute('aria-checked'), 'true');
+  assert.match(await card('b').locator('.ans-hint.ans-fail').textContent(), /没交上,再点一次/);
+  if (process.env.KIT_TEST_GROUP_SHOT) await group.screenshot({ path: process.env.KIT_TEST_GROUP_SHOT });
+});
+
+test('sweepkit1206 localStorage 写失败会在卡上提示', { timeout: 30000 }, async t => {
+  const fixture = await sweepkit1206Board(t, { writeFails: true, failId: 'a' });
+  if (!fixture) return;
+  const { card } = fixture;
+  await card('a').locator('.ans-note').fill('sweepkit1206 存储已满');
+  assert.match(await card('a').locator('.ans-hint').textContent(), /这台机器存不了草稿,请先交/);
+  assert.equal(await card('a').locator('.ans-hint.ans-fail').isVisible(), true);
+});
+
+test('sweepkit1206 重载验收草稿只回填，明确点击后才交', { timeout: 30000 }, async t => {
+  const note = 'sweepkit1206 上次没送达的验收意见';
+  const fixture = await sweepkit1206Board(t, { draft: { a: { choice: '不通过', note, t: Date.now() } } });
+  if (!fixture) return;
+  const { page, posts, card } = fixture;
+  const field = card('a').locator('.ans-note');
+  await page.waitForFunction(text => document.querySelector('.ans-note')?.value === text, note);
+  const beforeReload = posts.length;
+  await page.reload();
+  await page.waitForFunction(text => document.querySelector('.ans-note')?.value === text, note);
+  assert.equal(await card('a').getByRole('radio', { name: '不通过' }).getAttribute('aria-checked'), 'true');
+  await field.focus();
+  await field.blur();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete document.hidden;
+  });
+  assert.equal(beforeReload, 0, '首次恢复不发 POST');
+  assert.equal(posts.length, 0, '重载、失焦和收起面板不发 POST');
+  assert.match(await card('a').locator('.ans-hint').textContent(), /已找回.*点.*再交/);
+  const posted = page.waitForResponse(response => new URL(response.url()).pathname === '/_answer');
+  await card('a').getByRole('button', { name: '记下' }).click();
+  await posted;
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].choice, '不通过');
+  assert.equal(posts[0].note, note);
+  assert.ok(posts[0].sub);
+});
+
+test('deepans1205 深链卡只在方案页全答后显示整体结论', { timeout: 30000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, shell } = s;
+  const now = Date.now(), ts = new Date(now - 120000).toISOString();
+  const qs = ['主图 03', '主图 05', '主图 06', '详情 03'].map((q, i) => ({ id: 'q' + i, q }));
+  const pass = { choice: '通过', ts, sub: ts, copied: ts };
+  const answers = { q1: pass, q3: pass, _overall: { note: '补充经过', ts, sub: ts } };
+  const card = `<article class="card" data-ack="ask-deepans1205" data-since="${stamp(now - 180000)}">
+    <div class="stripe s-warn"></div><div class="body"><div class="top"><h2 class="q">四张图行不行？</h2></div>
+    <a class="deep" href="/proposals/deepans1205-plan.html"><span class="deep-why">前后对比</span>
+    <span class="deep-why" data-proposal-answer="abcd">已在方案页答:通过</span></a>
+    <div class="opts"><div class="opt"><b>通过</b></div></div></div></article>`;
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (url.pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (url.pathname === '/deepans1205.html') return route.fulfill({ contentType: 'text/html', body: shell(card, [], now) });
+    if (url.pathname === '/_plan-qs') return route.fulfill({ json: { qs } });
+    if (url.pathname === '/_answers') return route.fulfill({
+      json: { answers: url.searchParams.get('page') === 'deepans1205-plan.html' ? answers : {} }
+    });
+    return route.fulfill({ json: {} });
+  });
+  const badge = page.locator('[data-proposal-answer]');
+  await page.goto('https://deepans1205.test/deepans1205.html');
+  await page.waitForFunction(() => document.querySelector('[data-proposal-answer]')?.textContent.includes('2/4'), { }, { timeout: 5000 });
+  assert.equal(await badge.textContent(), '方案页答了 2/4 题:主图 05 通过、详情 03 通过');
+  assert.equal(await badge.isVisible(), true);
+  answers.q0 = answers.q2 = pass;
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('[data-proposal-answer]')?.textContent.includes('4/4'), { }, { timeout: 5000 });
+  assert.equal(await badge.textContent(), '方案页答了 4/4 题:全部通过');
+});
+
+test('刷新闸跨卡保护失焦的选项和文字，直到明确交付或清空', () => {
+  // 否过以焦点和服务端到时计数判定：12-05 的 pending 刷新发生在两张卡之间。
+  const at = '2026-12-05T22:00:00+08:00';
+  const a = { id: 'ask-a', pick: '继续', note: { value: '' } };
+  const b = { id: 'ask-b', note: { value: 'draftkeep1205' } };
+  const ctx = load({ ANS_PAGE: 'draftkeep1205.html', ANS_CARDS: [a, b], ANS_LINK: {}, ANS: {
+    [a.id]: { choice: a.pick, ts: at },
+    [b.id]: { note: b.note.value, ts: at }
+  } }, ['answeringNow', 'ansSig', 'ansEff', 'ansSubbed']);
+  assert.equal(ctx.answeringNow(), true);
+  ctx.ANS[a.id].sub = at;
+  assert.equal(ctx.answeringNow(), true);
+  ctx.ANS[b.id].sub = at;
+  assert.equal(ctx.answeringNow(), false);
+  b.note.value = 'draftkeep1205 又补了一段';
+  assert.equal(ctx.answeringNow(), true);
+  b.note.value = '';
+  assert.equal(ctx.answeringNow(), false);
+  b.clearDraft = Promise.resolve();
+  assert.equal(ctx.answeringNow(), true);
+});
+
+test('答卡输入停手和持续敲字都在一秒内发送', () => {
+  // 否过每次敲字都往后推：连续输入期间也要更新服务端草稿。
+  const constants = kit.match(/\n  var ANS_SAVE_IDLE_MS = [^\n]*/)[0];
+  let now = 1000, timer;
+  const saves = [];
+  const ctx = load({
+    setTimeout(fn, delay) { timer = { at: now + delay, fn }; return timer; },
+    clearTimeout(id) { if (timer === id) timer = null; }
+  }, ['ansTypeTick']);
+  vm.runInContext(constants, ctx);
+  const rec = { saveDelay: 750 };
+  const step = (time, input) => {
+    if (timer && timer.at <= time) {
+      const next = timer;
+      timer = null;
+      now = next.at;
+      next.fn();
+    }
+    now = time;
+    if (input) ctx.ansTypeTick(rec, now, () => saves.push(now));
+  };
+  step(1000, true);
+  step(1300, true);
+  step(1600, true);
+  step(1900, true);
+  step(2700, false);
+  assert.deepEqual(saves, [1750, 2650]);
+});
+
+// copycard1208:要他粘贴发出去的卡(--do + --copy),复制块和「复制」按钮必须在首屏、答题框上方;
+// 选项是「做完了 / 没做成」,不是三选一。负责人 12-08 原话:「你这个话在哪啊？……让我能复制粘贴吗？」
+test('copycard1208 粘贴发出去的卡:复制块首屏可见在答题框上方,只有做完了', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, shell } = s;
+  const now = Date.now();
+  const words = '测试·读一下桌面「AI搭建」文件夹里任意一个 Excel,告诉我有几个工作表、第一张表有几行。copycard1208';
+  const card = `<article class="card" data-ack="ask-copycard1208" data-since="${stamp(now - 60000)}"><div class="stripe s-warn"></div><div class="body">
+    <div class="top"><div class="chips"><span class="chip id">无卡号</span></div><h2 class="q">在人事电脑智枢 AI 助手里发一句读 Excel 的话？</h2>
+    <p class="lede">在人事电脑智枢 AI 助手里发一句读 Excel 的话？</p><div class="checks">
+    <div class="crow"><span class="mk">·</span><span class="txt"><b>前因后果</b><span class="res">1.5.19 已装好并在这台启动。发完我查这台的运行记录,核实是在这台电脑上跑的。copycard1208 ${'背景说明很长。'.repeat(30)}</span></span></div>
+    <div class="crow"><span class="mk">·</span><span class="txt"><b>要你做的步骤</b><ul class="sub"><li>起始界面:人事电脑上的智枢本机助手</li>
+    <li>怎么做:点下面「要发的话」那一块的「复制」,粘到输入框,回车</li><li>等多久:一两分钟</li><li>结果怎么给我:回一句「发了」</li></ul></span></div></div>
+    <div class="otext ocopy"><div class="otext-h">要你复制粘贴的:要发的话</div><div class="otext-b ocode">${words}</div></div></div></div></article>`;
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 760, height: 900 } });
+  const errors = [], posts = [], answers = {};
+  page.on('pageerror', e => errors.push(String(e)));
+  await page.route('**/*', route => {
+    const req = route.request(), { pathname } = new URL(req.url());
+    if (pathname === '/copycard1208.html') return route.fulfill({ contentType: 'text/html', body: shell(card, [], now) });
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_answers') return route.fulfill({ json: { answers } });
+    if (pathname === '/_answer' && req.method() === 'POST') {
+      const body = JSON.parse(req.postData()); posts.push(body); answers[body.id] = body;
+      return route.fulfill({ json: { answers } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://copycard1208.test/copycard1208.html');
+  const c = page.locator('article[data-ack="ask-copycard1208"]');
+  await c.locator('.ans-note').waitFor();
+  const copyBody = c.locator('.ocopy .otext-b');
+  const copyBtn = c.locator('.ocopy').getByRole('button', { name: '复制' });
+  assert.equal(await copyBody.count(), 1, '复制块只出现一次');
+  assert.equal(await copyBody.evaluate(el => el.checkVisibility()), true, '复制块不折叠');
+  assert.equal(await copyBtn.evaluate(el => el.checkVisibility()), true, '复制按钮可见');
+  const vh = page.viewportSize().height;
+  const box = await copyBody.boundingBox(), btn = await copyBtn.boundingBox(), note = await c.locator('.ans-note').boundingBox();
+  assert.ok(box.y >= 0 && box.y + box.height <= vh, `复制块在首屏内:${box.y}+${box.height} ≤ ${vh}`);
+  assert.ok(btn.y + btn.height <= vh, '复制按钮在首屏内');
+  assert.ok(box.y + box.height <= note.y, '复制块在答题框上方');
+  assert.match(await copyBody.textContent(), /copycard1208/);
+  assert.equal(await c.getByText('照建议做', { exact: true }).count(), 0, '没有三选一');
+  assert.equal(await c.getByText('不这样做', { exact: true }).count(), 0, '没有三选一');
+  const done = c.getByText('做完了', { exact: true });
+  assert.equal(await done.isVisible(), true, '有「做完了」');
+  await done.click();
+  const posted = page.waitForResponse(r => new URL(r.url()).pathname === '/_answer');
+  await c.getByRole('button', { name: '记下' }).click();
+  await posted;
+  assert.equal(posts.at(-1).id, 'ask-copycard1208');
+  assert.equal(posts.at(-1).choice, '做完了');
+  assert.deepEqual(errors, []);
+});
+
+// copycard1208 多行复制:负责人 12:34 把十几条命令粘进 Windows 管理员终端,全挤成一行。
+//   ① 复制出来的字和写卡时的 --copy 原串逐字相同(<br> 还原成换行,缩进、空行、<>&、$ 都不丢),行数一致;
+//   ② 要粘进 Windows 的块(PowerShell 命令 / 卡上写了 Windows / 打开板的是 Windows)换行是 \r\n —— 老控制台只认 CR 当回车;
+//   ③ Mac 上的块仍是 \n —— zsh 粘 \r\n 会在 heredoc 里多插空行。
+test('copycard1208 多行复制块:复制结果含换行、行数与原文一致,Windows 用 \\r\\n', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, shell } = s;
+  const now = Date.now();
+  const esc = x => x.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const block = (title, body) => `<div class="otext ocopy"><div class="otext-h">要你复制粘贴的:${esc(title)}</div><div class="otext-b ocode">${esc(body).replace(/\n/g, '<br>')}</div></div>`;
+  const card = (id, q, title, body) => `<article class="card" data-ack="${id}" data-since="${stamp(now - 60000)}"><div class="stripe s-warn"></div><div class="body">
+    <div class="top"><h2 class="q">${q}</h2><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>要你做的步骤</b><ul class="sub">
+    <li>起始界面:终端</li><li>怎么做:点复制,粘进去回车</li><li>等多久:一分钟</li><li>结果怎么给我:回一句好了</li></ul></span></div></div>${block(title, body)}</div></div></article>`;
+  const mac = ['cat <<\'E\' > /tmp/copycard1208.txt', '  缩进两格 a<b && c>d', '', 'E', 'echo "$HOME" done copycard1208'].join('\n');
+  const win = ['Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0', 'Set-Service sshd -StartupType Automatic; Start-Service sshd',
+    '$f="$env:ProgramData\\ssh\\administrators_authorized_keys"', 'Write-Host "完成 copycard1208"'].join('\n');
+  const said = ['第一行 copycard1208', '第二行'].join('\n');
+  const cards = card('ask-cc1208-mac', '在 Mac 终端里粘一段命令？', '要跑的命令', mac)
+    + card('ask-cc1208-win', '在笔记本上用管理员身份粘一段命令？', '整段粘进去', win)
+    + card('ask-cc1208-said', '在 Windows 笔记本的命令提示符里粘两行？', '两行', said);
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  async function copied(userAgent) {
+    const context = await browser.newContext(userAgent ? { userAgent } : {});
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://copycard1208.test' });
+    const page = await context.newPage(), errors = [];
+    page.on('pageerror', e => errors.push(String(e)));
+    await page.route('**/*', route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/copycard1208.html') return route.fulfill({ contentType: 'text/html', body: shell(cards, [], now) });
+      if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+      if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto('https://copycard1208.test/copycard1208.html');
+    const out = {};
+    for (const id of ['ask-cc1208-mac', 'ask-cc1208-win', 'ask-cc1208-said']) {
+      const btn = page.locator(`article[data-ack="${id}"] .ocopy`).getByRole('button', { name: '复制' });
+      await btn.click();
+      await page.locator(`article[data-ack="${id}"] .ocopy`).getByRole('button', { name: '已复制' }).waitFor();
+      out[id] = await page.evaluate(() => navigator.clipboard.readText());
+    }
+    assert.deepEqual(errors, []);
+    await context.close();
+    return out;
+  }
+  const lines = x => x.split(/\r\n|\n/).length;
+  const onMac = await copied();
+  assert.equal(onMac['ask-cc1208-mac'], mac, 'Mac 块逐字等于原文、只用 \\n');
+  assert.equal(lines(onMac['ask-cc1208-mac']), 5);
+  assert.equal(onMac['ask-cc1208-win'], win.replace(/\n/g, '\r\n'), 'PowerShell 块即使在 Mac 上复制也用 \\r\\n');
+  assert.equal(onMac['ask-cc1208-win'].split('\r\n').length, win.split('\n').length, '行数与原文一致');
+  assert.equal(onMac['ask-cc1208-said'], said.replace(/\n/g, '\r\n'), '卡上写了 Windows / 命令提示符 ⇒ \\r\\n');
+  const onWin = await copied('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36');
+  assert.equal(onWin['ask-cc1208-mac'], mac.replace(/\n/g, '\r\n'), '在 Windows 上打开板 ⇒ 一律 \\r\\n');
+  assert.equal(onWin['ask-cc1208-mac'].replace(/\r\n/g, '\n'), mac, '换行之外一字不差');
+});

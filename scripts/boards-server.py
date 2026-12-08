@@ -7,7 +7,7 @@
   整页中文乱码。这里把 charset 补进响应头,**两道闸总比一道稳**
   —— 万一哪块板的 meta 被人改没了,还有这一层兜着。
 """
-import http.server, os, socketserver, sys, threading
+import http.server, os, re, socketserver, sys, threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import board_paths as BP        # 落点表(缺省 = 本机现状),见 board_paths.py
@@ -15,13 +15,13 @@ import board_paths as BP        # 落点表(缺省 = 本机现状),见 board_pat
 # 0910(CI/AI Review #4658 查到,本线复现):串行 TCPServer + handler 无 timeout ⇒ 一个连上却不发完整请求行的客户端
 #   (浏览器预连接就会造出来)把整个 8777 卡死,进程活着、端口照常握手 ⇒ KeepAlive 救不了、板整页白「连续 N 次取不到」。
 #   修法两处缺一不可:线程化(别的连接不排队)+ handler 超时(半开连接自己被踢)。
+_ANSWER_ERRORS = set()
 _ACK_LOCK = threading.Lock()   # 线程化之后 /_ack 的读改写不再天然串行,这把锁接替「伺服是单线程」那条前提
 
 ROOT = BP.web_root()
-# 依据: plan.py BATCH_ITEM_MAX 把条目名卡在 60 字(三字节一字 ≈ 180),留余量取 200;条数按请求体 262144 字节的上限,2000 条短名放得下。
-ANS_EXCEPT_ITEM = 200
-ANS_EXCEPT_MAX = 2000   # 依据: 同上一行 —— 请求体 262144 字节上限下 2000 条短名放得下
 PORT = BP.port()
+# 点号保留给机器编号，草稿里的手写题号不能用。
+ANNO_ID = re.compile(r"anno-[0-9a-f]{8}\.[0-9]+\.[0-9]+")
 
 
 # ⭐ 1029 负责人(经示例-选品 v2.9,retro-1029.html):「方案板上我回答了一轮,然后你进行了第二轮以后,方案板没有任何动静……我记得原来已经出过这个问题了」
@@ -38,7 +38,7 @@ def _ans_ts_sec(v):
 
 # ⭐ 1105(AI Harness v3.0 转,负责人 11-05 21:16「我相当于变成我成了这个最大的卡点」,要判断哪些事能下放):量他 862 张已答卡,831 张查不到当时建议的是哪项,
 #   「他多常照建议选」量不出来 ⇒ 收到回答时从页面现读建议项,存进记录的 sug。放伺服不放 kit / plan.js:老方案页的脚本是内联的,改不到,这样老页也生效。
-#   板上的卡:第一个 .opt.pick(ask 的 --opt 第一项)→ 没选项的卡:「我的建议」那句;方案页:checked data-sug="1" 那一项。都没有 ⇒ ""(不知道就不写)。纯读,不抛。
+#   板上的卡:第一个 .opt.pick(ask 的 --opt 第一项)→ 没选项的卡:「我的建议」那句;方案页:data-sug="1" 或旧版 class="sug" 那一项。都没有 ⇒ ""(不知道就不写)。纯读,不抛。
 def _ans_suggestion(page, ans_id, root=None):
     import html as _h, re as _re, urllib.parse
     pg = os.path.basename(urllib.parse.unquote(str(page or ""))).strip()
@@ -58,8 +58,18 @@ def _ans_suggestion(page, ans_id, root=None):
     qk = _re.escape(_h.escape(k, quote=True))
     m = _re.search(r'<div class="decision" id="%s"(.*?)(?=<div class="decision" id=|\Z)' % qk, src, _re.S)
     if m:
-        o = _re.search(r'<input type="radio"[^>]*\bvalue="([^"]*)"[^>]*\bdata-sug="1"', m.group(1))
-        return plain(o.group(1)) if o else ""
+        radios = r'<input\b(?=[^>]*\stype="radio")(?=[^>]*\svalue="([^"]*)")[^>]*'
+        explicit = _re.search(radios + r'\sdata-sug="1"[^>]*>', m.group(1))
+        if explicit:
+            return plain(explicit[1])
+        # 老方案页把建议标在同一个选项的 label 里。
+        for label in _re.finditer(r'<label\b[^>]*>(.*?)</label>', m.group(1), _re.S):
+            if not _re.search(r'<span\b[^>]*\sclass="(?:[^"]*\s)?sug(?:\s[^"]*)?"', label[1]):
+                continue
+            choice = _re.search(radios + '>', label[1])
+            if choice:
+                return plain(choice[1])
+        return ""
     m = _re.search(r'<article\b[^>]*\bdata-ack="%s"[^>]*>(.*?)</article>' % qk, src, _re.S)
     if not m:
         return ""
@@ -70,6 +80,58 @@ def _ans_suggestion(page, ans_id, root=None):
         _re.search(r'<b>我的建议</b>\s*<span class="res">(.*?)</span>', m.group(1), _re.S) or \
         _re.search(r'我的建议[::]\s*<b>(.*?)</b>', m.group(1), _re.S)
     return plain(o.group(1)) if o else ""
+
+
+def _proposal_image_urls(body, page_path):
+    """给已独立发布图片的页面改写 img 地址，保留硬链和旧页的 URL。"""
+    import html
+    from html.parser import HTMLParser
+    from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+    page = os.path.basename(page_path)
+    folder = os.path.join(os.path.dirname(page_path), "_images", page)
+    if not os.path.isdir(folder):
+        return body
+    src = body.decode("utf-8", errors="surrogateescape")
+    line_starts = [0] + [m.end() for m in re.finditer("\n", src)]
+    edits = []
+    real_folder = os.path.realpath(folder)
+
+    class Images(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag != "img":
+                return
+            raw = dict(attrs).get("src")
+            if not raw or raw.startswith(("/", "#")):
+                return
+            try:
+                url = urlsplit(raw)
+                rel = unquote(url.path)
+                if url.scheme or url.netloc or not rel or "\\" in rel or "\x00" in rel or ".." in rel.split("/"):
+                    return
+                target = os.path.realpath(os.path.join(real_folder, rel))
+                if os.path.commonpath([real_folder, target]) != real_folder or not os.path.isfile(target):
+                    return
+                path = "/proposals/_images/" + quote(page + "/" + rel, safe="/")
+                rewritten = urlunsplit(("", "", path, url.query, url.fragment))
+            except (ValueError, UnicodeError):
+                return
+            line, column = self.getpos()
+            start = line_starts[line - 1] + column
+            end = start + len(self.get_starttag_text())
+            escaped = " ".join(
+                name if value is None else '%s="%s"' % (name, html.escape(rewritten if name == "src" else value, quote=True))
+                for name, value in attrs)
+            edits.append((start, end, "<img " + escaped + ">"))
+
+    Images().feed(src)
+    result = []
+    start = 0
+    for left, right, tag in edits:
+        result.extend((src[start:left], tag))
+        start = right
+    result.append(src[start:])
+    return "".join(result).encode("utf-8", errors="surrogateescape")
 
 
 def _page_mtime(page):
@@ -154,10 +216,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def _ans_load(self, f, json):
         try:
-            d = json.load(open(f, encoding="utf-8")) if os.path.exists(f) else {}
-            return d if isinstance(d, dict) else {}
-        except (OSError, ValueError):
+            with open(f, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except FileNotFoundError:
             return {}
+        if not isinstance(d, dict):
+            raise ValueError("答案文件应为 JSON 对象")
+        return d
+
+    def _ans_error(self, f, exc):
+        name = os.path.basename(f)
+        _server_log("答案文件操作失败 %s: %s" % (name, exc))
+        _ANSWER_ERRORS.add(name)
+        return self._send_bytes(500, '{"error":"这次回答没存上，请稍后再点一次"}'.encode("utf-8"))
 
     def _ans_get(self):
         import json, urllib.parse
@@ -166,7 +237,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if f is None:
             return self._send_bytes(400, b'{"error":"bad page"}')
         pm = _page_mtime((urllib.parse.parse_qs(q.query).get("page") or [""])[0])
-        fresh, prev = _ans_split(self._ans_load(f, json), pm)
+        try:
+            fresh, prev = _ans_split(self._ans_load(f, json), pm)
+        except (OSError, ValueError) as exc:
+            return self._ans_error(f, exc)
         out = {"answers": fresh}
         if prev:
             out["prev"], out["mtime"] = prev, int(pm * 1000)
@@ -176,9 +250,24 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         f = self._ans_file(data.get("page"))
         if f is None:
             return self._send_bytes(400, b'{"error":"bad page"}')
-        cut = lambda v, n: str(v if v is not None else "")[:n]
+        def as_text(value):
+            return str(value) if value is not None else ""
+
+        def cut(value, size):
+            return as_text(value)[:size]
+
+        for field in ("ts", "sub", "keep"):
+            # 依据: 答案历史时间戳接口沿用 40 字符边界，足够带小数秒和偏移量的 ISO 时间。
+            if len(as_text(data.get(field))) > 40:
+                return self._send_bytes(400, json.dumps({"error": f"时间戳 {field} 超过 40 字符，本次未保存"},
+                                                       ensure_ascii=False).encode("utf-8"))
+        # 生产叫醒按单条答案的 source 排除测试，与 board.py _answers_save 一致。
+        test_source = data.get("test_source") is True
         with _ACK_LOCK:
-            cur = self._ans_load(f, json)
+            try:
+                cur = self._ans_load(f, json)
+            except (OSError, ValueError) as exc:
+                return self._ans_error(f, exc)
             if isinstance(data.get("submit"), list):      # 1026 晚:方案页右下「交给这条线」⇒ 这几题记成交了(时间由伺服定)
                 import datetime
                 now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -187,46 +276,63 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 n_sub = 0
                 for k in data["submit"]:
                     if isinstance(cur.get(str(k)), dict):
-                        cur[str(k)]["sub"] = now
+                        if not ANNO_ID.fullmatch(str(k)):
+                            cur[str(k)]["sub"] = now
+                            if test_source:
+                                cur[str(k)]["source"] = "test"
                         n_sub += 1
             elif isinstance(data.get("copied"), list):
                 for k in data["copied"]:
                     if isinstance(cur.get(str(k)), dict):
-                        cur[str(k)]["copied"] = cut(data.get("ts"), 40)
+                        cur[str(k)]["copied"] = as_text(data.get("ts"))
+                        if test_source:
+                            cur[str(k)]["source"] = "test"
             else:
-                k = cut(data.get("id"), 120).strip()
+                k = as_text(data.get("id")).strip()
                 if not k:
                     return self._send_bytes(400, b'{"error":"no id"}')
                 if data.get("clear"):
                     cur.pop(k, None)
                 else:
                     old = cur.get(k)
-                    cur[k] = {"q": cut(data.get("q"), 400), "choice": cut(data.get("choice"), 600),
-                              "note": cut(data.get("note"), 8000), "ts": cut(data.get("ts"), 40)}
+                    annotation = ANNO_ID.fullmatch(k)
+                    if annotation:
+                        quote = as_text(data.get("quote")).strip()
+                        if not quote or not as_text(data.get("note")).strip():
+                            return self._send_bytes(400, b'{"error":"missing quote or note"}')
+                    cur[k] = {"q": as_text(data.get("q")), "choice": as_text(data.get("choice")),
+                              "note": as_text(data.get("note")), "ts": as_text(data.get("ts"))}
+                    if test_source:
+                        cur[k]["source"] = "test"
+                    if annotation:
+                        cur[k].update(quote=quote, section=as_text(data.get("section")).strip())
                     # 1113 按组批量定(plan.py ```batch,负责人「我不可能点105次」):方案页带 except = 整组里勾成例外的条目名;
                     #   没带(板上的卡点同一题、老页面)⇒ 留上次的例外,别被一次没带字段的点击清掉。
                     if isinstance(data.get("except"), list):
-                        cur[k]["except"] = [cut(x, ANS_EXCEPT_ITEM).strip() for x in data["except"][:ANS_EXCEPT_MAX] if str(x if x is not None else "").strip()]
+                        cur[k]["except"] = [value for x in data["except"] if (value := as_text(x).strip())]
                     elif isinstance(old, dict) and isinstance(old.get("except"), list):
                         cur[k]["except"] = old["except"]
                     _sug = _ans_suggestion(data.get("page"), k) or (old.get("sug") if isinstance(old, dict) else "")   # 1105:当时建议的是哪项;页上读不到了就留上次读到的
                     if _sug:
                         cur[k]["sug"] = _sug
                     if data.get("sub"):                    # 1026:他点了「交给这条线」(没有 = 草稿,见 board.py _ans_submitted)
-                        cur[k]["sub"] = cut(data.get("sub"), 40)
+                        cur[k]["sub"] = cut(data.get("sub"), 40)  # 依据: 入口已校验时间戳边界
                     if data.get("keep"):                   # 1027:他点了卡上「记下」= 这张写完了(board.py _ans_kept)
-                        cur[k]["keep"] = cut(data.get("keep"), 40)
+                        cur[k]["keep"] = cut(data.get("keep"), 40)  # 依据: 入口已校验时间戳边界
                     elif (isinstance(old, dict) and old.get("sub") and old.get("choice") == cur[k]["choice"]
                           and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, _page_mtime(data.get("page")))):
                         cur[k]["ts"], cur[k]["sub"] = old.get("ts") or cur[k]["ts"], old["sub"]   # 交了以后同一份内容重存(失焦 / 再点一下已选的项)不算又改了
                     if (isinstance(old, dict) and old.get("keep") and not data.get("keep") and old.get("choice") == cur[k]["choice"]
                             and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, _page_mtime(data.get("page")))):
                         cur[k]["ts"], cur[k]["keep"] = old.get("ts") or cur[k]["ts"], old["keep"]   # 记下以后同一份内容重存,记下还算数
-            os.makedirs(self.ANS_DIR, exist_ok=True)
-            tmp = f + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(cur, fh, ensure_ascii=False)
-            os.replace(tmp, f)
+            try:
+                os.makedirs(self.ANS_DIR, exist_ok=True)
+                tmp = f + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(cur, fh, ensure_ascii=False)
+                os.replace(tmp, f)
+            except (OSError, ValueError) as exc:
+                return self._ans_error(f, exc)
         out = {"answers": _ans_split(cur, _page_mtime(data.get("page")))[0]}   # 同 GET:上一版的回答不回给页面(否则「交给这条线」把旧的也算成交了)
         if isinstance(data.get("submit"), list):
             out["submitted"] = n_sub                       # 1028:交了几题,调用方可以核「交的 = 发的」
@@ -339,22 +445,31 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     #   方案页只按停手时间算交(写了字 10 分钟),而 answers 让他点的「交给这条线」在方案页上不存在。
     #   ⇒ 方案页右下(「都定了」「生成回复」旁边)加「交给这条线」:先失焦让 plan.js 把手上的字存下,再把这页答过的题记成交了。
     #   伺服注入一处 ⇒ 历史方案页(plan.js 内联,改不到)也一起有;不是方案页(没有 .decision / .float / #resp)什么都不做。
+    # 12-02(示例-选品 #c4d1,负责人 18:06 卡 ask-eaf98f58 不通过:「进去我右下角都没有……那个反馈按钮了」):
+    #   review.py 生成的审稿页没有 .float,两段注入脚本找不到角落就什么都不挂。改成有 .decision 没 .float 时自己建右下角(和 #resp),
+    #   不再靠各生成器各自写对。
     PLAN_SUB_JS = (
         "(function(){if(window.__qps)return;window.__qps=1;"
-        "var ds=[].slice.call(document.querySelectorAll('.decision')),fl=document.querySelector('.float'),R=document.getElementById('resp');"
+        "var ds=[].slice.call(document.querySelectorAll('.decision')),fl=(document.querySelector('.float')||(document.querySelector('.decision')&&document.body?(function(){var f=document.createElement('div');f.className='float';f.setAttribute('style','position:fixed;right:22px;bottom:22px;z-index:9;display:flex;gap:8px;align-items:center');document.body.appendChild(f);return f;})():null)),R=document.getElementById('resp');"
+        "if(fl&&!R){R=document.createElement('span');R.id='resp';R.hidden=true;fl.appendChild(R);}"
         "if(!ds.length||!fl||!R||!window.fetch)return;var page;try{page=decodeURIComponent(location.pathname.split('/').pop()||'')||'index.html';}catch(e){page='index.html';}"
-        "var b=document.createElement('button');b.type='button';b.className='q-plan-sub';b.hidden=true;fl.insertBefore(b,R);"
+        "var b=document.createElement('button'),submitted=false,wakeBad=false,wakeState=null;b.type='button';b.className='q-plan-sub';b.hidden=true;fl.insertBefore(b,R);"
+        "function submittedText(){if(wakeState){var note=(wakeBad&&wakeState==='ran')?'叫醒状态过期':{unknown:'叫醒状态未知',partial:'本轮部分投递失败',failed:'叫醒本轮失败',queued:'仍有待投事项',ran:'本轮叫醒已运行'}[wakeState];if(note)return '已交 '+b.__ks.length+' 件 · '+note+'，尚未确认此回答送达';}return wakeBad?'已交 '+b.__ks.length+' 件 · 叫醒暂时故障，线可能还没接到，已自动报给状态板线':'已发给 AI ✓ 约 1 分钟接手,不用再说';}"
+        # 依据: 11-28 叫醒事故任务，连续失败 2 轮或上次成功距今超过 5 分钟即降级。
+        "function loadWake(){fetch('/__wake_health',{cache:'no-store'}).then(function(r){return r.ok?r.json():null;})"
+        ".catch(function(){return null;}).then(function(j){wakeState=j&&j.status;wakeBad=!!(j&&(j.fails>=2||(j.ok_ts>0&&Date.now()/1000-j.ok_ts>420)));"
+        "if(submitted)b.textContent=submittedText();});}"
         "function T(v){var t=Date.parse(v||'');return isNaN(t)?null:t;}"
-        "function show(a){var ks=Object.keys(a||{}).filter(function(k){return a[k]&&typeof a[k]==='object'&&(a[k].choice||a[k].note);});"
-        "if(!ks.length){b.hidden=true;return;}b.hidden=false;var all=ks.every(function(k){var s=T(a[k].sub),t=T(a[k].ts);return (s!==null&&(t===null||s>=t))||t===null||Date.now()-t>=(String(a[k].note||'').trim()?" + str(BP.ANS_SUB_NOTE_S * 1000) + ":" + str(BP.ANS_SUB_CHOICE_S * 1000) + ");});"   # 1115 大扫除 C3:交题时限取 board_paths 那一份
-        "b.textContent=all?'已发给 AI ✓ 约 1 分钟接手,不用再说':'全部发给 AI';b.setAttribute('style',all?'background:#e8eefc;color:#1d4ed8;box-shadow:none':'background:#1d4ed8;color:#fff');b.__ks=ks;}"
-        "function load(){fetch('/_answers?page='+encodeURIComponent(page),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){show(j&&j.answers);}).catch(function(){});}"
+        "function show(a){var ks=Object.keys(a||{}).filter(function(k){return a[k]&&typeof a[k]==='object'&&!a[k].quote&&(a[k].choice||a[k].note);});"
+        "if(!ks.length){b.hidden=true;submitted=false;return;}b.hidden=false;submitted=ks.every(function(k){var s=T(a[k].sub),t=T(a[k].ts);return (s!==null&&(t===null||s>=t))||t===null||Date.now()-t>=(String(a[k].note||'').trim()?" + str(BP.ANS_SUB_NOTE_S * 1000) + ":" + str(BP.ANS_SUB_CHOICE_S * 1000) + ");});"   # 1115 大扫除 C3:交题时限取 board_paths 那一份
+        "b.__ks=ks;b.textContent=submitted?submittedText():'全部发给 AI';b.setAttribute('style',submitted?'background:#e8eefc;color:#1d4ed8;box-shadow:none':'background:#1d4ed8;color:#fff');}"
+        "function load(){loadWake();fetch('/_answers?page='+encodeURIComponent(page),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){show(j&&j.answers);}).catch(function(){});}"
         # ⭐ 1027 晚(示例-投流达人 v1.9 转,负责人 18:1x 答了 4 题、1 题交了 3 题没交,看不懂):离开这一页 / 收起「写回答」框 ⇒ 这页答过的全部发给 AI
         #   (伺服只给已有的记录盖 sub;写到一半又回来改 ⇒ ts 比 sub 新,又算没发,下次离开再发)
         "function subAll(keep){var ks=ds.map(function(d){return d.id;}).concat(['_overall']);try{fetch('/_answer',{method:'POST',headers:{'Content-Type':'application/json'},keepalive:!!keep,body:JSON.stringify({page:page,submit:ks})}).catch(function(){});}catch(x){}}"
-        "window.__qpsSubAll=subAll;addEventListener('pagehide',function(){if(!b.hidden&&b.textContent!=='已发给 AI ✓ 约 1 分钟接手,不用再说')subAll(true);});"
+        "window.__qpsSubAll=subAll;addEventListener('pagehide',function(){if(!b.hidden&&!submitted)subAll(true);});"
         "var tm=null;function later(){clearTimeout(tm);tm=setTimeout(load,1500);}window.__qpsLater=later;"
-        "ds.forEach(function(d){d.addEventListener('input',function(){if(!b.hidden){b.textContent='交给这条线';b.setAttribute('style','background:#1d4ed8;color:#fff');}later();});d.addEventListener('change',later);});"
+        "ds.forEach(function(d){d.addEventListener('input',function(){if(!b.hidden){submitted=false;b.textContent='交给这条线';b.setAttribute('style','background:#1d4ed8;color:#fff');}later();});d.addEventListener('change',later);});"
         "b.addEventListener('mousedown',function(e){e.preventDefault();});"
         # 他打字时输入框停靠在屏幕底部(plan.js dock),会盖住右下这排按钮 ⇒ 停靠期间把这排抬到输入框上方;失焦晚 0.4 秒放回(别让按钮在点下去那一刻挪走)
         "var rt=null;function lift(){var g=document.querySelector('.decision.docked .dock-tag');if(!g)return;fl.style.bottom=Math.max(22,innerHeight-g.getBoundingClientRect().top+10)+'px';}"
@@ -364,7 +479,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         "b.addEventListener('click',function(){var a=document.activeElement;if(a&&a.blur&&a!==document.body)try{a.blur();}catch(x){}b.textContent='正在发…';"
         "setTimeout(function(){fetch('/_answers?page='+encodeURIComponent(page),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){"
         "var ks=Object.keys((j&&j.answers)||{});return fetch('/_answer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({page:page,submit:ks})});})"
-        ".then(function(r){return r.json();}).then(function(j){show(j&&j.answers);}).catch(function(){b.textContent='没发出去,再点一次';});},700);});"
+        ".then(function(r){if(r.ok===false)throw new Error();return r.json();}).then(function(j){show(j&&j.answers);}).catch(function(){b.textContent='没发出去,再点一次';});},700);});"
         # 停手到点(只点选项 1 分钟 / 写了字 10 分钟)也算交,与 board.py _ans_submitted 同一条规则 ⇒ 每 30 秒重看一次;
         # 再点一下已经选中的「其他(我自己写)」⇒ 光标进输入框(plan.js 只在选项变了时才聚焦,旧页改不到)
         "setInterval(load,30000);"
@@ -469,7 +584,7 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
 
     PLAN_NOTE_JS = (
         "(function(){if(window.__qpn)return;window.__qpn=1;"
-        "var ds=[].slice.call(document.querySelectorAll('.decision')),fl=document.querySelector('.float');"
+        "var ds=[].slice.call(document.querySelectorAll('.decision')),fl=(document.querySelector('.float')||(document.querySelector('.decision')&&document.body?(function(){var f=document.createElement('div');f.className='float';f.setAttribute('style','position:fixed;right:22px;bottom:22px;z-index:9;display:flex;gap:8px;align-items:center');document.body.appendChild(f);return f;})():null));"
         "if(!ds.length||!fl||!window.fetch)return;var page;try{page=decodeURIComponent(location.pathname.split('/').pop()||'')||'index.html';}catch(e){page='index.html';}"
         "var K='_overall',Q='整份方案的补充(不针对哪一题)',ov='',tm=null;"
         "function el(t,css,txt){var e=document.createElement(t);if(css)e.setAttribute('style',css);if(txt!=null)e.textContent=txt;return e;}"
@@ -577,6 +692,8 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
             body = open(f, "rb").read()
         except OSError:
             return None
+        if os.path.dirname(f) == os.path.join(ROOT, "proposals"):
+            body = _proposal_image_urls(body, f)
         tag = (b'<script src="/_img-save.js" defer></script><script src="/_ans-img.js" defer></script>'
                b'<script src="/_plan-sub.js" defer></script><script src="/_plan-note.js" defer></script>'
                b'<script src="/_img-zoom.js" defer></script>'
@@ -623,6 +740,9 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
     def do_GET(self):
         if self._host_redirect():
             return
+        if self.path.split("?", 1)[0] == "/__wake_health":
+            import json
+            return self._send_bytes(200, json.dumps(_wake_health_load()).encode("utf-8"))
         if self.path.split("?", 1)[0] == "/_answers":
             return self._ans_get()
         ap = self._ack_path()
@@ -687,8 +807,77 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
             return self._send_bytes(400, json.dumps({"ok": False, "error": str(e)[:60]}).encode("utf-8"))
         return self._send_bytes(200, b'{"ok":true}')
 
+    def _projection_issue(self, json):
+        """把实际页面对账差异投到现有板报警队列。"""
+        import datetime, ipaddress, subprocess
+        from urllib.parse import urlsplit
+
+        def reject(code, message):
+            return self._send_bytes(code, json.dumps({"error": message}).encode("utf-8"))
+
+        try:
+            peer = ipaddress.ip_address(self.client_address[0])
+            host = urlsplit("http://" + self.headers.get("Host", ""))
+            origin = self.headers.get("Origin")
+            local_host = host.hostname and re.fullmatch(r"(?:[a-z0-9-]+\.)*localhost|127\.0\.0\.1|::1", host.hostname)
+            if (not peer.is_loopback or not local_host or host.username or host.path or host.query or host.fragment
+                    or (origin and origin != "http://" + host.netloc)
+                    or self.headers.get("Sec-Fetch-Site") not in (None, "same-origin")):
+                return reject(403, "local same-origin request required")
+        except ValueError:
+            return reject(403, "invalid origin")
+        if self.headers.get_content_type() != "application/json":
+            return reject(415, "JSON required")
+
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            # 沿用答案接口的 64 KiB 请求体边界；超限整次拒绝，页面保留未送达提示。
+            if not 0 < size <= 65536:
+                return reject(413, "invalid projection issue size")
+            data = json.loads(self.rfile.read(size).decode("utf-8"))
+            if not isinstance(data, dict) or set(data) != {"parent", "child", "missing", "extra"}:
+                raise ValueError("invalid projection fields")
+            parent, child = data["parent"], data["child"]
+            if (not all(isinstance(name, str) and re.fullmatch(r"[^.\s/\\][^/\\\x00-\x1f\x7f]*\.html", name)
+                        for name in (parent, child)) or parent == child):
+                raise ValueError("invalid board names")
+            missing, extra = data["missing"], data["extra"]
+            for ids in (missing, extra):
+                if not isinstance(ids, list) or not all(isinstance(key, str) and re.fullmatch(r"[^\s\x00-\x1f\x7f]+", key) for key in ids):
+                    raise ValueError("invalid card IDs")
+            missing, extra = sorted(set(missing)), sorted(set(extra))
+            if not (missing or extra) or set(missing).intersection(extra):
+                raise ValueError("invalid card difference")
+        except (OSError, ValueError):
+            return reject(400, "invalid projection issue")
+
+        title = "子卡投影对账不一致"
+        detail = f"{parent} → {child}，缺：{'、'.join(missing) or '无'}；多：{'、'.join(extra) or '无'}"
+        evidence = [datetime.date.today().isoformat(), parent, child, missing, extra]
+        hook = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks", "own-board.js")
+        # 否过什么、为什么：另写队列或重算行号会使两端漂移。沿用 plan.py 的 Node 调用，
+        # 格式、行号、去重和排空全部由 reportBoardIssue 负责。
+        env = dict(os.environ)
+        env.setdefault("BOARD_HOOK_ALARM_DIR", BP.state("board-server", "hook-alarms"))
+        env.setdefault("BOARD_HOOK_WAKE_LOG", BP.state("board-wake.log"))
+        try:
+            subprocess.run(
+                ["node", "-e",
+                 "const [title, detail, dailyKey] = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+                 "if (!require(process.argv[1]).reportBoardIssue('board-projection', title, detail,"
+                 "{ failed: false, dailyKey })) process.exitCode = 1;", hook],
+                input=json.dumps([title, detail, evidence], ensure_ascii=True),
+                text=True, env=env, timeout=10, check=True,  # 与 plan.py 的报警入队预算相同
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"子卡投影报警入队失败：{exc}", file=sys.stderr)
+            return reject(503, "projection issue queue unavailable")
+        return self._send_bytes(200, b'{"ok":true}')
+
     def do_POST(self):
         import json
+        if self.path.split("?", 1)[0] == "/_projection-issue":
+            return self._projection_issue(json)
         if self.path.split("?", 1)[0] == "/_save-image":
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -724,8 +913,9 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 n = 0
+            # 依据: 答案接口现有 64 KiB 请求体边界；超限整次拒绝并告诉调用方未保存。
             if n <= 0 or n > 65536:
-                return self._send_bytes(413, b'{"error":"size"}')
+                return self._send_bytes(413, '{"error":"答案请求体需为 1 到 65536 字节，本次未保存"}'.encode("utf-8"))
             try:
                 data = json.loads(self.rfile.read(n).decode("utf-8"))
                 if not isinstance(data, dict):
@@ -910,6 +1100,51 @@ def _note_pane(f, mark, board, now):
     os.replace(tmp, f)
 
 
+def _server_log(message):
+    import time
+    try:
+        with open(BP.state("board-wake.log"), "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
+    except OSError as exc:
+        print("%s（日志写入失败：%s）" % (message, exc), file=sys.stderr)
+
+
+def _weekly_review_problem(now, task_root, session_root):
+    """只在本机安装了周检桌面任务时，核对已过去的那个周一是否实跑。"""
+    import datetime as dt
+    import glob, json
+    task = "status-board-weekly-review-reminder"
+    if not os.path.isfile(os.path.join(task_root, task, "SKILL.md")):
+        return None
+    monday = now.date() - dt.timedelta(days=now.weekday())
+    if now.date() == monday:
+        # 周一还在运行窗口内，从周二起对账。
+        monday -= dt.timedelta(weeks=1)
+    due = dt.datetime.combine(monday, dt.time(9, 47), tzinfo=now.tzinfo)  # 依据: 已登记 cron 47 9 * * 1
+    last_run = None
+    problems = []
+    files = glob.glob(os.path.join(session_root, "*", "*", "scheduled-tasks.json"))
+    for path in files:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                tasks = json.load(fh)["scheduledTasks"]
+            for item in tasks:
+                if item.get("id") != task or not item.get("lastRunAt"):
+                    continue
+                run = dt.datetime.fromisoformat(item["lastRunAt"])
+                scheduled = dt.datetime.fromisoformat(item.get("lastScheduledFor") or item["lastRunAt"])
+                if run >= due and scheduled >= due:
+                    return None
+                last_run = max(last_run, run) if last_run is not None else run
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            problems.append("%s: %s" % (path, exc))
+    if problems:
+        _server_log("周检定时登记有 %d 份未能读完: %s" % (len(problems), " · ".join(problems)))
+    recorded = last_run.astimezone(now.tzinfo).isoformat(timespec="minutes") if last_run else "无"
+    return monday.isoformat(), "应跑 %s，最后实跑登记 %s，查了 %d 份定时登记，未能读完 %d 份" % (
+        due.isoformat(timespec="minutes"), recorded, len(files), len(problems))
+
+
 def _launch_heal_loop():
     """⭐ 0928(cc控制 v2.6【要你做】):▶ 按钮原来只在各线自己 touch 时补 —— 线停手时 `.claude/launch.json` 没了没人发现,
     他在那条线的右侧面板上找不到 ▶,也就开不了板、没法反馈。伺服是常驻的 ⇒ 由它每分钟跑一次 `board.py launch-heal`
@@ -918,8 +1153,30 @@ def _launch_heal_loop():
     import time
     exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board.py")
     time.sleep(20)
+    fails = 0
+    pending = None
+    last_weekly_check = None
+    weekly_alarm = None
     while True:
-        _launch_heal_once(exe, BP.state("launch-heal.log"))
+        err = _launch_heal_once(exe, BP.state("launch-heal.log"))
+        fails = fails + 1 if err else 0
+        if fails >= WAKE_ALARM_N:
+            pending = (fails, err)
+        if pending and _wake_alarm(exe, *pending, kind="launch-heal"):
+            pending = None
+        now = time.monotonic()
+        # 依据: 周检沿用已有报警去重周期读取桌面登记；已发现的漏跑随现有循环补投。
+        if last_weekly_check is None or now - last_weekly_check >= WAKE_ALARM_GAP_S:
+            import datetime as dt
+            last_weekly_check = now
+            weekly_alarm = _weekly_review_problem(
+                dt.datetime.now().astimezone(),
+                os.path.expanduser("~/.claude/scheduled-tasks"),
+                os.path.expanduser("~/Library/Application Support/Claude/claude-code-sessions"))
+        if weekly_alarm:
+            period, reason = weekly_alarm
+            if _wake_alarm(exe, 1, reason, kind="weekly-review", period=period):
+                weekly_alarm = None
         time.sleep(60)
 
 
@@ -944,8 +1201,9 @@ def _launch_heal_once(exe, log):
     import subprocess, time
     err = ""
     try:
+        # 依据: 自愈子进程沿用现有 watchdog，防止服务永久卡住。
         r = subprocess.run([_child_python(), exe, "launch-heal", "--quiet"], capture_output=True, text=True, timeout=120)
-        if r.returncode != 0:
+        if r.returncode != 0 or "⚠ launch-heal" in r.stderr:
             tail = (r.stderr or r.stdout or "").strip().splitlines()
             err = "退出码 %d:%s" % (r.returncode, tail[-1] if tail else "没有输出")
     except Exception as e:
@@ -954,16 +1212,646 @@ def _launch_heal_once(exe, log):
         try:
             os.makedirs(os.path.dirname(log), exist_ok=True)
             with open(log, "a", encoding="utf-8") as fh:
-                fh.write("%s ✗ launch-heal 没跑成(%s)—— 这一轮一个 ▶ 都没补\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), err[:300]))
-        except Exception:
-            pass
+                fh.write("%s ✗ launch-heal 没跑成(%s)—— 这一轮一个 ▶ 都没补\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), err))
+        except OSError as exc:
+            _server_log("自愈日志写入失败: %s · %s" % (exc, err))
     return err
+
+
+
+# 依据: 11-28 本机负载 130–330 时到点该追单步 51–67 秒,60 秒被掐 ⇒ 放宽到 180 秒;转回答排在最前,回答不受影响。
+WAKE_CHILD_TIMEOUT_S = 180
+# 依据: 11-28 AI Harness【急】要「连续 2 轮失败就报警」;一轮约 90 秒,2 轮 = 3 分钟内发现。
+WAKE_ALARM_N = 2
+# 依据: 同一次故障只记一行,6 小时内不重复记(恢复后再坏会重新计数,到 6 小时才再记)。
+WAKE_ALARM_GAP_S = 6 * 3600
+# 依据: 页面以 7 分钟(420 秒)判过期;空闲 3 分钟实跑一轮 + 子进程最长 180 秒,健康时最旧约 6 分钟,不误报。
+WAKE_IDLE_TICK_S = 3 * 60
+
+
+def _wake_health_load():
+    import json, math
+    try:
+        with open(BP.state("board-server", "wake-health.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+        ok_ts, fails = float(state["ok_ts"]), int(state["fails"])
+        if not math.isfinite(ok_ts) or ok_ts < 0 or fails < 0:
+            raise ValueError("无效叫醒健康计数")
+        return dict(state, ok_ts=ok_ts, fails=fails, status=state.get("status") or
+                    ("failed" if fails else "ran" if ok_ts else "unknown"))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return {"ok_ts": 0, "fails": 0, "status": "unknown"}
+
+
+def _write_state(path, data):
+    import json
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _wake_health_save(ok_ts, fails, status, **details):
+    path = BP.state("board-server", "wake-health.json")
+    try:
+        _write_state(path, dict(details, ok_ts=ok_ts, fails=fails, status=status))
+    except OSError as exc:
+        _server_log("✗ 没能记录叫醒健康: %s" % exc)
+
+
+def _pending_count(name):
+    import json
+    try:
+        with open(BP.state("board-server", name), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return 0
+    if not isinstance(data, dict):
+        raise ValueError("%s 不是 JSON 对象" % name)
+    return len(data)
+
+
+def _wake_log_cursor():
+    try:
+        st = os.stat(BP.state("board-wake.log"))
+        return (st.st_dev, st.st_ino), st.st_size
+    except FileNotFoundError:
+        return None, 0
+
+
+def _wake_log_delta(cursor):
+    identity, offset = cursor
+    try:
+        with open(BP.state("board-wake.log"), "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if identity == (st.st_dev, st.st_ino) and offset <= st.st_size:
+                fh.seek(offset)
+            return [line.partition(b" ")[2].partition(b" ")[2].decode("utf-8", "replace").rstrip()
+                    for line in fh]
+    except FileNotFoundError:
+        return []
+
+
+def _wake_notices(result):
+    import json
+    notices = {}
+    for line in result.stderr.splitlines():
+        if line.startswith("WAKE_NOTICE "):
+            notices.update(json.loads(line.removeprefix("WAKE_NOTICE ")))
+    return notices
+
+
+def _wake_result(result, wake_logs=()):
+    """用子进程实际报告和未清的队列核对本轮。空队列也只代表本轮跑完。"""
+    output = (result.stdout + "\n" + result.stderr).splitlines()
+    if result.returncode:
+        detail = next((line for line in reversed(output) if line.strip()), "没有输出")
+        raise RuntimeError("wake-lines 退出码 %d:%s" % (result.returncode, detail))
+    lines = set(output).union(wake_logs)
+    errors = sorted(line for line in lines if line.startswith("✗") and
+                    (any(mark in line for mark in ("投知会失败", "没投成", "刷新板失败", "补刷新失败"))
+                     or (line.startswith("✗ 没叫(") and "没有开着的会话" not in line)))
+    delivered = sum(line.startswith("✓ 叫了 ") for line in wake_logs)
+    notices_sent = sum(line.startswith("✓") and "已投" in line for line in output)
+    not_connected = sum(line.startswith("✗ 没叫(没有开着的会话") for line in wake_logs)
+    budget_deferred = any(line.startswith("⚠ wake-lines 已用 ") for line in wake_logs)
+    queued = _pending_count("accept-pending.json")
+    refresh_queued = _pending_count("wake-touch-pending.json")
+    return {"errors": errors, "delivered": delivered, "notices_sent": notices_sent,
+            "not_connected": not_connected, "budget_deferred": budget_deferred,
+            "queued": queued, "refresh_queued": refresh_queued}
+
+
+_WAKE_NOTICE_KINDS = {"answer-expired", "chase-reconcile", "recovery-not-reconciled"}
+
+
+# ⭐ 1208 报警行要负责人一眼看懂(负责人 12-08 截状态板线自己的板:四行标红,正文全是同一句「收到一条待核对的报警」,
+#   标题是「恢复事项等待核实」「到期行仍待处置」这类机器词,说「这都是什么东西」)。
+#   ⇒ 标题写出了什么事(他听得懂的事名);现状(--now)写一句结论:出了什么事、影响到谁(有没有他点的回答丢);具体报错进 --say。
+#   否过什么、为什么:
+#     ⛔ 现状固定写「收到一条待核对的报警」、细节让人「查 board-wake.log」—— 他读不到日志,四行一模一样,分不出哪件要紧;
+#     ⛔ 把原始报错直接当现状 —— 一串路径和元组,同样看不懂,且常超 40 字被拒写;
+#     ⛔ 等状态板线核完再写结论 —— 夜里写的报警要到第二天才核,这期间板上就是一行空话。机器先写它知道的影响(回答对账、到期行清单),线核完再改。
+_ALARM_TITLES = {
+    "wake": "板上回答转给各线时连续出错",
+    "answer-expired": "你点的回答没按时送到那条线",
+    "chase-reconcile": "到期的事催过还没人接",
+    "recovery-not-reconciled": "故障已恢复,自动收尾没跟上",
+    "launch-heal": "桌面 ▶ 入口坏了没修好",
+    "answers": "你点的回答存盘出错",
+    "weekly-review": "桌面周检提醒没按时跑",
+}
+# 依据: board.py ROW_COL_MAX —— 现状一栏 ≤40 字。
+ALARM_NOW_MAX = 40
+# 依据: 报警细节只作 --say 存档,留够一条报错与几个行号;更长的原文在服务日志。
+ALARM_SAY_MAX = 600
+# 依据: 负责人晚上不看板;18 点后写的报警当天核不了,预计日给到第二天,免得第二天一早就标「过了预计」。
+ALARM_LATE_HOUR = 18
+
+
+def _alarm_eta(now=None):
+    """报警行的预计日:18 点后写的给第二天。"""
+    import time
+    now = time.time() if now is None else now
+    lt = time.localtime(now)
+    return time.strftime("%m-%d", time.localtime(now + 86400) if lt.tm_hour >= ALARM_LATE_HOUR else lt)
+
+
+def _alarm_lines_of(paths):
+    """板路径 / 文件名 → 去重后的线名(板文件名去掉 .html)。"""
+    out = []
+    for p in paths:
+        name = os.path.basename(str(p))
+        name = name[:-5] if name.endswith(".html") else name
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _alarm_join(names, limit=2):
+    return "、".join(names[:limit]) + ("等 %d 条线" % len(names) if len(names) > limit else "")
+
+
+def _alarm_clip(text, limit):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+# ⭐ 1208 二轮(统筹冷读):报警行现状必须说出是哪件事 —— 「哪块板『行标题』」;不写「那一行 / 行没收 / 待核对」这类板内部词,
+#   也说清不用他管(行上 要你:不用,首屏头部写「没有等你的」,现状读着像要他管就对不上)。
+#   否过什么、为什么:⛔ 只写件数和线名(「1 件到期的事催过还没人接(示例业务-财务)」)—— 冷读答不出是哪件事;
+#     ⛔ 照抄行号 —— 他看不懂;⛔ 写「几分钟内会自动收掉」—— 报出来就是因为过了 15 分钟还没自动收,这句话会是假的。
+ALARM_NAME_MAX = 14     # 依据: 现状 ≤40 字,扣掉「示例-基建『』已恢复,自动收尾没跟上,不用你管」约 26 字
+
+
+def _alarm_row_name(board_path, ack, limit=ALARM_NAME_MAX):
+    """报警说到的那一行 ⇒ 事名(有 data-name 用它,否则行标题去掉出处与括号);读不到 ⇒ ''。过长截在标点 / 空格处。"""
+    try:
+        import board
+        with open(board_path, encoding="utf-8") as fh:
+            src = fh.read()
+        a, b, z = board._row_span(src, ack)
+        f = board._row_facts(src[a:b], src[b:z])
+        t = board._html_unescape_attr(f.get("name") or "").strip()
+        if not t:
+            t = board._accept_row_name(board._html_unescape_attr(f.get("title") or ""))
+            m = board._ROW_TITLE_SRC.match(t)
+            t = (t[m.end():].strip() if m and t[m.end():].strip() else t)
+    except (OSError, ValueError, KeyError, AttributeError, ImportError):
+        return ""
+    t = " ".join(t.split()).strip("「」『』\"' ")
+    if len(t) <= limit:
+        return t
+    cut = max((t.rfind(c, 0, limit) for c in " ,，、;；:：(（"), default=-1)
+    return (t[:cut] if cut >= 4 else t[:limit]).strip(" ,，、;；:：(（")   # 截在第一句 / 词边界;前 4 个字里没边界才硬截
+
+
+def _alarm_where(board_path, ack):
+    """「示例业务-财务『PayKKa 到账结果回填』」;取不到事名 ⇒ 「示例业务-财务一件事」。"""
+    line = _alarm_lines_of([board_path])
+    name = _alarm_row_name(board_path, ack)
+    return "%s『%s』" % (line[0] if line else "", name) if name else "%s一件事" % (line[0] if line else "")
+
+
+def _alarm_answer_gap():
+    """读 board.py 回答对账(answer-reconcile.json):超出叫醒窗口还没送到的回答 → (条数, 线名)。读不到 ⇒ None。"""
+    import json
+    try:
+        with open(BP.state("board-server", "answer-reconcile.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        waiting = data.get("manual") or []
+        routes = data.get("routes") or []
+    except (OSError, ValueError, AttributeError):
+        return None
+    lines = [r.get("line") for r in routes if isinstance(r, dict) and r.get("line")]
+    lines = lines or _alarm_lines_of(w[1] for w in waiting if isinstance(w, (list, tuple)) and len(w) > 1)
+    return len(waiting), [x for i, x in enumerate(lines) if x not in lines[:i]]
+
+
+def _alarm_summary(kind, fails, err):
+    """报警行现状一句:出了什么事、影响到谁。只用机器手上已有的事实,推不出影响就照实说「还没核」。"""
+    import ast
+    if kind in ("wake", "answer-expired"):
+        gap = _alarm_answer_gap()
+        if gap is None:
+            text = "叫醒连出错 %d 轮,回答送没送到还没核" % fails if kind == "wake" else "有回答超时没送到,哪条线还没核"
+        elif gap[0]:
+            text = "有 %d 条你点的回答超时没送到%s" % (gap[0], _alarm_join(gap[1]) or "那条线")
+        else:
+            text = "叫醒连出错 %d 轮,没有回答丢" % fails if kind == "wake" else "超时回答已核,没有回答丢"
+    elif kind == "chase-reconcile":
+        try:
+            gaps = [g for g in ast.literal_eval(str(err).partition(":")[2].strip()) if len(g) >= 2]
+        except (ValueError, SyntaxError, TypeError):
+            gaps = []
+        if gaps:
+            where = _alarm_where(gaps[0][0], gaps[0][1])
+            text = ("%s催过还没人接,不用你管" % where if len(gaps) == 1
+                    else "%s等 %d 件催过还没人接,不用你管" % (where, len(gaps)))
+        else:
+            text = "有到期的事催过还没人接,不用你管"
+    elif kind == "recovery-not-reconciled":
+        head = str(err).split(" 恢复 ", 1)[0]
+        page, _, ack = head.rpartition("/")
+        where = _alarm_where(os.path.join(ROOT, page), ack) if page and ack else "一件故障"
+        text = "%s已恢复,自动收尾没跟上,不用你管" % where
+    elif kind == "launch-heal":
+        text = "桌面 ▶ 入口连续 %d 轮没修好" % max(fails, 1)
+    elif kind == "answers":
+        text = "%d 个回答文件存取出错,回答可能没存上" % max(fails, 1)
+    elif kind == "weekly-review":
+        text = "这周的周检提醒没跑,周检可能漏了"
+    else:
+        text = _ALARM_TITLES.get(kind, kind)
+    return _alarm_clip(text, ALARM_NOW_MAX)
+
+
+def _wake_alarm(exe, fails, err, *, kind="wake", period=None):
+    """优先记板行，写板失败时投状态板信箱；仅确认的通道更新时间。"""
+    import json, subprocess, time
+    stamp = BP.state("board-server", "%s-alarm.json" % kind)
+    try:
+        with open(stamp, encoding="utf-8") as fh:
+            marks = json.load(fh)
+        last = float(marks.get("ts") or 0)
+        fallback = float(marks.get("fallback_ts") or 0)
+    except (OSError, ValueError, AttributeError, TypeError):
+        marks, last, fallback = {}, 0, 0
+    now = time.time()
+    if period is None:
+        if now - last < WAKE_ALARM_GAP_S:
+            return True
+    elif marks.get("period") == period and (last or (kind in _WAKE_NOTICE_KINDS and fallback)):
+        return True
+    elif marks.get("period") != period:
+        marks, fallback = {"period": period}, 0
+    title = _ALARM_TITLES[kind]
+    msg = "%s · %s" % (title, err) if period else "%s · %d 轮或文件受影响 · %s" % (title, fails, err)
+    env = dict(os.environ, BOARD_SKILL_UPDATE="0")
+    cfg = BP._load()
+    board = os.path.expanduser(cfg.get("alarm_board") or cfg.get("public_board") or "")
+    try:
+        if not os.path.isfile(board):
+            raise OSError("未找到报警板 %s" % board)
+        ack = marks.get("ack") or ("ntc-%s-%x" % (kind, time.time_ns()))
+        if marks.get("ack") != ack:
+            # 跨超时重试同一个行号，避免命令写进板后才超时导致重复新增。
+            marks["ack"] = ack
+            _write_state(stamp, marks)
+        tag = 'data-ack="%s"' % ack
+        archive = os.path.splitext(board)[0] + "-留档.html"
+
+        def landed():
+            for path in (board, archive):
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        if tag in fh.read():
+                            return True
+                except FileNotFoundError:
+                    continue
+            return False
+
+        duplicate = landed()
+        if not duplicate:
+            # 依据: 原报警写板 watchdog；超时后下一轮先核同一行号。
+            # 1208:现状写结论(见 _ALARM_TITLES 上方),报错原文进 --say;18 点后写的预计日给第二天。
+            eta = _alarm_eta(now)
+            handoff = "交报警核对结论"
+            result = subprocess.run([_child_python(), exe, "row", board, "--new", "--ack", ack,
+                                     "--title", title, "--status", "todo",
+                                     "--now", _alarm_summary(kind, fails, err),
+                                     "--next", f"状态板线 {eta} {handoff}", "--need-you", "不用",
+                                     "--say", _alarm_clip(err, ALARM_SAY_MAX) or title,
+                                     "--eta", eta, "--eta-what", handoff],
+                                    capture_output=True, text=True, timeout=120, env=env)
+            # 12-04 03:26，row 退出 3 时行已落盘，报错的是 touch 对旧行的 lint。
+            # 否过什么、为什么：只信退出码或回执会分别误投兜底和漏掉写后消失。
+            if not landed():
+                raise RuntimeError("退出 %d，未读回报警行 %s: %s" %
+                                   (result.returncode, ack, (result.stderr or result.stdout).strip()))
+            if result.returncode:
+                log = (result.stdout + "\n" + result.stderr).splitlines()
+                problem = next((line.strip() for line in log if line.lstrip().startswith(("✗", "⛔"))), "")
+                _server_log("%s · 报警行已落盘，row 退出 %d · %s" % (title, result.returncode, problem))
+        _write_state(stamp, {"ts": now, "period": period})
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        _server_log("%s · 记行没成: %s" % (msg, exc))
+    else:
+        _server_log(msg + (" · 行号已存在，视为已投递" if duplicate else " · 已在板上记行"))
+        return True
+
+    if now - fallback >= WAKE_ALARM_GAP_S and not (period and fallback):
+        try:
+            inbox = os.path.join(os.path.dirname(exe), "inbox.js")
+            # 依据: board.py 现有本机知会 watchdog，避免信箱卡住服务。
+            result = subprocess.run(["node", inbox, "send", "--to", "状态板", "--tag", "知会",
+                                     "--fyi", "--from", "状态板伺服", "--text",
+                                     "【知会】发给 状态板:%s(%s)。报警行没写上板,原文:%s" % (
+                                         title, _alarm_summary(kind, fails, err), _alarm_clip(err, ALARM_SAY_MAX))],
+                                    capture_output=True, text=True, timeout=10, env=env)
+            if result.returncode:
+                raise RuntimeError("退出 %d: %s" % (result.returncode, (result.stderr or result.stdout).strip()))
+            marks["fallback_ts"] = now
+            _write_state(stamp, marks)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            _server_log("%s · 兜底信箱没投成: %s" % (title, exc))
+        else:
+            _server_log(title + " · 已投状态板兜底信箱，板行待补")
+            return kind in _WAKE_NOTICE_KINDS
+    return False
+
+
+def _wake_answer_changes(adir, now):
+    """只把尚未扫过的近期提交作为快扫触发，同一批答案保留定期复扫。"""
+    changes = {}
+    try:
+        names = os.listdir(adir)
+    except FileNotFoundError:
+        return changes
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            st = os.stat(os.path.join(adir, name))
+        except FileNotFoundError:
+            continue
+        if now - st.st_mtime < 15 * 60:
+            changes[name] = (st.st_ino, st.st_mtime_ns, st.st_size)
+    return changes
+
+
+# 12-05 方案页收答只给原卡标注，答案仍留在方案页。恢复只认源头对完整行号的确认。
+_AUTOCLOSE_HISTORY_S = 7 * 24 * 60 * 60
+_PROPOSAL_MARK = re.compile(r'<span class="deep-why" data-proposal-answer="[a-f0-9]+">[^<]*</span>')
+
+
+def _autoclose_hint(page, ack, reason, seen, reported):
+    import json, time
+    key = (page, ack, reason)
+    seen.add(key)
+    if key not in reported:
+        with open(BP.state("board-hints.log"), "a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"ts": int(time.time()), "board": page, "row": ack,
+                                     "keys": [reason], "checked": False}, ensure_ascii=False) + "\n")
+
+
+def _proposal_notice(board, owner, text):
+    import subprocess
+    if board._inbox_has(owner, text):
+        return True
+    try:
+        result = subprocess.run([board._node_bin(), os.path.join(os.path.dirname(__file__), "inbox.js"),
+                                 "send", "--to", owner, "--tag", "知会", "--fyi",
+                                 "--from", "状态板伺服", "--text", text],
+                                capture_output=True, text=True, timeout=board.ACCEPT_NOTIFY_TIMEOUT)
+        if result.returncode == 0:
+            return True
+    except subprocess.TimeoutExpired:
+        pass
+    return board._inbox_has(owner, text)
+
+
+def _proposal_mark(board, path, src, page, ack, card, answers):
+    import hashlib, html, json, urllib.parse
+    if not answers:
+        return src.replace(card, _PROPOSAL_MARK.sub("", card, count=1), 1), None
+    version = hashlib.sha256(json.dumps([page, answers], ensure_ascii=False).encode()).hexdigest()[:16]
+    mark = _PROPOSAL_MARK.search(card)
+    if mark and f'data-proposal-answer="{version}"' in mark[0]:
+        return src, None
+    owner = board._accept_owner(path, src)
+    if not owner:
+        return src, "proposal-answer-owner-unknown"
+    url = "http://127.0.0.1:%d/proposals/%s" % (PORT, urllib.parse.quote(page))
+    text = f"【知会】{os.path.basename(path)} 的旧卡 {ack} 已有方案页答复。原文 {url}，接手后核答复并收卡。答复版本 {version}"
+    if not _proposal_notice(board, owner, text):
+        return src, "proposal-answer-notice-failed"
+    selected = " / ".join(dict.fromkeys(choice or ("补充「" + " ".join(note.split())[:80] + "」")
+                                        for _, _, choice, note in answers))
+    marked = _PROPOSAL_MARK.sub("", card, count=1)
+    # 入口内的机器标注沿用 .deep 样式，也沿用 _card_body_sig 对入口的排除规则。
+    deep = re.search(r'<a class="deep"[^>]*>.*?(?=</a>)', marked, re.S)
+    heading = re.search(r'<h2 class="q"[^>]*>.*?</h2>', marked, re.S)
+    anchor = deep or heading
+    index = anchor.end() if anchor else marked.find(">") + 1
+    message = f'<span class="deep-why" data-proposal-answer="{version}">已在方案页答:{html.escape(selected)}</span>'
+    return src.replace(card, marked[:index] + message + marked[index:], 1), None
+
+
+def _recovery_records(board, failed):
+    """沿用 notice 的正式恢复账和它已登记的探针，报警节流时间没有行级证据。"""
+    import json
+    from pathlib import Path
+    records = list(board._notice_recovery_sources())
+    for file in sorted(Path(BP.state("board-server", "recovery-events")).glob("*.json")):
+        try:
+            rec = json.loads(file.read_text(encoding="utf-8"))
+            if isinstance(rec, dict) and all(isinstance(rec.get(key), str) for key in ("path", "row")):
+                records.append(rec)
+        except (OSError, ValueError) as exc:
+            failed(f"读取恢复事件失败 {file.name}", exc)
+    return records
+
+
+def _recovery_close(board, src, ack, at, now, answers):
+    """否过拿板上「恢复了」和报警节流戳当事后证明。缺源头、日期或关联卡有人工答复都留给线核。"""
+    import datetime
+    if not re.fullmatch(r"ntc-[A-Za-z0-9][\w-]*", ack) or not at:
+        return src
+    try:
+        a, b, z = board._row_span(src, ack)
+    except ValueError:
+        return src
+    tag = src[a:b]
+    fact = board._row_facts(tag, src[b:z])
+    if not fact["open"]:
+        return src
+    recovered = _ans_ts_sec(at)
+    prior = board._card_attr(tag, "data-recovered-at")
+    linked = board._row_linked_cards(src, ack)
+    stamp = datetime.datetime.fromtimestamp(recovered) if recovered is not None and recovered <= now else None
+    if stamp is None:
+        return src
+    reconciled_at = stamp.isoformat(timespec="minutes")
+    already_stamped = prior == reconciled_at
+    created = board._card_attr(tag, "data-created")
+    updated = board._card_attr(tag, "data-upd") or created
+    opened = _ans_ts_sec(created if already_stamped else updated)
+    prior_ts = _ans_ts_sec(prior)
+    # notice 事件精确到分钟，新行可能精确到秒。旧恢复戳不能压住一次有新源证据的恢复。
+    if opened is None or recovered < int(opened // 60) * 60 or (prior_ts is not None and recovered < prior_ts):
+        return src
+    if linked:
+        if len(linked) != 1 or not already_stamped or linked[0] in answers:
+            return src
+        card = next((c for c in board._small_cards(src) if c[1] == linked[0]), None)
+        if card is None:
+            return src
+        raw, cid, day, nth, since = card
+        items = board._small_items(raw)
+        if (not items or sum(item[0] == ack for item in items) != 1
+                or raw.strip() != board._small_card_html(cid, since, day, items, nth).strip()):
+            return src
+        keep = [item for item in items if item[0] != ack]
+        src = (src.replace(raw, board._small_card_html(cid, since, day, keep, nth).strip("\n"), 1)
+               if keep else board._strip_collected_card(src, cid))
+    say = stamp.strftime("%Y-%m-%d %H:%M") + " 源头已恢复,机器自动收"
+    title = board._accept_row_name(board._html_unescape_attr(fact["title"]))
+    out, _ = board._row_apply(src, ack, say=say, status="done", no_you=True,
+                              summary=board._clause("源头已恢复 " + title, 60),
+                              now_dt=datetime.datetime.fromtimestamp(now))
+    return board._board_text_attr(out, ack, recovered_at=reconciled_at, eta_what=None)
+
+
+def _autoclose_tick(now, reported):
+    """与现有叫醒快扫同批跑。锁内比较原板，方案页回答不进入板卡的收答账。"""
+    from pathlib import Path
+    import time
+    import board
+
+    errors = []
+
+    def failed(action, exc):
+        detail = f"{action}: {type(exc).__name__}: {exc}"
+        errors.append(detail)
+        _server_log(detail)
+
+    boards = {}
+    for path in sorted(Path(ROOT).glob("*.html")):
+        if path.name.startswith((".", "_")) or path.name.endswith("-留档.html"):
+            continue
+        try:
+            boards[path] = path.read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            failed(f"自动收尾读板失败 {path.name}", exc)
+
+    pending = {}
+    seen = set()
+    entries = board._proposal_answer_candidates(boards)
+    for proposal in sorted(Path(ROOT, "proposals").glob("*.html")):
+        page = proposal.name
+        try:
+            records = board._answers_raw(page)
+        except (OSError, ValueError) as exc:
+            failed(f"自动收尾读答复失败 {page}", exc)
+            continue
+        candidates = entries.get(page, [])
+        mtime = _page_mtime(page)
+        matches, ambiguous, live = board._proposal_match_answers(candidates, records, now, mtime)
+        recent = {qid for qid, ts in live.items() if ts >= now - _AUTOCLOSE_HISTORY_S}
+        if recent and not candidates:
+            _autoclose_hint(page, "", "proposal-answer-no-card", seen, reported)
+        for index, (path, ack, card, _, _) in enumerate(candidates):
+            if not re.fullmatch(r"ask-[a-f0-9]{8}", ack):
+                continue
+            matched = matches.get(index, {})
+            answers = [(qid, str(rec["ts"]), str(rec.get("choice") or "").strip(),
+                        str(rec.get("note") or "").strip()) for qid, rec in matched.items() if qid in recent]
+            marked = _PROPOSAL_MARK.search(card)
+            if index in ambiguous:
+                _autoclose_hint(path.name, ack, "proposal-answer-ambiguous", seen, reported)
+            elif recent and not matched and not marked:
+                _autoclose_hint(path.name, ack, "proposal-answer-no-confirmed-match", seen, reported)
+            if answers or (marked and not matched and index not in ambiguous):
+                pending.setdefault(path, []).append((page, ack, card, answers, records, mtime))
+
+    recoveries = {}
+    for rec in _recovery_records(board, failed):
+        path = Path(ROOT, Path(rec["path"]).name)
+        try:
+            if path in boards and path.samefile(rec["path"]):
+                at = rec.get("recovered_at")
+                if isinstance(at, str) and at.strip():
+                    recoveries.setdefault(path, {}).setdefault(rec["row"], set()).add(at)
+        except (OSError, ValueError):
+            continue
+    # 全站索引须完整才能判唯一。写回阶段单独计预算，避免每轮索引后无板可处理。
+    # 否过什么、为什么（12-06 大扫除，e14bfe2e）：固定从头写会饿死后面的板。
+    progress_path = BP.state("board-server", "autoclose-sweep-progress.json")
+    progress = board._launch_json_load(progress_path)
+    entry = progress.get("autoclose")
+    previous = entry.get("after") if isinstance(entry, dict) else None
+    if not isinstance(previous, str):
+        previous = None
+    progress = {"autoclose": {"after": previous}}
+    paths = {path.name: path for path in (*recoveries, *pending)}
+    progress_ctx = board._SWEEP_PROGRESS.set(progress)
+    try:
+        order = board._sweep_order("autoclose", paths)
+    finally:
+        board._SWEEP_PROGRESS.reset(progress_ctx)
+
+    deadline = time.monotonic() + board.WAKE_BUDGET_S
+    deferred = []
+    after = previous
+    for index, name in enumerate(order):
+        if time.monotonic() >= deadline:
+            deferred.extend(paths[key] for key in order[index:])
+            break
+        path = paths[name]
+        after = name
+        before = boards[path]
+        if board._board_pause_mark(before):
+            continue
+        out = before
+        try:
+            snapshots = {path.name: board._answers_raw(path.name)}
+            versions = {}
+            for ack, times in recoveries.get(path, {}).items():
+                if time.monotonic() >= deadline:
+                    deferred.append(path)
+                    break
+                if len(times) == 1:
+                    out = _recovery_close(board, out, ack, next(iter(times)), now, snapshots[path.name] or {})
+            for page, ack, card, answers, records, mtime in pending.get(path, []):
+                if time.monotonic() >= deadline:
+                    if path not in deferred:
+                        deferred.append(path)
+                    break
+                if ack in (snapshots[path.name] or {}):
+                    _autoclose_hint(path.name, ack, "proposal-answer-board-answer-present", seen, reported)
+                    continue
+                if board._answers_raw(page) != records:
+                    continue
+                snapshots[page] = records
+                versions[page] = mtime
+                out, reason = _proposal_mark(board, str(path), out, page, ack, card, answers)
+                if reason:
+                    _autoclose_hint(path.name, ack, reason, seen, reported)
+                    if reason == "proposal-answer-notice-failed":
+                        errors.append(f"自动收尾知会失败 {path.name}/{ack}")
+            if out != before:
+                def validate():
+                    if any(board._answers_raw(page) != records for page, records in snapshots.items()):
+                        raise ValueError("答复在写板前变化")
+                    if any(_page_mtime(page) != mtime for page, mtime in versions.items()):
+                        raise ValueError("方案页在写板前换版")
+
+                with _ACK_LOCK:
+                    board._write_back(str(path), before, out, pending=False, blocking=False,
+                                      retry=True, validate=validate, maintenance=True)
+                board._wake_touch(board._web_twin(str(path)) or str(path), "自动收尾", deadline)
+        except Exception as exc:
+            failed(f"自动收尾留到下轮 {path.name}", exc)
+    if after != previous:
+        board._launch_json_save(progress_path, {"autoclose": {"after": after}})
+    if not deferred and not errors:
+        reported.intersection_update(seen)
+    reported.update(seen)
+
+    dates = [(ts, path.name) for path in deferred
+             for _, _, _, answers, _, _ in pending.get(path, []) for _, ts, _, _ in answers]
+    dates.extend((ts, path.name) for path in deferred
+                 for times in recoveries.get(path, {}).values() for ts in times)
+    oldest = min(dates, key=lambda item: _ans_ts_sec(item[0]) or float("inf"), default=None)
+    return {"autoclose_pending": len(deferred), "autoclose_oldest": oldest, "autoclose_errors": errors}
 
 
 def _wake_loop():
     """⭐ 1026(负责人 18:43 批「先试」):他在板上交了回答 ⇒ 1 分钟内叫醒那条线开着的会话。判谁该叫、怎么叫全在
     `board.py wake-lines`(一条回答只叫一次,记 ~/.status-board/board-wake.log);这里只每 30 秒看一眼答案目录,
-    15 分钟内没动静就不起子进程(每轮只是 70 来个 stat)。"""
+    近期未扫过的提交走快扫，另外每三分钟实跑一轮。"""
     import time
     exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board.py")
     adir = Handler.ANS_DIR
@@ -972,23 +1860,84 @@ def _wake_loop():
     # 依据: 负责人 11-13 18:17 卡 ask-ee1ae1b3(每 10 分钟无条件一次;与 board.py CHASE_TICK_S 同一个数)
     CHASE_TICK_S = BP.CHASE_TICK_S   # 1115 大扫除 C3:与 board.py 共用 board_paths 那一份
     last_chase = 0.0
+    scanned_answers = {}
+    autoclose_hints = set()
+    state = _wake_health_load()   # 11-28:连续失败轮数与最后成功时间落盘,页面据此决定写「约 1 分钟接手」还是如实说叫醒故障
+    ok_ts, fails = state["ok_ts"], state["fails"]
+    pending_alarm = None
+    status = state["status"]
     time.sleep(25)
     while True:
+        notices = {}
+        autoclose = {}
         try:
             now = time.time()
-            if now - last_chase >= CHASE_TICK_S or any(n.endswith(".json") and now - os.path.getmtime(os.path.join(adir, n)) < 15 * 60 for n in os.listdir(adir)):
-                last_chase = now if now - last_chase >= CHASE_TICK_S else last_chase
+            changes = _wake_answer_changes(adir, now)
+            due = now - last_chase >= WAKE_IDLE_TICK_S
+            refresh_pending = _pending_count("wake-touch-pending.json")
+            if due or any(scanned_answers.get(name) != version for name, version in changes.items()) or refresh_pending:
+                if due:
+                    last_chase = now
                 import subprocess
-                r = subprocess.run([_child_python(), exe, "wake-lines"], capture_output=True, text=True, timeout=60)
-                if r.returncode != 0:     # 1113:原先失败整个吞掉,叫醒坏了 6 小时没人知道 ⇒ 记进叫醒日志
-                    tail = (r.stderr or r.stdout or "").strip().splitlines()
-                    raise RuntimeError("wake-lines 退出码 %d:%s" % (r.returncode, tail[-1][:200] if tail else "没有输出"))
-        except Exception as e:
-            try:
-                with open(os.path.join(os.path.expanduser("~"), ".status-board", "board-wake.log"), "a", encoding="utf-8") as fh:
-                    fh.write("%s ✗ 伺服起 wake-lines 没成(%s: %s)\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), type(e).__name__, str(e)[:300]))
-            except Exception:
-                pass
+                try:
+                    autoclose = _autoclose_tick(now, autoclose_hints)
+                except Exception as exc:
+                    detail = f"自动收尾轮次失败({type(exc).__name__}: {exc})"
+                    _server_log(detail)
+                    autoclose = {"autoclose_errors": [detail]}
+                cursor = _wake_log_cursor()
+                r = subprocess.run([_child_python(), exe, "wake-lines"], capture_output=True, text=True, timeout=WAKE_CHILD_TIMEOUT_S)
+                notices = _wake_notices(r)
+                # 12-07：让到点和回答先跑完原有预算，再沿独立刷新游标补队列。
+                # 否过复用 wake-lines 的剩余秒数，忙时会反复开工再被掐掉。
+                refresh_errors = []
+                if _pending_count("wake-touch-pending.json"):
+                    refresh = subprocess.run([_child_python(), exe, "wake-refresh"],
+                                             capture_output=True, text=True, timeout=WAKE_CHILD_TIMEOUT_S)
+                    if refresh.returncode:
+                        refresh_errors = [line for line in refresh.stderr.splitlines()
+                                          if line.startswith("⚠ wake-refresh:")]
+                        if not refresh_errors:
+                            refresh_errors = ["刷新轮退出码 %d" % refresh.returncode]
+                details = _wake_result(r, _wake_log_delta(cursor))
+                details["errors"].extend(refresh_errors)
+                details.update(autoclose)
+                details["errors"].extend(autoclose.get("autoclose_errors", ()))
+                autoclose_pending = autoclose.get("autoclose_pending", 0)
+                wake_outstanding = any(details[key] for key in ("queued", "not_connected", "budget_deferred"))
+                outstanding = wake_outstanding or details["refresh_queued"]
+                if details["errors"] or (status == "partial" and wake_outstanding):
+                    status = "partial"
+                    fails += 1
+                    _wake_health_save(ok_ts, fails, status, **details)
+                    if details["errors"]:
+                        _server_log("✗ 叫醒轮次部分失败: " + " · ".join(details["errors"]))
+                    if fails >= WAKE_ALARM_N:
+                        pending_alarm = (fails, " · ".join(details["errors"]) or "仍有叫醒工作待补")
+                elif autoclose_pending:
+                    status = "queued"
+                    _wake_health_save(ok_ts, fails, status, **details)
+                else:
+                    ok_ts, fails = time.time(), 0
+                    status = "queued" if outstanding else "ran"
+                    scanned_answers = changes
+                    pending_alarm = None
+                    _wake_health_save(ok_ts, fails, status, **details)
+        except Exception as exc:
+            fails += 1
+            status = "failed"
+            _wake_health_save(ok_ts, fails, status, **autoclose)
+            _server_log("✗ 伺服起 wake-lines 没成(%s: %s)" % (type(exc).__name__, exc))
+            if fails >= WAKE_ALARM_N:
+                pending_alarm = (fails, str(exc))
+        if pending_alarm and _wake_alarm(exe, *pending_alarm):
+            pending_alarm = None
+        for kind, reasons in notices.items():
+            _wake_alarm(exe, 0, "；".join(reasons), kind=kind, period=time.strftime("%Y-%m-%d"))
+        if _ANSWER_ERRORS:
+            names = _ANSWER_ERRORS.copy()
+            if _wake_alarm(exe, len(names), "、".join(sorted(names)), kind="answers"):
+                _ANSWER_ERRORS.difference_update(names)
         time.sleep(30)
 
 

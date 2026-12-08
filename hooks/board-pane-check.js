@@ -10,13 +10,13 @@
  * 记在 ~/.status-board/board-server/last-fetch.json。**超过 STALE 秒没被拉 = 没有任何面板在显示它。**
  * 本脚本在每轮开头判本 session 自己那块板:死了就把一行硬提示塞进上下文,逼这一轮第一件事先 navigate。
  *
- * ⛔ 纪律(与 board-freshness-check.js 同一类):只看文件系统、零 token、永远 exit 0、出错静默、
+ * ⛔ 纪律(与 board-freshness-check.js 同一类):面板记录读坏时报告无法确认当前窗口、
  *   本 session 从没写过板 ⇒ 静默(宁可漏报不可误报)。
  * 手跑:node board-pane-check.js --session <cliSessionId>   或   node board-pane-check.js --board ios.html
  *
  * ⭐ 1110 面板归属(状态板线):上面的判法不分是哪个会话的面板在拉 ⇒ 别的会话的面板开着这块板,本会话也判成「开着」
  *   (负责人 11-09 一天问了 4 次「我根本找不到」)。新判法:本会话标记 mark = sha1(hook 输入的 session_id) 前 10 位
- *   (board.py _pane_mark 从 _cli_session_id() 算同一个数:writes.jsonl 的 sid 就是它,下面 ownBoard 用 e.sid === sid 对的正是它),
+ *   (board.py _pane_mark 从 _cli_session_id() 算同一个数:writes.jsonl 的 sid 就是它,共享 ownBoard 按同一个 sid 认板),
  *   看伺服记的 ~/.status-board/board-server/pane-fetch.json 里本标记的面板此刻是不是在拉这块板。
  *   ⛔ 这一周只记不改行为:什么时候注入仍只看老判法;新判法的结论和老结论一起记进日志(old=… new=… mark=… board=…),
  *   注入那句的 navigate 地址带上 ?s=<mark>(这样面板一打开就带标记)。11-18 前后对比 old / new 再定要不要切换。
@@ -30,30 +30,13 @@
 const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
 const STALE = 180;                                  // 3 次轮询都没来
 const FETCH = path.join(os.homedir(), '.status-board', 'board-server', 'last-fetch.json');
-const { isRetiredBoard } = require('./own-board');   // 1113:认板跳过已退场的板(见 own-board.js)
-const WRITES = path.join(os.homedir(), '.status-board', 'board-stop-hook', 'writes.jsonl');
-const STATE = path.join(os.homedir(), '.status-board', 'board-stop-hook', 'state.json');
+const { isRetiredBoard, ownBoard, reportBoardIssue } = require('./own-board');
 const LOG = path.join(os.homedir(), '.status-board', 'board-pane-check.log');
 const PANE = path.join(os.homedir(), '.status-board', 'board-server', 'pane-fetch.json');   // 1110 面板归属:伺服记的「哪个标记的面板此刻在拉哪块板」
 // ⭐ 每次调用都记一行(0907 状态板线 case:它那轮「零注入」,而「判绿静默」「没被调用」「异常被吞」三者在
 //    上下文里长得一模一样 —— 正是本脚本要治的那种静默)。看这个文件就能分清是哪一种。永不抛。
 function log(line) { try { fs.appendFileSync(LOG, new Date().toISOString() + ' ' + line + '\n'); } catch (_) {} }
 
-function ownBoard(sid) {
-  if (!sid) return null;
-  try {                                              // ① stop hook 学出来的 own(按 sid::cwd 键)—— 先信它:它是「这条线自己写过的板」
-    const st = JSON.parse(fs.readFileSync(STATE, 'utf8'));
-    for (const k of Object.keys(st)) if (k.startsWith(sid + '::') && st[k].own && !isRetiredBoard(st[k].own)) return st[k].own;
-  } catch (e) { log('state.json unreadable: ' + (e && e.message)); }
-  try {                                              // ② 退到 board.py touch 写的声明,取本 sid 最后一条
-    //    ⚠ 0907 实撞:`board.py sync --all` 曾把 13 块板都以调用者的 sid 登记进来,末条会指向别人的板(已改成 --all 不登记)
-    const lines = fs.readFileSync(WRITES, 'utf8').trim().split('\n');
-    for (let i = lines.length - 1; i >= 0; i--) {
-      try { const e = JSON.parse(lines[i]); if (e.sid === sid && e.board && !isRetiredBoard(e.board)) return path.basename(e.board); } catch (_) {}
-    }
-  } catch (e) { log('writes.jsonl unreadable: ' + (e && e.message)); }
-  return null;
-}
 // ⭐ 1013(状态板 v1.6,负责人定):板的首屏原有一块按「你上次在这条线发话之后做完的」算(现在的区名:「要你的」里的「待你验收」;1020 起改按最近 24 小时)⇒ 他发话那一刻在这里记一笔,
 //   写到 ~/.claude/boards-web/_said/<板名>.json({"t":"YYYY-MM-DDTHH:MM"} 本地时间,和板上每行记的时间同一种写法),kit.js paintFirstScreen 来取。
 //   只认他亲手发的:别的线发来的消息、后台任务的完成通知都以 `<` 开头的包装到达,不算;读不到 prompt ⇒ 不记(宁可漏记不可错记)。
@@ -85,7 +68,16 @@ function paneMark(sid) {
 function checkNew(board, mark) {
   if (!mark) return 'nomark';
   let rec = null;
-  try { rec = JSON.parse(fs.readFileSync(PANE, 'utf8'))[mark] || null; } catch (_) {}
+  try {
+    const panes = JSON.parse(fs.readFileSync(PANE, 'utf8'));
+    if (!panes || typeof panes !== 'object' || Array.isArray(panes)) throw new Error('面板记录不是对象');
+    rec = panes[mark];
+  } catch (err) {
+    return { error: err };
+  }
+  if (rec !== undefined && (!rec || !rec.board || !Number.isFinite(Number(rec.t)))) {
+    return { error: new Error('当前面板记录缺少板名或拉取时间') };
+  }
   if (!rec || typeof rec !== 'object' || !rec.board || !(Date.now() / 1000 - Number(rec.t) < STALE)) return 'none';
   return rec.board === board ? 'open' : 'other(' + rec.board + ')';
 }
@@ -132,12 +124,29 @@ function childParent(board) {
     return v || null;
   } catch (_) { return null; }
 }
+// 手跑 --session 没有 hook 输入，只用精确会话 ID 定位唯一的转录。
+function sessionTranscript(sid) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(sid)) return '';
+  const projects = path.join(os.homedir(), '.claude', 'projects');
+  try {
+    const files = fs.readdirSync(projects, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => path.join(projects, entry.name, sid + '.jsonl'))
+      .filter(file => fs.existsSync(file));
+    return files.length === 1 ? files[0] : '';
+  } catch { return ''; }
+}
 function main(input) {
   const argv = process.argv.slice(2);
   const bi = argv.indexOf('--board'), si = argv.indexOf('--session');
   const sid = si >= 0 ? argv[si + 1] : (input.session_id || '');
   const tt = argv.indexOf('--title'), title = tt >= 0 ? argv[tt + 1] : (input.session_title || '');
-  let board = bi >= 0 ? argv[bi + 1] : ownBoard(sid), via = 'own';
+  let board = bi >= 0 ? argv[bi + 1] : '', via = 'own';
+  if (bi < 0) {
+    const transcriptPath = input.transcript_path || (si >= 0 ? sessionTranscript(sid) : '');
+    try { board = path.basename(ownBoard(sid, input.cwd, { transcriptPath })); }
+    catch (err) { log('own-board: ' + err.message); }
+  }
   if (!board && title) { board = boardByTitle(title); via = 'title'; }
   if (!board) { log(`sid=${String(sid).slice(0, 8)} board=none title=${JSON.stringify(String(title).slice(0, 30))} verdict=silent(no-board)`); return; }
   const kind = si >= 0 || bi >= 0 ? 'manual' : promptKind(input);
@@ -145,11 +154,20 @@ function main(input) {
   // 10-20 晚扫描:别线消息 / 后台通知 / 定时提醒叫醒的轮(没人在看)也逼「第一件事 navigate」,CI 一轮触发两次 ⇒ 只在他亲手发话(或读不到 prompt)时提示
   const par = childParent(board);   // 1110 子线投影:子板投影在父板上 ⇒ 不逼送面板,只记一行
   if (par) { log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} verdict=silent(child-of=${par}) prompt=${kind}`); return; }
-  const mark = paneMark(sid), oldMsg = check(board, mark), nv = checkNew(board, mark);   // 1110:old 照旧决定注入;new 只记
+  const mark = paneMark(sid), oldMsg = check(board, mark), pane = checkNew(board, mark);
   const msg = kind === 'wrapped' || kind === 'bracket' ? null : oldMsg;
+  let warning = null, nv = pane;
+  if (pane?.error) {
+    nv = 'unconfirmed';
+    const detail = `板 ${board}，面板标记 ${mark}，${pane.error.message}`;
+    reportBoardIssue('board-pane-check', '无法确认当前面板', detail, { failed: false, dedupeKey: [board, sid, pane.error.code || pane.error.name] });
+    if (kind !== 'wrapped' && kind !== 'bracket') {
+      warning = `⚠ 无法确认当前面板是否打开「${board}」，板级拉取记录可能来自其他窗口。`;
+    }
+  }
   let age = null; try { const l = JSON.parse(fs.readFileSync(FETCH, 'utf8'))[board]; age = l ? Math.round(Date.now() / 1000 - l) : null; } catch (_) {}
-  log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} age=${age === null ? 'never' : age + 's'} verdict=${msg ? 'RED(printed)' : 'green(silent)'} prompt=${kind} keys=${Object.keys(input).sort().join(',')} old=${oldMsg ? 'dead' : 'open'} new=${nv} mark=${mark || '-'}`);
-  if (msg) process.stdout.write(msg + '\n');
+  log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} age=${age === null ? 'never' : age + 's'} verdict=${nv === 'unconfirmed' ? 'unconfirmed' : msg ? 'RED(printed)' : 'green(silent)'} prompt=${kind} keys=${Object.keys(input).sort().join(',')} old=${oldMsg ? 'dead' : 'open'} new=${nv} mark=${mark || '-'}`);
+  if (warning || msg) process.stdout.write([warning, msg].filter(Boolean).join('\n') + '\n');
 }
 if (process.stdin.isTTY || process.argv.includes('--board') || process.argv.includes('--session') || process.argv.includes('--title')) {
   try { main({}); } catch (e) { log('main threw (argv mode): ' + (e && e.stack || e)); }

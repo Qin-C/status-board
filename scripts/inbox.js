@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /**
+ * 否过只看叫醒入口的成功返回：实际读箱、会话进入和同号回执才是处理凭证。
  * 信箱 —— 不急的跨线消息不叫醒对方(负责人 10-20 拍,板卡 ask-4473e0a9「照建议改」)。
  * 原话:「沉睡的session被唤醒确实是一个很大的一个浪费……除非他真的有必要唤醒他」;
  *       急 = 「需要这个 Session 给你立刻的反馈」或「需要他立刻去做某件事情」;「考虑一下 token 效率」。
@@ -9,35 +10,70 @@
  *
  * 发:  node ~/.claude/scripts/inbox.js send --to "<对方标题或线名>" --tag 知会|回执|回执#a1b2 --text "结论 + 链接" [--fyi]
  *       【知会】里出现请你 / 要你 / 请核 / 讨论这类词会拒投(要对方做事 = 【要你做】);确实只是告知加 --fyi
+ *       旧定时报告标签「定时对账」按【知会】校验和投递，成功后在 stderr 提醒发件方换标签。
  *      node ~/.claude/scripts/inbox.js send --to "<线名>" --tag 要你做#a1b2 --by today|MM-DD --text "要做什么 + 链接"
  *       today = 投递后 2 小时;MM-DD = 那天 09:00;到点没读 ⇒ 看门叫醒对方。没 --by / --by now / 已过 ⇒ 拒收,改 SendMessage 直发
  *      node ~/.claude/scripts/inbox.js withdraw --to "<线名>" --id a1b2   作废一条对方还没读的【要你做】(中途变急、改直发时用)
  *      回执#编号(或正文第一行带【回执#编号】):落信箱后机器判收件线在不在等(板上有行写着 #编号 / 在等发件线 / 它 3 天内发过同号【要你做】),
  *       在等 ⇒ 叫醒它一次(同号一次;10 分钟内已叫过 ⇒ 合并给看门)。--wake 明知对方在等、强制叫一次;--no-wake 不叫。日志 ~/.status-board/inbox-receipt-wake.log
+ *       自发自收的回执只进信箱、记跳过日志。自发自收的【要你做】到期未读照常叫醒。
  *      node ~/.claude/scripts/inbox.js receipt-dry --to "<收件线>" [--codes 9c41,d2e6]   只读回放:信箱里的真回执会不会叫醒、命中哪条(不送、不写)
+ * 报警: node ~/.claude/scripts/inbox.js alert --to "<线名>" --key "<故障键>" --text "<详情>" [--recovered [--no-impact]] [--dry-run] [--daily-fyi]
+ *   --no-impact:只配 --recovered,探针自查类恢复、期间没影响 ⇒ 恢复知会写明「没有影响,不用处理」;不带 --recovered 时忽略。
+ *       持续故障先投【知会】再叫醒,恢复只投【知会】。报警状态和每日叫醒次数记在信箱目录的 .alerts.json。
  * 看:  node ~/.claude/scripts/inbox.js list            各线未读数
  *      node ~/.claude/scripts/inbox.js read <线名> [--peek]  全文(钩子贴进去的被截断时用;--peek 不标已读,发信方替对方看时用)
  *      node ~/.claude/scripts/inbox.js report [--since YYYY-MM-DD]   【要你做】试跑四个数(日志 ~/.status-board/inbox-deadline.log)
- * 看门: node ~/.claude/scripts/inbox.js due [--dry]   LaunchAgent com.status-board.inbox-deadline 每 10 分钟跑:到期未读的【要你做】⇒ 叫醒收件线
+ * 对账: node ~/.claude/scripts/inbox.js reconcile-deadlines   单独核对到期未读、退信与会话凭证。\n * 看门: node ~/.claude/scripts/inbox.js due [--dry]   LaunchAgent com.status-board.inbox-deadline 每 10 分钟跑:到期未读的【要你做】⇒ 叫醒收件线
  *       (把它全部未读拼一条送进去);叫不醒 ⇒ 给发信线投【知会】并试着叫醒发信线。同一条只升级一次。叫醒走 board.py 的
  *       _wake_live_sessions / _wake_send(⛔ 别在这里另抄 socket 协议)。
  * 钩子(同一个文件,按 hook_event_name 分):
  *   UserPromptSubmit —— 这条线下次被叫醒(他说话 / 收到直发消息)时,把未读贴进去并标已读(【要你做】排最前);没有未读 ⇒ 零输出、零 token。
  *   Stop —— 自己发出的信挂满 24 小时没人读 ⇒ 提醒一次:改用 SendMessage 直发一条汇总(不让它沉底)。
- * 信箱按「线名」取键(标题去掉末尾版本号):换棒后接班会话照样收到。存 ~/.status-board/inbox/<线名>.jsonl(不进 git)。
+ * 信箱按「线名」取键(标题去掉末尾版本号和括注):换棒后接班会话照样收到。存 ~/.status-board/inbox/<线名>.jsonl(不进 git)。
  * 否过什么、为什么(1117 回执叫醒):
  *   · 不做成所有回执都叫醒 —— 11-10 负责人定过不急的不叫醒(叫醒一次 = 对方整段上下文重读一轮),只叫「板上 / 发信记录里看得出在等」的。
  *   · 不靠回执方自觉判断「对方在不在等」—— 11-17 三条回执就是这么漏的:回执方照规矩走了信箱,发起方板上写着在等,却没人叫醒它。
+ *   · 否过各看门脚本各写一份报警,心跳和事实巡检因此只投信、没叫醒。
  * 测试换路径:INBOX_DIR / INBOX_REGISTRY / INBOX_LOG / INBOX_SESS_DIR / INBOX_BOARD_DIR / INBOX_NOW(毫秒或 ISO)/ INBOX_WAKE_CMD(假叫醒命令)/
- *   INBOX_BOARDROWS_CMD(假板)/ INBOX_TRANSCRIPTS_DIR / INBOX_RECEIPT_STATE / INBOX_RECEIPT_LOG。
+ *   INBOX_BOARDROWS_CMD(假板)/ INBOX_TRANSCRIPTS_DIR / INBOX_RECEIPT_STATE / INBOX_RECEIPT_LOG / INBOX_ALERT_STUB(假报警投递和叫醒)。
  */
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
+const { createHash, randomUUID } = require('node:crypto');
 const HOME = os.homedir();
 const DIR = process.env.INBOX_DIR || path.join(HOME, '.status-board', 'inbox');
 const REG = process.env.INBOX_REGISTRY || path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code-sessions');
 const LOG = process.env.INBOX_LOG || path.join(HOME, '.status-board', 'inbox-deadline.log');
 const SESS = process.env.INBOX_SESS_DIR || path.join(HOME, '.claude', 'sessions');
 const BOARD_DIR = process.env.INBOX_BOARD_DIR || __dirname;
+const ALERT_LINE = 'AI Harness';
+const ALERT_DIR = path.join(DIR, '.integrity');
+const ALERT_STATE = path.join(DIR, '.alerts.json');
+// 依据: 持续故障的详情有变化时，普通报警仍至少间隔 24 小时。
+const ALERT_UPDATE_MS = 24 * 3600e3;
+const ALERT_CAP_NOTE = '\n今日叫醒已满,未叫醒';
+// 依据: 11-14 分发规则,每条线每天最多由机器叫醒三次。
+const ALERT_DAILY_WAKES = 3;
+// 依据:未定,12-03 大扫除登记待负责人定
+const ALERT_TIMEOUT_MS = 20000;
+// 依据: 等待另一轮投递和叫醒释放锁,并为本轮两个子命令留足时间。
+const ALERT_LOCKED_TIMEOUT_MS = 4 * ALERT_TIMEOUT_MS;
+// 依据:未定,12-03 大扫除登记待负责人定
+const WAKE_TIMEOUT_MS = 15000;
+// 依据:未定,12-03 大扫除登记待负责人定
+const BOARD_TIMEOUT_MS = 20000;
+// 依据:未定,12-03 大扫除登记待负责人定
+const ERROR_DETAIL_CAP = 200;
+// 依据:未定,12-03 大扫除登记待负责人定
+const REPLAY_CAP = 10;
+// 依据:未定,12-03 大扫除登记待负责人定
+const NEAR_TITLE_PREFIX = 4;
+// 依据:未定,12-03 大扫除登记待负责人定
+const NEAR_TITLE_CAP = 5;
+// 依据:未定,12-03 大扫除登记待负责人定
+const BOUNCE_PREVIEW_CAP = 200;
+// 依据:未定,12-03 大扫除登记待负责人定
+const SESSION_ID_PREVIEW = 8;
 // 未验证: 2bd6ada定义3天未读提醒但未说明为何3天,无处理时延分布;11-03按信箱未读年龄与催办有效性复盘。
 const STALE_MS = 24 * 3600e3;   // 负责人 11-04 板上拍(复盘 limits.md:挂过 3 天的 25 封里 18 封再没人读;24 小时后才读的只有 12/474)
 // 未验证: 依据信箱 7 天 P90 读到间隔 69 分钟,试一周后调。
@@ -50,12 +86,39 @@ const ROLL_MS = 183 * 86400e3;
 const HOOK_CAP = 1500;
 // 依据:300 字仅为预览长度,正文截断时不标已读。
 const ITEM_CAP = 300;
+// 依据: 12-02 wakebudget 实测知会通常不到 2 秒，模拟慢读时涨到 18 秒。
+const SEND_SLOW_MS = 2000;
 const TAG_OK = /^(?:知会|回执(?:#[0-9a-f]{4})?|要你做#[0-9a-f]{4})$/i;   // 回执 / 要你做带 4 位编号(peer-ask-receipt.js 按号配对)
 const ASK_TAG = /^要你做#([0-9a-f]{4})$/i;
 const DIRECT = '写不出最晚什么时候要 / 拿不准 / 现在就要 ⇒ 用 SendMessage 直发,第一行标【要你做#编号】。';
 
 const now = () => { const v = process.env.INBOX_NOW; if (!v) return Date.now(); return /^\d+$/.test(v) ? Number(v) : new Date(v).getTime(); };
-const lineOf = (title) => String(title || '').trim().replace(/\s*v\d+(\.\d+)*\s*$/i, '').trim();
+function lineOf(title) {
+  let line = String(title || '').trim();
+  const closers = [];
+  const pairs = { '(': ')', '（': '）' };
+  while (line) {
+    const version = /v[0-9]+(?:\.[0-9]+)*$/i.exec(line);
+    if (version) {
+      line = line.slice(0, version.index).trimEnd();
+      continue;
+    }
+    const end = line.at(-1);
+    if (end !== ')' && end !== '）') break;
+    let i = line.length;
+    do {
+      const ch = line[--i];
+      if (ch === ')' || ch === '）') closers.push(ch);
+      else if (pairs[ch]) {
+        if (pairs[ch] !== closers.at(-1)) break;
+        closers.pop();
+      }
+    } while (i > 0 && closers.length);
+    if (closers.length) break;
+    line = line.slice(0, i).trimEnd();
+  }
+  return line;
+}
 const fileOf = (line) => path.join(DIR, `${line.replace(/[\/\\:]/g, '_')}.jsonl`);
 const stamp = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, '0'); return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
 const isAsk = (m) => !!m.ask;
@@ -63,9 +126,274 @@ const unreadOf = (box) => box.filter((m) => !m.readAt);
 // 要你做排最前(期限早的在前),其余保持投递顺序
 const ordered = (list) => [...list.filter(isAsk).sort((a, b) => a.by - b.by), ...list.filter((m) => !isAsk(m))];
 // ⭐ 下游钩子按这一行匹配,格式别改(11-10 brief 第 2 条原样)
+// 12-08 状态板线:机器发信人(名字里带「(机器」,如「状态板(机器:到点该追)」)不读回执 ⇒ 不追加「做完回执带 #编号」。
+//   peer-ask-receipt.js 用同一个判法不计未回执。
+const MACHINE_FROM = /[（(]机器/;
+const isMachineFrom = (from) => MACHINE_FROM.test(String(from || ''));
 const rowOf = (m, body) => isAsk(m)
-  ? `- [要你做#${m.ask}] ${stamp(m.at)} 来自 ${m.from}(最晚 ${stamp(m.by)} 前要;做完回执带 #${m.ask}):${body}`
+  ? `- [要你做#${m.ask}] ${stamp(m.at)} 来自 ${m.from}(最晚 ${stamp(m.by)} 前要${isMachineFrom(m.from) ? '' : `;做完回执带 #${m.ask}`}):${body}`
   : `- [${m.tag}] ${stamp(m.at)} 来自 ${m.from}:${body}`;
+
+const alertChanges = new Map();
+const dryRun = process.argv[2] === 'receipt-dry' || (process.argv[2] === 'due' && process.argv.includes('--dry'));
+const detail = (e) => String(e?.message || e).slice(0, ERROR_DETAIL_CAP);
+const digest = (data) => createHash('sha256').update(data).digest('hex');
+function incident(key, problem, { label = key, dailyFyi = false } = {}) {
+  if (dryRun || process.env.INBOX_ALERT_CHILD || (!problem && alertChanges.get(key)?.problem)) return;
+  alertChanges.set(key, { problem, label, dailyFyi });
+}
+
+function writeAtomic(file, content) {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  }
+}
+
+function alertCommand(args, id) {
+  const stub = process.env.INBOX_ALERT_STUB;
+  return cp.spawnSync(process.execPath, [stub || __filename, ...args], {
+    encoding: 'utf8',
+    timeout: ALERT_TIMEOUT_MS,
+    killSignal: 'SIGKILL',
+    env: { ...process.env, CLAUDE_CODE_SESSION_ID: '', INBOX_ALERT_CHILD: id },
+  });
+}
+
+const alertPrefix = (line) => `【知会】发给 ${line}:`;
+function deliverAlert(line, text, id) {
+  const result = alertCommand(['send', '--to', line, '--tag', '知会', '--fyi',
+    '--from', '持续故障看门(机器)', '--text', alertPrefix(line) + text], id);
+  if (result.status === 0 && result.stdout?.split('\n').includes(`INBOX_ALERT_DELIVERED ${id}`)) {
+    if (result.stderr) process.stderr.write(result.stderr);
+    return;
+  }
+  throw new Error(`信箱报警未投递: ${line} (${detail(result.error || result.stderr || '无入箱凭证')})`);
+}
+
+function wakeForAlert(line, key, id) {
+  const result = alertCommand(['wake', '--to', line, '--text',
+    `【知会】发给 ${line}:${key} 持续故障，详情已投信箱。`], id);
+  try {
+    if (result.status === 0 && JSON.parse(result.stdout).status === 'sent') return;
+  } catch { /* 没有可用的叫醒凭证。 */ }
+  console.error(`信箱报警已入箱，未叫醒: ${key} (${detail(result.error || result.stderr || result.stdout)})`);
+}
+
+function loadAlerts() {
+  try {
+    const state = JSON.parse(fs.readFileSync(ALERT_STATE, 'utf8'));
+    return { ...state, incidents: new Map(Object.entries(state.incidents)) };
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    return { incidents: new Map(), wakes: {} };
+  }
+}
+
+function saveAlerts(state) {
+  writeAtomic(ALERT_STATE, JSON.stringify({ ...state, incidents: Object.fromEntries(state.incidents) }));
+}
+
+function alertDay(t) {
+  const day = new Date(t);
+  return `${day.getFullYear()}-${day.getMonth() + 1}-${day.getDate()}`;
+}
+
+const alertKey = (line, key) => JSON.stringify([line, key]);
+function activeAlert(state, line, key) {
+  const legacy = state.incidents.get(key);
+  const current = state.incidents.get(alertKey(line, key)) || (legacy?.line === line ? legacy : undefined);
+  return current?.resolved ? undefined : current;
+}
+
+function previousAlertBody(line, id) {
+  // 用旧状态中记录的投递 ID 找原文。只读信箱，沿用已有的报警状态。
+  try {
+    for (const row of fs.readFileSync(fileOf(line), 'utf8').split('\n')) {
+      if (!row.includes(id)) continue;
+      const message = JSON.parse(row);
+      if (message.id === id && message.from === '持续故障看门(机器)' && message.text?.startsWith(alertPrefix(line))) {
+        const text = message.text.slice(alertPrefix(line).length);
+        return digest(text.endsWith(ALERT_CAP_NOTE) ? text.slice(0, -ALERT_CAP_NOTE.length) : text);
+      }
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+}
+
+// 同收件线、同故障键的一段故障内，同一正文只投一次；恢复清掉本段记录。
+// 否过在 send 按正文去重：普通信箱投递没有故障起止，恢复后的同文告警也会被吞。
+function skipAlert(incident, body, recovered, dailyFyi, t) {
+  if (recovered) return incident ? undefined : '无进行中的故障';
+  if (incident?.pending || incident?.reportedAt == null) return;
+  if (incident.bodies?.includes(body)) return '故障已报';
+  if (dailyFyi && alertDay(incident.reportedAt) === alertDay(t)) return '今日已投知会';
+  if (!dailyFyi && t - incident.reportedAt < ALERT_UPDATE_MS) return '故障已报';
+}
+
+function applyAlert(line, key, text, recovered, dry, dailyFyi, noImpact = false) {
+  const state = loadAlerts();
+  const scopedKey = alertKey(line, key);
+  const incident = activeAlert(state, line, key);
+  const t = now(), day = alertDay(t);
+  const body = digest(text);
+  const forgetLegacy = () => {
+    if (state.incidents.get(key)?.line === line) state.incidents.delete(key);
+  };
+  if (!recovered && incident?.reportedAt != null && !incident.bodies) {
+    const previousBody = previousAlertBody(line, incident.id);
+    incident.bodies = previousBody ? [previousBody] : [];
+    if (!dry) saveAlerts(state);
+  }
+  const skip = skipAlert(incident, body, recovered, dailyFyi, t);
+  if (skip) return skip;
+  if (recovered) {
+    if (!dry) {
+      // 12-08 状态板线:探针自查类恢复、期间没影响到人或别的线 ⇒ --no-impact,正文标「没有影响」,板那边据此不进小修卡。
+      deliverAlert(line, `${noImpact ? '故障已恢复,期间没有影响,不用处理。' : '故障已恢复。'}\n${text}`, incident.id + '-recovered');
+      forgetLegacy();
+      state.incidents.delete(scopedKey);
+      saveAlerts(state);
+    }
+    return '投恢复知会';
+  }
+  const wakes = new Map(Object.entries(state.day === day ? state.wakes : {}));
+  const count = wakes.get(line) || 0;
+  const capped = count >= ALERT_DAILY_WAKES;
+  const capNote = ALERT_CAP_NOTE.trimStart();
+  if (dry && dailyFyi) return '投知会';
+  if (dry) return capped ? `投知会，${capNote}` : '投知会并叫醒';
+
+  // 入箱凭证重用同一个 ID,以便进程中断后重试时不会重复入箱。
+  const id = incident?.pending || randomUUID();
+  const pendingText = incident?.pendingText ?? text;
+  forgetLegacy();
+  state.incidents.set(scopedKey, { ...incident, line, id, pending: id, pendingText });
+  saveAlerts(state);
+  deliverAlert(line, !dailyFyi && capped ? pendingText + ALERT_CAP_NOTE : pendingText, id);
+  state.incidents.set(scopedKey, { line, id, reportedAt: t, bodies: [...(incident?.bodies || []), digest(pendingText)] });
+  if (dailyFyi) {
+    saveAlerts(state);
+    return '已投知会';
+  }
+  // 在叫醒前记账。即使进程中断或叫醒结果不明,同一次也不再叫。
+  if (!capped) wakes.set(line, count + 1);
+  state.day = day;
+  state.wakes = Object.fromEntries(wakes);
+  saveAlerts(state);
+  if (!capped) wakeForAlert(line, key, id);
+  return capped ? `已投知会，${capNote}` : '已投知会并尝试叫醒';
+}
+
+// flock 随进程退出自动释放。持锁进程 exec 到 Node,让读、去重、投递和记账串行。
+const ALERT_LOCK_PY = `
+import fcntl, os, sys
+file, node, *args = sys.argv[1:]
+fd = os.open(file, os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.set_inheritable(fd, True)
+os.environ['INBOX_ALERT_LOCK_FD'] = str(fd)
+os.execv(node, [node, *args])
+`;
+
+function runAlert(args) {
+  fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
+  const result = cp.spawnSync('python3', ['-c', ALERT_LOCK_PY, ALERT_STATE + '.lock',
+    process.execPath, __filename, 'alert', ...args], {
+    encoding: 'utf8', timeout: ALERT_LOCKED_TIMEOUT_MS, killSignal: 'SIGKILL',
+  });
+  if (result.stderr) process.stderr.write(result.stderr);
+  if (result.status !== 0) throw new Error(detail(result.error || result.stderr || `alert 退出码 ${result.status}`));
+  return result.stdout.trim();
+}
+
+function alert() {
+  const args = process.argv.slice(3);
+  let invalid = false;
+  const options = new Map();
+  while (args.length) {
+    const flag = args.shift();
+    if (flag === '--recovered' || flag === '--dry-run' || flag === '--daily-fyi' || flag === '--no-impact') options.set(flag, true);
+    else if (['--to', '--key', '--text'].includes(flag) && args.length) options.set(flag, args.shift());
+    else { invalid = true; break; }
+  }
+  const line = lineOf(options.get('--to')), key = options.get('--key')?.trim(), text = options.get('--text');
+  if (!line || !key || !text?.trim() || invalid) {
+    console.error('用法:inbox.js alert --to <线> --key <故障键> --text <详情> [--recovered [--no-impact]] [--dry-run]');
+    process.exitCode = 2;
+    return;
+  }
+  const recovered = options.has('--recovered'), dry = options.has('--dry-run');
+  const dailyFyi = options.has('--daily-fyi');
+  if (dry || process.env.INBOX_ALERT_LOCK_FD) {
+    const result = applyAlert(line, key, text, recovered, dry, dailyFyi, recovered && options.has('--no-impact'));
+    console.log(dry ? `试跑: ${result}` : result);
+  } else {
+    // 原子快照已能判定的空操作可以直接返回,变更交给持锁进程再次核实。
+    const incident = activeAlert(loadAlerts(), line, key);
+    console.log(skipAlert(incident, digest(text), recovered, dailyFyi, now()) || runAlert(process.argv.slice(3)));
+  }
+}
+
+// 写完箱后才投报警,避免报警子进程追加的信被当前进程的旧快照覆盖。
+function flushAlerts() {
+  if (!alertChanges.size) return;
+  try {
+    const state = loadAlerts();
+    for (const [key, { problem, label, dailyFyi }] of alertChanges) {
+      const faultKey = `inbox:${key}`;
+      const previous = activeAlert(state, ALERT_LINE, faultKey);
+      if (skipAlert(previous, digest(problem || ''), !problem, dailyFyi, now())) continue;
+      try {
+        runAlert(['--to', ALERT_LINE, '--key', faultKey, '--text', problem || `${label} 已恢复。`,
+          ...(problem ? [] : ['--recovered']), ...(dailyFyi ? ['--daily-fyi'] : [])]);
+      } catch (e) {
+        console.error(`信箱报警未完成: ${faultKey} (${detail(e)})`);
+      }
+    }
+  } catch (e) {
+    console.error(`信箱报警状态读取失败: ${detail(e)}`);
+  }
+}
+process.on('exit', flushAlerts);
+
+class InboxReadError extends Error {}
+class InboxWriteError extends Error {}
+
+function boxProblem(line, e, { bytes, writing = false } = {}) {
+  const file = fileOf(line);
+  let message = `${file} ${detail(e)}`;
+  if (bytes && !dryRun && !process.env.INBOX_ALERT_CHILD) {
+    const backup = path.join(ALERT_DIR, `${digest(file)}-${digest(bytes)}.jsonl.bad`);
+    try {
+      fs.mkdirSync(ALERT_DIR, { recursive: true, mode: 0o700 });
+      if (!fs.existsSync(backup)) writeAtomic(backup, bytes);
+      message += `，原文件含坏行备份在 ${backup}`;
+    } catch (backupError) {
+      message += `，备份失败: ${detail(backupError)}`;
+    }
+  }
+  incident(`${writing ? 'box-write' : 'box'}:${line}`, `拒绝写回信箱: ${message}`, {
+    label: `${line} 信箱${writing ? '写入' : '读写'}`,
+  });
+  return writing ? new InboxWriteError(message, { cause: e }) : new InboxReadError(message, { cause: e });
+}
+
+function boxFiles() {
+  try {
+    const files = fs.readdirSync(DIR).filter((f) => f.endsWith('.jsonl'));
+    incident('box-dir', null, { label: '信箱目录读取' });
+    return files;
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    incident('box-dir', `无法读取信箱目录 ${DIR}: ${detail(e)}`, { label: '信箱目录读取' });
+    throw new InboxReadError(detail(e), { cause: e });
+  }
+}
 
 function sessions() {
   const out = [];
@@ -87,28 +415,53 @@ function sessions() {
   return out;
 }
 // 切过账号的机器上同一会话有多份副本 ⇒ 取未归档 + 最新那份(rules/common/cross-session-messaging.md「怎么发」第 3 条 + history §10-24)
-function myTitle(cli) {
-  const mine = sessions().filter((s) => s.cli === cli).sort((x, y) => (x.archived - y.archived) || (y.at - x.at));
+function myTitle(cli, registry = sessions()) {
+  const mine = registry.filter((s) => s.cli === cli).sort((x, y) => (x.archived - y.archived) || (y.at - x.at));
   return mine[0]?.title || '';
 }
 // 线名 → 未归档会话的 cliSessionId,最新的在前(同一线可能同时开着旧棒和新棒;叫醒时取第一条活着的)
-function clisOf(line) {
-  return [...new Set(sessions().filter((s) => !s.archived && s.cli && lineOf(s.title) === line).sort((x, y) => y.at - x.at).map((s) => s.cli))];
+function clisOf(line, registry = sessions()) {
+  return [...new Set(registry.filter((s) => !s.archived && s.cli && lineOf(s.title) === line).sort((x, y) => y.at - x.at).map((s) => s.cli))];
 }
 function readBox(line) {
-  try { return fs.readFileSync(fileOf(line), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+  let bytes;
+  try { bytes = fs.readFileSync(fileOf(line)); } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw boxProblem(line, e);
+  }
+  let items;
+  try {
+    const raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    items = raw.split('\n').flatMap((row, i) => {
+      if (!row) return [];
+      try {
+        const m = JSON.parse(row);
+        if (!m || Array.isArray(m) || typeof m !== 'object' || typeof m.text !== 'string') throw new Error('不是有效的信件对象');
+        return [m];
+      } catch (e) { throw new Error(`第 ${i + 1} 行损坏: ${detail(e)}`); }
+    });
+  } catch (e) { throw boxProblem(line, e, { bytes }); }
+  if (!alertChanges.get(`box:${line}`)?.problem) {
+    incident(`box:${line}`, null, { label: `${line} 信箱读写` });
+  }
+  return items;
 }
 function writeBox(line, items) {
-  fs.mkdirSync(DIR, { recursive: true });
-  const tmp = fileOf(line) + '.tmp';
-  fs.writeFileSync(tmp, items.map((m) => JSON.stringify(m)).join('\n') + (items.length ? '\n' : ''));
-  fs.renameSync(tmp, fileOf(line));
+  readBox(line);
+  try {
+    fs.mkdirSync(DIR, { recursive: true });
+    writeAtomic(fileOf(line), items.map((m) => JSON.stringify(m)).join('\n') + (items.length ? '\n' : ''));
+    incident(`box-write:${line}`, null, { label: `${line} 信箱写入` });
+  } catch (e) { throw boxProblem(line, e, { writing: true }); }
 }
 function log(event, m, to, extra) {
   try {
     fs.mkdirSync(path.dirname(LOG), { recursive: true });
     fs.appendFileSync(LOG, JSON.stringify({ ts: now(), event, id: m.ask, from: m.from, to, by: m.by, ...extra }) + '\n');
-  } catch {}
+    incident('deadline-log', null, { label: '信箱到期日志写入' });
+  } catch (e) {
+    incident('deadline-log', `信箱到期日志写入失败: ${detail(e)}`, { label: '信箱到期日志写入' });
+  }
 }
 // 标已读;【要你做】记 read 日志(读到时刻 − 期限,分钟;正数 = 晚了)
 function markRead(line, list, t, via) {
@@ -135,11 +488,18 @@ function deadline(by, t) {
 }
 
 function send() {
-  const to = arg('--to'), tag = arg('--tag'), text = arg('--text');
+  const to = arg('--to'), requestedTag = arg('--tag'), text = arg('--text');
+  const legacyReport = requestedTag === '定时对账';
+  const tag = legacyReport ? '知会' : requestedTag;
+  const alertId = process.env.INBOX_ALERT_CHILD;
   if (!to || !tag || !text) { console.error('用法:inbox.js send --to "<对方标题或线名>" --tag 知会|回执|要你做#a1b2 [--by today|MM-DD] --text "结论 + 链接"'); process.exit(2); }
   if (/^要你做$/.test(tag)) { console.error('⛔ 【要你做】要带 4 位十六进制编号:--tag "要你做#a1b2"(回执按号配对)。'); process.exit(2); }
   if (!TAG_OK.test(tag)) {
     console.error(`⛔ 信箱只收【知会】【回执】【要你做#编号】(后者要带 --by)。【急】或你要对方立刻回 / 立刻动手的 ⇒ 直接 SendMessage。`);
+    process.exit(2);
+  }
+  if (legacyReport && (process.argv.includes('--by') || receiptCode(tag, text))) {
+    console.error('⛔ 旧标签【定时对账】只兼容纯知会。带期限的派活或带编号的回执请用对应标签。');
     process.exit(2);
   }
   const wakeFlag = process.argv.includes('--wake'), noWake = process.argv.includes('--no-wake');
@@ -162,19 +522,37 @@ function send() {
     process.exit(2);
   }
   const line = lineOf(to);
-  const live =sessions().filter((s) => !s.archived && lineOf(s.title) === line);
-  if (!live.length) {
-    const near = [...new Set(sessions().filter((s) => !s.archived && s.title.includes(line.slice(0, 4))).map((s) => s.title))].slice(0, 5);
-    console.error(`⛔ 没有叫「${line}」的在用线(标题去掉版本号后比对)。${near.length ? '像的有:' + near.join(' / ') : ''}`);
+  const scanStart = performance.now();
+  const registry = sessions();
+  const recipientScanMs = performance.now() - scanStart;
+  if (!line || !registry.some((s) => !s.archived && lineOf(s.title) === line)) {
+    const near = [...new Set(registry.filter((s) => !s.archived && s.title.includes(line.slice(0, NEAR_TITLE_PREFIX))).map((s) => s.title))].slice(0, NEAR_TITLE_CAP);
+    console.error(`⛔ 没有叫「${line}」的在用线(标题去掉末尾版本号和括注后比对)。${near.length ? '像的有:' + near.join(' / ') : ''}`);
     process.exit(2);
   }
-  const from = myTitle(process.env.CLAUDE_CODE_SESSION_ID || '') || arg('--from') || '(未知线)';
+  const cli = process.env.CLAUDE_CODE_SESSION_ID || '', explicitFrom = arg('--from');
+  const from = (cli || !explicitFrom ? myTitle(cli, registry) : '') || explicitFrom || '(未知线)';
   const box = readBox(line);
+  if (alertId && box.some((m) => m.id === alertId)) {
+    console.log(`INBOX_ALERT_DELIVERED ${alertId}`);
+    return;
+  }
   if (askId && box.some((m) => m.ask === askId && !m.readAt)) { console.error(`⛔ 「${line}」信箱里已有一条没读的 #${askId},换个编号,或先 withdraw。`); process.exit(2); }
-  const m = { id: `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: t, from, tag, text };
+  const m = { id: alertId || `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: t, from, tag, text };
   if (askId) Object.assign(m, { ask: askId, by });
   box.push(m);
+  const writeStart = performance.now();
   writeBox(line, box);
+  if (legacyReport) {
+    console.error('⚠ 旧标签【定时对账】已按【知会】投递，请将发送命令改为 --tag 知会。');
+    log('legacy-tag', m, line, { tag: requestedTag, storedTag: tag });
+  }
+  if (alertId) console.log(`INBOX_ALERT_DELIVERED ${alertId}`);
+  const written = performance.now();
+  if (written - scanStart >= SEND_SLOW_MS) {
+    // 第二遍注册表扫描已省掉，发件线只在内存里认。
+    log('send-slow', m, line, { recipientScanMs, senderScanMs: 0, writeBoxMs: written - writeStart, totalMs: written - scanStart });
+  }
   if (askId) log('sent', m, line);
   const unread = unreadOf(box);
   const stale = unread.filter((x) => t - x.at > STALE_MS).length;
@@ -185,10 +563,14 @@ function send() {
   if (stale) console.log(`⚠ 它信箱里有 ${stale} 条挂满 24 小时没读 ⇒ 这条线可能停了;要它知道就 SendMessage 直发一条汇总。`);
   // 1117:带编号的回执 ⇒ 看收件线在不在等,在等就叫醒一次(--wake 强制 / --no-wake 不叫)
   const rcode = receiptCode(tag, text);
-  if (rcode || (wakeFlag && /^回执/.test(tag))) {
+  if (rcode || (/^回执/.test(tag) && (wakeFlag || lineOf(from) === line))) {
     let msg;
-    try { msg = receiptWake(line, m, rcode, wakeFlag ? 'wake' : noWake ? 'nowake' : 'auto'); }
-    catch (e) { rwLog({ code: rcode, from: lineOf(from), to: line, result: 'error', err: String(e && e.message || e).slice(0, 200) }); msg = '判断在不在等时出错,只进了信箱(已记日志)。'; }
+    try { msg = receiptWake(line, m, rcode, wakeFlag ? 'wake' : noWake ? 'nowake' : 'auto', registry); }
+    catch (e) {
+      rwLog({ code: rcode, from: lineOf(from), to: line, result: 'error', err: detail(e) });
+      receiptProblem(line, `判断或叫醒失败: ${detail(e)}`);
+      msg = '判断在不在等或叫醒时出错,回执已进信箱。';
+    }
     console.log(`  回执:${msg}`);
   }
 }
@@ -213,7 +595,7 @@ function withdraw() {
 }
 
 function list() {
-  let files = []; try { files = fs.readdirSync(DIR).filter((f) => f.endsWith('.jsonl')); } catch {}
+  const files = boxFiles();
   if (!files.length) return console.log('信箱全空。');
   for (const f of files) {
     const items = readBox(f.replace(/\.jsonl$/, ''));
@@ -226,7 +608,10 @@ function read(line) {
   const box = readBox(lineOf(line));
   for (const m of box) console.log(`[${m.tag}] ${stamp(m.at)} 来自 ${m.from}${m.ask ? `(最晚 ${stamp(m.by)})` : ''}${m.withdrawnAt ? '(已作废)' : m.readAt ? '' : '(未读)'}\n${m.text}\n`);
   // --peek:发信方替对方看原文,不算对方读了(11-07 查出:挂满 24 小时的提醒让发信方跑 read,会把对方的信悄悄标已读)
-  if (!process.argv.includes('--peek') && box.some((m) => !m.readAt)) { markRead(lineOf(line), unreadOf(box), now(), 'read'); writeBox(lineOf(line), box); }  // 看过原文 = 读了
+  if (!process.argv.includes('--peek')) {
+    const unread = unreadOf(box), observed = observeWake(box, now());
+    if (unread.length || observed) { markRead(lineOf(line), unread, now(), 'read'); writeBox(lineOf(line), box); }
+  }
 }
 
 // 叫醒一条线:交给 board.py 现成的 _wake_live_sessions / _wake_send(python 小入口;测试用 INBOX_WAKE_CMD 换成假命令)。
@@ -245,12 +630,18 @@ const WAKE_PY = [
   '    break',
   'print(json.dumps(r))',
 ].join('\n');
-function wake(line, text, probe) {
-  const input = JSON.stringify({ line, candidates: clisOf(line), sessDir: SESS, boardDir: BOARD_DIR, text, probe: !!probe });
+function wake(line, text, probe, registry) {
+  const input = JSON.stringify({ line, candidates: clisOf(line, registry), sessDir: SESS, boardDir: BOARD_DIR, text, probe: !!probe });
   const p = process.env.INBOX_WAKE_CMD
-    ? cp.spawnSync(process.env.INBOX_WAKE_CMD, { shell: true, input, encoding: 'utf8', timeout: 15000 })
-    : cp.spawnSync('python3', ['-c', WAKE_PY], { input, encoding: 'utf8', timeout: 15000 });
-  try { return JSON.parse(String(p.stdout || '').trim().split('\n').pop()); } catch { return { status: 'error', err: String(p.stderr || p.error || '叫醒入口没回话').slice(0, 200) }; }
+    ? cp.spawnSync(process.env.INBOX_WAKE_CMD, { shell: true, input, encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL' })
+    : cp.spawnSync('python3', ['-c', WAKE_PY], { input, encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  try {
+    if (p.status !== 0) throw p.error || new Error(p.stderr || '叫醒入口异常退出');
+    const result = JSON.parse(String(p.stdout || '').trim().split('\n').pop());
+    if (!['sent', 'alive', 'busy', 'dead', 'error'].includes(result?.status) ||
+        (['sent', 'alive', 'busy'].includes(result.status) && !result.sid)) throw new Error('叫醒入口凭证不完整');
+    return result;
+  } catch (e) { return { status: 'error', err: detail(p.stderr || e) }; }
 }
 function wakeText(line, unread) {
   const asks = unread.filter(isAsk).length;
@@ -285,21 +676,69 @@ const receiptCode = (tag, text) => {
   return h ? h[1].toLowerCase() : '';
 };
 function rwLoad() {
-  try { const d = JSON.parse(fs.readFileSync(RW_STATE, 'utf8')); return { woken: d.woken || {}, last: d.last || {}, pending: d.pending || {} }; }
-  catch { return { woken: {}, last: {}, pending: {} }; }
+  let raw;
+  try {
+    try { raw = fs.readFileSync(RW_STATE, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    const d = raw === undefined ? {} : JSON.parse(raw);
+    if (!d || typeof d !== 'object' || Array.isArray(d)) throw new Error('不是有效的回执状态对象');
+    for (const key of ['woken', 'last', 'pending']) {
+      if (d[key] && (typeof d[key] !== 'object' || Array.isArray(d[key]))) throw new Error(`回执状态 ${key} 损坏`);
+    }
+    if (Object.values(d.pending || {}).some((items) => !Array.isArray(items))) throw new Error('合并回执待办损坏');
+    incident('receipt-state', null, { label: '合并回执状态读取' });
+    return { woken: d.woken || {}, last: d.last || {}, pending: d.pending || {} };
+  } catch (e) {
+    incident('receipt-state', `合并回执状态读取失败: ${detail(e)}`, { label: '合并回执状态读取' });
+    throw e;
+  }
 }
 function rwSave(st) {
-  try { fs.mkdirSync(path.dirname(RW_STATE), { recursive: true }); const tmp = RW_STATE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(st)); fs.renameSync(tmp, RW_STATE); } catch {}
+  try {
+    fs.mkdirSync(path.dirname(RW_STATE), { recursive: true });
+    writeAtomic(RW_STATE, JSON.stringify(st));
+    incident('receipt-state-write', null, { label: '合并回执状态写入' });
+  } catch (e) {
+    incident('receipt-state-write', `合并回执状态写入失败: ${detail(e)}`, { label: '合并回执状态写入' });
+    throw e;
+  }
 }
 function rwLog(rec) {
-  try { fs.mkdirSync(path.dirname(RW_LOG), { recursive: true }); fs.appendFileSync(RW_LOG, JSON.stringify({ ts: now(), at: stamp(now()), ...rec }) + '\n'); } catch {}
+  try {
+    fs.mkdirSync(path.dirname(RW_LOG), { recursive: true });
+    fs.appendFileSync(RW_LOG, JSON.stringify({ ts: now(), at: stamp(now()), ...rec }) + '\n');
+    incident('receipt-log', null, { label: '回执日志写入' });
+  } catch (e) { incident('receipt-log', `回执日志写入失败: ${detail(e)}`, { label: '回执日志写入' }); }
 }
 // 收件线板上没做完的行(只读):[{board, ack, title, wait_for, why}];读不到 ⇒ null。测试用 INBOX_BOARDROWS_CMD 换成假命令。
 const BOARDROWS_PY = String.raw`
 import sys, json, os, glob, re
 d = json.load(sys.stdin); sys.path.insert(0, d["boardDir"]); import board as B
 want = d["line"]; out = {"boards": [], "rows": []}
-ver = lambda t: re.sub(r"\s*v\d+(\.\d+)*\s*$", "", str(t or "").strip(), flags=re.I).strip()
+def line_of(title):
+    line = str(title or "").strip()
+    pairs = {"(": ")", "（": "）"}
+    while line:
+        version = re.search(r"v[0-9]+(?:\.[0-9]+)*$", line, flags=re.I)
+        if version:
+            line = line[:version.start()].rstrip()
+            continue
+        if line[-1] not in pairs.values():
+            break
+        closers = []
+        for i in range(len(line) - 1, -1, -1):
+            ch = line[i]
+            if ch in pairs.values():
+                closers.append(ch)
+            elif ch in pairs:
+                if pairs[ch] != closers[-1]:
+                    break
+                closers.pop()
+                if not closers:
+                    line = line[:i].rstrip()
+                    break
+        if closers:
+            break
+    return line
 S = B._registry_sessions(); ctx = None; titles = {}
 for f in sorted(glob.glob(os.path.join(B.BP.web_root(), "*.html"))):
     fn = os.path.basename(f)
@@ -307,12 +746,12 @@ for f in sorted(glob.glob(os.path.join(B.BP.web_root(), "*.html"))):
     try: src = open(f, encoding="utf-8").read()
     except OSError: continue
     if "data-ack" not in src: continue
-    owners = {ver(p) for p in str(B._board_claim(f, src, sessions=S) or "").split("、") if p.strip()}
+    owners = {line_of(p) for p in str(B._board_claim(f, src, sessions=S) or "").split("、") if p.strip()}
     if not owners:
         if ctx is None:
             ctx = B._wake_ctx(d.get("sessDir")); titles = B._wake_live_titles(ctx[0], ctx[1])
         sid = B._wake_pick_sid(fn, ctx[2], ctx[3], ctx[1])
-        if sid: owners = {ver(titles.get(sid))}
+        if sid: owners = {line_of(titles.get(sid))}
     if want not in owners: continue
     out["boards"].append(fn)
     for r in (B._yours_zone_rows(src) or {}).get("facts") or []:
@@ -322,19 +761,19 @@ print(json.dumps(out, ensure_ascii=False))
 function boardRows(line) {
   const input = JSON.stringify({ line, boardDir: BOARD_DIR, sessDir: SESS });
   const p = process.env.INBOX_BOARDROWS_CMD
-    ? cp.spawnSync(process.env.INBOX_BOARDROWS_CMD, { shell: true, input, encoding: 'utf8', timeout: 20000 })
-    : cp.spawnSync('python3', ['-c', BOARDROWS_PY], { input, encoding: 'utf8', timeout: 20000 });
+    ? cp.spawnSync(process.env.INBOX_BOARDROWS_CMD, { shell: true, input, encoding: 'utf8', timeout: BOARD_TIMEOUT_MS })
+    : cp.spawnSync('python3', ['-c', BOARDROWS_PY], { input, encoding: 'utf8', timeout: BOARD_TIMEOUT_MS });
   try {
     const d = JSON.parse(String(p.stdout || '').trim().split('\n').pop());
     if (!d || !Array.isArray(d.rows)) throw new Error('没有 rows');
     return { boards: d.boards || [], rows: d.rows };
-  } catch { return { err: String(p.stderr || p.error || '板读不到').trim().slice(0, 200) }; }
+  } catch { return { err: detail(p.stderr || p.error || '板读不到').trim() }; }
 }
 const codeIn = (s, code) => new RegExp(`(?:#|回执\\s*)${code}(?![0-9a-z])`, 'i').test(String(s || ''));
 // c 的来源二:收件线会话转录里 SendMessage 发出的【要你做#编号】(直发的不进信箱,只有转录里有)
-function askInTranscripts(line, code, at) {
+function askInTranscripts(line, code, at, registry = sessions()) {
   const cut = at - ASK_WINDOW_MS;
-  const clis = [...new Set(sessions().filter((s) => s.cli && lineOf(s.title) === line && (s.at || 0) >= cut).map((s) => s.cli))];
+  const clis = [...new Set(registry.filter((s) => s.cli && lineOf(s.title) === line && (s.at || 0) >= cut).map((s) => s.cli))];
   if (!clis.length) return null;
   let dirs = []; try { dirs = fs.readdirSync(TRANSCRIPTS); } catch { return null; }
   const needle = `要你做#${code}`;
@@ -363,17 +802,20 @@ function askInTranscripts(line, code, at) {
 }
 // c 的来源一:信箱里收件线发出的同号【要你做】
 function askInInbox(line, code, at) {
-  let files = []; try { files = fs.readdirSync(DIR).filter((f) => f.endsWith('.jsonl')); } catch { return null; }
-  for (const f of files) {
-    for (const m of readBox(f.replace(/\.jsonl$/, ''))) {
+  for (const f of boxFiles()) {
+    const to = f.replace(/\.jsonl$/, '');
+    let items;
+    try { items = readBox(to); } catch { continue; }
+    for (const m of items) {
       if (m.ask === code && lineOf(m.from) === line && m.at <= at && at - m.at <= ASK_WINDOW_MS) return { via: 'inbox', at: m.at, to: f.replace(/\.jsonl$/, '') };
     }
   }
   return null;
 }
 // 三条判据;rows = boardRows() 的结果(可预先给,回放时同一条线只读一次板)
-function receiptJudge(to, fromLine, code, at, rows) {
+function receiptJudge(to, fromLine, code, at, rows, registry) {
   const r = rows || boardRows(to);
+  incident(`receipt-board:${to}`, r.err ? `${to} 回执判定读板失败: ${r.err}` : null, { label: `${to} 回执判定读板` });
   const hits = [], why = [];
   if (!r.err) {
     const a = r.rows.find((x) => codeIn(x.wait_for, code) || codeIn(x.why, code));
@@ -381,8 +823,7 @@ function receiptJudge(to, fromLine, code, at, rows) {
     const b = fromLine && fromLine !== '(未知线)' && r.rows.find((x) => String(x.wait_for || '').includes(fromLine));
     if (b) { hits.push('b'); why.push(`b:${b.board} ${b.ack} 在等「${fromLine}」`); }
   }
-  let c = null;
-  try { c = askInInbox(to, code, at) || askInTranscripts(to, code, at); } catch {}
+  const c = askInInbox(to, code, at) || askInTranscripts(to, code, at, registry);
   if (c) { hits.push('c'); why.push(`c:${c.via === 'inbox' ? '信箱' : '转录'}里有它 ${stamp(c.at)} 发出的【要你做#${code}】`); }
   return { hits, why, boardErr: r.err || null, boards: r.boards || [] };
 }
@@ -390,16 +831,20 @@ function receiptWakeText(line, items) {
   const codes = items.map((x) => '#' + x.code).join(' '), froms = [...new Set(items.map((x) => x.from))].join('、');
   return `【回执到了】发给 ${line}:你等的回执 ${codes} 到了,来自 ${froms}。去读信箱(本轮信箱钩子会贴出原文;没贴全 node ~/.claude/scripts/inbox.js read "${line}"),把结果报给负责人、更新板上在等它的那一行。`;
 }
-// 落信箱之后调;mode = auto|wake|nowake。⛔ 不抛:出任何错都只记日志,投递照样算成功。
-function receiptWake(to, m, code, mode) {
+function receiptProblem(to, reason) {
+  incident(`receipt-wake:${to}`, reason ? `${to} 回执叫醒: ${reason}` : null, { label: `${to} 回执叫醒` });
+}
+// 落信箱之后调;mode = auto|wake|nowake。叫醒失败与入箱结果分别记录。
+function receiptWake(to, m, code, mode, registry) {
   const t = now(), fromLine = lineOf(m.from), key = `${to}#${code || m.id}`;
   const base = { code: code || null, from: fromLine, to, msg: m.id };
+  if (fromLine === to) { rwLog({ ...base, result: 'self-receipt' }); return '自发自收,只进了信箱。'; }
   if (mode === 'nowake') { rwLog({ ...base, result: 'no-wake' }); return '--no-wake:没叫醒,只进了信箱。'; }
   const st = rwLoad();
   if (st.woken[key]) { rwLog({ ...base, result: 'already' }); return `#${code} 已因回执叫醒过对方一次(${stamp(st.woken[key])}),这次只进了信箱。`; }
   let j = { hits: [], why: [] };
   if (mode !== 'wake') {
-    j = receiptJudge(to, fromLine, code, m.at);
+    j = receiptJudge(to, fromLine, code, m.at, undefined, registry);
     if (!j.hits.length) {
       rwLog({ ...base, hits: [], result: 'not-waiting', boardErr: j.boardErr || undefined });
       return `对方没在等(板上没有行在等 #${code} / 「${fromLine}」,也查不到它发过 #${code}${j.boardErr ? ';板这一次没读到' : ''}),只进了信箱。`;
@@ -412,10 +857,11 @@ function receiptWake(to, m, code, mode) {
     rwLog({ ...base, hits, why: j.why, result: 'merged' });
     return `对方在等(${j.why.join(';')}),但 ${stamp(st.last[to])} 刚因回执叫醒过它 ⇒ 合并:看门过了 10 分钟它还没读就一次叫醒。`;
   }
-  const r = wake(to, receiptWakeText(to, [item]), false);
+  const r = wake(to, receiptWakeText(to, [item]), false, registry);
   if (r.status === 'sent') {
     st.woken[key] = t; st.last[to] = t; rwSave(st);
     rwLog({ ...base, hits, why: j.why, result: 'woken', sid: r.sid });
+    receiptProblem(to, null);
     return `已叫醒对方(${mode === 'wake' ? '--wake' : j.why.join(';')})。`;
   }
   if (r.status === 'busy') {
@@ -424,6 +870,7 @@ function receiptWake(to, m, code, mode) {
     return `对方在等,但它正在跑 ⇒ 交给看门:10 分钟内它还没读就叫醒。`;
   }
   rwLog({ ...base, hits, why: j.why, result: r.status === 'dead' ? 'dead' : 'error', err: r.err || undefined });
+  receiptProblem(to, `#${item.code} ${r.status} ${r.err || ''}`);
   return `对方在等,但没开着 / 叫不醒(${r.status}${r.err ? ':' + r.err : ''}),只进了信箱,它下次醒来贴。`;
 }
 // 看门每轮:合并 / 正在跑而留下的回执,过了 10 分钟还没读 ⇒ 一次叫醒
@@ -431,8 +878,15 @@ function receiptDue(dry) {
   const st = rwLoad(), t = now();
   let dirty = false;
   for (const to of Object.keys(st.pending)) {
-    const unreadIds = new Set(unreadOf(readBox(to)).map((m) => m.id));
-    const left = (st.pending[to] || []).filter((x) => unreadIds.has(x.msg) && !st.woken[`${to}#${x.code}`]);
+    let box;
+    try { box = readBox(to); } catch (e) { noteDueFailure(e); continue; }
+    const unreadIds = new Set(unreadOf(box).map((m) => m.id));
+    const left = (st.pending[to] || []).filter((x) => {
+      if (!unreadIds.has(x.msg) || st.woken[`${to}#${x.code}`]) return false;
+      if (lineOf(x.from) !== to) return true;
+      if (!dry) rwLog({ code: x.code, from: to, to, msg: x.msg, result: 'self-receipt' });
+      return false;
+    });
     if (left.length !== (st.pending[to] || []).length) { dirty = true; }
     if (!left.length) { delete st.pending[to]; dirty = true; continue; }
     st.pending[to] = left;
@@ -444,10 +898,13 @@ function receiptDue(dry) {
     if (r.status === 'sent') {
       for (const x of left) { st.woken[`${to}#${x.code}`] = t; rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'woken-merged', sid: r.sid }); }
       st.last[to] = t; delete st.pending[to]; dirty = true;
-      console.log(`✓ ${to} → 因回执 ${codes} 叫醒了 ${String(r.sid).slice(0, 8)}`);
+      receiptProblem(to, null);
+      console.log(`✓ ${to} → 因回执 ${codes} 叫醒了 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}`);
       continue;
     }
     for (const x of left) rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'merged-undeliverable', why: r.status });
+    receiptProblem(to, `${codes} 合并后仍叫不醒: ${r.status} ${r.err || ''}`);
+    if (r.status === 'error') continue;
     delete st.pending[to]; dirty = true;
     console.log(`✗ ${to} → 回执 ${codes} 叫不醒(${r.status}),留在信箱`);
   }
@@ -458,13 +915,18 @@ function receiptReplay() {
   const to = lineOf(arg('--to') || ''), want = String(arg('--codes') || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
   if (!to) { console.error('用法:inbox.js receipt-dry --to <收件线> [--codes 9c41,d2e6]'); process.exit(2); }
   const box = readBox(to).map((m) => ({ m, code: receiptCode(m.tag, m.text) })).filter((x) => x.code && (!want.length || want.includes(x.code)));
-  const pick = want.length ? want.map((c) => box.filter((x) => x.code === c).pop()).filter(Boolean) : box.slice(-10);
+  const pick = want.length ? want.map((c) => box.filter((x) => x.code === c).pop()).filter(Boolean) : box.slice(-REPLAY_CAP);
   pick.sort((x, y) => x.m.at - y.m.at);
   const rows = boardRows(to);
   console.log(`[dry] ${to}:板 ${rows.err ? '读不到(' + rows.err + ')' : (rows.boards.join('、') || '没认出') + `,没做完的行 ${rows.rows.length} 条(板是现在的样子,不是回执到达那一刻)`}`);
   const sim = { last: 0, woken: new Set() };
   for (const { m, code } of pick) {
-    const fromLine = lineOf(m.from), j = receiptJudge(to, fromLine, code, m.at, rows);
+    const fromLine = lineOf(m.from);
+    if (fromLine === to) {
+      console.log(`  #${code} ${stamp(m.at)} 来自 ${fromLine}:自发自收,只进信箱`);
+      continue;
+    }
+    const j = receiptJudge(to, fromLine, code, m.at, rows);
     let verdict;
     if (sim.woken.has(code)) verdict = '同号已叫过,不再叫';
     else if (!j.hits.length) verdict = '不叫醒,只进信箱';
@@ -476,78 +938,178 @@ function receiptReplay() {
   console.log(`  (现在 ${to} ${p.status === 'alive' ? '开着,可叫醒' : p.status === 'busy' ? '正在跑' : '没开着 / ' + p.status};只探活,没送任何东西)`);
 }
 
-// ⭐ 1115 大扫除 D3a:机器发信人(名字里带「(机器」)的退信 → 括号前那条线(「状态板(机器:到点该追)」→「状态板」)的信箱,一天每条收件线一条
-const MACHINE_FROM = /[（(]机器/;
+// ⭐ 1115 大扫除 D3a:机器发信人(名字里带「(机器」,判法见 MACHINE_FROM)的退信 → 括号前那条线(「状态板(机器:到点该追)」→「状态板」)的信箱,一天每条收件线一条
 const dayOf = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
-function bounceToOwner(m, line, t) {
+function bounceToOwner(m, line, t, box) {
   const owner = lineOf(String(m.from || '').replace(/\s*[（(].*$/, '')) || '状态板';
   const key = `${line}|${dayOf(t)}`;
-  const sb = readBox(owner);
+  const sb = owner === line ? box : readBox(owner);
   let b = sb.find((x) => x.bounce === key && !x.readAt);
   if (!b) {
-    b = { id: `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: t, from: '信箱看门', tag: '知会', fyi: true, bounce: key, asks: [], first: String(m.text || '').slice(0, 200) };
+    b = { id: `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: t, from: '信箱看门', tag: '知会', fyi: true, bounce: key, asks: [], first: String(m.text || '').slice(0, BOUNCE_PREVIEW_CAP) };
     sb.push(b);
   }
   if (!b.asks.includes(m.ask)) b.asks.push(m.ask);
   b.text = `${m.from} 发给 ${line} 的 ${b.asks.map((a) => '#' + a).join(' ')} 到期了,对方没开着,送不到(机器明天还会再发)⇒ 那条线多半暂停了或没人接:`
     + `看它的板要不要标暂停(board.py pause <板>)或换主人。第一条原文:${b.first}`;
-  writeBox(owner, sb);
+  if (owner !== line) writeBox(owner, sb);
+  return { to: owner, id: b.id };
+}
+
+function observeWake(box, t) {
+  let observed = false;
+  for (const m of box) {
+    if (!m.dueWakeSid || m.dueSeenAt) continue;
+    m.dueSeenAt = t;
+    observed = true;
+  }
+  return observed;
+}
+
+function noteDueFailure(e) {
+  console.error(`✗ 信箱看门: ${detail(e)}`);
+  if (e instanceof InboxWriteError) process.exitCode = 1;
+}
+
+function bounceEvidence(message, line, boxes, listed) {
+  const owner = message.dueBounce?.to || lineOf(message.from);
+  if (!boxes.has(owner)) return listed.has(path.basename(fileOf(owner))) ? null : false;
+  const outbox = boxes.get(owner);
+  if (message.dueBounce) return outbox.some((b) => b.id === message.dueBounce.id);
+  // 旧退信没有关联 ID，用退信原有的键或文本核对。
+  return outbox.some((b) => b.from === '信箱看门' && b.at >= message.dueAt &&
+    (b.bounce === `${line}|${dayOf(message.dueAt)}` && b.asks?.includes(message.ask) ||
+      b.text.startsWith(`你 #${message.ask} 发给 ${line} 的那件到期了,`)));
+}
+
+function reconcileDeadlines(files, t) {
+  const boxes = new Map(), listed = new Set(files), summary = [];
+  for (const f of files) {
+    const line = f.replace(/\.jsonl$/, '');
+    try { boxes.set(line, readBox(line)); } catch { /* readBox 已登记并备份；对账不据此宣布恢复。 */ }
+  }
+  for (const [line, box] of boxes) {
+    const gaps = [];
+    for (const m of box) {
+      if (!m.ask || !Number.isFinite(m.by) || m.by > t || m.withdrawnAt) continue;
+      const sender = lineOf(m.from);
+      if (!m.readAt) {
+        const status = [`#${m.ask} 到期仍未读`];
+        if (!sender) status.push('发件线未知');
+        if (m.dueResult === 'undeliverable') {
+          if (!sender) status.push('无法退信');
+          else if (bounceEvidence(m, line, boxes, listed) === false) status.push('无可核实的退信凭证');
+        } else if (!m.dueWakeSid) {
+          status.push('无叫醒或退信凭证');
+        }
+        gaps.push(status.join('，'));
+      }
+      // readAt 可由看门送达时写入。下轮核实际读箱/进入会话，或收到同号回执。
+      if (m.dueWakeSid && m.dueAt < t && !m.dueSeenAt) {
+        if (!boxes.has(sender) && listed.has(path.basename(fileOf(sender)))) continue;
+        if (!boxes.get(sender)?.some((r) => lineOf(r.from) === line && r.at >= m.at && receiptCode(r.tag, r.text) === m.ask)) {
+          gaps.push(`#${m.ask} 已送到会话 ${m.dueWakeSid}，没有读箱、会话进入或同号回执凭证`);
+        }
+      }
+    }
+    if (gaps.length) summary.push(`${line}：${gaps.join('；')}`);
+  }
+  if (summary.length || boxes.size === files.length) {
+    incident('deadline-audit', summary.length ? `全机信箱到期对账：\n${summary.join('\n')}` : null,
+      { label: '全机信箱到期对账', dailyFyi: true });
+  }
+}
+
+function dueBox(line, box, hit, t, dry, senders) {
+  const unread = unreadOf(box), ids = hit.map((m) => '#' + m.ask).join(' ');
+  const r = wake(line, wakeText(line, unread), dry);
+  if (r.status === 'busy') { console.log(`${line} → 先不叫:那条线正在跑(${ids} 到期;下一轮再看)`); return; }
+  if (r.status === 'sent' || (dry && r.status === 'alive')) {
+    if (dry) { console.log(`[dry] ${line} → 会叫醒 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期,连同全部未读 ${unread.length} 条一起送进去`); return; }
+    for (const m of hit) {
+      m.dueAt = t; m.dueResult = 'woken'; m.dueWakeSid = r.sid; m.readAt = t;
+      log('woken', m, line, { sid: r.sid, lateMin: Math.round((t - m.by) / 60000) });
+    }
+    markRead(line, unread.filter((m) => !hit.includes(m)), t, 'due');
+    writeBox(line, box);
+    console.log(`✓ ${line} → 叫醒了 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期,送进全部未读 ${unread.length} 条`);
+    return;
+  }
+
+  const outcomes = [];
+  for (const m of hit) {
+    const back = lineOf(m.from);
+    if (dry) {
+      outcomes.push(`#${m.ask} ${back ? `会知会发信线「${back}」` : '发信线未知，会汇总给 AI Harness'}`);
+      continue;
+    }
+    m.dueAt = t; m.dueResult = 'undeliverable';
+    log('undeliverable', m, line, { why: r.status, err: r.err || undefined });
+    try {
+      if (MACHINE_FROM.test(String(m.from || ''))) {
+        m.dueBounce = bounceToOwner(m, line, t, box);
+      } else if (back) {
+        const sb = back === line ? box : readBox(back);
+        let bounce = sb.find((b) => b.deadlineBounceFor === m.id);
+        if (!bounce) {
+          bounce = { id: randomUUID(), at: t, from: '信箱看门', tag: '知会', fyi: true, deadlineBounceFor: m.id,
+            text: `你 #${m.ask} 发给 ${line} 的那件到期了,对方没开着,送不到 ⇒ 你来决定直发还是告诉负责人。原文:${m.text}` };
+          sb.push(bounce);
+          if (back !== line) writeBox(back, sb);
+        }
+        m.dueBounce = { to: back, id: bounce.id };
+        senders.add(back);
+      }
+      outcomes.push(`#${m.ask} ${m.dueBounce ? `已知会发信线「${m.dueBounce.to}」` : '发信线未知，将进入 AI Harness 对账汇总'}`);
+    } catch (e) {
+      noteDueFailure(e);
+      outcomes.push(`#${m.ask} 退信失败，将进入 AI Harness 对账汇总`);
+    }
+  }
+  if (!dry) writeBox(line, box);
+  console.log(`${dry ? '[dry]' : '✗'} ${line} → 叫不醒(${r.status}${r.err ? ':' + r.err : ''}):${outcomes.join('；')}`);
 }
 
 function due() {
-  const dry = process.argv.includes('--dry'), t = now();
-  let files = []; try { files = fs.readdirSync(DIR).filter((f) => f.endsWith('.jsonl')); } catch {}
-  const senders = new Set();
+  const dry = dryRun, t = now(), senders = new Set();
   let acted = 0;
-  for (const f of files) {
+  for (const f of boxFiles()) {
     const line = f.replace(/\.jsonl$/, '');
-    const box = readBox(line);
-    const hit = box.filter((m) => isAsk(m) && !m.readAt && !m.dueAt && m.by <= t);
-    if (!hit.length) continue;
-    acted++;
-    const unread = unreadOf(box);
-    const ids = hit.map((m) => '#' + m.ask).join(' ');
-    const r = wake(line, wakeText(line, unread), dry);
-    if (r.status === 'busy') { console.log(`${line} → 先不叫:那条线正在跑(${ids} 到期;下一轮再看)`); continue; }
-    if (r.status === 'sent' || (dry && r.status === 'alive')) {
-      if (dry) { console.log(`[dry] ${line} → 会叫醒 ${String(r.sid).slice(0, 8)}:${ids} 到期,连同全部未读 ${unread.length} 条一起送进去`); continue; }
-      for (const m of hit) { m.dueAt = t; m.dueResult = 'woken'; log('woken', m, line, { sid: r.sid, lateMin: Math.round((t - m.by) / 60000) }); }
-      markRead(line, unread.filter((m) => !hit.includes(m)), t, 'due');   // 原文已送进去 = 读了(否则它醒来时钩子再贴一遍);到期那几条记 woken
-      for (const m of hit) m.readAt = t;
-      writeBox(line, box);
-      console.log(`✓ ${line} → 叫醒了 ${String(r.sid).slice(0, 8)}:${ids} 到期,送进全部未读 ${unread.length} 条`);
-      continue;
-    }
-    // 叫不醒(没开着 / 送失败)⇒ 记日志、告诉发信线,由它决定直发还是告诉负责人
-    if (dry) { console.log(`[dry] ${line} → 叫不醒(${r.status}${r.err ? ':' + r.err : ''}):${hit.map((m) => `#${m.ask} 会知会发信线「${lineOf(m.from)}」`).join(';')}`); continue; }
-    for (const m of hit) {
-      m.dueAt = t; m.dueResult = 'undeliverable';
-      log('undeliverable', m, line, { why: r.status, err: r.err || undefined });
-      const back = lineOf(m.from);
-      // 发信方是机器(如「状态板(机器:到点该追)」)⇒ 没有会话会读机器名信箱(11-14 压了 8 封死信)。
-      // ⭐ 1115 大扫除 D3a:11-14 改成只记日志 ⇒ 送不到这件事就没人知道了 ⇒ 退信投进造这台机器的那条线(括号前的名字,「状态板」)本线信箱,
-      //   同一天同一条收件线合成一条(只追加编号),不叫醒(第二天机器会再发,它醒来时信箱钩子贴)。
-      if (MACHINE_FROM.test(String(m.from || ''))) { bounceToOwner(m, line, t); continue; }
-      if (!back || back === '(未知线)') continue;
-      const sb = readBox(back);
-      sb.push({ id: `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: t, from: '信箱看门', tag: '知会', fyi: true,
-        text: `你 #${m.ask} 发给 ${line} 的那件到期了,对方没开着,送不到 ⇒ 你来决定直发还是告诉负责人。原文:${m.text}` });
-      writeBox(back, sb);
-      senders.add(back);
-    }
-    writeBox(line, box);
-    console.log(`✗ ${line} → 叫不醒(${r.status}${r.err ? ':' + r.err : ''}):${ids} 已知会发信线`);
+    try {
+      const box = readBox(line);
+      const hit = box.filter((m) => isAsk(m) && !m.readAt && !m.dueAt && m.by <= t);
+      if (!hit.length) continue;
+      acted++;
+      dueBox(line, box, hit, t, dry, senders);
+    } catch (e) { noteDueFailure(e); }
   }
-  for (const back of senders) {          // 发信线开着就叫醒它一次(连同它自己的全部未读)
-    const sb = readBox(back), unread = unreadOf(sb);
-    const r = wake(back, wakeText(back, unread), false);
-    if (r.status !== 'sent') { console.log(`  发信线「${back}」没叫醒(${r.status}),知会留在它信箱里,下次醒来贴`); continue; }
-    markRead(back, unread, t, 'due');
-    writeBox(back, sb);
-    console.log(`  ✓ 叫醒了发信线「${back}」`);
+  for (const back of senders) {
+    try {
+      const sb = readBox(back), unread = unreadOf(sb);
+      const r = wake(back, wakeText(back, unread), false);
+      if (r.status !== 'sent') {
+        console.log(`  发信线「${back}」没叫醒(${r.status}),知会留在它信箱里,下次醒来贴`);
+        incident(`bounce-wake:${back}`, r.status === 'error' ? `${back} 退信已入箱，叫醒出错: ${r.err || r.status}` : null,
+          { label: `${back} 退信叫醒` });
+        continue;
+      }
+      markRead(back, unread, t, 'due');
+      writeBox(back, sb);
+      incident(`bounce-wake:${back}`, null, { label: `${back} 退信叫醒` });
+      console.log(`  ✓ 叫醒了发信线「${back}」`);
+    } catch (e) { noteDueFailure(e); }
   }
   if (!acted && dry) console.log('[dry] 没有到期未读的【要你做】。');
-  try { receiptDue(dry); } catch (e) { console.log(`✗ 合并的回执没处理成(${String(e && e.message || e).slice(0, 200)})`); }
+  try {
+    receiptDue(dry);
+    incident('receipt-due', null, { label: '合并回执处理' });
+  } catch (e) {
+    if (!alertChanges.get('receipt-state')?.problem && !alertChanges.get('receipt-state-write')?.problem) {
+      incident('receipt-due', `合并回执没处理成: ${detail(e)}`, { label: '合并回执处理' });
+    }
+    noteDueFailure(e);
+  }
+  if (!dry) reconcileDeadlines(boxFiles(), t);
 }
 
 function report() {
@@ -565,8 +1127,55 @@ function report() {
   console.log(`  送不到 ${uniq('undeliverable').length} 条`);
 }
 
+function tokenPilotLine(input, feature) {
+  if (!input.cwd) return '';
+  const projects = [['客户项目甲-总控', 'Desktop/客户项目甲'], ['示例-选品', 'work/示例项目']];
+  let cwd;
+  try { cwd = fs.realpathSync(input.cwd); } catch { return ''; }
+  for (const [line, project] of projects) {
+    try {
+      const root = fs.realpathSync(path.join(HOME, project));
+      if (cwd !== root && !cwd.startsWith(root + path.sep)) continue;
+      const local = JSON.parse(fs.readFileSync(path.join(root, '.claude/settings.local.json'), 'utf8'));
+      if (local.env?.[feature] === '1') return line;
+    } catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) console.error('token pilot scope:', detail(error));
+    }
+  }
+  return '';
+}
+
+function pilotInbox(input, line, unread, t) {
+  const session = digest(String(input.session_id));
+  const state = path.join(DIR, '.token-pilot', session);
+  const repeated = [], full = [], actionable = [];
+  try { fs.mkdirSync(state, { recursive: true, mode: 0o700 }); } catch {}
+  for (const m of ordered(unread)) {
+    if (isAsk(m) || (m.by && m.by <= t)) {
+      actionable.push(m);
+    } else {
+      // An exclusive receipt keeps concurrent hooks from showing the same notice twice.
+      const id = m.id || digest(JSON.stringify([m.at, m.from, m.tag, m.text]));
+      try {
+        fs.writeFileSync(path.join(state, digest(line + ':' + id)), '', { flag: 'wx', mode: 0o600 });
+      } catch (error) {
+        if (error.code === 'EEXIST') {
+          repeated.push(id);
+          continue;
+        }
+        // If a receipt cannot be recorded, still show the notice in full.
+      }
+    }
+    full.push(rowOf(m, m.text));
+  }
+  const context = [];
+  if (full.length) context.push('📬 信箱新到／待办（知会、回执读到即可；要你做完成后带编号回执）', ...full);
+  if (repeated.length) context.push(`📬 信箱还有 ${repeated.length} 条未读，编号 ${repeated.map((id) => '#' + id).join('、')}`);
+  return { out: context.join('\n'), actionable };
+}
+
 function hook(input) {
-  let files = []; try { files = fs.readdirSync(DIR).filter((f) => f.endsWith('.jsonl')); } catch {}
+  const files = boxFiles();
   if (!files.length) return;                         // 绝大多数时候到这里就结束:零 token
   const title = myTitle(String(input.session_id || ''));
   if (!title) return;
@@ -575,7 +1184,17 @@ function hook(input) {
     const line = lineOf(title);
     const box = readBox(line);
     const unread = unreadOf(box);
-    if (!unread.length) return;
+    const observed = observeWake(box, t);
+    if (!unread.length) { if (observed) writeBox(line, box); return; }
+    if (tokenPilotLine(input, 'TOKEN_PILOT_INBOX') === line) {
+      const { out, actionable } = pilotInbox(input, line, unread, t);
+      if (actionable.length || observed) {
+        markRead(line, actionable, t, 'hook');
+        writeBox(line, box);
+      }
+      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: out } }));
+      return;
+    }
     let out = `📬 信箱 ${unread.length} 条(别的线发来的,不为它单独叫醒你。【知会】【回执】读到即可,⛔ 不用回「收到」,改变了你手上的事才动;【要你做】要做,做完回执带编号):`;
     let shown = 0;
     const seen = [];
@@ -595,15 +1214,19 @@ function hook(input) {
   if (input.hook_event_name === 'Stop' && !input.stop_hook_active) {
     const late = [];
     // 10-24 复盘:原来只认 from === 本会话标题 ⇒ 换棒后(v2.5 → v2.6)发的信、和脚本代发的「全局事实比对(AI Harness)」永远没人被提醒(眼镜总控 4 条挂了 3 天)。
-    // 改成按线名比(去掉版本号),括号里写着线名的代发信也算这条线的。
-    const base = (x) => String(x || '').replace(/\s*v\d+(\.\d+)*\s*$/, '').trim();
-    const me = base(title);
-    const mine = (f) => !!me && (base(f) === me || String(f || '').includes(`(${me})`));
+    // 改成按线名比,括号里写着线名的代发信也算这条线的。
+    const me = lineOf(title);
+    const mine = (f) => !!me && (lineOf(f) === me || String(f || '').includes(`(${me})`));
     for (const f of files) {
       const line = f.replace(/\.jsonl$/, '');
-      const box = readBox(line);
+      let box;
+      try { box = readBox(line); } catch (e) { console.error(detail(e)); continue; }
       let hit = 0;
-      for (const m of box) if (!m.readAt && !m.escalated && mine(m.from) && t - m.at > STALE_MS) { m.escalated = t; hit++; }
+      for (const m of box) {
+        if (m.readAt || m.escalated || !(t - m.at > STALE_MS) || !mine(m.from)) continue;
+        if (line === me && lineOf(m.from) === me && (/^回执/.test(m.tag) || receiptCode(m.tag, m.text))) continue;
+        m.escalated = t; hit++;
+      }
       if (hit) { writeBox(line, box); late.push(`${line} ${hit} 条`); }
     }
     if (!late.length) return;
@@ -614,21 +1237,43 @@ function hook(input) {
   }
 }
 
-const cmd = process.argv[2];
-if (cmd === 'send') send();
-else if (cmd === 'withdraw') withdraw();
-else if (cmd === 'list') list();
-else if (cmd === 'read') read(process.argv[3] || '');
-else if (cmd === 'due') due();
-else if (cmd === 'wake') {   // 给别的脚本用的叫醒入口(11-14 分发员要用,免得各抄一份 WAKE_PY):--to <线> --text <文字> [--probe];打印 JSON 结果
-  const to = arg('--to'), text = arg('--text');
-  if (!to || (!text && !process.argv.includes('--probe'))) { console.error('用法:inbox.js wake --to <线名> --text <文字> [--probe]'); process.exit(2); }
-  console.log(JSON.stringify(wake(lineOf(to), text || '', process.argv.includes('--probe'))));
+function main() {
+  const cmd = process.argv[2];
+  if (cmd === 'send') send();
+  else if (cmd === 'alert') alert();
+  else if (cmd === 'withdraw') withdraw();
+  else if (cmd === 'list') list();
+  else if (cmd === 'read') read(process.argv[3] || '');
+  else if (cmd === 'due') due();
+  else if (cmd === 'reconcile-deadlines') reconcileDeadlines(boxFiles(), now());
+  else if (cmd === 'wake') {   // 给别的脚本用的叫醒入口(11-14 分发员要用,免得各抄一份 WAKE_PY):--to <线> --text <文字> [--probe];打印 JSON 结果
+    const to = arg('--to'), text = arg('--text');
+    if (!to || (!text && !process.argv.includes('--probe'))) { console.error('用法:inbox.js wake --to <线名> --text <文字> [--probe]'); process.exit(2); }
+    console.log(JSON.stringify(wake(lineOf(to), text || '', process.argv.includes('--probe'))));
+  }
+  else if (cmd === 'report') report();
+  else if (cmd === 'receipt-dry') receiptReplay();
+  else if (cmd === 'hook') {
+    let raw = '';
+    process.stdin.on('data', (c) => (raw += c));
+    process.stdin.on('end', () => {
+      try {
+        hook(JSON.parse(raw || '{}'));
+        incident('inbox-hook', null, { label: '信箱钩子' });
+      } catch (e) {
+        console.error(detail(e));
+        if (!e.cause) incident('inbox-hook', `信箱钩子失败: ${detail(e)}`, { label: '信箱钩子' });
+      }
+      process.exitCode = 0;
+    });
+  } else { console.error('用法:inbox.js send|alert|withdraw|list|read <线名>|due [--dry]|reconcile-deadlines|report [--since YYYY-MM-DD]|receipt-dry --to <线>|hook'); process.exit(2); }
 }
-else if (cmd === 'report') report();
-else if (cmd === 'receipt-dry') receiptReplay();
-else if (cmd === 'hook') {
-  let raw = '';
-  process.stdin.on('data', (c) => (raw += c));
-  process.stdin.on('end', () => { try { hook(JSON.parse(raw || '{}')); } catch {} process.exit(0); });
-} else { console.error('用法:inbox.js send|withdraw|list|read <线名>|due [--dry]|report [--since YYYY-MM-DD]|receipt-dry --to <线>|hook'); process.exit(2); }
+
+if (require.main === module) {
+  try { main(); } catch (e) {
+    if (!(e instanceof InboxReadError)) throw e;
+    console.error(e.message);
+  }
+}
+
+module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom };

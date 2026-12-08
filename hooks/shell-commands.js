@@ -447,7 +447,7 @@ function evalCmd(c, st, stdin) {   // 一条简单命令 → 标准输出(字符
   else if (SHELLS.has(name) && !args.length && c.redirs.some((r) => r.op === '<<' || r.op === '<<<')) runScript(stdin, st, true);
   else if (name === 'eval') { if (args.length && !args.some(isU)) runScript(args.join(' '), st, false); }
   else if (st.values) out = builtin(name, args, st, stdin, out);
-  if (record && st.on.command) st.on.command({ name, words: w, argv: ew, stdin, st });
+  if (record && st.on.command) st.on.command({ name, words: w, argv: ew, stdin, pipeIn: c.pipeIn, st });
   return applyRedirs(c, st, out, rv);
 }
 function run(cmds, st, capture) {   // 依次执行;capture ⇒ 返回整段的标准输出
@@ -479,7 +479,7 @@ function run(cmds, st, capture) {   // 依次执行;capture ⇒ 返回整段的�
   return joinU(outs);
 }
 
-// 求值:opts = { cwd, vfs, values(默认 true), onCommand({ name, words, argv, stdin, st }), onUnreadableScript(unk) } → 走完的状态 st
+// 求值:opts = { cwd, vfs, values(默认 true), onCommand({ name, words, argv, stdin, pipeIn, st }), onUnreadableScript(unk) } → 走完的状态 st
 function evaluate(src, opts) {
   const o = opts || {};
   const st = { env: {}, cwd: o.cwd || HOME, vfs: o.vfs || new Map(), depth: 0, values: o.values !== false,

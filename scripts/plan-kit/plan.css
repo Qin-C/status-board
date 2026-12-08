@@ -72,7 +72,9 @@ details.fold .fig,details.fold table{background:var(--soft)}
 .decision .k{font:600 11px ui-monospace,monospace;letter-spacing:.1em;color:var(--red)}
 .decision.done .k{color:var(--green)}
 .decision .ans{font-size:13px;color:var(--green);background:var(--greenbg);border-radius:6px;padding:4px 8px;margin:6px 0 2px}
+.decision:not(.done) .ans{color:var(--ink);background:var(--soft)}
 .decision .ans[hidden]{display:none}
+.answer-retry{margin:6px 0 2px;padding:4px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--red);font:inherit;font-size:13px;cursor:pointer}
 .decision h3{font-size:16.5px;margin:4px 0 4px}
 .decision .cost{font-size:13px;color:var(--ink2);margin-bottom:10px}
 .opts{display:grid;gap:8px}
@@ -163,3 +165,87 @@ dialog #copy{background:var(--ink);color:#fff;border-color:var(--ink)}
 .q-say.bad{color:var(--red)}
 .q-say.maybe{color:var(--amber)}
 .q-where{font-size:13.5px;color:var(--ink2);margin-top:4px}
+
+#anno-pick {
+  position: fixed;
+  z-index: 20;
+  padding: 8px 13px;
+  min-height: 38px;
+  border: 0;
+  border-radius: 8px;
+  background: #263047;
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  box-shadow: 0 2px 10px #16223b38;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+}
+#anno-editor {
+  box-sizing: border-box;
+  width: min(420px, calc(100% - 24px));
+  max-height: 85dvh;
+  padding: 16px;
+  border: 1px solid #c5cedc;
+  border-radius: 14px;
+  background: #fff;
+  color: #202638;
+}
+#anno-editor::backdrop { background: #14213f42; }
+#anno-quote {
+  margin: 0 0 10px;
+  padding: 6px 9px;
+  border-inline-start: 3px solid #e4b653;
+  background: #fff5d8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#anno-note {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid #aab6c8;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 16px;
+  resize: none;
+}
+.anno-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.anno-actions button {
+  min-height: 40px;
+  padding: 4px 10px;
+  border: 1px solid #abb7c8;
+  border-radius: 7px;
+  background: #fff;
+  color: #202638;
+  font: inherit;
+  cursor: pointer;
+}
+#anno-send { background: #263047; color: #fff; border-color: #263047; }
+#anno-status:not(:empty) { margin-top: 6px; font-size: 14px; }
+.anno-mark { background: #ffedb7; color: inherit; cursor: pointer; }
+.anno-badge {
+  display: inline-block;
+  vertical-align: super;
+  margin-inline: 2px;
+  padding: 0 4px;
+  border: 1px solid #d1a645;
+  border-radius: 4px;
+  background: #fff5d8;
+  color: #634500;
+  font: inherit;
+  font-size: .72em;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+}
+[hidden].anno-badge, #anno-pick[hidden], #anno-remove[hidden] { display: none; }
+@media (pointer: coarse) {
+  #anno-pick, .anno-actions button { min-height: 44px; }
+  .anno-badge { min-width: 24px; }
+}
+
+.pick-image{display:grid;justify-items:start;gap:.25rem;margin:.5rem 0}
+.pick-image-label{font-size:1.25rem;font-weight:750;color:var(--ink,#18181b);overflow-wrap:anywhere}
+.pick-image img{display:block;max-width:100%;height:auto;margin:0}
