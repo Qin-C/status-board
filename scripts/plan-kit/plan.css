@@ -77,6 +77,8 @@ details.fold .fig,details.fold table{background:var(--soft)}
 .answer-retry{margin:6px 0 2px;padding:4px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--red);font:inherit;font-size:13px;cursor:pointer}
 .decision h3{font-size:16.5px;margin:4px 0 4px}
 .decision .cost{font-size:13px;color:var(--ink2);margin-bottom:10px}
+.decision .about{font-size:14px;color:var(--ink);margin:0 0 6px}
+.decision .about b{font-weight:600;margin-right:2px}
 .opts{display:grid;gap:8px}
 .opt{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:10px;padding:10px 12px;cursor:pointer;background:var(--soft)}
 .opt:hover{border-color:#b9b5aa}

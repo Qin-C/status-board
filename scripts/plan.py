@@ -81,7 +81,24 @@ ROW_UNANSWERED = "没选"
 SECTION_PICK_ID = "pick.per-section"
 # 依据: boards-server.py 的 q 字段保留前 400 个字符。
 ROW_TITLE_MAX = 400
-NEVER_BLOCK = ("dec-many", "use-card", "dec-opt-ref")   # 只提醒的代码:--strict 也不当 error
+NEVER_BLOCK = ("dec-many", "use-card", "dec-opt-ref", "dec-ahead")   # 只提醒的代码:--strict 也不当 error(dec-ahead 只有单题页是 warn,多题页是 error)
+# 依据: 负责人 12-08 13:35 在 AI Harness 线方案页 ops-100x-1208(第一题「整套改法按这版分三周落地吗」,同页另有 7 道具体题):
+#   「我整个方案刚看到第一题，刚看到第一个板块，你就跟我整套方案要不要落地？这不纯扯淡吗？我连你整套方案到底要干嘛我都不知道。
+#   ……每次一个事情上来就说整套事情该怎么去处理……这是很莫名其妙的一种呈现方式啊。」他说「每次」⇒ 从出页工具治,两条:
+#   ① dec-umbrella(error,当天点名,直接拦):同页还有别的题时,不许再出「整套 / 这版 / 这套方案 落地吗 / 开工吗」的总括题 ——
+#      答完具体题就等于定了。只有一道题的页「照这版开工」合法(负责人 12-08 当天就在别的方案页点过),不报。
+#   ② dec-ahead:题摆在讲它的内容之前(结论下面直接摆题,或第一节集中摆题而后面还有讲解节),题下必须写「定什么:」两句 ——
+#      他还没读到正文,得在题下就知道这题在定什么、选了会怎样。多题页 error;单题页只提醒(--strict 也不拦)并记提醒日志,看一周命中再定。
+#   ⛔ 否过:要求每道题都挪到讲它的那一节 —— 11-28 opening-order 要求结论后第一节就给「要做的几步」或「要你定的题」
+#      (负责人 11-28「核心的放在前面」),两条会互拦;改成开头的题自带「定什么」,讲解节可以照旧在后面。
+#   ⛔ 否过:拿 cost: 当「这题在定什么」—— cost 写的是不定会卡住什么;ops-100x 那页每题都有 cost,他照样不知道在定什么。
+#   ⛔ 否过:题面出现「方案 / 整 / 都 / 一起」就算总括 —— 回放 348 页,「这 5 处都按建议做」「整套出图规则」「这套图能上店吗」
+#      问的都是具体一件,会误伤;只认「整套 / 这版 / 这套(方案) / 整体方向」这类指整页的说法 + 落地 / 开工 / 做吗这类要他放行的说法。
+_UMB_REF = re.compile(r"(?:整套|整体方向|整体方案|全套方案|整个方案|这一?版|下面这套|这套|这个方案|这份方案|这个做法|这套做法)"
+                      r"(?!的?(?:图|稿|文案|出图|规则|服务|清单|分镜|视频|封面|标题|配图))")
+_UMB_GO = re.compile(r"落地|开工|动手|做不做|改不改|做吗|改吗|搭吗|可以吗|行吗|行不行|照做|执行吗|上线吗|推进吗|通过吗|批不批|开始做|开始改")
+_COLLECT = re.compile(r"要你定|请你定|要你拍|请你拍|等你定|你来定|件要你|要.{0,3}定的")
+ABOUT_MIN = 20       # 依据: 同上「题下带两句这题在定什么」;20 字约两句短句,挡住「定方案」「定要不要做」这种一词带过
 # 依据: 负责人 12-03 12:14 在 memory-recall-1203 页:「跟我讲清楚说按补调研后的方案改吗?那这个方案是什么呢」——
 #   选项写「按新方案做 / 按上一版做」,他选完答案里只记下这几个字(answers/<页>.json 的 choice 存的就是选项标题),
 #   方案是什么要回去翻说明。⇒ 选项标题只剩代称(新方案 / 上一版 / 方案 B / 按建议 / 按上表)、去掉代称和虚字后不到 2 个字 ⇒ dec-opt-ref。
@@ -145,6 +162,8 @@ EXAMPLES = {
     "dec-opt-ref": "选项标题写做法本身,别写代称:\n- *流程改成仓里的技能 | 一件事一个技能,AI 要做时自己调出来。\n- 只把全文搬进仓里文档 | 关键词命中就把整份塞给 AI。\n"
                    "  ✕ 按新方案做 / 按上一版做 / 方案 B / 按建议做",
     "dec-fold": "把 ```decision 块挪到 ```fold 外面(要他定的题不能收起)",
+    "dec-umbrella": "删掉「整套按这版落地吗」;整套怎么推进写成要做的几步,只留具体题:\n## 要做的几步\n```steps\n第一周 | 省用量 | 六条做法先改\n第二周 | 早晚简报 | 机器出\n```",
+    "dec-ahead": "题摆在开头时,题下写两句这题在定什么:\n```decision\n验收要不要分两档?\n定什么: 现在每件做完都等你点通过。分两档后,机器能核的由线自己收尾,你只抽查。\ncost: 现在每天约 70 次点验收。\n- *机器能核的线自己收尾 | 带证据写进晚报。\n- 照旧每件都你点 | 最稳。\n```",
     "dec-many": "同类的题合成一道按组批量定:\n```batch\n这 87 条都下架？\ncost: 不定的话这批链接继续占着广告预算。\n- *都下架 | 30 天 0 单。\n- 都先留着 | 等大促后再看。\nitems:\n- 链接 A-001 | 30 天 0 单\n- 链接 A-002 | 退货率 40%\n```",
     "batch-items": "items: 下面每条一行「- 条目名 | 一句理由(可不写)」,至少 2 条、条目名不重复:\nitems:\n- 链接 A-001 | 30 天 0 单\n- 链接 A-002",
     # 依据: 逐行题沿用 batch 的 items 清单。
@@ -420,7 +439,7 @@ def parse_decision(body, line, issues, batch=False):
     """```decision 一道题;batch=True(```batch,1113)= 按组批量定:题面 / cost / 选项同 decision,`items:` 之后每行一条「- 条目名 | 理由」。
     条目名就是回答里「例外」记的那个名字(d["items"] = [{title, desc, line}];普通题 d["items"] = None)。"""
     d = {"kind": "decision", "line": line, "q": "", "q_line": line, "cost": "", "cost_line": line,
-         "id": "", "opts": [], "items": [] if batch else None, "row_opts": None}
+         "id": "", "opts": [], "items": [] if batch else None, "row_opts": None, "about": "", "about_line": line}
     in_items = False
     w = "batch" if batch else "decision"
     for ln, t in body:
@@ -449,10 +468,12 @@ def parse_decision(body, line, issues, batch=False):
                 continue
             d["items"].append({"title": title, "desc": parts[1].strip() if len(parts) > 1 else "", "line": ln})
             continue
-        m = re.match(r"^(cost|id|q)\s*[:：]\s*(.*)$", s)
+        m = re.match(r"^(cost|id|q|about|定什么)\s*[:：]\s*(.*)$", s)
         if m:
             key, val = m.group(1), m.group(2).strip()
-            if key == "cost":
+            if key in ("about", "定什么"):          # 1208:这题在定什么(题摆在正文前面时必填,见 _UMB_REF 上方)
+                d["about"], d["about_line"] = val, ln
+            elif key == "cost":
                 d["cost"], d["cost_line"] = val, ln
             elif key == "q":
                 d["q"], d["q_line"] = val, ln
@@ -482,12 +503,37 @@ def parse_decision(body, line, issues, batch=False):
             d["q"], d["q_line"] = s, ln
         else:
             issues.append((ln, "error", "syntax",
-                           "%s 里这一行看不懂(只认:问题一行、cost: …、id: …、- 标题 | 说明%s)" % (w, "、items: 后面的条目" if batch else "")))
+                           "%s 里这一行看不懂(只认:问题一行、定什么: …、cost: …、id: …、- 标题 | 说明%s)" % (w, "、items: 后面的条目" if batch else "")))
     if not d["q"]:
         issues.append((line, "error", "syntax", "%s 缺问题:围栏里第一行写要他定的那个问题" % w))
     if not d["id"]:
         d["id"] = "d" + hashlib.sha1(plain(d["q"]).encode("utf-8")).hexdigest()[:6]
     return d
+
+
+def umbrella_q(q):
+    """题面在问「整套 / 这版 / 这套方案 落地吗 / 开工吗」⇒ True。依据见 _UMB_REF 上方。纯函数。"""
+    t = plain(q)
+    return bool(_UMB_REF.search(t) and _UMB_GO.search(t))
+
+
+def ahead_decisions(doc):
+    """摆在讲它的内容之前的题。两种:① 结论下面直接摆的题,后面还有节;② 开头集中摆题的那一节(跳过「要做的几步」后的第一节),
+    标题是「要你定…」这类,后面还有节,且这一节摆了 ≥2 道题、或第一块就是题。
+    ⛔ 否过:标题带「要你定」就算 —— 回放误伤「要你定的题 · 人事资料…」这种先讲清再问一道题的节(方案-AI入口与本机助手)。
+    ⛔ 否过:不看标题、第一块是题就算 —— 一节一题、全页都是题的页(没有讲解节)会被误报;回放里真命中的页标题全是「要你定…」。"""
+    secs = doc["sections"]
+    out = [b for b in doc["pre"] if b["kind"] == "decision"] if secs else []
+    k = 0
+    while k < len(secs) and opening_title(secs[k]["title"]) == "steps":
+        k += 1
+    if k < len(secs) - 1:
+        s0 = secs[k]
+        decs = [b for b in s0["blocks"] if b["kind"] == "decision"]
+        collect = opening_title(s0["title"]) == "decision" or _COLLECT.search(plain(s0["title"]))
+        if collect and (len(decs) >= 2 or (s0["blocks"] and s0["blocks"][0]["kind"] == "decision")):
+            out += decs
+    return out
 
 
 def opt_self_ref(title):
@@ -1230,6 +1276,8 @@ def text_items(blocks):
             out += [(ln, " ".join(cells), "table") for ln, cells in b["rows"]]
         elif k == "decision":
             out.append((b["q_line"], b["q"], "decision"))
+            if b.get("about"):                      # 1208「定什么:」照样算露在外面的字、照样查长句
+                out.append((b["about_line"], b["about"], "decision"))
             if b["cost"]:
                 out.append((b["cost_line"], b["cost"], "decision"))
             for o in b["opts"]:
@@ -1384,7 +1432,8 @@ def lint_doc(doc):
         first_line = first["line"] if first else doc["body_line"]
     if not first_ok:
         iss.append((first_line, "error", "opening-order",
-                    "结论段后第一节要写「要做的几步」或「要你定的题」。把步骤表或题块挪到结论下面,背景和明细放进 ```fold。"))
+                    "结论段后第一节要写「要做的几步」或「要你定的题」。把步骤表或题块挪到结论下面,背景和明细放进 ```fold。"
+                    "题摆在开头的,每道题下写「定什么:」两句(1208)。"))
     if total > NOFIG_MAX and not any_fig:
         iss.append((doc["body_line"], "error", "page-nofig",
                     "这一页 %d 字,超过 %d 字,却一张图都没有(flow / compare / bars / steps / 图片;表格不算图)"
@@ -1457,6 +1506,20 @@ def lint_doc(doc):
     lint_section_picks(doc, iss, seen)
     lint_doc_image_choices(doc, iss)
     _nd = decision_count(doc)
+    if _nd >= 2:                                  # 1208 总括题(依据见 _UMB_REF 上方)
+        for d in all_decisions(doc):
+            if umbrella_q(d["q"]):
+                iss.append((d["line"], "error", "dec-umbrella",
+                            "「%s」在问整套要不要落地,而这页还有 %d 道具体题 —— 他还不知道整套是什么,答完具体题就等于定了。"
+                            "删掉这道;整套分几步做写进「要做的几步」。负责人 12-08:「刚看到第一题……你就跟我整套方案要不要落地？」"
+                            % (plain(d["q"]), _nd - 1)))
+    for d in ahead_decisions(doc):                # 1208 题在讲解之前
+        if nchars(plain(d["about"])) < ABOUT_MIN:
+            iss.append((d["line"], "error" if _nd >= 2 else "warn", "dec-ahead",
+                        "「%s」摆在讲它的那一节前面,他读到这题时还没看到正文 —— 题下加一行「定什么:」,"
+                        "两句话说清这题在定什么、选了会怎样(%s,至少 %d 字);或把题挪到讲它的那一节末尾。"
+                        "负责人 12-08:「我连你整套方案到底要干嘛我都不知道」"
+                        % (plain(d["q"]) or "(没写问题)", "现在 %d 字" % nchars(plain(d["about"])) if d["about"] else "现在没写", ABOUT_MIN)))
     if _nd == 0 and total <= CARD_MAX:
         iss.append((doc["body_line"], "warn", "use-card",
                     "这页没有要他定的题、内容一张卡装得下 —— 直接挂卡,别出页"))
@@ -1773,6 +1836,8 @@ def render_decision(d, ctx):
     out = ['<div class="decision" id="%s" data-q="%s"%s>' % (did, esc(plain(d["q"])), _bn),
            '<div class="k">要你定</div><div class="ans" hidden></div>',
            "<h3>%s</h3>" % inline(d["q"])]
+    if d.get("about"):
+        out.append('<div class="about"><b>这题在定:</b>%s</div>' % inline(d["about"]))
     if d["cost"]:
         out.append('<div class="cost">%s</div>' % inline(d["cost"]))
     if d.get("items") is not None:
@@ -2139,6 +2204,8 @@ def _cr_blocks(blocks, out, ind="", *, include_folded=True):
             out.append(ind + "【原稿结束】")
         elif k == "decision":
             out.append(ind + "【要你定】" + plain(b["q"]))
+            if b.get("about"):
+                out.append(ind + "    这题在定:" + plain(b["about"]))
             if b["cost"]:
                 out.append(ind + "    " + plain(b["cost"]))
             if b["row_opts"] is not None:
@@ -2622,6 +2689,13 @@ def _check_visible(page, expected_image_labels=(), expected_image_options=()):
                          % "、".join("「%s」" % name for name in invisible))
 
 
+def log_soft(issues, page):
+    """只提醒不拦的新检查(1208 单题页 dec-ahead)出页时记一行提醒日志,一周后按命中定要不要拦。"""
+    for ln, level, code, msg in issues:
+        if code == "dec-ahead" and level == "warn":
+            hint_log("plan-dec-ahead", page, line=ln, q=msg.split("」")[0].lstrip("「")[:60])
+
+
 def cmd_render(path, out_path, strict=False, text=None, no_coldread=None, coldread=None):
     if text is None:
         text, name = read_draft(path)
@@ -2637,6 +2711,7 @@ def cmd_render(path, out_path, strict=False, text=None, no_coldread=None, coldre
     if not report(issues, stats, name, strict):
         print("没有生成页面:先把上面的 error 改掉。", file=sys.stderr)
         return 1
+    log_soft(issues, name)
     record = coldread or _default_record(out_path if path == "-" else path)
     target = path if path != "-" else "<先把草稿存成文件>.md"
     if not coldread_gate(doc, record, name, strict, no_coldread, target):
@@ -2711,6 +2786,7 @@ def patch_page(page, want, new_md, strict=False, name="<patch>"):
     issues, stats = lint_doc(new_doc)
     if not report(issues, stats, name, strict):
         return None, "换上新的一节后检查不过,页面没有动。"
+    log_soft(issues, name)
     if len(new_doc["sections"]) != len(doc["sections"]):
         return None, "换完后节数变了,页面没有动。"
     if any(d["row_opts"] is not None for d in all_decisions(new_doc)) and "function submitRows(" not in page:
@@ -4131,6 +4207,73 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
             ok = report(issues, stats, "x.md", strict=True, out=buf)
             return bad and good and "dec-opt-ref" in NEVER_BLOCK and ok and "流程改成仓里的技能" in buf.getvalue()
 
+        # 1208 总括题 / 题在讲解之前(依据见 _UMB_REF 上方)
+        _ABOUT = "定什么: 现在每件做完都等你点通过。分两档后机器能核的由线自己收尾,你只抽查。\n"
+
+        def _q(q, about=""):
+            return "```decision\n%s\n%scost: 不定就卡住。\n- *甲线接管 | 说明。\n- 乙线接管 | 说明。\n```\n\n" % (q, about)
+
+        _BODY = "## 根因是每件小事都叫醒长对话\n\n这里是一小段说明文字。\n\n" + SEC2
+
+        def _umbrella():
+            def page(*qs):
+                return FM + LEAD + "## 要你定的 %d 件\n\n" % len(qs) + "".join(_q(q, _ABOUT) for q in qs) + _BODY
+            bad = all("dec-umbrella" in _codes(page(q, "验收要不要分两档?"), "error") for q in (
+                "整套改法按这版分三周落地吗?", "按这套改可以吗?", "照这一版的界面和范围开工吗?", "整体方向做不做?",
+                "按下面这套方案,由两条线一起改吗?", "整套按这个搭吗?", "照这个做法开工吗?"))
+            near = not any("dec-umbrella" in _codes(page(q, "验收要不要分两档?")) for q in (
+                "这套图能上店吗?", "以后改整套出图规则,先拿两个品出改前改后给你点?", "这 5 处都按建议做?",
+                "当天出单看板照这个做吗?", "服务中断时优先恢复整套服务还是保住进度?"))
+            single = "dec-umbrella" not in _codes(page("整套改法按这版分三周落地吗?"))     # 只有一道题:照这版开工合法
+            after = "dec-umbrella" not in _codes(page("验收要不要分两档?", "早晚简报由谁出?"))
+            return bad and near and single and after
+
+        def _ahead():
+            two = FM + LEAD + "## 要你定的 2 件\n\n" + _q("验收要不要分两档?") + _q("早晚简报由谁出?") + _BODY
+            fixed = two.replace("cost: 不定就卡住。", _ABOUT + "cost: 不定就卡住。")
+            short = two.replace("cost: 不定就卡住。", "定什么: 定验收。\ncost: 不定就卡住。")
+            steps_first = (FM + LEAD + "## 要做的几步\n\n| 步骤 | 动作 |\n|---|---|\n| 第一步 | 跑检查 |\n\n"
+                           + "## 要你定的 2 件\n\n" + _q("验收要不要分两档?") + _q("早晚简报由谁出?") + _BODY)
+            in_pre = FM + LEAD + _q("验收要不要分两档?") + _q("早晚简报由谁出?") + _BODY
+            one_first = FM + LEAD + "## 要你定的一件事\n\n" + _q("验收要不要分两档?") + _BODY
+            one_explained = (FM + LEAD + "## 要你定的题 · 验收分两档\n\n现在每件都等你点。分两档后机器能核的自己收尾。\n\n"
+                             + _q("验收要不要分两档?") + _BODY)
+            at_end = FM + LEAD + _BODY + "## 要你定的 2 件\n\n" + _q("验收要不要分两档?") + _q("早晚简报由谁出?")
+            qs_only = (FM + LEAD + "## 第一道题选哪家供货商\n\n" + _q("验收要不要分两档?")       # 一节一题、没有讲解节:不算摆在讲解之前
+                       + "## 第二道题选哪种运费算法\n\n" + _q("早晚简报由谁出?"))
+            one_issues, one_stats = lint_doc(parse_doc(one_first))
+            buf = io.StringIO()
+            one_ok = report(one_issues, one_stats, "x.md", strict=True, out=buf)
+            return ("dec-ahead" in _codes(two, "error") and "dec-ahead" not in _codes(fixed)
+                    and "dec-ahead" in _codes(short, "error") and "dec-ahead" in _codes(steps_first, "error")
+                    and "dec-ahead" in _codes(in_pre, "error")
+                    and "dec-ahead" in _codes(one_first, "warn") and "dec-ahead" not in _codes(one_first, "error")
+                    and one_ok and "dec-ahead" in NEVER_BLOCK
+                    and "dec-ahead" not in _codes(one_explained) and "dec-ahead" not in _codes(at_end)
+                    and "dec-ahead" not in _codes(qs_only)
+                    and "opening-order" not in _codes(fixed))
+
+        def _about_render():
+            md = FM + LEAD + "## 要你定的 2 件\n\n" + _q("验收要不要分两档?", _ABOUT) + _q("早晚简报由谁出?", _ABOUT) + _BODY
+            doc = parse_doc(md)
+            page = build(doc)
+            h = page.index('<div class="about"><b>这题在定:</b>现在每件做完都等你点通过。')
+            txt = coldread_text(doc)
+            return (page.index("<h3>验收要不要分两档?</h3>") < h < page.index('<div class="cost">')
+                    and "这题在定:现在每件做完都等你点通过。" in txt
+                    and ".decision .about{" in page and _codes(md) == set()
+                    and "定什么" not in page.split(SRC_OPEN)[0].replace("这题在定", ""))
+
+        def _ahead_log():
+            d = tempfile.mkdtemp(dir=tmp)
+            src, out = os.path.join(d, "one.md"), os.path.join(d, "one.html")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(FM + LEAD + "## 要你定的一件事\n\n" + _q("验收要不要分两档?") + _BODY)
+            before = open(os.environ[HINTS_ENV], encoding="utf-8").read() if os.path.exists(os.environ[HINTS_ENV]) else ""
+            rc, _o = _quiet(R, src, out)
+            after = open(os.environ[HINTS_ENV], encoding="utf-8").read()[len(before):]
+            return rc == 0 and '"plan-dec-ahead"' in after and "验收要不要分两档" in after and os.path.exists(out)
+
         tests.extend([
             ("1117 冷读 导出:标题 / 页头 / 结论 / 各节 / 图里的字 / 题面和选项(含「其他」)/ 折叠标明,按阅读顺序", _cr_export),
             ("1117 冷读 导出覆盖所有零件:每种零件里埋的记号都读得到", _cr_cover),
@@ -4152,6 +4295,10 @@ setImmediate(function(){console.log(JSON.stringify([button.textContent,posts]));
             ("1117 冷读 examples:行动表提到开头后好例子 0 报，随附记录无挡路项、无豁免;坏例子仍被冷读拦;举不出例子的记录不放", _cr_examples),
             ("1203 冷读 how:举不出页上的例子 ⇒ 挡「页上没有拿一件真事走一遍」;原文页上找不到 / 太短 ⇒ 挡;抄走样不误拦;旧记录缺 how 不存;有题页 asks 空 ⇒ 挡", _cr_how),
             ("1203 选项只是代称(按新方案做 / 上一版 / 方案 B)⇒ dec-opt-ref 提醒,--strict 也不拦;写了做法的不报", _opt_ref),
+            ("1208 总括题:同页另有具体题时「整套 / 这版 / 这套方案 落地吗」报 error;单题页、具体一件(这套图 / 整套出图规则 / 这 5 处)不报", _umbrella),
+            ("1208 题在讲解之前:开头集中摆 ≥2 题(结论下 / 第一节 / 几步之后)缺「定什么:」或不足 20 字报 error;单题只提醒且 --strict 不拦;先讲再问、摆在末尾的不报", _ahead),
+            ("1208「定什么:」渲染在题面和 cost 之间,冷读文本带上,合格页 0 报", _about_render),
+            ("1208 单题页 dec-ahead 出页时记提醒日志 plan-dec-ahead,照常出页面", _ahead_log),
         ])
         failed = 0
         for k, (name, fn) in enumerate(tests, 1):

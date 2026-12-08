@@ -4,7 +4,7 @@
 
 ## 动手
 - 给他看的 HTML 用 `board.py publish`,只给 8777 URL,不给文件路径。撞别人的同名页就改名,确认覆盖才 `--replace`(旧页入 _replaced/)。
-- 拍板方案及图文审稿用 `plan.py render`(审稿放 ```draft 块;格式见 `~/.claude/scripts/plan-kit/README.md`),不手写;上架对标审稿只用 示例项目 的 `tools/selection-tools/review.py`。
+- 拍板方案及图文审稿用 `plan.py render`(审稿放 ```draft 块;格式见 `~/.claude/scripts/plan-kit/README.md`),不手写;题在讲解前写 `定什么:`,有具体题就不问整套落地(12-08);上架对标审稿只用 示例项目 的 `tools/selection-tools/review.py`。
 - 接班先 `board.py head`;查行用 `rows <板>`,别读板 HTML。
 - 醒来、压缩、换棒后先清 `board.py recheck <板>`:变了 `row --say`,仍对 `row --checked "核了什么"`;touch 或只改日期不算核。全板 14 天没动自动暂停,不用标。
 - 禁用 `2>/dev/null`;输出空先查退出码,跳过要明说。
