@@ -23911,6 +23911,42 @@ def cmd_doing(a, now=None, sessions=None, titles=None):
 _ASK_ROW_RECENT_MIN = 60
 
 
+# 12-08 18:55：负责人看到「A→C→B」读不出顺序，选项因此直接拒写。
+# 否过什么、为什么：从 --how 找代称解释。负责人当时看到了卡，仍然读不懂选项。
+# 标题和同一个选项的说明可一起讲清楚，参考 plan.py 的 dec-opt-ref，只匹配代称串。
+_ASK_OPT_LABEL_PREFIX = r"(?:方案|选项|版本|路线|顺序|第|先选|先做|先改|[选用做改按])"
+_ASK_OPT_LABEL = re.compile(_ASK_OPT_LABEL_PREFIX + r"?(?:[a-z]|\d+|[一二三四五六七八九十甲乙丙丁]+|[⓫-⓴⓿❶-❿➀-➓]+)(?:号|项|版)?", re.I)
+_ASK_OPT_LABEL_SEP = re.compile(r"[\s,、/;:→←↔⇒➜➝➞➡⇢><()\[\]【】「」]+")
+_ASK_OPT_LABEL_SPACE = re.compile(r"(" + _ASK_OPT_LABEL_PREFIX + r")\s+")
+_ASK_OPT_EMPTY_DETAIL = re.compile(r"(?:推荐|建议|按建议|见上|见上文|见说明|如上|同上)[\W_]*")
+
+
+def _ask_opt_is_reference(title, detail=""):
+    import unicodedata
+
+    def normalized(value):
+        return unicodedata.normalize("NFKC", value).strip()
+
+    def labels(value):
+        text = _ASK_OPT_LABEL_SPACE.sub(r"\1", value).rstrip(".。!?")
+        parts = [part for part in _ASK_OPT_LABEL_SEP.split(text) if part]
+        return bool(parts) and all(_ASK_OPT_LABEL.fullmatch(part) for part in parts)
+
+    title, detail = normalized(title), normalized(detail)
+    return labels(title) and (not detail or labels(detail) or bool(_ASK_OPT_EMPTY_DETAIL.fullmatch(detail)))
+
+
+def _ask_opt_reference_problem(opts):
+    bad = []
+    for opt in opts:
+        title, _, detail = str(opt).partition("|")
+        if _ask_opt_is_reference(title, detail):
+            bad.append(title.strip()[:50])
+    if bad:
+        return ("选项「%s」只写了代号，看不出要做什么。每个选项自己写清做法，例如「先改自动更新，再补失败提醒」。"
+                % "」「".join(bad))
+
+
 def _ask_opt_problem(opts):
     """(拒写的话 或 None, 只提示的话 或 None)。纯函数。"""
     opts = [str(o) for o in (opts or [])]
@@ -24067,21 +24103,56 @@ def _same_card_topic(title, previous):
                                                           if block.size >= 4) >= 8)
 
 
+# 12-08 20:04：同题挂到两行，负责人看到两张没收的卡。先提醒并记一周。
+# 否过什么、为什么：只查同行会漏掉这两张卡；相似就拒会挡住措辞相近的独立决定。
+_ASK_SAME_BOARD_THRESHOLD = .45
+
+
+def _same_board_card_question(card):
+    masked = _mask_noncontent(card)
+    title = _work_title(re.search(r'<h2\b[^>]*>(.*?)</h2>', masked, re.S))
+    question = _work_title(re.search(r'<p\b[^>]*\bclass="[^"]*\blede\b[^"]*"[^>]*>(.*?)</p>',
+                                     masked, re.S))
+    return title, question
+
+
+def _same_board_question_score(first, second):
+    """分别比标题和问句，取最高字符二元组 Jaccard 相似度。"""
+    def bigrams(values):
+        for value in set(values):
+            text = re.sub(r"[\W_]+", "", value.casefold())
+            if len(text) >= 2:
+                yield set(zip(text, text[1:]))
+
+    return max((len(a & b) / len(a | b) for a in bigrams(first) for b in bigrams(second)
+                if a == b or len(a & b) >= 3), default=0)
+
+
 def _same_board_card_hints(path, before, after, command):
     old_cards, live_cards = dict(_board_author_cards(before)), dict(_board_author_cards(after))
 
     def details(card):
-        q = re.search(r'<h2\b[^>]*>(.*?)</h2>', _mask_noncontent(card), re.S)
-        return _work_title(q), _parse_stamp(_card_attr(card, "data-since") or _since_from_chip(card))
+        return _same_board_card_question(card), _parse_stamp(_card_attr(card, "data-since") or _since_from_chip(card))
 
     for ack, card in live_cards.items():
         if ack in old_cards or _card_attr(card, "data-small") or _card_attr(card, "data-drop"):
             continue
-        title, created = details(card)
+        question, created = details(card)
+        title = question[0] or question[1]
         for previous, old_card in old_cards.items():
             if previous not in live_cards or _card_attr(old_card, "data-proj-from") or _card_attr(old_card, "data-proj-page"):
                 continue
-            prior_title, prior_created = details(old_card)
+            prior_question, prior_created = details(old_card)
+            prior_title = prior_question[0] or prior_question[1]
+            if command == "ask":
+                score = _same_board_question_score(question, prior_question)
+                if score >= _ASK_SAME_BOARD_THRESHOLD:
+                    print("  ⚠ 这块板上已有没收的卡 %s「%s」很像。是同一件就撤掉新卡，用 --replaces %s 换旧卡（旧卡挂行就带上它的 --row）。"
+                          % (previous, prior_title, previous))
+                    _board_write_event(path, command, [], event="ask-same-board-similar",
+                                       log_path=BP.state("board-hints.log"), ack=ack, other=previous,
+                                       score=round(score, 3))
+                    continue
             if (created and prior_created and prior_created > created) or not _same_card_topic(title, prior_title):
                 continue
             print("  ⚠ 同主题旧卡 %s「%s」还挂着，可能要用 --replaces %s 收掉；"
@@ -24343,6 +24414,7 @@ def cmd_ask(a):
         checks.add("text-empty", "%s\n   ⇒ 什么都没写。" % _tx_opt_err)
     _auto_send_opts = _to and _tx_opts != list(a.opt or [])
     a.opt = _tx_opts
+    checks.add("opt-reference", _ask_opt_reference_problem(a.opt))
     _texts = [x for x in (getattr(a, "text", None) or []) if str(x).strip()]
     if not _to and (_to_raw is not None or _ask_send_intent(checks.original.q, checks.original.rec, _texts)):
         checks.add("ask-recipient", '缺 --to。这是要发给人的稿吧?加 --to "<发给谁>"')
