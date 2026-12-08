@@ -600,6 +600,67 @@ function hf1205Setup() {
   return { playwright, css, stamp, md, hm, shell };
 }
 
+test('首屏回答卡：红条和进展摘要同数，补卡后显示已回答', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), H = 36e5, D = 864e5;
+  const titles = ['你问：旧版重启更新为什么没生效', '你 12-08 问 导出怎么恢复', '你问: 同步为什么卡住', '你问：第四件'];
+  const ids = titles.map((_, i) => 'r1208-q' + i);
+  const questions = titles.map((title, i) => `<div class="crow" id="row-${ids[i]}" data-status="doing" data-ack="${ids[i]}"
+    data-created="${stamp(now - 3 * H)}" data-upd="${stamp(now - H)}" data-txt-at="${stamp(now - H)}" data-eta="${md(now + D)}">
+    <span class="mk"></span><span class="txt"><b>${title}</b><span class="why">现状:在查重启更新的原因。下一步:交复测结果。</span></span></div>`);
+  const card = `<article class="card" data-ack="ask-1208abcd" data-since="${stamp(now)}" data-accept="1" data-asked="1" data-accept-rows="${ids[0]}">
+    <div class="body"><div class="top"><h2 class="q">旧版重启更新的答案</h2></div>
+    <div class="checks"><div class="crow"><span class="mk"></span><span class="txt"><b>看完这条回答</b>
+    <div class="opts"><div class="opt" data-val="通过"><b>看过了</b></div></div></span></div></div></div></article>`;
+  const board = (missing, { answered = false, line = '更新线', late = false } = {}) => {
+    const rows = late ? [questions[0].replace(`data-eta="${md(now + D)}"`, `data-eta="${md(now - D)}"`)] : questions;
+    const stamp = `<span hidden data-first-screen-waits="{}" data-unanswered-questions='${JSON.stringify(missing)}'></span>`;
+    return shell(answered ? card : '', rows, now).replace('<title>测试 状态板</title>', `<title>${line} 状态板</title>`)
+      .replace('<main class="wrap">', '<main class="wrap">' + stamp);
+  };
+  const boards = {
+    '/overdue.html': board([ids[0]]),
+    '/multiple.html': board(ids),
+    '/no-line.html': board([ids[0]], { line: '', late: true }),
+    '/answered.html': board([], { answered: true }),
+  };
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 460, height: 900 } });
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (boards[pathname]) return route.fulfill({ contentType: 'text/html', body: boards[pathname] });
+    return route.fulfill({ json: {} });
+  });
+  const alert = page.locator('#fsx-host-unanswered');
+  const digest = page.locator('#fsx-host-digest');
+  const say = digest.locator('.fsx-dg-say');
+  await page.goto('https://asked.test/overdue.html');
+  assert.equal(await alert.locator('a').textContent(), '你问的「旧版重启更新为什么没生效」过了 2 小时还没给你答案 · 不用你动手,已叫 更新线 补');
+  assert.ok(await alert.locator('.fsx-m-red').isVisible());
+  assert.match(await say.textContent(), /^你问的 1 件还没给你答案\(见上方红条\)。没有过了预计的事/);
+  assert.doesNotMatch(await say.textContent(), /没有等你的/);
+
+  await page.goto('https://asked.test/multiple.html');
+  assert.equal(await alert.locator('div.fsx-row').textContent(), '你问的 4 件过了 2 小时还没给你答案');
+  assert.deepEqual(await alert.locator('a').allTextContents(), ['「旧版重启更新为什么没生效」', '「导出怎么恢复」', '「同步为什么卡住」']);
+  assert.match(await say.textContent(), /^你问的 4 件还没给你答案/);
+
+  await page.goto('https://asked.test/no-line.html');
+  assert.equal(await alert.locator('a').textContent(), '你问的「旧版重启更新为什么没生效」过了 2 小时还没给你答案');
+  assert.match(await say.textContent(), /^你问的 1 件还没给你答案\(见上方红条\)。先看「/);
+  assert.doesNotMatch(await say.textContent(), /没有等你的/);
+
+  await page.goto('https://asked.test/answered.html');
+  assert.equal(await alert.count(), 0);
+  assert.equal(await digest.locator('a[href="#row-r1208-q0"] .fsx-dg-now').textContent(), '在查重启更新的原因 · 已回答,等你看');
+  assert.match(await say.textContent(), /已回答,等你看/);
+  assert.doesNotMatch(await say.textContent(), /要你验收/);
+});
+
 test('他说的排最前:他亲口说的行排在「最近的进展」首位;没过预计、不要他动手的不标红(1207)', { timeout: 60000 }, async t => {
   const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
   const { playwright, css, stamp, md, hm, shell } = s;

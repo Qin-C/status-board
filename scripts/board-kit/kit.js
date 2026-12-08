@@ -1859,7 +1859,7 @@
     var t = new Date(nowMs === undefined ? Date.now() : nowMs); t.setHours(0, 0, 0, 0);
     return e < t.getTime();
   }
-  function boardLineName() { return String(document.title || '').replace(/\s*状态板[\s\S]*$/, '').trim() || '这条线'; }
+  function boardLineName(fallback) { return String(document.title || '').replace(/\s*状态板[\s\S]*$/, '').trim() || (fallback === undefined ? '这条线' : fallback); }
   // 1208 做完却没写结论的行上那枚灰标:写明哪条线欠、不用他管(与 board.py _NORES_TAG 同一句)
   function noresTag() { var n = boardLineName(); return (n === '这条线' ? '这条线' : n + ' 线') + '还没写结论 · 不用你管'; }
   // ⭐ 1117 J 共用判据 结束
@@ -4320,7 +4320,7 @@
       var now = cx.now;
       // ⭐ 1207 复核四轮 ②(独立冷读:三问能答 16/28):「等你」只认「要你的」里真有一张没点的卡挂着这一行 ——
       //   卡用「#row-<行号>」/ data-accept-rows 链着它、行上 data-you-card 点名它、或 --wait-for 里写了它的卡号(内容助理板那种)。
-      //   键:行号 / 'card:'+卡号 → 卡的种类(accept 验收卡 / asked 回答卡 / ask 要你定的卡),种类只决定下面那句写「要你验收 / 看回答 / 定」。
+      //   键:行号 / 'card:'+卡号 → 卡的种类(accept 验收卡 / asked 回答卡 / ask 要你定的卡),种类决定下面那句写「要你验收 / 已回答,等你看 / 定」。
       //   否过什么:⛔ 行上 data-you=定 / 做 / 催 就算「等你」(原来的做法)—— 冷读实测有 --you 却没挂卡的行,首屏写「等你定」他去「要你的」找不到卡;
       //     这种行不标,交那条线补卡或改字段(见 readable-1207 rewrite-list)。⛔ 只认作者挂的卡、不认验收 / 回答卡 —— 那两种也是摆在他面前没点的,同样在等他。
       var onCard = {};
@@ -4328,8 +4328,8 @@
         var ck = cd.getAttribute('data-ack') || '';
         if (!inYours(cd) || cd.classList.contains('ans-done') || cd.getAttribute('data-drop') === '1'
           || /^(stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-|yours-empty)/.test(ck)) return;
-        var kind = cd.getAttribute('data-accept') === '1' ? 'accept' : cd.getAttribute('data-asked') === '1' ? 'asked' : 'ask';
-        var put = function (k) { if (k && !onCard[k]) onCard[k] = kind; };
+        var kind = cd.getAttribute('data-asked') === '1' ? 'asked' : cd.getAttribute('data-accept') === '1' ? 'accept' : 'ask';
+        var put = function (k) { if (k && (!onCard[k] || kind === 'asked')) onCard[k] = kind; };
         Array.prototype.forEach.call(cd.querySelectorAll('a[href^="#row-"]'), function (a) { put(a.getAttribute('href').slice(5)); });
         (cd.getAttribute('data-accept-rows') || '').split(/\s+/).forEach(put);
         if (ck) put('card:' + ck);
@@ -4345,7 +4345,8 @@
       // 1207 红只给两种:要他动手 / 过了预计日(见下面 1207 那段)
       function dgRed(it) {
         var f = it.f, m, ck = cardOf(it);
-        if (ck) return { you: 1, label: ck === 'accept' ? '要你验收' : ck === 'asked' ? '要你看回答' : (BALL_HIS[f.you || ''] && YOU_K[f.you || '']) || '要你看卡' };
+        if (ck === 'asked') return { you: 1, answered: true, label: '已回答,等你看' };
+        if (ck) return { you: 1, label: ck === 'accept' ? '要你验收' : (BALL_HIS[f.you || ''] && YOU_K[f.you || '']) || '要你看卡' };
         // ⭐ 1208 机器报警行(ntc-,机器自己写、要你:不用)球不在他身上 ⇒ 不标红(负责人 12-08:四条「收到一条待核对的报警」全标红「过了预计 1 天」,
         //   全是机器误报)。报警真要他管时机器会挂卡,上面 cardOf 那条照样标红。
         //   否过什么、为什么:⛔ 只把晚上报的预计日改到次日 —— 第二天没人收照样红,红的仍是他管不了的事。
@@ -4461,6 +4462,8 @@
       var youVis = vis.filter(function (x) { return x.red && x.red.you; }).length, lateVis = vis.filter(function (x) { return x.red && !x.red.you && !x.red.promise; }).length;
       var owedSay = owed.length ? '过了答应时刻 ' + owed.length + ' 件 · 不用你,机器已追' : '';
       var lateTail = '不用你动手,到点机器会催这条线';
+      var unansweredSay = cx.unansweredCount ? '你问的 ' + cx.unansweredCount + ' 件还没给你答案(见上方红条)。' : '';
+      var noWaitSay = unansweredSay ? '' : '没有等你的;';
       var say;
       if (youR.length) {
         var r0 = youR[0], n0 = rowName(r0.it.r, r0.it.title || rowTitleText(r0.it.r));
@@ -4469,12 +4472,12 @@
           + (lateR.length ? '另有过了预计 ' + lateR.length + ' 件,' + lateTail + '。' : '') + (owedSay ? owedSay + '。' : '');
       } else if (lateR.length) {
         var l0 = lateR[0], m0 = rowName(l0.it.r, l0.it.title || rowTitleText(l0.it.r));
-        say = '没有等你的;先看「' + m0 + '」:' + redSay(l0) + (lateR.length > lateVis ? '(过了预计 ' + lateR.length + ' 件,这里先列 ' + lateVis + ' 件)'
+        say = noWaitSay + '先看「' + m0 + '」:' + redSay(l0) + (lateR.length > lateVis ? '(过了预计 ' + lateR.length + ' 件,这里先列 ' + lateVis + ' 件)'
           : lateR.length > 1 ? '(过了预计的共 ' + lateR.length + ' 件)' : '') + ',' + lateTail + '。' + (owedSay ? owedSay + '。' : '');
-      } else if (owedSay) say = '没有等你的;' + owedSay + '。';
+      } else if (owedSay) say = noWaitSay + owedSay + '。';
       else say = null;   // 见下面 shownLatest:列表画完再填
       // 头部和每行的状态字同一口径(1207 复核 ②⑥):红的只有「等你」和过了预计;头部写「等你定 / 等你做」,行上状态字写「等你」、下面一句写「要你定」
-      function redSay(x) { return x.red.you ? '等' + String(x.red.label || '要你看卡').replace(/^要?你/, '你') : x.red.label; }
+      function redSay(x) { return x.red.you && !x.red.answered ? '等' + String(x.red.label || '要你看卡').replace(/^要?你/, '你') : x.red.label; }
       // 1207 复核四轮 ⑦:模板拼「在等 / 等 / 经」后面接中文不留空格(「在等状态板」);接英文、数字照旧空一格(「在等 PR #5736」)
       function cjkJoin(a, b) { return a + (/[\u4e00-\u9fff]$/.test(a) && /^[\u4e00-\u9fff「『“（(]/.test(b) ? '' : ' ') + b; }
       // 1207 复核四轮 ④:日子统一写成 MM-DD(看板现行主流 12-07)。只改像日子的「12-7」;后面跟量词的是范围(「3-5 个」「8-10 天」),不动
@@ -4748,7 +4751,7 @@
       var blk = el('section', 'fsx-blk fsx-digest ' + (youR.length ? 'fsx-red' : lateR.length || owed.length ? 'fsx-amber' : 'fsx-teal')); blk.id = 'fsx-host-digest';
       var h = el('div', 'fsx-h'), ht = el('div', 'fsx-ht');
       ht.appendChild(el('strong', '', '最近的进展'));
-      var sayEl = el('small', 'fsx-dg-say', say || ''); ht.appendChild(sayEl);
+      var sayEl = el('small', 'fsx-dg-say', unansweredSay + (say || '')); ht.appendChild(sayEl);
       h.appendChild(ht); deidNode(h); blk.appendChild(h);
       // ⭐ 1207 复核 ④:同一段 --wait-for 文字在一张列表里出现第二次起 —— 紧挨着上一行 ⇒ 写「同上」,隔开了 ⇒ 省掉(状态字还在)。
       //   12-07 示例-运维 两行都是「AI 帮手在改杭州重活最多 3 份」。只管 data-wait-for 来的那段(打了 data-wf),「要你定」「下一步:」不算。
@@ -4773,8 +4776,8 @@
       dedupeWaits(list);
       if (say === null) {   // 没有标红的:最近一次进展的钟点要等列表画完、知道每行显示了什么时间才定(见 shownLatest)
         var lt = shownLatest();
-        say = '没有等你的、也没有过了预计的事' + (lt !== null ? ',最近一次进展在' + movedLabel({ t: lt, src: 'shown' }) : '') + '。';
-        sayEl.textContent = say;
+        say = (unansweredSay ? '没有过了预计的事' : '没有等你的、也没有过了预计的事') + (lt !== null ? ',最近一次进展在' + movedLabel({ t: lt, src: 'shown' }) : '') + '。';
+        sayEl.textContent = unansweredSay + say;
       }
       blk.appendChild(list);
       // ④ 其余只有一层:按原来的分块分段列出,点开一次全露;做完待验收 / 已搁置的排最后
@@ -5645,7 +5648,43 @@
       bp.appendChild(pb); pSet();
     }
     (paused ? [[b1, bp, b3, bExternal, b4], []] : [[b1, b3, bExternal], [b4]]).forEach(function (pair) { var col = document.createElement('div'); col.classList.add('fsx-col'); pair.filter(Boolean).forEach(function (x) { col.appendChild(x); }); grid.appendChild(col); });
-    if (typeof fsCols === 'function') try { fsCols(grid, { now: now, classified: classified, b3: b3, bExternal: bExternal, b4: b4, obs: obs.length, b1: b1, paused: paused, fresh: fresh }); } catch (e) { try { console.warn('fsCols', e); } catch (_) {} }   // 1203 首屏分栏,见 fsCols
+    // 12-08 冷读：沿用后端两小时判定，红条和进展摘要共用同一件数。
+    // 否过「你问的还没回答」：冷读会以为他欠别人回答，改为「还没给你答案」。
+    var unansweredData = waitStamp && waitStamp.getAttribute('data-unanswered-questions');
+    var unanswered = unansweredData ? JSON.parse(unansweredData) : [];
+    var missing = Array.isArray(unanswered) ? rows.filter(function (r) {
+      return unanswered.includes(r.getAttribute('data-ack'));
+    }) : [];
+    if (typeof fsCols === 'function') try {
+      fsCols(grid, { now: now, classified: classified, b3: b3, bExternal: bExternal, b4: b4, obs: obs.length,
+        b1: b1, paused: paused, fresh: fresh, unansweredCount: missing.length });
+    } catch (e) { try { console.warn('fsCols', e); } catch (_) {} }   // 1203 首屏分栏,见 fsCols
+    if (missing.length) {
+      var answersDue = wEl('section', 'fsx-blk fsx-red');
+      answersDue.id = HOST + '-unanswered';
+      answersDue.style.gridColumn = '1 / -1';
+      if (missing.length > 1) {
+        var summary = wEl('div', 'fsx-row');
+        summary.appendChild(wEl('span', 'fsx-meta fsx-m-red', '你问的 ' + missing.length + ' 件过了 2 小时还没给你答案'));
+        answersDue.appendChild(summary);
+      }
+      var answerLine = boardLineName('');
+      missing.slice(0, 3).forEach(function (r) {
+        var title = rowTitleText(r);
+        var question = title.replace(/^你(?:\s+\d{2}-\d{2}\s+问\s*[:：]?\s*|问(?:\s*[:：]\s*|\s+))/, '').trim() || title;
+        var text = '「' + question + '」';
+        if (missing.length === 1) {
+          text = '你问的' + text + '过了 2 小时还没给你答案'
+            + (answerLine ? ' · 不用你动手,已叫 ' + answerLine + ' 补' : '');
+        }
+        var alert = wEl('a', 'fsx-row');
+        alert.href = '#' + r.id;
+        alert.appendChild(wEl('span', 'fsx-meta fsx-m-red', text));
+        alert.addEventListener('click', function (ev) { ev.preventDefault(); jumpToRow(r); });
+        answersDue.appendChild(alert);
+      });
+      grid.insertBefore(answersDue, grid.firstChild);
+    }
     wrap.insertBefore(grid, zq);
 
     var led = document.getElementById(LED);

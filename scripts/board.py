@@ -1684,7 +1684,7 @@ def _row_facts(attrs, body, today=None):
     open_subs = sum(1 for x in subs if x != "done") if st == "done" else 0
     return dict(st=st, open=is_open, you=you, eta=eta, eta_raw=eta_raw, late=late, age=age, why=why, act=act, wait_for=wait_for,
                 present_fp=attr("data-present-fp"), present_at=attr("data-present-at"),
-                title=title, name=attr("data-name"), td=td, subs=subs, open_subs=open_subs, missing=missing, ack=attr("data-ack"), ref=attr("data-ref"),
+                title=title, asked=attr("data-asked") == "1", answer_seen=attr("data-answer-seen") == "1", live=attr("data-live"), name=attr("data-name"), td=td, subs=subs, open_subs=open_subs, missing=missing, ack=attr("data-ack"), ref=attr("data-ref"),
                 wait_reviewed=attr("data-wait-reviewed"), baton=attr("data-baton"), after=after, you_since=attr("data-you-since"),
                 chat=attr("data-chat"), chat_new=attr("data-chat-new"), chat_who=attr("data-chat-who"), chat_say=attr("data-chat-say"), chat_n=attr("data-chat-n"),
                 # 1009:行上机器记的几个时间(见 _rows_track_apply)+ 这一行文字此刻的指纹 —— 「在做但一天没动」按它们算(_doing_rows)
@@ -2769,7 +2769,7 @@ def _stuck_split(facts, today=None, now=None, paused=False):
     return result, [f for f in obs if f.get("ack") not in inherited and f.get("after") not in waiting_on]
 
 
-_FIRST_SCREEN_WAIT = re.compile(r'<span hidden data-first-screen-waits="[^"]*"></span>')
+_FIRST_SCREEN_WAIT = re.compile(r'<span hidden data-first-screen-waits="[^"]*"(?: data-unanswered-questions="[^"]*")?></span>')
 _LOCAL_WAIT = re.compile(r"^\s*(?:(?:在?等(?:待)?|还差)\s*)?(?:本线|本板|自己|我方)(?:$|[^a-zA-Z])")
 
 
@@ -2906,7 +2906,7 @@ def _first_screen_duplicate_warns(path, src):
     return warnings
 
 
-def _first_screen_waits(src, today=None, now=None, page=None):
+def _first_screen_waits(src, today=None, now=None, page=None, *, facts=None):
     """首屏、lint、head、rows 共用的逐行分类。返回行号到 (分区, 理由, 最早追问日)。"""
     now = now or datetime.datetime.now()
     today = today or now.date()
@@ -2915,7 +2915,8 @@ def _first_screen_waits(src, today=None, now=None, page=None):
     if not page:
         title = re.search(r"<title>([^<]+)</title>", src, re.I)
         page = _html_unescape_attr(title[1]).strip().removesuffix(" 状态板") + ".html" if title else ""
-    facts = (_yours_zone_rows(src, today=today) or {}).get("facts", [])
+    if facts is None:
+        facts = (_yours_zone_rows(src, today=today) or {}).get("facts", [])
     by_ack, edges = _chain_wait_graph(facts)
     wake = _wait_wake_history() if page else {}
     paused = bool(_board_paused(facts, now, src=src))
@@ -3017,6 +3018,70 @@ def _first_screen_waits(src, today=None, now=None, page=None):
     return result
 
 
+# 12-08 负责人反馈：答案只写进现状，打开板找不到。两小时暂定，从建行计。
+# 否过什么：不按最后改字计时，反复更新进展不能延后答复；普通收卡时间不能证明回答已读。
+_ASKED_HOURS = 2
+_ASKED_TITLE = re.compile(r"^你(?:问|\s+\d{2}-\d{2}\s+问)")
+_ASKED_CHASE_WHY = "你问的还没回答"
+_ASKED_PROGRESS = re.compile(r"^(?:正在|还在|仍在|已经在|在(?:查|做|跑|看|核|等|测|改|处理|跟)|等|待|"
+                             r"(?:还没|没有)(?:结论|查清|确认)|准备|接着|先(?:查|核|看|跑|做))")
+_ASKED_RESULT = re.compile(
+    r"^(?:不用|不需要|无需|可以|不可以|不能|能直接|是[的，,：:]|不是|没有|原因[是：:]|结论[是：:]|答案[是：:]|"
+    r"已(?:经|完成|落地|验成|修好|确认|恢复))|"
+    r"^[^，,；;]{1,30}?(?:已(?:经)?(?:落地|完成|修好|恢复|验成|核实|可用)|还没(?:落地|上线|修好))"
+)
+
+
+def _asked_row_facts(fact):
+    return fact.get("asked") or bool(_ASKED_TITLE.match(_html_unescape_attr(fact.get("title") or "").strip()))
+
+
+def _asked_answer_cards(src, facts):
+    cards = [(cid, card) for cid, card in _board_author_cards(src)
+             if _card_attr(card, "data-asked") == "1" and not _card_attr(card, "data-proj-from")]
+    return {f["ack"]: [cid for cid, _ in linked]
+            for f, linked in _row_card_index(src, cards, facts=facts)} if cards else {}
+
+
+def _unanswered_questions(src, now, facts=None):
+    if facts is None:
+        facts = (_yours_zone_rows(src, today=now.date()) or {}).get("facts", [])
+    candidates = []
+    for fact in facts:
+        if not (fact.get("open") and fact.get("ack") and not fact.get("merged_into")
+                and _asked_row_facts(fact) and not fact.get("answer_seen")):
+            continue
+        # 老行的首次跟踪时间是已知存在的最晚时间；缺两种戳时无法确认已满两小时。
+        created = _ans_ts_epoch(fact.get("created") or fact.get("fp0"))
+        if created is not None and now.timestamp() - created >= _ASKED_HOURS * 3600:
+            candidates.append(fact["ack"])
+    if not candidates:
+        return []
+    covered = _asked_answer_cards(src, facts)
+    return [ack for ack in candidates if ack not in covered]
+
+
+def _asked_status_first(say):
+    first = _ANSWER_STOP_RE.split(_html_unescape_attr(say or ""), maxsplit=1)[0].strip()
+    first = re.sub(r"^现状\s*[:：]\s*", "", first)
+    first = re.sub(r"^做完了[，,]\s*等你验收\s*[:：]\s*", "", first)
+    return first
+
+
+def _asked_answer_command(path, ack, answer="", *, live=None):
+    from shlex import join
+    args = ["row", path, "--ack", ack or "<建行后取得的行号>", "--review", "--asked",
+            "--answer", answer or "<第一句直接回答>", "--state", "na", "--left", "无"]
+    if live or _live_claim(answer, answer_card=True):
+        args.extend(("--live", live or "<填线上现值和对应提交>"))
+    return "python3 ~/.claude/scripts/board.py " + join(args)
+
+
+def _asked_print_hint(path, ack):
+    print("  ⚠ 你问的这一行尚缺回答卡。答清楚后在原行挂卡：\n  " + _asked_answer_command(path, ack))
+    _hint_log(path, ack, ["asked-answer-missing"])
+
+
 def _first_screen_wait_stamp(src, now=None, page=None):
     """把共用判定交给浏览器；记录可随 touch、sync 和追办轮更新。"""
     clean = _FIRST_SCREEN_WAIT.sub("", src)
@@ -3025,9 +3090,14 @@ def _first_screen_wait_stamp(src, now=None, page=None):
         return clean
     from html import escape
 
-    waits = _first_screen_waits(clean, now=now, page=page)
+    now = now or datetime.datetime.now()
+    facts = (_yours_zone_rows(clean, today=now.date()) or {}).get("facts", [])
+    waits = _first_screen_waits(clean, now=now, page=page, facts=facts)
     payload = escape(json.dumps(waits, ensure_ascii=False, separators=(",", ":")), quote=True)
-    return clean[:spot.end()] + '<span hidden data-first-screen-waits="%s"></span>' % payload + clean[spot.end():]
+    unanswered = _unanswered_questions(clean, now, facts)
+    due_attr = ' data-unanswered-questions="%s"' % escape(json.dumps(unanswered), quote=True) if unanswered else ""
+    stamp = '<span hidden data-first-screen-waits="%s"%s></span>' % (payload, due_attr)
+    return clean[:spot.end()] + stamp + clean[spot.end():]
 
 
 def _first_screen_wait_summary(wait):
@@ -3118,7 +3188,9 @@ def _board_paused(facts, now=None, src=None):
         return None
     last = last_txt = None
     for f in facts:
-        for key in ("txt_at", "chk_at", "upd", "fp0"):
+        for key in ("txt_at", "chk_at", "upd", "fp0", "created"):
+            if key == "created" and not _asked_row_facts(f):
+                continue
             t = _parse_stamp(f.get(key))
             if t is not None and (last is None or t > last):
                 last = t
@@ -11364,8 +11436,11 @@ def _chase_text(line, items, code):
     _ns = sum(1 for _, _, w in items if _stuck_chase_reason(w))
     _nn = sum(w == _NOTE_CHASE_WHY for _, _, w in items)
     _na = sum(_row_alert_reason(w) for _, _, w in items)
-    _nw = len(items) - _nl - _ny - _ns - _nn - _na
+    asked = sum(w == _ASKED_CHASE_WHY for _, _, w in items)
+    _nw = len(items) - _nl - _ny - _ns - _nn - _na - asked
     _parts = (["%d 件在等外部 / 等日子的到点了" % _nw] if _nw else []) + (["%d 件过了预计还没做完、也没写在等谁" % _nl] if _nl else [])
+    if asked:
+        _parts.append("%d 件你问的还没回答" % asked)
     if _na:
         _parts.append("%d 件现状停滞或等的结果已到" % _na)
     if _nn:
@@ -11384,6 +11459,10 @@ def _chase_text(line, items, code):
     for i, (bp, f, why) in enumerate(items, 1):
         q, ack = _shx.quote(bp), f.get("ack") or "?"
         sub = ("(%s 的行)" % _child_title(os.path.basename(bp))) if _ONEOFF_BOARD_RE.match(os.path.basename(bp)) else ""
+        if why == _ASKED_CHASE_WHY:
+            out.append("%d. %s 行 %s「%s」—— 首屏已标红，请在原行挂回答卡。\n   %s" %
+                       (i, os.path.basename(bp), ack, f["title"], _asked_answer_command(bp, ack)))
+            continue
         if _row_alert_reason(why):
             out.append("%d. %s 行 %s「%s」—— %s。核当前结果并写回这一行（row --say）；做完则交验收。" %
                        (i, os.path.basename(bp), ack, _clause(f["title"], 30), why))
@@ -11489,7 +11568,7 @@ def _row_alert_reason(why):
 #       内容变了 mtime 不变;ctime 写入即变、改不回去,所以签名必带 ctime。
 #     · 跳过整块板不读 —— 追办要板原文判暂停、主人、关联卡,只省解析不省读取。
 #     · 缓存坏了就报错 —— 缓存只是加速,读不了 / 版本不对就当没有,照全量算。
-_SCAN_CACHE_VERSION = 1
+_SCAN_CACHE_VERSION = 2  # 行事实新增提问标记和回答收卡记录。
 
 
 def _stat_sig(st):
@@ -11975,6 +12054,10 @@ def _chase_backfill(path, entries):
             _board_replace(fh, _maintenance_genhash(before, after, mtime=os.fstat(fh.fileno()).st_mtime))
 
 
+def _asked_chase_key(path, ack):
+    return "asked-answer:" + _row_alert_key(path, ack)
+
+
 def _chase_row_version(f):
     return [f.get(k) for k in ("st", "you", "eta_raw", "wait_since", "wait_for", "fp_now")]
 
@@ -12089,13 +12172,17 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
                                        event="row-follow-up", row=f["ack"], reason=why)
                     woken[key] = day
                     dirty = True
-        if not dry and _FIRST_SCREEN_WAIT.search(src):
+        unanswered = set(_unanswered_questions(src, now_dt, facts))
+        if not dry and (unanswered or _FIRST_SCREEN_WAIT.search(src)):
             _chase_head_write(bp, _FIRST_SCREEN_WAIT, lambda current: _first_screen_wait_stamp(current, now=now_dt, page=os.path.basename(bp)))
         alert_by_ack = {f["ack"]: why for f, why in alerts}
         # 否过什么、为什么(12-05 ask-1d1751b0):doing-today-idle 一周抽查 1/10 真,撤掉;别再加回同判法
         due = []
         for f in facts:
             if not f.get("ack"):
+                continue
+            if f["ack"] in unanswered and woken.get(_asked_chase_key(bp, f["ack"])) != day:
+                due.append((f, _ASKED_CHASE_WHY))
                 continue
             why = alert_by_ack.get(f["ack"])
             _sl = _wait_stall(f, today)
@@ -12164,6 +12251,7 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
     if prior:
         # 用当前行版本筛掉续扫之间已经改判或改字的项。
         current_rows = {}
+        current_unanswered = {}
         for g in groups.values():
             for kind in ("items", "notes"):
                 verified = []
@@ -12173,14 +12261,17 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
                         continue
                     if bp not in current_rows:
                         try:
-                            rows = _yours_zone_rows(_read_board_path(bp), today=today) or {}
-                            current_rows[bp] = {f["ack"]: f for f in rows.get("facts", [])}
+                            current_src = _read_board_path(bp)
+                            rows = (_yours_zone_rows(current_src, today=today) or {}).get("facts", [])
+                            current_rows[bp] = {f["ack"]: f for f in rows}
+                            current_unanswered[bp] = set(_unanswered_questions(current_src, now_dt, rows))
                         except (OSError, ValueError) as e:
                             complete = False
                             _sweep_alert("chase-board-read", "%s: %s" % (bp, e))
                             current_rows[bp] = {}
                     current = current_rows[bp].get(fact["ack"])
-                    if current and _chase_row_version(current) == _chase_row_version(fact):
+                    if (current and _chase_row_version(current) == _chase_row_version(fact)
+                            and (why != _ASKED_CHASE_WHY or fact["ack"] in current_unanswered.get(bp, ()))):
                         verified.append((bp, current, why))
                     else:
                         dispositions[bp, fact["ack"]][0] = "changed-before-send"
@@ -12222,10 +12313,11 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
             day_items = g["items"]
             # 延续旧状态的当日线级去重；新回执按行核对，漏扫行留给下一轮。
             if "__receipts__" not in woken:
-                g["items"] = [it for it in g["items"] if _row_alert_reason(it[2])]
+                g["items"] = [it for it in g["items"] if _row_alert_reason(it[2]) or it[2] == _ASKED_CHASE_WHY]
             else:
                 receipts = woken["__receipts__"]
-                g["items"] = [it for it in g["items"] if receipts.get(it[0], {}).get(it[1]["ack"]) != day]
+                g["items"] = [it for it in g["items"]
+                              if it[2] == _ASKED_CHASE_WHY or receipts.get(it[0], {}).get(it[1]["ack"]) != day]
             disposition([it for it in day_items if it not in g["items"]], "sent-today")
         if not g["items"]:
             continue
@@ -12273,6 +12365,8 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
                 woken[_row_alert_key(bp, f["ack"])] = day
             elif _stuck_chase_reason(why):
                 woken[_stuck_wake_key(bp, f["ack"])] = day
+            elif why == _ASKED_CHASE_WHY:
+                woken[_asked_chase_key(bp, f["ack"])] = day
             else:
                 per.setdefault(bp, []).append((f, why))
         for bp, its in per.items():
@@ -14267,7 +14361,8 @@ _PASS_RECEIPT_TITLE_LEN = 20  # 依据: 11-28 留痕任务的 20 字上限，12-
 
 
 def _answer_apply(src, ack, res, row=None, done=False, why=None, no_row=False, today=None, confirm_done=False, summary=None, need_sum=False,
-                  why_mode=None, why_rows=None, report=None, withdraw_page=None, replacing=False, pass_receipt=False):
+                  why_mode=None, why_rows=None, report=None, withdraw_page=None, replacing=False, pass_receipt=False,
+                  answer_clicked=False):
     """他答了「要你的」里一张卡 ⇒ 拿掉卡(R3「拍完当轮拿掉」),对应的那一行一起改成不再等他 —— 纯函数,吐 (新文本, [说明])。
     对应的行:--row 指定 › 卡里链到的 #row-<ack> › 标着 data-you-card 的行 › 卡号与行的 data-ref 相同的行。
     撤卡模式会另外读取这张卡的回答记录，确认没人答过。
@@ -14342,6 +14437,13 @@ def _answer_apply(src, ack, res, row=None, done=False, why=None, no_row=False, t
     if withdraw_page or replacing:
         out, cleared = _clear_card_rows(out, card, ack, today, review_links=True)
         return out, notes + cleared
+    if answer_clicked and _card_attr(card, "data-asked") == "1":
+        try:
+            answered_row = _answer_card_row(src, card, ack, None, today)
+            if answered_row:
+                out = _board_text_attr(out, answered_row, answer_seen="1")
+        except ValueError:
+            pass  # 孤卡仍可按原有收卡规则处理。
     if no_row:
         out, _nn = _answer_norow_rows(out, card, ack, today)
         # 1105 选品:卡链着一行、--no-row 收 ⇒ 给那一行记收卡时间;之后没改字也没 --checked ⇒ 进要核名单、lint 提醒(见 _row_card_moved)
@@ -15824,11 +15926,14 @@ def _answer_plan(a, p, s, why_rows, checks):
         # 拒写已经有可用的收行路径；跳过普通卡的 --done 演算，它还会建议重挂验收。
         return _answer_page, s, []
     out, notes = s, []
+    rec = _ar.get(a.ack)
+    answer_clicked = _production_answer(a.ack, rec) and (bool(rec.get("choice")) or _ans_submitted(rec) or _ans_kept(rec))
     try:
         out, notes = _answer_apply(s, a.ack, a.res, row=a.row, done=a.done, why=a.why, no_row=a.no_row, confirm_done=True,
                                    summary=getattr(a, "sum", None), need_sum=True, why_rows=why_rows,
                                    why_mode="add" if getattr(a, "why_add", False) else "replace" if getattr(a, "why_replace", False) else None,
-                                   report=checks.add, pass_receipt=getattr(a, "_pass_receipt", False))
+                                   report=checks.add, pass_receipt=getattr(a, "_pass_receipt", False),
+                                   answer_clicked=answer_clicked)
         if a.done and not a.no_row:
             import html as _hb
             _bdrop = _accept_is_drop(s, a.ack)
@@ -22453,6 +22558,22 @@ def cmd_row(a):
             a.no_you = True
         else:
             a.you, a.act = old_fact.get("you"), _row_col_one(_cols_given["col_you"])
+    asked_write_hint = False
+    if (not _answer_card and (_asked_arg or _asked_row_facts(old_fact or {"title": _title}))
+            and (old_fact is None or old_fact["open"])
+            and (original.say is not None or "col_now" in _cols_given or _checked is not None)):
+        linked_answers = _asked_answer_cards(s, [old_fact]).get(a.ack, []) if old_fact else []
+        if not linked_answers or set(linked_answers) <= _review_merge_answered(p):
+            status_text = _cols_given.get("col_now") or original.say or (old_fact or {}).get("why")
+            first = _asked_status_first(status_text)
+            # 否过什么：无明确结果词的首句一律拒写会误伤普通进展。两条 12-08 实例命中明确结论。
+            if first and not _ASKED_PROGRESS.match(first) and _ASKED_RESULT.search(first):
+                live = getattr(a, "live", None) or _html_unescape_attr((old_fact or {}).get("live"))
+                create_first = "先用进展建行，再用新行号挂卡。" if _new else ""
+                checks.add("asked-answer-in-status", "你问的这一行，现状首句已经是答案。"
+                           + create_first + "请用回答卡：\n  " + _asked_answer_command(p, a.ack, first, live=live))
+            else:
+                asked_write_hint = True
     product_notice = None
     notice_fields = {"command", "cmd", "path", "ack", "new", "title", "status", "eta", "say", "no_touch", "you", "check_only"}
     if (machine_delivery and _notice_ack(a.ack) and a.status == "todo" and a.you in (None, "decide")
@@ -22868,6 +22989,8 @@ def cmd_row(a):
     if out == s:
         checks.show_path_messages()
         _print_pending_notes(out)
+        if asked_write_hint and not checks.preview:
+            _asked_print_hint(p, a.ack)
         if result_hint:
             print("  ⚠ 现状第一句先写成了没有、到哪了，再交代怎么查的。")
         print("行 %s 内容未变%s。" % (a.ack, "，验收卡 " + "、".join(dict.fromkeys(_updated_cards)) if _updated_cards else ""))
@@ -22895,6 +23018,8 @@ def cmd_row(a):
     elif wait_note and not wait_confirmation:
         print("这次不需要 --not-waiting,已忽略")
     checks.commit(None if cards and not a.no_touch else receipt, out)
+    if asked_write_hint and not checks.preview:
+        _asked_print_hint(p, a.ack)
     _answer_settle(os.path.basename(p), settlement,
                    dict(command="row", row=a.ack, result=getattr(a, "sum", None) or a.say, covered_by=_cov))
     _owe_append(_owe_ev)
@@ -24121,7 +24246,7 @@ def _completed_review_rows(src):
     return rows
 
 
-def _row_card_index(src, cards):
+def _row_card_index(src, cards, *, facts=None):
     """按现有行链接和行上的卡标记找还挂在「要你的」里的手写卡。"""
     by_row = {}
     for cid, card in cards:
@@ -24129,7 +24254,8 @@ def _row_card_index(src, cards):
         linked.update((_card_attr(card, "data-accept-rows") or "").split())
         for row in linked:
             by_row.setdefault(row, []).append((cid, card))
-    facts = (_yours_zone_rows(src) or {}).get("facts", [])
+    if facts is None:
+        facts = (_yours_zone_rows(src) or {}).get("facts", [])
     for f in facts:
         row, marker = f["ack"], f["you_card"]
         if f["merged_into"]:
