@@ -1636,6 +1636,14 @@ def _row_facts(attrs, body, today=None):
     if eta_raw:
         em = re.fullmatch(r'(\d{1,2})-(\d{1,2})', eta_raw)
         eta = _md_to_date(em.group(1), em.group(2), today, "near") if em else None
+    if new_clock := attr("data-eta-at-new"):
+        try:
+            if new_due := attr("data-eta-at-new-due"):
+                eta = datetime.datetime.fromisoformat(new_due).date()
+            elif attr("data-ontime") == "miss" and (amended := attr("data-ontime-at")):
+                eta = _next_promise_clock(datetime.datetime.fromisoformat(amended), new_clock).date()
+        except ValueError:
+            pass
     def span_text(cls):
         m = re.search(r'<span\b[^>]*class\s*=\s*"[^"]*\b%s\b[^"]*"[^>]*>(.*?)</span>' % cls, body, re.S)
         return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', m.group(1))).strip() if m else None
@@ -3643,6 +3651,18 @@ def _row_needs_card(src, fact):
             and not _row_linked_cards(src, fact["ack"]))
 
 
+def _uncarded_user_actions(src):
+    """取明确等用户操作、又没链接卡的开行。只记提醒。"""
+    for fact in (_yours_zone_rows(src) or {}).get("facts", []):
+        if not fact["open"] or _row_linked_cards(src, fact["ack"]):
+            continue
+        for field in ("wait_for", "why"):
+            text = re.sub(r"「[^」]*」|“[^”]*”", "", _html_unescape_attr(fact.get(field)))
+            if not re.search(r"ask-[0-9a-f]{8}|那张卡|别的板|线板上|不用你|要你\s*[:：]\s*(?:不用|无|none)", text, re.I) and re.search(_kit_rule("ROW_USER_ACTION"), text):
+                yield fact
+                break
+
+
 def _row_card_command(path, row, you):
     import shlex
     cmd = "python3 ~/.claude/scripts/board.py ask %s" % shlex.quote(path)
@@ -4079,8 +4099,17 @@ def _contradiction_row_claims(sc):
 #   0908 试过把「等你拍」加进上面那道全板扫:12 命中 0 真(引原话、区名、做完的行讲历史)。⇒ 这里只扫板顶(大方向 + 那句现状)和没做完的行,
 #   排掉否定(「眼下没有等你拍的」)和指向别的板的(「方案在它板上卡 ask-… 等你拍」)。
 # 实测: 10-28 全机「要你的」为 0 的板上只命中基建 10-28 03:57 那份旧板(真阳性 1/1);各板现状 0 命中。
-_HEAD_CLAIM_YOU = re.compile(r"(?:等你(?:拍|定|审|决定|选|批|答|过目)|「?要你的」?(?:只剩|还剩|里还有))")
-_HEAD_CLAIM_OTHER = re.compile(r"(?:它|别的线|对方|[\u4e00-\u9fffA-Za-z]{1,6}线)(?:的)?板上|ask-[0-9a-f]{8}[^。;；]{0,6}$")
+@lru_cache(maxsize=3)
+def _kit_rule(name):
+    source = Path(KIT_DIR, "kit.js").read_text(encoding="utf-8")
+    return json.loads(re.search(r"^  var " + name + r" = ([^\n]+);$", source, re.M)[1])
+
+
+@lru_cache(maxsize=1)
+def _head_claim_patterns():
+    """板顶收旧话的词表由 kit 提供，写板和只读渲染共用。"""
+    rules = _kit_rule("HEAD_CLAIM_RULES")
+    return tuple(re.compile(rules[key]) for key in ("claim", "negative", "other"))
 
 
 def _contradiction_head_claims(sc):
@@ -4100,11 +4129,12 @@ def _contradiction_head_claims(sc):
         except ValueError:
             continue
         texts.append(("行 %s" % f["ack"], _pl(re.sub(r"<details\b(?![^>]*\bopen\b)[^>]*>.*?</details>", " ", sc[b:z], flags=re.S))))
+    claim, negative, other = _head_claim_patterns()
     out = []
     for where, t in texts:
-        for m in _HEAD_CLAIM_YOU.finditer(t):
+        for m in claim.finditer(t):
             lead = t[max(0, m.start() - 30):m.start()]
-            if re.search(r"(?:没有|没|不|无|零|0\s*[张件])[^。;；,，]{0,4}$", lead[-8:]) or _HEAD_CLAIM_OTHER.search(lead):
+            if negative.search(lead[-8:]) or other.search(lead):
                 continue
             out.append("%s:%s" % (where, t[max(0, m.start() - 16):m.end() + 12].strip()))
             break
@@ -4130,14 +4160,15 @@ _STALE_YOU_RE = re.compile(r'<span class="stale-you"[^>]*>(.*?)</span><!--/stale
 
 def _stale_you_sentences(text):
     """一段纯文字里,哪几句是在说「等你拍 / 「要你的」只剩…」⇒ [(起, 止)]。按句号 / 分号 / 问叹号切句。判法同 _contradiction_head_claims。纯函数。"""
-    out, a = [], 0
+    claim, negative, other = _head_claim_patterns()
+    out = []
     for m in re.finditer(r"[^。;；!！?？]*[。;；!！?？]?", text):
         sent = m.group(0)
         if not sent:
             continue
-        for c in _HEAD_CLAIM_YOU.finditer(sent):
+        for c in claim.finditer(sent):
             lead = text[max(0, m.start() + c.start() - 30):m.start() + c.start()]
-            if re.search(r"(?:没有|没|不|无|零|0\s*[张件])[^。;；,，]{0,4}$", lead[-8:]) or _HEAD_CLAIM_OTHER.search(lead):
+            if negative.search(lead[-8:]) or other.search(lead):
                 continue
             out.append((m.start(), m.end()))
             break
@@ -4318,7 +4349,7 @@ def lint(path):
     if not title:
         errors.append("缺 <title>")
     # ⚠ 改了内容却没更 data-gen —— 这条比它看起来重要得多。
-    #   板会**自己**按 data-gen 算年龄:超 1 小时变黄、超 3 小时变红并直说「别信下面的内容」。
+    #   板会**自己**按 data-gen 算年龄:超 1 小时变黄、超 3 小时变红。
     #   那是本规则的防腐核心。而如果你一直改内容、不更时间戳,这套机制就会
     #   **对一块刚更新的板误报「已经很旧了」** —— 负责人据此不信一份其实是最新的板,
     #   比没有这套机制更糟(2026-08-27 iOS 线实犯:板显示「183 分钟前」,内容是几分钟前的)。
@@ -8223,7 +8254,7 @@ def _accept_fmt2_bits(f, opts, imgs):
             ext = _deep_is_external(url)
             ent = ('<a class="accept-open-link fsx-accept-btn" href="%s" target="_blank" rel="noopener"%s>%s</a><span class="accept-check">%s</span>'
                    % (_eh.escape(url, quote=True), ' title="外部网站,用你的默认浏览器打开(App 面板里打开会很慢)"' if ext else "",
-                      "在浏览器打开 ↗" if ext else "打开看 ↗", _esc(check)))
+                      "打开 PDF ↗" if f.get("kind") == "pdf" else "在浏览器打开 ↗" if ext else "打开看 ↗", _esc(check)))
         bits.append('<div class="accept-entry">%s</div>' % ent)
     if imgs:
         bits.append(_card_imgs_html(imgs))
@@ -17986,9 +18017,53 @@ def _review_check_problem(check):
 _REVIEW_DEEP_WHY = "点进去看要验收的页面 · 新标签页"
 
 
+def _review_pdf_url(url):
+    try:
+        parsed = _urlparse.urlsplit(str(url or "").strip())
+        return parsed if parsed.scheme in ("http", "https") and parsed.path.lower().endswith(".pdf") else None
+    except ValueError:
+        return None
+
+
+def _review_pdf_preview(url):
+    """从本机已发布的 PDF 转首页，交给验收卡原有图片处理。"""
+    from shutil import which
+    from tempfile import TemporaryDirectory
+
+    parsed = _review_pdf_url(url)
+    origin = _urlparse.urlsplit(BP.origin())
+    if not parsed or parsed.netloc != origin.netloc:
+        return None, []
+    name = _urlparse.unquote(parsed.path.removeprefix("/proposals/"))
+    if not name or name != os.path.basename(name) or not parsed.path.startswith("/proposals/"):
+        return None, []
+    root = Path(BP.web_root(), "proposals").resolve()
+    src = (root / name).resolve()
+    if src.parent != root or not src.is_file():
+        return "先用 board.py publish 发布 PDF，再把返回的 URL 传给 --url。", []
+    # 侧栏能打开文件但画面可能全白（12-08 实测）。否过只给入口，复用卡图给首页预览。
+    with TemporaryDirectory(prefix="board-pdf-preview-") as temp:
+        preview = Path(temp, "page.png")
+        if converter := which("pdftoppm"):
+            command = [converter, "-f", "1", "-l", "1", "-singlefile", "-scale-to", "1400", "-png", str(src), str(preview.with_suffix(""))]
+        elif converter := which("sips"):
+            command = [converter, "-s", "format", "png", "-Z", "1400", str(src), "--out", str(preview)]
+        else:
+            return "找不到 pdftoppm 或 sips。请把 PDF 首页转成图片并用 --img 挂上。", []
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=20)
+            if result.returncode or not preview.is_file():
+                return "PDF 首页转图失败。请用 --img 挂上可读的页图。", []
+        except (OSError, subprocess.TimeoutExpired):
+            return "PDF 首页转图失败。请用 --img 挂上可读的页图。", []
+        return _card_imgs_prepare(["PDF 第 1 页|" + str(preview)])
+
+
 def _review_entry(url):
     """验收入口 ⇒ ('deep', 网址) 本机方案页 / ('copy', 网址) 其余。纯函数。"""
     u = str(url or "").strip()
+    if _review_pdf_url(u):
+        return "pdf", u
     return ("deep", u) if _PROPOSAL_URL_RE.fullmatch(u) else ("copy", u)
 
 
@@ -19320,6 +19395,18 @@ def _review_todo_problem(todos, report=None):
                 return problem
             report('todo-reference', problem)
     return None
+
+
+# 现状记了明确决定却留开行，会让已决定停做的事继续报超期。
+# 否过按现状猜状态（r1208-3787）：只拒绝新写入的矛盾，由作者明确走关闭命令。
+def _row_drop_decided_problem(path, ack, fact):
+    text = _html_unescape_attr(fact.get("why"))
+    match = re.search(_kit_rule("ROW_DROP_DECIDED"), text)
+    if not match:
+        return None
+    reason = _clause(re.split(r"\s*[。;；·]\s*|\s*下一步[:：]", text[match.start():].lstrip("。;；· "), 1)[0], REVIEW_GOT_MAX * 2)
+    command = _write_cli("row", path, "--ack", ack, "--drop", reason)
+    return "现状写明已决定停做，行还开着。请走停做确认：\n  " + command
 
 
 def _drop_problem(reason):
@@ -22015,7 +22102,14 @@ _ONTIME_NEW = re.compile(r"[，,;；\s]*改(?:到|成)\s*(\d{1,2})[:：](\d{2})\
 ONTIME_HELP = "--on-time 只认两种写法:「赶得上」,或「赶不上:<卡在哪>,改到 HH:MM」"
 
 
-def _promise_normalize(a, checks=None, today=None):
+def _next_promise_clock(stamp, clock):
+    """从答应的分钟起取最近一班钟点（含这一分钟）。"""
+    hour, minute = map(int, clock.split(":"))
+    due = stamp.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return due if due >= stamp else due + datetime.timedelta(days=1)
+
+
+def _promise_normalize(a, checks=None, today=None, now=None):
     """--eta 带钟点 ⇒ a.eta 改成 MM-DD、钟点放 a._eta_at;改好的命令里仍是原写法。不带钟点 / 写错 ⇒ 原样(格式错交给原检查)。"""
     a._eta_at = None
     raw = str(getattr(a, "eta", None) or "").strip()
@@ -22023,8 +22117,12 @@ def _promise_normalize(a, checks=None, today=None):
     if not m or int(m[3]) > 23 or int(m[4]) > 59:
         return
     day = today or datetime.date.today()
-    a.eta = "%02d-%02d" % (int(m[1]), int(m[2])) if m[1] else day.strftime("%m-%d")
     a._eta_at = "%02d:%02d" % (int(m[3]), int(m[4]))
+    if m[1]:
+        a.eta = "%02d-%02d" % (int(m[1]), int(m[2]))
+    else:
+        now = datetime.datetime.combine(day, (now or datetime.datetime.now()).time()).replace(second=0, microsecond=0)
+        a.eta = _next_promise_clock(now, a._eta_at).strftime("%m-%d")
     if checks is not None:
         checks.original.eta, checks.original._eta_at = a.eta, a._eta_at
         checks.edits.setdefault("eta", raw)
@@ -22079,7 +22177,7 @@ def _tried_row_apply(out, a, notes, old_fact=None):
     elif untried:
         tag = _attr_set(_attr_set(tag, "data-untried", _clause(untried, 80)), "data-tried", None)
         notes.append("行和卡顶挂「没在真入口试过」牌子(之后补 --tried 自动摘)")
-    promise_attrs = ("data-eta-at", "data-eta-at-set", "data-eta-at-new", "data-ontime", "data-ontime-for", "data-ontime-why", "data-ontime-at")
+    promise_attrs = ("data-eta-at", "data-eta-at-set", "data-eta-at-new", "data-eta-at-new-due", "data-ontime", "data-ontime-for", "data-ontime-why", "data-ontime-at")
     if at:
         for name in promise_attrs:
             tag = _attr_set(tag, name, None)
@@ -22099,6 +22197,8 @@ def _tried_row_apply(out, a, notes, old_fact=None):
         tag = _attr_set(tag, "data-ontime-why", _clause(why, 60) if why else None)
         if kind == "miss":
             tag = _attr_set(tag, "data-eta-at-new", new)
+            new_due = _next_promise_clock(datetime.datetime.fromisoformat(stamp), new)
+            tag = _attr_set(tag, "data-eta-at-new-due", new_due.isoformat(timespec="minutes"))
             notes.append("赶不上答应的 %s:原钟点留着,新钟点 %s;到点前 %d 分钟再问一次" % (promise, new, ONTIME_WARN_MIN))
         else:
             notes.append("记下赶得上 %s;到点还没交验收他首屏标红" % due)
@@ -22112,11 +22212,22 @@ def _ontime_due(attrs, f, now_dt):
     if f.get("you") in ROW_YOU_MINE:
         return None                                    # 球在他那边(已交验收 / 等他拍 / 等他动手)
     m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", str(f.get("eta_raw") or ""))
-    if not m or (int(m[1]), int(m[2])) != (now_dt.month, now_dt.day):
+    if not m:
         return None
     promise, due = attrs["data-eta-at"], attrs.get("data-eta-at-new") or attrs["data-eta-at"]
-    hh, mi = (int(x) for x in due.split(":"))
-    due_dt = now_dt.replace(hour=hh, minute=mi, second=0, microsecond=0)
+    try:
+        hh, mi = map(int, due.split(":"))
+        day = _md_to_date(m[1], m[2], now_dt.date(), "near")
+        due_dt = datetime.datetime.combine(day, datetime.time(hh, mi)) if day else None
+        if attrs.get("data-eta-at-new"):
+            if attrs.get("data-eta-at-new-due"):
+                due_dt = datetime.datetime.fromisoformat(attrs["data-eta-at-new-due"])
+            elif attrs.get("data-ontime") == "miss" and attrs.get("data-ontime-at"):
+                due_dt = _next_promise_clock(datetime.datetime.fromisoformat(attrs["data-ontime-at"]), due)
+    except ValueError:
+        return None
+    if due_dt is None or due_dt.date() not in (now_dt.date(), (now_dt + datetime.timedelta(days=1)).date()):
+        return None
     warn = due_dt - datetime.timedelta(minutes=ONTIME_WARN_MIN)
     if now_dt < warn or attrs.get("data-ontime-for") == due:
         return None
@@ -22180,7 +22291,7 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
             except ValueError:
                 continue
             tag = src[ra:rb]
-            attrs = {n: _html_unescape_attr(m.group(1)) for n in ("data-eta-at", "data-eta-at-new", "data-eta-at-set", "data-ontime-for", "data-ontime-at")
+            attrs = {n: _html_unescape_attr(m.group(1)) for n in ("data-eta-at", "data-eta-at-new", "data-eta-at-new-due", "data-eta-at-set", "data-ontime", "data-ontime-for", "data-ontime-at")
                      if (m := _row_attr_pattern(n).search(tag))}
             hit = _ontime_due(attrs, f, now_dt)
             key = "%s|%s|%s" % (bp, f["ack"], hit[1] if hit else "")
@@ -22547,6 +22658,10 @@ def cmd_row(a):
     if _imgs_arg and not _review:
         checks.add("image-review", '--img 只和 --review 一起用(验收卡上放图);普通卡放图用 `board.py ask … --img <图>`\n  ⇒ 什么都没写。')
     _img_err, _imgs = _card_imgs_prepare(_imgs_arg, report=checks.add)
+    if _review and not _imgs_arg and _review_pdf_url(_url):
+        _img_err, _imgs = _review_pdf_preview(_url)
+        if _img_err:
+            checks.add("review-pdf-preview", _img_err)
     # ⭐ 1113 晚负责人(经示例-基建 #d3a9 追加):「Settlements Analytics 是个非常大的界面,我都不知道我该在哪里去看……你验收的时候本来就会去截图去看那个网页,
     #   那你为什么不把截图直接给我放到板上呢?」⇒ 入口是外部网站的验收卡,不带 --img 截图当场拒写(原来只是 lint 提醒,当晚两张照样挂上去了)。
     if _review and not _img_err and _review_img_problem(_url, _imgs):        # 1115 大扫除 D1:外部网站 + 本机方案页 / 8777 页面都要图
@@ -23074,6 +23189,12 @@ def cmd_row(a):
             checks.edits.update(push_why=None, say=" · ".join(filter(None, (say, why))))
         checks.defer("生成行和卡后，再核现状、等待条件与预计日")
         checks.finish()
+    if _drop is None and (a.say is not None or a.status is not None):
+        ra, rb, rz = _row_span(out, a.ack)
+        fact = _row_facts(out[ra:rb], out[rb:rz])
+        problem = _row_drop_decided_problem(p, a.ack, fact) if fact["open"] else None
+        if problem:
+            die(problem)
     if not _new:
         checks.before_write("image-copy")
     if _imgs and not checks.preview:
@@ -27434,7 +27555,7 @@ def _replaced_gc(now=None, rdir=None, trash=None, dry=False):
     except FileNotFoundError:
         return out
     for fn in names:
-        m = re.fullmatch(r".+\.(\d{8}-\d{6})\.html", fn)
+        m = re.fullmatch(r".+\.(\d{8}-\d{6})\.(?:html|pdf)", fn, re.I)
         if not m:
             continue
         try:
@@ -27537,23 +27658,26 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
     src = os.path.abspath(path)
     if not os.path.isfile(src):
         die("⛔ 找不到 %s" % src)
-    web = webroot or PROPOSALS_WEB
+    web = webroot or os.path.join(BP.web_root(), "proposals")
+    is_pdf = Path(src).suffix.lower() == ".pdf"
     _dst0 = os.path.join(web, os.path.basename(src))
     _clash = _publish_clash(src, _dst0, web)          # 1116:目标是别人的页 ⇒ 拒写(--replace 才盖)
     if _clash and not replace:
         die("⛔ 8777 上已经有一页 proposals/%s,内容和你这份不一样,%s —— 照发会把它盖掉(11-16 就这样盖掉过别线的页)。\n"
-            "  ⇒ 换个不会重名的文件名再发(例:%s-<你的主题>.html);\n"
+            "  ⇒ 换个不会重名的文件名再发(例:%s-<你的主题>%s);\n"
             "  ⇒ 确认就是要盖掉:加 --replace(旧的挪进 proposals/_replaced/ 留 %d 天)。\n  ⇒ 什么都没动。"
-            % (os.path.basename(src), _clash, os.path.splitext(os.path.basename(src))[0], PUBLISH_REPLACED_DAYS))
-    images = _publish_images(src, web)
+            % (os.path.basename(src), _clash, Path(src).stem, Path(src).suffix, PUBLISH_REPLACED_DAYS))
+    images = [] if is_pdf else _publish_images(src, web)
     raw = BP.read_board_bytes(src)
+    if is_pdf and not raw.startswith(b"%PDF-"):
+        die("⛔ 文件扩展名是 .pdf，但内容缺少 PDF 文件头。")
     zoom = None
-    if b"data:image/" in raw.lower():
+    if not is_pdf and b"data:image/" in raw.lower():
         original_html = raw.decode("utf-8", errors="surrogateescape")
         zoom_html = _publish_image_zoom(original_html)
         if zoom_html != original_html:
             zoom = zoom_html.encode("utf-8", errors="surrogateescape")
-    if datetime.date.today() < _PUBLISH_READABILITY_UNTIL:
+    if not is_pdf and datetime.date.today() < _PUBLISH_READABILITY_UNTIL:
         try:
             metrics = _publish_readability(_read_board_path(src, errors="ignore"))
             _board_write_event(src, "publish", [], log_path=BP.state("board-hints.log"),
@@ -27573,7 +27697,7 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
         if _clash and os.path.lexists(dst):          # 1116:--replace 盖别人的页 ⇒ 旧版先挪进 _replaced/
             _rd = os.path.join(web, "_replaced")
             os.makedirs(_rd, exist_ok=True)
-            _bk = os.path.join(_rd, "%s.%s.html" % (os.path.splitext(os.path.basename(src))[0], time.strftime("%Y%m%d-%H%M%S")))
+            _bk = os.path.join(_rd, "%s.%s%s" % (Path(src).stem, time.strftime("%Y%m%d-%H%M%S"), Path(src).suffix))
             with BP.open_board_snapshot(dst, binary=True):
                 shutil.copy2(dst, _bk)
             sys.stderr.write("⚠ 盖掉了 proposals/%s(%s);旧的挪到 %s,留 %d 天。\n" % (os.path.basename(src), _clash, _bk, PUBLISH_REPLACED_DAYS))
@@ -27631,7 +27755,7 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
     from urllib.parse import quote
     url = BP.origin() + "/proposals/" + quote(os.path.basename(src))
     missing = []
-    for m in re.finditer(r'(?:href|src)="\.\./([^"]+)"', raw.decode("utf-8", errors="ignore")):
+    for m in re.finditer(r'(?:href|src)="\.\./([^"]+)"', "" if is_pdf else raw.decode("utf-8", errors="ignore")):
         rel = m.group(1).split("?")[0]
         if not os.path.exists(os.path.join(os.path.dirname(web), rel)):
             missing.append(rel)
@@ -27655,7 +27779,7 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
             if image_code != 200:
                 die("⛔ 图片 %s 回 %s" % (image_url, image_code))
     print("✓ 已发布 → %s" % url)
-    _wall = _page_wall_of_text(path)
+    _wall = None if is_pdf else _page_wall_of_text(path)
     if _wall and not os.path.basename(path).endswith("-留档.html"):
         print("⚠ 这一页全是字:%d 字、一张图都没有,也不是方案板工具出的。要给他看的话,`ask --deep` 挂卡时会被拒。\n   ⇒ %s"
               % (_wall[0], _WALL_HOWTO))
@@ -32169,7 +32293,7 @@ def _tried_selftest():
         backdate("data-eta-at-set", "15:50")
         _launch_json_save(Path(tmp, "_said", mark + ".json"), {"t": today.isoformat() + "T15:00"})
         ns = argparse.Namespace(eta="16:30")
-        _promise_normalize(ns, today=datetime.date(2026, 12, 9))
+        _promise_normalize(ns, today=datetime.date(2026, 12, 9), now=datetime.datetime(2026, 12, 9, 15, 50))
         yield (ns.eta, ns._eta_at) == ("12-09", "16:30"), "--eta \"16:30\" ⇒ 当天", vars(ns)
         n0 = wake((16, 5))
         n1 = wake((16, 10))
@@ -32180,6 +32304,7 @@ def _tried_selftest():
         rc, msg, after, changed = run(["--ack", "r1208-a1b2", "--on-time", "赶不上:同事的笔记本还没装上新版,改到 17:30"], fresh=False)
         r = row(after)
         backdate("data-ontime-at", "16:14")
+        backdate("data-eta-at-new-due", "17:30")
         yield (rc == 0 and 'data-eta-at="16:30"' in r and 'data-eta-at-new="17:30"' in r and 'data-ontime="miss"' in r), \
             "答「赶不上…改到 17:30」⇒ 原钟点留着、新钟点另记", (rc, msg[-300:], r)
         n3, n4 = wake((16, 20)), wake((17, 11))
@@ -37552,7 +37677,7 @@ console.log(JSON.stringify(out));
             ("1113 待验收:右列推进;1114 第 3 步验收并进「要你做的」那一块(不再另排一块)", "[[b1, b3, bExternal], [b4]]" in code and "[[b1, bp, b3, bExternal, b4], []]" in code and ", ba" not in code),
             ("⛔ 不设件数上限", not re.search(r"(?:fresh|waiting|idle|doing|lines)\.slice\(", code)),
             # 1020 负责人(方案页 fs-redesign 选「换上」):白底四块、每块露 3 件、「再看 N 件」就地展开并记住、① 点了滚到那张卡、⛔ 不再在下面另画一份明细
-            ("普通块露 3 件(「要你做的」露 6 件)、多的就地展开且记住，真卡着各组同屏", "FS_SHOW = 3" in code and "if (i >= show) x.classList.add('fsx-over');" in code and "var show = itemCount == null ? (key === 'you' ? FS_SHOW_YOU : FS_SHOW) : lines.length;" in code
+            ("普通块露 3 件(「要你做的」露 6 件)、多的就地展开且记住，真卡着各组同屏", "FS_SHOW = 3" in code and "if (i >= show) x.classList.add('fsx-over');" in code and "var show = itemCount == null || key === 'you' ? (key === 'you' ? FS_SHOW_YOU : FS_SHOW) : lines.length;" in code
                  and "fsOpenSet(key, o);" in code and ".fsx-blk:not(.fsx-open) .fsx-over{display:none}" in css),
             ("① 点一件滚到那张卡", "goCard);" in code and "scrollPin(cd, 'start');" in code),   # 1114:滚动改经 scrollPin(行为见「1114 第 3 步回归 跳卡对位」)
             ("⛔ 同一批事不写两遍(四块下面不再另画明细)", "fsx-tail" not in code and "fsx-strip" not in code),
@@ -39876,8 +40001,8 @@ console.log(JSON.stringify(o));
                                        and "他不同意不做" in inspect.getsource(_wake_text) and "他同意这件不做了" in inspect.getsource(_wake_text))
         # kit:新块排顺序、不做卡字样;css 有样式
         kj, css = _kit_js, _kit.get("kit.css", "")
-        g["kit 顺序与字样"] = ("['.accept-got', '.accept-todo', '.accept-drop', '.accept-entry', '.cimgs'].forEach" in kj and "'想不做,等你定'" in kj
-                             and "tag: isDrop ? '想不做' : '待验收'" in kj and "rec.pick = '接着做';" in kj and "choice === '同意不做' && !note" in kj)
+        g["kit 顺序与字样"] = ("['.accept-got', '.accept-todo', '.accept-drop', '.accept-entry', '.cimgs'].forEach" in kj and "'建议不做,等你点头'" in kj
+                             and "tag: isDrop ? '建议不做,等你点头' : '待验收'" in kj and "rec.pick = '接着做';" in kj and "choice === '同意不做' && !note" in kj)
         g["css"] = all(("%s{" % k) in css for k in (".accept-todo", ".accept-drop", ".accept-drop-v", ".accept-got-more .accept-got-a"))
         # sw-retire:--dry-run 一个文件不动;真跑(临时目录)挪进 _retired、8777 换退场页
         d = _tfs.mkdtemp(prefix="zz-retire-")
@@ -42742,7 +42867,7 @@ var o=[card({'data-accept':'1','data-asked':'1'}),card({'data-accept':'1'}),card
 console.log(JSON.stringify({o:o,h:[ansAcceptHint('通过','','x',true),ansAcceptHint('通过','','x',false),ansAcceptHint('不通过','差一条','x',true)]}));''')
         nd = _ask1117_node(js)
         o, h = nd.get("o") or [[""] * 2] * 3, nd.get("h") or [""] * 3
-        g["kit 首屏行首你问的、去看回答"] = o[0][0] == "你问的" and o[0][1].endswith("去看回答 ↓") and o[1][0] == "待验收" and o[1][1].endswith("去验收 ↓") and o[2][0] == "想不做"
+        g["kit 首屏行首你问的、去看回答"] = o[0][0] == "你问的" and o[0][1].endswith("去看回答 ↓") and o[1][0] == "待验收" and o[1][1].endswith("去验收 ↓") and o[2][0] == "建议不做,等你点头"
         g["kit 点看过了的提示"] = "看过了" in h[0] and "验收通过" not in h[0] and "验收通过" in h[1] and "一分半后叫那条线" in h[2]
         g["kit 按钮按值记、卡头显示按钮字、写字记成没答到点上"] = all(x in kj for x in (
             "var val = el.getAttribute ? (el.getAttribute('data-val') || '') : '';", "if (val) { (rec.lab = rec.lab || {})[val] = title; title = val; }",
@@ -49595,7 +49720,7 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_sk = sub.add_parser("skill-pack", help="把正本刷进 skill 副本(#4949 打包给同事用);--check 只查不写")
     p_sk.add_argument("--check", action="store_true", help="只报漂移、不写(selftest 与 CI 用)")
     p_pub = sub.add_parser("publish", help="把方案板 / 测试单发到 8777 并回 URL(⛔ 给他看的 HTML 别用文件路径)")
-    p_pub.add_argument("path", help="任意给他看的 HTML")
+    p_pub.add_argument("path", help="给他看的 HTML 或 PDF")
     p_pub.add_argument("--replace", action="store_true", help="8777 上同名的页是别人的(内容不同、不是同一份源文件)也照盖;旧的挪进 proposals/_replaced/ 留 7 天")
     p_touch = sub.add_parser("touch", help="把板上的生成时间更新到现在(改完内容跑一下)")
     p_touch.add_argument("paths", nargs="+", help="板文件")
@@ -50347,6 +50472,10 @@ def main():
                 raise
             except Exception as _e_sy:   # noqa: BLE001 —— 同上:附加步骤自己出错不拦 touch,但要出声
                 print("  ⚠ 板顶旧话这一轮**没重算**(%s: %s)—— 报给状态板线。" % (type(_e_sy).__name__, _e_sy))
+            for _uncarded in _uncarded_user_actions(t):
+                _board_write_event(p, "touch", [], event="user-action-no-card", row=_uncarded["ack"])
+                print("  ⚠ 要你动手但没挂卡，行 %s。请关联一张卡：\n    %s"
+                      % (_uncarded["ack"], _row_card_command(p, _uncarded["ack"], "do")))
             if is_three_block(t):
                 _gen_report_wiped(p, _t_pre, t, _st_hand)
             # queue 没跑成 ⇒ 那几段没重建,沿用旧指纹(别把里面可能的手改洗成新基线)

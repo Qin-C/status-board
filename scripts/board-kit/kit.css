@@ -1254,4 +1254,9 @@ a.accept-ans-v b{font-weight:700}
 .promise-mark.promise-moved,.nx-tag.nx-amber{background:var(--warn-soft);color:var(--warn);border-color:var(--warn);font-weight:700}
 /* 1208 收卡后板顶残字:「要你的」没有作者卡了,板顶还说「等你拍 / 定…」的那一句,touch 包成 .stale-you(board.py _stale_you_apply,字不删,又有卡时拆回);板上不显示。
    否过什么、为什么:⛔ 改灰显示 —— 灰字照样会被读成「还在等我」;⛔ kit 自己按件数藏 —— 板文件和 lint 看到的仍是旧话,换个读法又露出来 */
-.stale-you{display:none !important}
+.stale-you:not([data-stale-visible]){display:none !important}
+
+/* 区头的件数在窄面板保持一行。作者提示留在板文件。 */
+.zone .n{flex-shrink:0;white-space:nowrap}
+.zone [hidden],.fsx-blk[hidden]{display:none}
+.data-through{white-space:nowrap}

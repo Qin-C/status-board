@@ -196,7 +196,7 @@ test('子板拉取：首次失败可见，后续失败标旧卡，恢复清除�
   assert.match(p.cards[0].querySelector('[data-proj-stale]').textContent, /已过期.*15:30/);
   p.setRoster(false);
   await p.poll();
-  assert.match(p.status('fetch'), /子板名单没拉到（上次成功 15:31）/);
+  assert.match(p.status('roster'), /各分线的板没读到,下面可能缺项/);
   p.setRoster(true);
   p.setChild('board');
   await p.poll();
@@ -604,7 +604,7 @@ test('首屏回答卡：红条和进展摘要同数，补卡后显示已回答',
   const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
   const { playwright, css, stamp, md, shell } = s;
   const now = Date.now(), H = 36e5, D = 864e5;
-  const titles = ['你问：旧版重启更新为什么没生效', '你 12-08 问 导出怎么恢复', '你问: 同步为什么卡住', '你问：第四件'];
+  const titles = ['12-08 18:2x 你问：旧版重启更新为什么没生效', '你 12-08 问 导出怎么恢复', '你问: 同步为什么卡住', '你问：第四件'];
   const ids = titles.map((_, i) => 'r1208-q' + i);
   const questions = titles.map((title, i) => `<div class="crow" id="row-${ids[i]}" data-status="doing" data-ack="${ids[i]}"
     data-created="${stamp(now - 3 * H)}" data-upd="${stamp(now - H)}" data-txt-at="${stamp(now - H)}" data-eta="${md(now + D)}">
@@ -639,14 +639,15 @@ test('首屏回答卡：红条和进展摘要同数，补卡后显示已回答',
   const digest = page.locator('#fsx-host-digest');
   const say = digest.locator('.fsx-dg-say');
   await page.goto('https://asked.test/overdue.html');
-  assert.equal(await alert.locator('a').textContent(), '你问的「旧版重启更新为什么没生效」过了 2 小时还没给你答案 · 不用你动手,已叫 更新线 补');
+  assert.equal(await alert.locator('a').textContent(), '你问的「旧版重启更新为什么没生效」过了 2 小时还没给你答案 · 不用你动手,这条线在补');
   assert.ok(await alert.locator('.fsx-m-red').isVisible());
   assert.match(await say.textContent(), /^你问的 1 件还没给你答案\(见上方红条\)。没有过了预计的事/);
   assert.doesNotMatch(await say.textContent(), /没有等你的/);
 
   await page.goto('https://asked.test/multiple.html');
-  assert.equal(await alert.locator('div.fsx-row').textContent(), '你问的 4 件过了 2 小时还没给你答案');
+  assert.equal(await alert.locator('div.fsx-row').first().textContent(), '你问的 4 件过了 2 小时还没给你答案 · 不用你动手,这条线在补');
   assert.deepEqual(await alert.locator('a').allTextContents(), ['「旧版重启更新为什么没生效」', '「导出怎么恢复」', '「同步为什么卡住」']);
+  assert.equal(await alert.locator('div.fsx-row').last().textContent(), '另 1 件在下面');
   assert.match(await say.textContent(), /^你问的 4 件还没给你答案/);
 
   await page.goto('https://asked.test/no-line.html');
@@ -719,7 +720,7 @@ test('他说的排最前:他亲口说的行排在「最近的进展」首位;没
   assert.equal(said.when, '', '1207 复核四轮 ⑧:「你说」行上没有字段,标题写了也不标'); assert.equal(said.tagRed, false);
   // 已挂回答卡的那件:不标「还没结论」(它在「要你做的」里等他看回答,不在进展里重复)
   assert.equal(digest.some(x => /已挂回答卡的事/.test(x.text) && /还没结论/.test(x.tag)), false);
-  assert.match(await page.locator('.fsx-dg-say').textContent(), /^没有等你的、也没有过了预计的事/);
+  assert.match(await page.locator('.fsx-dg-say').textContent(), /^上面有 1 件要你看。没有过了预计的事/);
   // ④ 台账那一行是人话
   assert.match(await page.locator('#fsx-ledger > summary').textContent(), /^全部台账 10 件，其中做完 0 件$/);
   assert.deepEqual(errors, []);
@@ -753,6 +754,10 @@ test('recent1207 最近的进展:头部一句话,红只给要你动手和过了�
     if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
     if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
     if (pathname === '/r.html') return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+    if (pathname === '/late-with-card.html') {
+      const card = '<article class="card" data-ack="ask-late-other"><div class="body"><h2 class="q">你要选哪一项？</h2></div></article>';
+      return route.fulfill({ contentType: 'text/html', body: shell(card, [rows[1]], now) });
+    }
     return route.fulfill({ json: {} });
   });
   await page.goto('https://recent1207.test/r.html');
@@ -768,7 +773,7 @@ test('recent1207 最近的进展:头部一句话,红只给要你动手和过了�
   // ① 头部只一句:最该看的那件(要你动手排在过了预计前面)+ 标红件数;没有大数字
   // 1207 复核四轮 ②:「要你签字的事」行上 data-you=do 但「要你的」里没有挂它的卡 ⇒ 不算等你、不红;只剩过了预计那件红
   // 1208 冷读:过了预计不要他动手 ⇒ 头部先说「没有等你的」,写明不用你动手;不再叫「标红」
-  assert.equal(await page.locator('.fsx-dg-say').textContent(), '没有等你的;先看「接口改造 recent1207」:过了预计 1 天,不用你动手,到点机器会催这条线。');
+  assert.equal(await page.locator('.fsx-dg-say').textContent(), '上面有 1 件要你看。先看「接口改造 recent1207」:过了预计 1 天,不用你动手,到点机器会催这条线。');
   assert.equal(await page.locator('#fsx-host-digest .fsx-num').count(), 0);
   // ② 红只给要你动手 + 过了预计:恰好 2 行红,且就是那两行
   assert.deepEqual(got.filter(x => x.late).map(x => x.tag), ['过了预计 1 天'], '琥珀的只有过了预计那件,标签直接写过了几天');
@@ -791,6 +796,8 @@ test('recent1207 最近的进展:头部一句话,红只给要你动手和过了�
   assert.equal(await page.evaluate(() => Array.from(document.querySelectorAll('.fsx-dg-rest-l a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).length), restN);
   assert.equal(await page.evaluate(() => Array.from(document.querySelectorAll('.fsx-dg-rest-l button, .fsx-dg-rest-l .fsx-more'))
     .filter(el => el.checkVisibility({ checkVisibilityCSS: true })).length), 0);
+  await page.goto('https://recent1207.test/late-with-card.html');
+  assert.match(await page.locator('.fsx-dg-say').textContent(), /^上面有 1 件要你看。先看「接口改造 recent1207」/);
   assert.deepEqual(errors, []);
 });
 
@@ -1949,16 +1956,16 @@ test('acc1208 已由 X 线验收的行:小标两态、打回写一句记成 acc-
 test('tried1208 没在真入口试过的牌子(行 + 卡顶)与答应的钟点(行上 + 首屏标红)', { timeout: 60000 }, async t => {
   const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
   const { playwright, css, stamp, md, hm, shell } = s;
-  const now = Date.now(), D = 864e5;
+  const now = new Date(2026, 11, 8, 23, 30).getTime(), D = 864e5;
   const row = (ack, eta, title, extra = '') => `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(eta)}" data-you="wait"
     data-created="${stamp(now - D)}" data-fp0="${stamp(now - D)}" data-upd="${stamp(now - 60e3)}" data-txt-at="${stamp(now - 60e3)}" ${extra}><span class="mk"></span>
     <span class="txt"><b>${title}</b><span class="why">现状:改了,还没在真入口试。下一步:今天装上看</span></span></div>`;
-  const late = now - 5 * 60e3, soon = now + 2 * 36e5, early = now - 40 * 60e3, mid = now - 10 * 60e3;
+  const late = now - 5 * 60e3, soon = now + 90 * 60e3, early = now - 40 * 60e3, mid = now - 10 * 60e3;
   const rows = [
     row('tr-untried', now + D, '点重启更新没反应 tried1208', 'data-untried="没有 Windows 机器,等同事明早装"'),
     row('tr-tried', now + D, '向导能走完 tried1208', 'data-tried="在真手机上走完向导 → 最后一页显示已连上"'),
     row('tr-late', late, '给能装的版本 tried1208', `data-eta-at="${hm(late)}"`),
-    row('tr-miss', late, '换上新版 tried1208', `data-eta-at="${hm(late)}" data-eta-at-new="${hm(soon)}" data-ontime="miss" data-ontime-why="同事的笔记本还没装上"`),
+    row('tr-miss', late, '换上新版 tried1208', `data-eta-at="${hm(late)}" data-eta-at-new="${hm(soon)}" data-ontime-at="${stamp(now)}" data-ontime="miss" data-ontime-why="同事的笔记本还没装上"`),
     row('tr-soon', soon, '晚点交的事 tried1208', `data-eta-at="${hm(soon)}"`),
     row('tr-miss2', early, '改过钟点又过了 tried1208', `data-eta-at="${hm(early)}" data-eta-at-new="${hm(mid)}" data-ontime="miss" data-ontime-why="打包机坏了"`),
   ];
@@ -1976,6 +1983,7 @@ test('tried1208 没在真入口试过的牌子(行 + 卡顶)与答应的钟点(�
     if (pathname === '/tr.html') return route.fulfill({ contentType: 'text/html', body: shell(yours, rows, now) });
     return route.fulfill({ json: {} });
   });
+  await page.clock.setFixedTime(now);
   await page.goto('https://tried1208.test/tr.html');
   await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
   const mark = (ack, sel) => page.locator(`.crow[data-ack="${ack}"] ${sel}`);
@@ -2002,6 +2010,10 @@ test('tried1208 没在真入口试过的牌子(行 + 卡顶)与答应的钟点(�
   assert.match(say, /过了答应时刻 2 件 · 不用你,机器已追/, say);
   assert.doesNotMatch(say, /标红的共/, '过了答应时刻的不算进「标红」件数:' + say);
   assert.equal(by('晚点交的事').tag || '', '', '钟点没到不红');
+  await page.clock.setFixedTime(soon + 60e3);
+  await page.reload();
+  assert.equal(await mark('tr-miss', '.promise-mark.promise-late').textContent(), '过了答应的时刻 01:00(原定 23:25)');
+
   assert.deepEqual(errors, []);
 });
 
