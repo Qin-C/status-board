@@ -56,7 +56,9 @@ const ALARM_WORKER = String.raw`
 import datetime, fcntl, json, os, re, subprocess, sys
 from pathlib import Path
 
-pending, program, config, log = map(lambda p: Path(p).expanduser(), sys.argv[1:])
+pending, program, config, log, scripts = map(lambda p: Path(p).expanduser(), sys.argv[1:])
+sys.path.insert(0, str(scripts))
+from board_paths import read_board_snapshot
 
 def record(message):
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -97,9 +99,9 @@ with (pending / '.lock').open('a') as lock:
                 env = dict(os.environ, BOARD_SKILL_UPDATE='0', BOARD_SKILL_PUBLISH='0', BOARD_NO_BRIEF='1')
                 env.pop('CLAUDE_CODE_HOST_SESSION_ID', None)
                 cmd = [sys.executable, str(program)]
-                adding = tag not in board.read_text(encoding='utf-8')
+                adding = tag not in read_board_snapshot(board)
                 if adding:
-                    if archive.is_file() and tag in archive.read_text(encoding='utf-8'):
+                    if archive.is_file() and tag in read_board_snapshot(archive):
                         delivered(job, issue, f'{ack} 行号已存在，视为已投递（留档）')
                         continue
                     # 12-08 状态板线:18:00 以后写的行当天没人核,预计日给次日。
@@ -114,7 +116,7 @@ with (pending / '.lock').open('a') as lock:
                             '--status', 'todo', '--now', now_text,
                             '--next', f'状态板线 {eta} {handoff}', '--need-you', '不用',
                             '--say=' + issue['detail'], '--eta', eta, '--eta-what', handoff]
-                elif not web.is_file() or tag not in web.read_text(encoding='utf-8'):
+                elif not web.is_file() or tag not in read_board_snapshot(web):
                     cmd += ['touch', str(board)]
                 # 依据: boards-server.py wake-alarm 的现行 120 秒写板预算，独立进程不占收尾钩子的预算。
                 if len(cmd) > 2:
@@ -124,12 +126,12 @@ with (pending / '.lock').open('a') as lock:
                         continue
                     if result.returncode:
                         detail = result.stderr.strip() or result.stdout.strip() or f'退出 {result.returncode}'
-                        if tag not in board.read_text(encoding='utf-8') or not web.is_file() or tag not in web.read_text(encoding='utf-8'):
+                        if tag not in read_board_snapshot(board) or not web.is_file() or tag not in read_board_snapshot(web):
                             raise RuntimeError(detail)
                         record(f'{ack} 已写入正本和镜像，board.py 退出 {result.returncode}: {detail}')
-                if tag not in board.read_text(encoding='utf-8'):
+                if tag not in read_board_snapshot(board):
                     raise RuntimeError(f'board.py 退出 0 但正本找不到 {ack}')
-                if not web.is_file() or tag not in web.read_text(encoding='utf-8'):
+                if not web.is_file() or tag not in read_board_snapshot(web):
                     raise RuntimeError(f'发布镜像找不到 {ack}')
                 delivered(job, issue, f"{issue['hook']} 已进板 {board.name} {ack}")
             except Exception as err:
@@ -145,7 +147,7 @@ function drainBoardIssues() {
     if (!fs.readdirSync(ALARMS).some(name => /^ntc-.*\.json$/.test(name))) return;
     const home = os.homedir();
     const config = process.env.BOARD_CONFIG || path.join(home, '.status-board', 'board-config.json');
-    const args = ['-c', ALARM_WORKER, ALARMS, BOARD_PY, config, WAKE_LOG];
+    const args = ['-B', '-c', ALARM_WORKER, ALARMS, BOARD_PY, config, WAKE_LOG, path.join(__dirname, '..', 'scripts')];
     if (process.env.BOARD_HOOK_ALARM_SYNC === '1') {
       cp.execFileSync('python3', args, { cwd: home, stdio: 'ignore' });
       return;
@@ -224,13 +226,118 @@ if (require.main === module && process.argv[2] === '--assign-degraded') {
 //   ⇒ 认板时跳过退场的板:8777 上那份是去向页(<title>…(已退场)</title>,board.py _retired_page 写的)⇒ 是退场的。读不到 ⇒ 当没退场(不误杀)。
 //   board-pane-check / board-answers-inject / ask-not-on-board / board-freshness-check 都从这里取同一个判断。
 const WEB_DIR = process.env.OWN_BOARD_WEB_DIR || path.join(os.homedir(), '.claude', 'boards-web');
+// Node 的 fs 没有 flock。macOS 用系统 Perl 的 flock，读每块板时省一次 Python 启动。
+// Perl 和写方锁的是同一个 inode。超时交给原来的读失败路径，不能退到无锁读取。
+const systemPerl = '/usr/bin/perl';
+const useSystemPerl = process.platform === 'darwin' && fs.existsSync(systemPerl);
+const perlRead = String.raw`
+use strict;
+use warnings;
+use Fcntl qw(O_RDONLY LOCK_SH LOCK_NB);
+use Errno;
+sub fail {
+    my @names = grep { $!{$_} } keys %!;
+    print STDERR ($names[0] // 'EIO'), "\n";
+    exit 1;
+}
+
+my ($mode, @args) = @ARGV;
+if ($mode eq 'retired') {
+    my ($marker, @files) = @args;
+    for my $file (@files) {
+        unless (sysopen(my $stream, $file, O_RDONLY)) {
+            print '0';
+            next;
+        } else {
+            unless (flock($stream, LOCK_SH | LOCK_NB)) {
+                print '?';
+                next;
+            }
+            my $count = sysread($stream, my $head, 400);
+            print defined($count) && index($head, $marker) >= 0 ? '1' : '0';
+        }
+    }
+    exit 0;
+}
+
+my ($file, $remaining) = @args;
+sysopen(my $stream, $file, O_RDONLY) or fail();
+flock($stream, LOCK_SH) or fail();
+binmode(STDOUT, ':raw') or fail();
+while ($remaining != 0) {
+    my $size = $remaining > 0 && $remaining < 65536 ? $remaining : 65536;
+    my $count = sysread($stream, my $chunk, $size);
+    defined($count) or fail();
+    last if $count == 0;
+    print STDOUT $chunk or fail();
+    $remaining -= $count if $remaining > 0;
+}
+`;
+
+// 其余平台继续走路径模块的共享锁，Windows 使用与写方一致的字节锁。
+const scripts = path.join(__dirname, '..', 'scripts');
+const read = [
+  'import errno, sys',
+  'sys.path.insert(0, sys.argv[1])',
+  'from board_paths import open_board_snapshot',
+  'try:',
+  '    with open_board_snapshot(sys.argv[2], binary=True) as stream:',
+  '        raw = stream.read(int(sys.argv[3]))',
+  'except OSError as exc:',
+  '    print(errno.errorcode.get(exc.errno, "EIO"), file=sys.stderr)',
+  '    sys.exit(1)',
+  'sys.stdout.buffer.write(raw)',
+].join('\n');
+
+function readBoardSnapshot(file, limit = -1) {
+  const command = useSystemPerl ? systemPerl : 'python3';
+  const args = useSystemPerl
+    ? ['-e', perlRead, '--', 'read', file, String(limit)]
+    : ['-B', '-c', read, scripts, file, String(limit)];
+  const result = cp.spawnSync(command, args, {
+    encoding: 'utf8',
+    maxBuffer: Infinity,
+    timeout: useSystemPerl ? 750 : 5000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    const detail = result.stderr.trim();
+    const error = new Error(`读板失败 ${file}: ${detail || result.signal || result.status}`);
+    if (/^E[A-Z0-9_]+$/.test(detail)) error.code = detail;
+    throw error;
+  }
+  return result.stdout;
+}
+
+const retiredTitle = '(已退场)</title>';
 function isRetiredBoard(name) {
   if (!name) return false;
   try {
-    const fd = fs.openSync(path.join(WEB_DIR, path.basename(String(name))), 'r');
-    try { const b = Buffer.alloc(400); const n = fs.readSync(fd, b, 0, 400, 0); return /\(已退场\)<\/title>/.test(b.slice(0, n).toString('utf8')); }
-    finally { fs.closeSync(fd); }
+    return readBoardSnapshot(path.join(WEB_DIR, path.basename(String(name))), 400).includes(retiredTitle);
   } catch (_) { return false; }
+}
+
+function boardRetirementCheck(names) {
+  if (!useSystemPerl) return isRetiredBoard;
+  const candidates = [...new Set(names.map(name => path.basename(String(name))))];
+  if (candidates.length < 2) return isRetiredBoard;
+  // 状态里常有同一会话的多份记录。一次取各 inode 的共享锁。
+  // 忙的板先留空，只在调用方实际需要该项时走带时限的单板读取。
+  const result = cp.spawnSync(systemPerl, ['-e', perlRead, '--', 'retired', retiredTitle,
+    ...candidates.map(name => path.join(WEB_DIR, name))], {
+    encoding: 'utf8', timeout: 750, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.error || result.status !== 0 || result.stdout.length !== candidates.length) return isRetiredBoard;
+  const states = new Map(candidates.map((name, i) => [name, result.stdout[i]]));
+  return name => {
+    const key = path.basename(String(name));
+    const state = states.get(key);
+    if (state === '0' || state === '1') return state === '1';
+    const retired = isRetiredBoard(name);
+    states.set(key, retired ? '1' : '0');
+    return retired;
+  };
 }
 
 // state 里的 own 本来就是文件名。有规范目录和同名文件时，直接走 board.py path 的首选分支，
@@ -313,9 +420,10 @@ function ownBoard(sid, cwd, { report = true, transcriptPath } = {}) {
   const readErrors = [], readErrorFiles = [];
   try {
     const st = readBoardStopState(path.join(q, 'state.json'));
-    for (const [key, entry] of Object.entries(st)) {
-      if (key.startsWith(sid + '::') && entry.own && !isRetiredBoard(entry.own)) own = entry.own;
-    }
+    const candidates = Object.entries(st).filter(([key, entry]) => key.startsWith(sid + '::') && entry?.own)
+      .map(([, entry]) => entry.own);
+    const retired = boardRetirementCheck(candidates);
+    for (const name of candidates) if (!retired(name)) own = name;
   } catch (err) {
     if (err.code !== 'ENOENT') {
       readErrors.push(`state.json: ${err.message}`);
@@ -384,4 +492,4 @@ function recheck(file, { report = true, throwOnError = true } = {}) {
   }
 }
 
-module.exports = { ownBoard, recheck, isRetiredBoard, reportBoardIssue, drainBoardIssues, readBoardStopState, alarmWording, BOARD_PY };
+module.exports = { readBoardSnapshot, ownBoard, recheck, isRetiredBoard, boardRetirementCheck, reportBoardIssue, drainBoardIssues, readBoardStopState, alarmWording, BOARD_PY };

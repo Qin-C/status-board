@@ -64,12 +64,15 @@ const ASKS_BOARD = /(状态板|板上|板里|方案板|方案页)[^。!?！？\n
 function asksBoard(prompt) { return ASKS_BOARD.test(String(prompt || '')); }
 function log(line) { try { fs.mkdirSync(path.dirname(LOG), { recursive: true }); fs.appendFileSync(LOG, new Date().toISOString() + ' ' + line + '\n'); } catch (_) {} }
 
-const { isRetiredBoard, reportBoardIssue } = require('./own-board');   // 1113:认板跳过已退场的板(见 own-board.js)
+const { readBoardSnapshot, isRetiredBoard, boardRetirementCheck, reportBoardIssue } = require('./own-board');   // 1113:认板跳过已退场的板(见 own-board.js)
 function ownBoard(sid) {                             // 与 board-pane-check.js 同一套找法:先 stop hook 学出来的 own,再 touch 的声明
   if (!sid) return null;
   try {
     const st = JSON.parse(fs.readFileSync(STATE, 'utf8'));
-    for (const k of Object.keys(st)) if (k.startsWith(sid + '::') && st[k].own && !isRetiredBoard(st[k].own)) return st[k].own;
+    const candidates = Object.entries(st).filter(([key, entry]) => key.startsWith(sid + '::') && entry?.own)
+      .map(([, entry]) => entry.own);
+    const retired = boardRetirementCheck(candidates);
+    for (const name of candidates) if (!retired(name)) return name;
   } catch (_) {}
   try {
     const lines = fs.readFileSync(WRITES, 'utf8').trim().split('\n');
@@ -301,7 +304,7 @@ function answerPresence(file, board, prefix) {
   catch (err) { queryIssue(board, prefix, '状态板答复文件检查失败', err); return null; }
 }
 function readBoard(file, board, prefix) {
-  try { return fs.readFileSync(file, 'utf8'); }
+  try { return readBoardSnapshot(file); }
   catch (err) { queryIssue(board, prefix, '状态板答复探测读板失败', err); return null; }
 }
 // 方案页按页名存答复，可能完全没有板名同名的文件。是否待收交给 board.py 判。

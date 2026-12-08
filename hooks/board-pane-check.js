@@ -30,7 +30,7 @@
 const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
 const STALE = 180;                                  // 3 次轮询都没来
 const FETCH = path.join(os.homedir(), '.status-board', 'board-server', 'last-fetch.json');
-const { isRetiredBoard, ownBoard, reportBoardIssue } = require('./own-board');
+const { readBoardSnapshot, isRetiredBoard, ownBoard, reportBoardIssue } = require('./own-board');
 const LOG = path.join(os.homedir(), '.status-board', 'board-pane-check.log');
 const PANE = path.join(os.homedir(), '.status-board', 'board-server', 'pane-fetch.json');   // 1110 面板归属:伺服记的「哪个标记的面板此刻在拉哪块板」
 // ⭐ 每次调用都记一行(0907 状态板线 case:它那轮「零注入」,而「判绿静默」「没被调用」「异常被吞」三者在
@@ -117,7 +117,7 @@ function boardByTitle(title) {
 function childParent(board) {
   if (!/^(单开|子线)-/.test(String(board || ''))) return null;
   try {
-    const src = fs.readFileSync(path.join(WEB, board), 'utf8');
+    const src = readBoardSnapshot(path.join(WEB, board));
     const m = /<div\s+class="wrap"([^>]*)>/.exec(src); if (!m) return null;
     const p = /\sdata-parent="([^"]*)"/.exec(m[1]);
     const v = p ? p[1].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim() : '';

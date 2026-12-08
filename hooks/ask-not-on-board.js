@@ -48,7 +48,7 @@ const FILL = /等你|要你|需要你|请你|麻烦你|你|我|的|了|一下|�
 const ASK_OVERLAP = 0.35;
 const RECENT_CARD_MIN = 30; // 依据: 1027 的历史配对窗口，未获定值批准；命中记待核对件数。
 const { createHash } = require('node:crypto');
-const { isRetiredBoard, ownBoard, reportBoardIssue } = require('./own-board');
+const { readBoardSnapshot, isRetiredBoard, ownBoard, reportBoardIssue } = require('./own-board');
 function ownBoardName(input) {
   try {
     const board = path.basename(ownBoard(input.session_id, input.cwd, { transcriptPath: input.transcript_path }));
@@ -60,7 +60,7 @@ function ownBoardName(input) {
   }
 }
 function zoneHtml(board) {
-  let s; try { s = fs.readFileSync(path.join(WEB, board), 'utf8'); } catch (_) { return null; }
+  let s; try { s = readBoardSnapshot(path.join(WEB, board)); } catch (_) { return null; }
   const m = /<div class="zone"[^>]*>\s*<h2>\s*要你的/.exec(s); if (!m) return null;
   const rest = s.slice(m.index + 10), n = /<div class="zone"/.exec(rest);
   return n ? s.slice(m.index, m.index + 10 + n.index) : s.slice(m.index);
@@ -190,7 +190,7 @@ function turnChats(tp) {
 function chatNote(input) {
   const sid = input.session_id; if (!sid || !input.transcript_path) return;
   const board = ownBoardName(input); if (!board) return;
-  let html; try { html = fs.readFileSync(path.join(WEB, board), 'utf8'); } catch (_) { return; }
+  let html; try { html = readBoardSnapshot(path.join(WEB, board)); } catch (_) { return; }
   const f = chatsRec(sid); let r = {}; try { r = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_) {}
   const told = new Set(r.told || []), pending = new Set(r.pending || []);
   const fresh = turnChats(input.transcript_path).filter((c) => !told.has(c) && html.indexOf(c) < 0);
@@ -204,7 +204,7 @@ function chatPrompt(sid) {
   if (!r || !r.pending || !r.pending.length) return;
   const p = r.pending; r.pending = []; try { fs.writeFileSync(f, JSON.stringify(r)); } catch (_) {}
   if (Date.now() - (r.t || 0) > 3 * 864e5) return;
-  let html = ''; try { html = fs.readFileSync(path.join(WEB, r.board), 'utf8'); } catch (_) {}
+  let html = ''; try { html = readBoardSnapshot(path.join(WEB, r.board)); } catch (_) {}
   const left = p.filter((c) => html.indexOf(c) < 0); if (!left.length) return;
   log(`chat-prompt sid=${String(sid).slice(0, 8)} board=${r.board} shown=${left.join(',')}`);
   process.stdout.write('💬 上一轮你用 lark-cli 读过 / 发过这几个群,板「' + r.board + '」上没有哪一行登记它们:' + left.join('、') + '\n'

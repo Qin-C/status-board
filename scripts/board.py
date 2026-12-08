@@ -115,7 +115,7 @@ def _kit_refs(web=None, boards=None):
     refs = set()
     for path in sorted(files):
         try:
-            src = Path(path).read_text(encoding="utf-8")
+            src = _read_board_path(path)
         except (OSError, UnicodeError) as e:
             errors.append(f"{path}: {e}")
             continue
@@ -559,8 +559,7 @@ class _WriteChecks:
         return getattr(self, "_outer_err", None) or sys.__stderr__ if sys.stderr is self.path_messages else sys.stderr
 
     def read_board(self, path):
-        with _locked_board(self.retired or path) as fh:
-            return _board_read(fh)
+        return _read_board_path(self.retired or path)
 
     def archive(self, path):
         archive = _archive_path(path)
@@ -1039,7 +1038,7 @@ def die(msg):
 
 def sync(path, kit, quiet=False):
     """把外壳刷成最新版,内容原样保留。幂等。"""
-    with open(path, encoding="utf-8") as f:
+    with BP.open_board_snapshot(path) as f:
         src = f.read()
 
     # ⚠ 先确认结构认得出来,认不出就**拒绝动它** —— 一个「尽力而为」的 sync
@@ -1741,7 +1740,7 @@ def _print_pending_notes(src):
 
 def _print_board_pending_notes(path):
     try:
-        with open(path, encoding="utf-8") as fh:
+        with BP.open_board_snapshot(path) as fh:
             _print_pending_notes(fh.read())
     except (OSError, UnicodeError):
         pass
@@ -1813,7 +1812,7 @@ def cmd_digest():
     seen = set()
     for path in web_paths + all_boards(skipped):
         try:
-            with open(path, encoding="utf-8") as fh:
+            with BP.open_board_snapshot(path) as fh:
                 key = os.fstat(fh.fileno())
                 inode = key.st_dev, key.st_ino
                 if inode in seen:
@@ -2614,13 +2613,39 @@ _OBS_DONE_RE = re.compile(r"(?:已(?:经)?|都|并)(?:做完|修好|修完|改�
 _OBS_LEFT_RE = re.compile(r"还差|没做完|未完成|还没(?:做|改|修|上线)|剩下|待办|卡在")
 
 
+_OBS_WAIT_RE = re.compile(
+    r"试跑|观察(?:期|到|满|一下|几天|[一二三四五六七八九十\d]+天|.{0,6}(?:率|数|效果|表现))"
+    r"|(?:复量|再量|再看|盯|回放).{0,12}(?:率|量|数|日志|样本|告警|指标|效果)"
+    r"|(?:攒|积累).{0,12}(?:样本|数据|日志|记录|次数)|定时.{0,10}(?:跑一轮|跑满|验证)"
+    r"|跑满.{0,12}(?:样本|数据|条数|有数)|(?:再算|复算).{0,5}(?:占比|失败率|用量)"
+    r"|满(?:[一二三四五六七八九十\d]+\s*[天周]|第一天)(?:再(?:看|比|算)|看净增)"
+    r"|看满.{0,14}(?:增长|失败率)|只记满.{0,18}命中数"
+)
+_OBS_DURATION_RE = re.compile(r"满(?:一周|[一二三四五六七八九十\d]+\s*天)[。.!！]?")
+_OBS_DELIVERY_RE = re.compile(
+    r"自测|全套测试|跑全套|找人|看截图|换上(?!后)|交付|(?:交|再)验收|提交|提审|改完|修完|写完|做完|补齐|评审|审批|审核|合入|上线|部署"
+)
+
+
+def _is_observation_wait(wait_for):
+    """只认带观察行为或单独观察时长的日子等待，混有交付动作时不拆。"""
+    wf = _html_unescape_attr(wait_for or "")
+    if not _WAIT_DATE_PREFIX.match(wf):
+        return False
+    reason = _WAIT_DATE_PREFIX.sub("", wf).strip()
+    reason = re.sub(r"^\d{1,2}[-/]\d{1,2}(?!\d)[\s,，:：]*", "", reason)
+    return not _OBS_DELIVERY_RE.search(reason) and bool(
+        _OBS_WAIT_RE.search(reason) or _OBS_DURATION_RE.fullmatch(reason)
+    )
+
+
 def _obs_held_rows(facts):
     """已经做完、只为观察期挂着的行 ⇒ [(行标签, 等的日子)]。纯函数。见上。"""
     out = []
     for f in facts or ():
         if not f.get("open") or f.get("st") not in ("blocked", "todo", "watch") or f.get("you") in _BALL_HIS:
             continue
-        if not _WAIT_DATE_PREFIX.match(_html_unescape_attr(f.get("wait_for") or "")):
+        if not _is_observation_wait(f.get("wait_for")):
             continue
         first = re.split(r"[。；;\n]", re.sub(r"^\s*现状\s*[:：]\s*", "", _html_unescape_attr(f.get("why") or "").strip()), maxsplit=1)[0]
         if _OBS_DONE_RE.search(first) and not _OBS_LEFT_RE.search(first):
@@ -2633,12 +2658,12 @@ def _obs_held_warns(facts):
     if not rows:
         return []
     return ["「你交代的」有 %d 行活已经做完、只为观察期挂着 —— 当轮交付,观察期单独一行:"
-            "`row --ack <行> --review …`(行上写着「日子:…」的,交付时机器自动拆出「观察期:…」一行等那天)\n%s"
+            "`row --ack <行> --review …`(行上写明等观察的,交付时机器自动拆出「观察期:…」一行等那天)\n%s"
             % (len(rows), "\n".join("      · %s(等到 %s)" % x for x in rows[:10]))]
 
 
 def _obs_split_off(src, ack, today=None, before=None, wait_for=None, eta=None, line=None):
-    """交付(row --review)的这一行还挂着观察期(等的是「日子:…」、那天还没过)⇒ 拆成单独一行「观察期:…」等那天,原行拿掉等待照常交验收。
+    """交付(row --review)的这一行还挂着观察期(等的是明确的观察事项、那天还没过)⇒ 拆成单独一行「观察期:…」等那天,原行拿掉等待照常交验收。
     纯函数:返回 (新文本, (新行号, 给写板线的一句) 或 None)。拆不成(结构认不出 / 契约不过)⇒ 原样返回 None,照旧交付(不拦)。
     before = 这次命令改之前的板(交付那一步会把「在等」清掉,要从改之前读);wait_for / eta = 这次命令里写的(优先);
     line = 这块板的线名(观察行写明到时谁来核)。要在验收分流之后调:原行上有 data-accept-by ⇒ 验收归那条线,观察行照实写。"""
@@ -2649,11 +2674,11 @@ def _obs_split_off(src, ack, today=None, before=None, wait_for=None, eta=None, l
         return src, None
     tag = (before or src)[a:b]
     f = _row_facts(tag, (before or src)[b:z], today)
-    wf = _html_unescape_attr(wait_for if wait_for and _WAIT_DATE_PREFIX.match(str(wait_for)) else (f.get("wait_for") or ""))
+    wf = _html_unescape_attr(wait_for if wait_for is not None else (f.get("wait_for") or ""))
     eta_raw = str(eta or f.get("eta_raw") or "")
     m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", eta_raw.strip())
     eta_d = _md_to_date(m.group(1), m.group(2), today, "near") if m else None
-    if not _WAIT_DATE_PREFIX.match(wf) or not eta_d or eta_d < today:
+    if not _is_observation_wait(wf) or not eta_d or eta_d < today:
         return src, None
     title = _clause(re.sub(r"^\s*你[^:：]{0,16}[:：]\s*", "", _html_unescape_attr(f.get("title") or ack)) or ack, 40)   # 「你 12-01 说:」不搬:观察行不是他又说了一件
     wait = _WAIT_DATE_PREFIX.sub("", wf).strip()
@@ -3120,7 +3145,7 @@ def cmd_pause(a):
     p = os.path.abspath(_strip_file_scheme(a.path))
     if not os.path.isfile(p):
         die("板文件不存在:%s" % p)
-    s = open(p, encoding="utf-8").read()
+    s = _read_board_path(p)
     m = _PARENT_DECL_RE.search(_mask_noncontent(s))
     if not m:
         die('这块板找不到 <div class="wrap">,没处落暂停标记 —— 什么都没写。')
@@ -3241,7 +3266,7 @@ def cmd_recheck(a):
     res = []
     for p in paths:
         try:
-            src = open(p, encoding="utf-8").read()
+            src = _read_board_path(p)
         except OSError as e:
             if not a.all:
                 die("读不到 %s:%s" % (p, e))
@@ -3272,7 +3297,7 @@ def cmd_recheck(a):
         if pz:
             print("⏸ 这条线暂停过:%s。现在重开了,下面这些先逐行清,其余没做完的 `board.py rows` 看。" % _paused_label(pz))
         try:                                  # 1120:他首屏标红的「真卡着」照印(长期盯着的行 _recheck_rows 不看,见 _stuck_red_lines)
-            _sr = _stuck_red_lines(open(p, encoding="utf-8").read(), now=now)
+            _sr = _stuck_red_lines(_read_board_path(p), now=now)
         except Exception as e:                # noqa: BLE001
             _sr = ["⚠ 算不出他首屏的「真卡着」(%s: %s)" % (type(e).__name__, e)]
         if _sr and not (pz and a.all) and not a.quiet:
@@ -4096,7 +4121,7 @@ def lint(path):
     if _bad:
         errors.append(_bad)
 
-    with open(path, encoding="utf-8") as f:
+    with BP.open_board_snapshot(path) as f:
         s_raw = f.read()
     errors.extend(_card_img_blank_errors(s_raw))
     errors.extend(_collected_card_errors(s_raw, os.path.basename(path)))
@@ -6178,7 +6203,9 @@ def _kit_preflight(paths, kit):
                 # ⛔⛔ 0928:必须 copy2(连修改时间一起拷)—— 真 sync 写完会把修改时间还回原值;
                 #   副本若用 copyfile,修改时间变成「现在」,换 kit 后内容指纹对不上 ⇒ 每块板都被「改了内容没更新 data-gen」冤枉。
                 #   第一次真换 kit 就把 13 块板全拦了(0926 那次能过,只因为那天 kit 没变、副本里的 sync 什么都没写)。
-                shutil.copy2(p, a_); shutil.copy2(p, b_)
+                with BP.open_board_snapshot(p, binary=True):
+                    shutil.copy2(p, a_)
+                shutil.copy2(a_, b_)
                 with _cl.redirect_stdout(io.StringIO()), _cl.redirect_stderr(io.StringIO()):
                     e0, _w0 = lint(a_)
                     sync(b_, kit, quiet=True)
@@ -6231,8 +6258,7 @@ def cmd_new(name, repo, parent=None, parent_row=None):
         body = _set_parent_decl(body, _par, parent_row)
     kit = read_kit_checked()
     head = re.sub(r"<title>.*?</title>", "<title>%s</title>" % title, kit["head.html"], flags=re.S)
-    with _locked_board(path, create=True) as f:
-        _board_replace(f, head + "<style>\n</style>\n" + body)
+    _create_board(path, head + "<style>\n</style>\n" + body)
     sync(path, kit)
     _brief("new")                      # ⛔ 摘要在判定行**之前**;判定行永远最后一行
     print(_markup_hint())
@@ -6360,7 +6386,7 @@ def _is_board_file(path, source=None):
     if _derived_copy(os.path.basename(path)):
         return False
     try:
-        h = _mask_noncontent(source if source is not None else open(path, encoding="utf-8").read())   # ⚠ kit 自己的 script/style 里就有 data-gen 字样,必须先蒙掉
+        h = _mask_noncontent(source if source is not None else _read_board_path(path))   # ⚠ kit 自己的 script/style 里就有 data-gen 字样,必须先蒙掉
     except OSError:
         return True
     t = re.search(r"<title>(.*?)</title>", h, re.S)
@@ -6372,8 +6398,7 @@ def _is_board_file(path, source=None):
 def _same_bytes(a, b):
     """字节相同吗。读不了一律当「不相同」—— fail-closed。"""
     try:
-        with open(a, "rb") as fa, open(b, "rb") as fb:
-            return fa.read() == fb.read()
+        return BP.read_board_bytes(a) == BP.read_board_bytes(b)
     except OSError:
         return False
 
@@ -6429,7 +6454,7 @@ def _derived_hist_file(canon):
 def _derived_hist_add(canon):
     """记下正本 .queue.json 此刻内容的指纹(最近 300 个)。副本若是其中之一 ⇒ 它只是正本的某个旧版本,接回不丢东西。"""
     try:
-        h = hashlib.sha256(open(canon, "rb").read()).hexdigest()[:16]
+        h = hashlib.sha256(BP.read_board_bytes(canon)).hexdigest()[:16]
         f = _derived_hist_file(canon)
         try:
             xs = json.load(open(f, encoding="utf-8"))
@@ -6453,7 +6478,7 @@ def _derived_pristine(canon, other):
     ⭐ 1020 晚 Harness 扫(示例-投流 19:45 手动 adopt --discard 了 4 次):.queue.json 没有盖戳指纹,
       `_pristine_snapshot` 对它永远答「不是」⇒ 桌面端新建工作目录时拷过去的旧副本一律被当成「改过」⇒ touch 卡住。"""
     try:
-        h = hashlib.sha256(open(other, "rb").read()).hexdigest()[:16]
+        h = hashlib.sha256(BP.read_board_bytes(other)).hexdigest()[:16]
         try:
             if h in (json.load(open(_derived_hist_file(canon), encoding="utf-8")) or []):
                 return True
@@ -6477,7 +6502,7 @@ def _pristine_snapshot(canon, other):
     if str(other).endswith(DERIVED_SUFFIX):
         return _derived_pristine(canon, other)
     try:
-        t = open(other, encoding="utf-8").read()
+        t = _read_board_path(other)
         g = re.search(r'data-genhash="([0-9a-f]+)"', t)
         if not g or _content_fingerprint(t) != g.group(1):
             return False                     # 盖戳之后被改过(或从没盖过)⇒ 可能有真改动,交给人
@@ -6728,7 +6753,7 @@ def _prune_apply(p, src, moves, kit, when, before=None, archive_rows=None):
     ap = _archive_path(p)
     slug = os.path.basename(p)[:-5]
     before = src if before is None else before
-    a_src = open(ap, encoding="utf-8").read() if os.path.exists(ap) else None
+    a_src = _read_board_path(ap) if os.path.exists(ap) else None
     if a_src is not None and ARCHIVE_BEGIN not in a_src:
         die("留档页 %s 找不到 ARCHIVE 标记 —— 没敢动,板上也没剪。" % ap)
     had = set()
@@ -6782,8 +6807,7 @@ def _prune_apply(p, src, moves, kit, when, before=None, archive_rows=None):
                 raise _BoardWriteConflict(_BOARD_CONFLICT)
             die(_BOARD_CONFLICT + " —— 板和留档页都没写。再跑一次。")
         if archive is None:
-            with _locked_board(ap, create=True) as archive:
-                _board_replace(archive, a_out)
+            _create_board(ap, a_out)
         elif a_out != a_src:
             _board_replace(archive, a_out)
         _board_replace(board, _maintenance_genhash(before, out, mtime=os.fstat(board.fileno()).st_mtime))
@@ -6855,7 +6879,7 @@ def cmd_unprune(path, acks, unmerge=False):
     if not ap or not os.path.exists(ap):
         die("%s 没有留档页,没东西可搬回。" % os.path.basename(p))
     board_path = (checks.retired or p) if checks else p
-    b_src, a_src = open(board_path, encoding="utf-8").read(), open(ap, encoding="utf-8").read()
+    b_src, a_src = _read_board_path(board_path), _read_board_path(ap)
     try:
         b_out, a_out, total, missing = _unprune_texts(b_src, a_src, acks, unmerge=unmerge)
     except ValueError as e:
@@ -6885,7 +6909,7 @@ def cmd_unprune(path, acks, unmerge=False):
 def cmd_prune(path, dry=False, quiet=False, now=None):
     import datetime
     p = assert_canonical(path)
-    src = open(p, encoding="utf-8").read()
+    src = _read_board_path(p)
     _now = time.time() if now is None else now          # 1116:每天一次的全机收(_prune_sweep_daily)与自检传同一个 now
     moves, kept = _prune_plan(src, _ack_store_for(p), int(_now * 1000), datetime.date.fromtimestamp(_now),
                               owed=_owe_open_rows(os.path.basename(p)))
@@ -6921,8 +6945,8 @@ PRUNE_SWEEP_S = 86400   # 依据: prune 的判据按天算(做完 ≥ ARCHIVE_DA
 
 def _prune_reconcile(path, before, moves, now):
     """否过什么、为什么：把计划搬的数量当实收会掩盖归档页或原板漏写。"""
-    after = Path(path).read_text(encoding="utf-8")
-    archived = Path(_archive_path(path)).read_text(encoding="utf-8")
+    after = _read_board_path(path)
+    archived = _read_board_path(_archive_path(path))
     _, start, end = archived.partition(ARCHIVE_BEGIN)
     box, stop, _ = end.partition(ARCHIVE_END)
     if not (start and stop):
@@ -6972,7 +6996,7 @@ def _prune_sweep_daily(now=None, stamp=None, boards=None, dry=False, *, deadline
         if not fn.endswith(".html") or fn.endswith("-留档.html") or fn.startswith("_"):
             continue
         try:
-            src = open(p, encoding="utf-8").read()
+            src = _read_board_path(p)
             moves, _kept = _prune_plan(src, _ack_store_for(p), int(now * 1000), datetime.date.fromtimestamp(now),
                                        owed=_owe_open_rows(fn))
             if not moves:
@@ -7318,7 +7342,7 @@ def _page_wall_of_text(path):
       `publish` 的提示被 `| grep` 滤掉,`ask --deep` 不看页面 ⇒ 一路全绿。
     ⚠ 表格不算图(那两页正是大宽表);以图为主的对照页 / 快审页(有 <img> / <svg>)不归这条管。"""
     try:
-        h = open(path, encoding="utf-8", errors="replace").read()
+        h = _read_board_path(path, errors="replace")
     except (OSError, TypeError):
         return None
     if 'content="plan.py"' in h[:4000]:
@@ -7471,7 +7495,7 @@ def _deep_card_only_hint(deep, why, how):
         return ""
     try:
         pl = _board_plan_module()
-        source = pl.page_source(Path(PROPOSALS_WEB, page).read_text(encoding="utf-8"))
+        source = pl.page_source(_read_board_path(Path(PROPOSALS_WEB, page)))
         missing = _deep_card_missing(pl.coldread_text(pl.parse_doc(source)), why, how) if source else []
     except (OSError, ImportError, AttributeError, ValueError):
         return ""
@@ -7490,7 +7514,7 @@ def _plan_page_decisions(deep):
     page = _urlparse.unquote(m.group(1))
     try:
         pl = _board_plan_module()
-        html_ = open(os.path.join(PROPOSALS_WEB, page), encoding="utf-8").read()
+        html_ = _read_board_path(os.path.join(PROPOSALS_WEB, page))
         r = pl._region(html_, pl.SRC_OPEN, pl.SRC_CLOSE)
         if r is None:
             return page, None
@@ -9644,7 +9668,7 @@ def cmd_answers(a):
     """⭐ 1006:打印这块板上还没消化的回答(他在卡 / 方案页上直接点的)。`--mark` 才改答案记录(只标方案页的题和机器卡)。
     1020 晚:印出来的那几条记成「AI 看过了」(answer 收卡时要用)。"""
     p = assert_canonical(a.path)
-    s = open(p, encoding="utf-8").read()
+    s = _read_board_path(p)
     name = os.path.basename(p)
     page = getattr(a, "page", None)
     if page is not None and (os.path.basename(page) != page or not BP.answers_file_name(page)):
@@ -10114,7 +10138,7 @@ def _owe_late(page, cid, rec, bpath, now=None):
         _, closed = _answer_settlements(None)
         row = ((closed.get((page, cid)) or {}).get("evidence") or {}).get("row")
     try:
-        src = open(bpath, encoding="utf-8").read()
+        src = _read_board_path(bpath)
     except OSError:
         src = ""
     out, events = _owe_plan(board, src, src, {(page, cid): rec}, [row] if row else [], card=cid, now=now, kind_src="late")
@@ -10147,7 +10171,7 @@ def _owe_reconcile(state=None, web=None):
     def load(name):
         if name not in boards:
             try:
-                with open(os.path.join(web, name), encoding="utf-8") as fh:
+                with BP.open_board_snapshot(os.path.join(web, name)) as fh:
                     boards[name] = fh.read()
             except OSError:
                 boards[name] = None
@@ -10194,7 +10218,7 @@ def _owe_stats(now=None, events=None, web=None):
         name = o["board"]
         if name not in cache:
             try:
-                with open(os.path.join(web, name), encoding="utf-8") as fh:
+                with BP.open_board_snapshot(os.path.join(web, name)) as fh:
                     cache[name] = fh.read()
             except OSError:
                 cache[name] = ""
@@ -10825,7 +10849,7 @@ def _accept_pending_retry(now=None, sess_dir=None, dry=False, *, deadline=None):
         e = d[k]
         _sweep_progress("accept-retry", after=k)
         try:
-            src = open(e.get("path") or "", encoding="utf-8").read()
+            src = _read_board_path(e.get("path") or "")
         except OSError:
             src = None
         if now - float(e.get("tried") or 0) < WAKE_RETRY_S:   # 11-28:投过没投成的 5 分钟内不再试(负载高时每轮重投 = 重复知会);认不出主人的照旧认出了就投
@@ -10988,7 +11012,7 @@ def _accept_late_sweep(adir, woken, now, dry=False, sess_dir=None, *, clean_hist
         if not os.path.isfile(bpath):            # 方案页的题不归这里(验收卡只在板上)
             continue
         try:
-            src = open(bpath, encoding="utf-8").read()
+            src = _read_board_path(bpath)
         except OSError:
             continue
         last = {e.get("id"): e.get("rec") for e in cons if e.get("page") == page}
@@ -11072,7 +11096,7 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
     1115 sw-drop:「不做了,同意吗」卡上点「同意不做」走同一条路,只是结论写成「不做了」并引用他那次点击。"""
     if choice not in _ACCEPT_YES:
         return False
-    src = open(board_path, encoding='utf-8').read()
+    src = _read_board_path(board_path)
     card = _accept_card(src, card_ack)
     try:
         rec = (_answers_raw(os.path.basename(board_path)) or {}).get(card_ack) or {}
@@ -11122,7 +11146,7 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
     except (SystemExit, OSError, ValueError):
         return False
     # 写入和消费已成功时,即使随后 touch 或通知报错也不能再次叫醒或重收。
-    if _accept_card(open(board_path, encoding='utf-8').read(), card_ack) is not None:
+    if _accept_card(_read_board_path(board_path), card_ack) is not None:
         return False
     tail = '%s 他 %s %s' % (_accept_title(title), _ans_when(rec.get('ts')), '同意不做,已收成不做了' if _drop else '看过了' if _asked else '验收通过')   # 1113:原来按 30 字硬截,截出「(你 11-」半截括号
     if _small:                               # 1116 小修卡:一张卡几件 ⇒ 知会里列全
@@ -11533,7 +11557,7 @@ class _BoardScan:
 
     def read(self, bp):
         """→ (原文, 签名);读的前后文件身份不一致(读的同时被写)⇒ 签名 None,本轮不用也不存缓存。"""
-        with open(bp, "rb") as fh:
+        with BP.open_board_snapshot(bp, binary=True) as fh:
             before = _stat_sig(os.fstat(fh.fileno()))
             raw = fh.read()
             after = _stat_sig(os.fstat(fh.fileno()))
@@ -12037,7 +12061,7 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
                 pp = _child_parent_path(bp, _child_parent_of(bp), boards)
                 try:
                     if pp:
-                        sid, line = _wake_chase_owner(pp, open(pp, encoding="utf-8").read(), state, writes, live, titles, sessions)
+                        sid, line = _wake_chase_owner(pp, _read_board_path(pp), state, writes, live, titles, sessions)
                 except OSError:
                     line = None
         else:
@@ -12068,7 +12092,7 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
                         continue
                     if bp not in current_rows:
                         try:
-                            rows = _yours_zone_rows(Path(bp).read_text(encoding="utf-8"), today=today) or {}
+                            rows = _yours_zone_rows(_read_board_path(bp), today=today) or {}
                             current_rows[bp] = {f["ack"]: f for f in rows.get("facts", [])}
                         except (OSError, ValueError) as e:
                             complete = False
@@ -12604,7 +12628,7 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
     for path in glob.glob(os.path.join(web, "*.html")):
         name = os.path.basename(path)
         try:
-            src = Path(path).read_text(encoding="utf-8")
+            src = _read_board_path(path)
         except (OSError, UnicodeError):
             continue
         pages = {name, *_answers_proposal_pages(src), *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)}
@@ -12811,7 +12835,7 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
     if proposal_due:                                 # 方案页 ⇒ 找挂着它的板(只在有方案页的回答时才扫全部板)
         for f in glob.glob(os.path.join(web, "*.html")):
             try:
-                src = open(f, encoding="utf-8").read()
+                src = _read_board_path(f)
             except OSError:
                 continue
             if (proposal_due.intersection(_answers_proposal_pages(src))
@@ -12834,7 +12858,7 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
         bpath = boards[bname]
         _sweep_progress("answers", after=bname)
         try:
-            src = open(bpath, encoding="utf-8").read()
+            src = _read_board_path(bpath)
         except OSError:
             continue
         pend = _answers_pending(src, bname, _answers_map(bpath, src), now=now)
@@ -12876,7 +12900,7 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
                         locked_ids.add((x['page'], x['id']))
                 if done_ids:
                     try:
-                        src = open(bpath, encoding="utf-8").read()
+                        src = _read_board_path(bpath)
                     except OSError:
                         continue
                 if done_ids or locked_ids:
@@ -14379,15 +14403,15 @@ def _answer_why_check(f, why):
 
 
 @contextmanager
-def _locked_board(path, *, blocking=True, create=False, retry=False):
+def _locked_board(path, *, blocking=True, retry=False):
     """正本与面板硬链共享 inode 锁。锁等待期间文件若被换掉，旧 fd 不再可写。"""
-    with open(path, "x+b" if create else "r+b") as fh:
-        BP.lock_fd(fh.fileno(), blocking=blocking)
-        if not os.path.samestat(os.fstat(fh.fileno()), os.stat(path)):
-            if retry or _CURRENT_WRITE.get() is not None:
-                raise _BoardWriteConflict(_BOARD_REPLACED)
-            die(_BOARD_REPLACED + " —— 什么都没写。")
-        yield fh
+    with open(path, "r+b") as fh:
+        with BP.board_write_lock(fh.fileno(), blocking=blocking):
+            if not os.path.samestat(os.fstat(fh.fileno()), os.stat(path)):
+                if retry or _CURRENT_WRITE.get() is not None:
+                    raise _BoardWriteConflict(_BOARD_REPLACED)
+                die(_BOARD_REPLACED + " —— 什么都没写。")
+            yield fh
 
 
 @contextmanager
@@ -14407,6 +14431,10 @@ def _locked_machine_board(path, command):
         yield fh
 
 
+def _read_board_path(path, *, errors="strict"):
+    return BP.read_board_snapshot(path, errors=errors)
+
+
 def _board_read(fh):
     fh.seek(0)
     return fh.read().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
@@ -14417,6 +14445,17 @@ def _board_replace(fh, text):
     fh.write(text.encode("utf-8"))
     fh.truncate()
     fh.flush()
+
+
+def _create_board(path, text):
+    """只发布新板，写完整再挂名；已存在的板及其硬链接原样保留。"""
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix=".board-new-", dir=os.path.dirname(os.path.abspath(path))) as folder:
+        draft = os.path.join(folder, "board.html")
+        with open(draft, "xb") as stream:
+            stream.write(text.encode("utf-8"))
+        os.link(draft, path)
 
 
 def _verify_written_cards(p, cards, *, fh=None):
@@ -14535,7 +14574,7 @@ def _work_snapshot(path, src):
         if name == board or not _work_ref(name + "#source"):
             continue
         try:
-            with open(os.path.join(web, name), encoding="utf-8") as fh:
+            with BP.open_board_snapshot(os.path.join(web, name)) as fh:
                 sources[name] = fh.read()
         except (OSError, UnicodeError):
             continue
@@ -14969,7 +15008,7 @@ def _path_lookup(root, name):
         if not fn.endswith(".html") or fn == "_index.html":
             continue
         fp = os.path.join(bdir, fn)
-        m = re.search(r"<title>(.*?)</title>", open(fp, encoding="utf-8", errors="ignore").read(), re.S)
+        m = re.search(r"<title>(.*?)</title>", _read_board_path(fp, errors="ignore"), re.S)
         if m and m.group(1).strip().lower() == want:
             return fp
     return None
@@ -15522,7 +15561,7 @@ def _split_running_codex_rows(src, out, board, rows):
     archive = _archive_path(board)
     taken = []
     try:
-        with open(archive, encoding="utf-8") as fh:
+        with BP.open_board_snapshot(archive) as fh:
             taken = re.findall(r'\bdata-ack="([^"]*)"', fh.read())
     except FileNotFoundError:
         pass
@@ -15761,7 +15800,7 @@ def _answer_plan(a, p, s, why_rows, checks):
 def _answer_left_on_board(path, ack, original=None, planned=None):
     """写盘之后 touch 或别的进程可能再次改板；清回答记录之前核对卡与标记。"""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with BP.open_board_snapshot(path) as fh:
             src = fh.read()
     except (OSError, UnicodeError) as e:
         print("  ⛔ 已写，但复核板失败，保留回答记录(退出码 3):%s" % e)
@@ -15927,7 +15966,7 @@ def _answer_clear_queue(a, p, src):
 def _answer_finish_hints(a, p, notes):
     # 1007 F:这张卡没挂行(`ask --row` 挂的、按卡号找到行的都不算;--no-row 是作者明说不动行)⇒ 提示一句,印在最后免得被 touch 的输出淹掉
     if any("没链到「你交代的」里的行" in x for x in notes):
-        for _l in _answer_rows_hint(p, open(p, encoding="utf-8").read()):
+        for _l in _answer_rows_hint(p, _read_board_path(p)):
             print(_l)
     if not a.done:                                   # 1008 D:只提示,不改退出码
         for _l in _answer_later_hint(a.res, p):
@@ -16441,7 +16480,7 @@ def _parent_problem(child_path, parent, row=None, boards=None):
         return ("父板 %s 找不到:不在任何仓的 .claude/boards/ 里(退场了、拼错了,或还没建)。" % par), None
     if row:
         try:
-            _row_span(open(hit, encoding="utf-8", errors="replace").read(), row)
+            _row_span(_read_board_path(hit, errors="replace"), row)
         except (OSError, ValueError) as e:
             return ("父板 %s 上找不到行 %s(%s)—— `board.py rows %s` 看行编号。" % (par, row, e, hit)), None
     return None, hit
@@ -16452,7 +16491,7 @@ def _child_parent_of(p):
     if not _ONEOFF_BOARD_RE.match(os.path.basename(str(p or ""))):
         return None
     try:
-        src = open(p, encoding="utf-8", errors="replace").read()
+        src = _read_board_path(p, errors="replace")
     except (OSError, TypeError, ValueError):
         return None
     par = _parent_decl(src)[0]
@@ -16461,7 +16500,7 @@ def _child_parent_of(p):
 
 def _set_parent_file(p, parent, row):
     """原地改子板文件上的声明(保 inode,同 cmd_ask 的写法)。没变 ⇒ False。"""
-    src = open(p, encoding="utf-8").read()
+    src = _read_board_path(p)
     new = _set_parent_decl(src, parent, row)
     if new == src:
         return False
@@ -16478,7 +16517,7 @@ def _children_map(boards=None):
         if not _ONEOFF_BOARD_RE.match(n):
             continue
         try:
-            src = open(q, encoding="utf-8", errors="replace").read()
+            src = _read_board_path(q, errors="replace")
         except OSError:
             continue
         par, row = _parent_decl(src)
@@ -16649,7 +16688,7 @@ def _ask_link_line(path):
     par = _child_parent_of(path)
     if par:
         try:
-            src = open(path, encoding="utf-8", errors="replace").read()
+            src = _read_board_path(path, errors="replace")
         except OSError:
             src = ""
         ids = [c["id"] for c in _yours_report(src, os.path.basename(path))["cards"]
@@ -16705,7 +16744,7 @@ def cmd_retire_oneoffs(dry=False, sessions=None, paths=None, unsure=None):
         if "/worktrees/" in p or _derived_copy(name) or not _is_board_file(p):
             continue
         try:
-            src = open(p, encoding="utf-8", errors="replace").read()
+            src = _read_board_path(p, errors="replace")
         except OSError:
             continue
         rows, cards = _board_open_counts(src, name)
@@ -16740,7 +16779,7 @@ def cmd_retire_scan(sessions=None, paths=None, codex=None):
             skipped += 1
             continue
         try:
-            src = open(p, encoding="utf-8", errors="replace").read()
+            src = _read_board_path(p, errors="replace")
         except OSError:
             continue
         ge = _board_gen_epoch(p) or os.stat(p).st_mtime
@@ -16962,8 +17001,7 @@ def cmd_retire(path, to, force=False, dry=False):
         if os.path.lexists(web):
             os.unlink(web)
         os.makedirs(BP.web_root(), exist_ok=True)
-        with _locked_board(web, create=True) as fh:
-            _board_replace(fh, _retire_pointer_html(name, to, when))
+        _create_board(web, _retire_pointer_html(name, to, when))
     except OSError as e:
         print("  ⚠ 8777 上那一页没换成退场页(%s)—— 他开着的面板会停在旧板" % e)
     try:
@@ -17135,8 +17173,7 @@ def cmd_rename(path, to):
             os.link(np_, wn)
         if os.path.lexists(wo):
             os.unlink(wo)
-        with _locked_board(wo, create=True) as fh:
-            _board_replace(fh, _rename_pointer_html(name, n + ".html"))
+        _create_board(wo, _rename_pointer_html(name, n + ".html"))
     except OSError as e:
         print("  ⚠ 8777 上没换好(%s)—— 跑一次 `board.py touch %s` 会把硬链补上" % (e, np_))
     # ⑤ 按页面名记的状态:他的答案 / 已读、答案印过没有、面板最近一次拉取、侧栏认板(按会话 / 按目录 / 按线名)
@@ -17396,7 +17433,7 @@ def _chat_watch_rows(src):
 def _chat_watch_board(p, lark, self_id, cache, now=None, dry=False, *, expected_src=None):
     """一块板:返回 (要印的几行, 这块板改了没有)。拉不到某个群 ⇒ 这块板一个字不改,把原因说出来。"""
     now = now or datetime.datetime.now()
-    src = Path(p).read_text(encoding="utf-8")
+    src = _read_board_path(p)
     if expected_src is not None and expected_src != src:
         return ["  ✗ %s 扫群期间板已变化，本轮未回填" % os.path.basename(p)], False
     if 'data-chat="' not in src:
@@ -17454,15 +17491,12 @@ def _chat_watch_board(p, lark, self_id, cache, now=None, dry=False, *, expected_
         for k, v in want.items():
             tag = _attr_set(tag, k, v)
         new = new[:a0] + tag + new[a1:]
-    with open(p, encoding="utf-8") as fh:
-        if fh.read() != src:
-            return out + ["  ✗ %s 刚被别人改过，这一轮未回填" % os.path.basename(p)], False
+    if _read_board_path(p) != src:
+        return out + ["  ✗ %s 刚被别人改过，这一轮未回填" % os.path.basename(p)], False
     with _locked_board(p, blocking=False) as fh:
         if fh.read().decode("utf-8") != src:
             return out + ["  ✗ %s 刚被别人改过，这一轮未回填" % os.path.basename(p)], False
-        fh.seek(0)
-        fh.write(new.encode("utf-8"))
-        fh.truncate()
+        _board_replace(fh, new)
     reasons = []
     if _touch_child(p, "盯群", on_failure=reasons.append):
         out.append("  ✗ %s 盯群已写，刷新失败 · %s" % (os.path.basename(p), " ".join(reasons)))
@@ -17527,7 +17561,7 @@ def cmd_chat_watch(a):
     per_board, starts, errors, cache = {}, {}, [], {}
     for path in paths:
         try:
-            src = Path(path).read_text(encoding="utf-8")
+            src = _read_board_path(path)
             if a.all and not _is_board_file(path, src):
                 continue
             rows = list(_chat_watch_rows(src)) if 'data-chat="' in src else []
@@ -18636,7 +18670,7 @@ def _rot_find_row(ack, boards=None):
             k = (p, os.path.getmtime(p))
             t = _ROT_BOARD_TEXT.get(k)
             if t is None:
-                t = _ROT_BOARD_TEXT[k] = open(p, encoding="utf-8", errors="replace").read()
+                t = _ROT_BOARD_TEXT[k] = _read_board_path(p, errors="replace")
         except OSError:
             continue
         for m in pat.finditer(t):
@@ -19284,7 +19318,7 @@ def _notice_reconcile():
             _sweep_alert("recovery-source-read", "%s: %s" % (event, e))
     for (page, ack), rec in records.items():
         try:
-            src = Path(page).read_text(encoding="utf-8")
+            src = _read_board_path(page)
             try:
                 a, b, z = _row_span(src, ack)
             except ValueError:
@@ -19328,7 +19362,7 @@ def cmd_notice(a):
             if not os.path.exists(event_path):
                 _launch_json_save(event_path, dict(path=path, row=a.recovered,
                                                   recovered_at=recovered.isoformat(timespec="minutes")))
-        with open(path, encoding="utf-8") as fh:
+        with BP.open_board_snapshot(path) as fh:
             before = fh.read()
 
         def answers():
@@ -19839,7 +19873,7 @@ def _cover_row_cite(src, page, reference, rid, board_name=None):
             if name == current:
                 text = src
             else:
-                with open(path, encoding="utf-8") as fh:
+                with BP.open_board_snapshot(path) as fh:
                     text = fh.read()
         except (OSError, UnicodeError):
             continue
@@ -20341,7 +20375,7 @@ def _row_peek_asked(path, ack):
     """row 一开头先看一眼那一行:(是不是他问的(data-asked="1"), 行标题)。读不到 / 找不到 ⇒ (False, None)(后面照常报错)。"""
     import html as _h
     try:
-        s = open(path, encoding="utf-8").read()
+        s = _read_board_path(path)
         ra, rb, rz = _row_span(s, ack)
     except (OSError, ValueError):
         return False, None
@@ -20441,7 +20475,7 @@ def _row_merge(a):
         out = src
         if new:
             archive = checks.archive(p)
-            taken = (re.findall(r'\bdata-ack\s*=\s*"([^"]*)"', open(archive, encoding="utf-8").read())
+            taken = (re.findall(r'\bdata-ack\s*=\s*"([^"]*)"', _read_board_path(archive))
                      if os.path.exists(archive) else [])
             out, target, _ = _row_new(src, getattr(a, "title", None), status=a.status, say=a.say,
                                       eta=a.eta, you=a.you, act=a.act, wait_for=a.wait_for,
@@ -21853,7 +21887,7 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
         if _wake_time_left(deadline) <= 0:
             return 0                                   # 没扫完不记时间,下一轮从头
         try:
-            src = Path(bp).read_text(encoding="utf-8")
+            src = _read_board_path(bp)
         except (OSError, UnicodeError):
             continue
         if ("data-eta-at=" not in src or _derived_copy(os.path.basename(bp)) or _ASK_BOARD_STATE.search(src)
@@ -22347,7 +22381,7 @@ def cmd_row(a):
             kind, product = product_notice
             day = report[1]
             archive = checks.archive(p)
-            archive_text = open(archive, encoding="utf-8").read() if archive and os.path.isfile(archive) else ""
+            archive_text = _read_board_path(archive) if archive and os.path.isfile(archive) else ""
             target = _product_notice_target(s, archive_text, a.ack, kind, day)
             if target:
                 out = _product_notice_attach(s, target, a.ack, kind, product, day, a.say)
@@ -22503,7 +22537,7 @@ def cmd_row(a):
     try:
         if _new:
             _arch = checks.archive(p)
-            _taken = (re.findall(r'\bdata-ack\s*=\s*"([^"]*)"', open(_arch, encoding="utf-8").read())
+            _taken = (re.findall(r'\bdata-ack\s*=\s*"([^"]*)"', _read_board_path(_arch))
                       if os.path.exists(_arch) else [])
             out, _ack, notes = _row_new(s, _title, status=a.status,
                                         say="展开可看每个商品的提醒。" if product_notice else row_say,
@@ -23590,7 +23624,7 @@ def _doing_report(path, hours=None, now=None, sessions=None, titles=None):
     stale = 在做 · 球在 AI 这边 · 上次动距现在超过 hours 小时(口径 = `_doing_rows`);unrecorded = 没记过账的在做行(不算进超时)。"""
     now = now or datetime.datetime.now()
     hours = DOING_STALE_HOURS if hours is None else hours
-    text = open(path, encoding="utf-8", errors="replace").read()
+    text = _read_board_path(path, errors="replace")
     rows = _doing_rows(text, now=now, limit=hours)
     g = re.search(r'data-gen="(\d+)"', _mask_noncontent(text))
     gen = datetime.datetime.fromtimestamp(int(g.group(1))) if g else None
@@ -23778,7 +23812,7 @@ def cmd_rows(a):
     if not os.path.isfile(path):
         sys.stderr.write("✗ 板文件不存在:%s\n" % path)
         return 2
-    src = open(path, encoding="utf-8", errors="replace").read()
+    src = _read_board_path(path, errors="replace")
     if getattr(a, "ack", None):
         try:
             print(_row_fulltext(src, a.ack))
@@ -23798,7 +23832,7 @@ def cmd_yours(a):
     if not os.path.isfile(path):
         sys.stderr.write("✗ 板文件不存在:%s\n" % path)
         return 2
-    rep_ = _yours_report(open(path, encoding="utf-8", errors="replace").read(), os.path.basename(path))
+    rep_ = _yours_report(_read_board_path(path, errors="replace"), os.path.basename(path))
     if getattr(a, "json", False):
         print(json.dumps(rep_, ensure_ascii=False))
         return 0
@@ -24800,7 +24834,7 @@ def _dir_log(board, what, st=None):
 def _dir_stale_tail(p):
     """row / answer 标做完之后(touch 跑完)最后印一次 —— 排在最后,`| tail` 也看得见。"""
     try:
-        st = _dir_stale(open(p, encoding="utf-8").read())
+        st = _dir_stale(_read_board_path(p))
     except Exception:          # noqa: BLE001 —— 附加提醒,自己出错不拦写板
         return
     if st:
@@ -24850,7 +24884,7 @@ def cmd_dir(a):
     if _ppa:
         die("%s\n  ⇒ 什么都没写。" % _ppa)
     p = assert_canonical(a.path)
-    s = open(p, encoding="utf-8").read()
+    s = _read_board_path(p)
     d = _head_dir_parse(s)
     if not d:
         die("板上找不到大方向那一块(class 含 northstar / north 的元素)。\n  ⇒ 什么都没写。")
@@ -25199,7 +25233,7 @@ def cmd_head(a):
     if _ppa:
         die("%s\n  ⇒ 什么都没写。" % _ppa)
     p = assert_canonical(a.path)
-    s = open(p, encoding="utf-8").read()
+    s = _read_board_path(p)
     _texts = [("--say", a.say), ("--dir", a.dir_), ("--src", a.src_), ("--from", a.frm), ("--main", getattr(a, "main", None))]
     _rd = _relative_date_problem(_texts)
     if _rd:
@@ -25248,7 +25282,7 @@ def cmd_head(a):
     for x in notes:
         print("  " + x)
     rc = _touch_after_edit(p, a.no_touch)
-    src = open(p, encoding="utf-8").read()
+    src = _read_board_path(p)
     print(_head_first_screen_summary(src, page=os.path.basename(p)))
     for _l in _head_rows_hint(p, src):      # 1007 G:只是提示,不改退出码;印在最后免得被 touch 的输出淹掉
         print(_l)
@@ -25320,7 +25354,7 @@ def _board_gen_epoch(p):
     """读板上的 data-gen(生成时刻)。读不到返回 None —— 调用方必须把 None 当「不知道」,
     ⛔ 不许当成 0,否则「读不到」会被当成「很旧」然后被覆盖掉。"""
     try:
-        with open(p, encoding="utf-8", errors="ignore") as f:
+        with BP.open_board_snapshot(p, errors="ignore") as f:
             m = re.search(r'data-gen="(\d+)"', f.read(65536))
         return int(m.group(1)) if m else None
     except OSError:
@@ -26825,7 +26859,7 @@ def _publish_images(src, web):
             if tag.lower() == "img":
                 self.sources.extend(v for k, v in attrs if k.lower() == "src" and v is not None)
     parser = Images()
-    with open(src, encoding="utf-8", errors="ignore") as f: parser.feed(f.read())
+    parser.feed(_read_board_path(src, errors="ignore"))
     base = os.path.realpath(os.path.dirname(src))
     web_root = os.path.realpath(web)
     prefix = os.path.join("_images", os.path.basename(src))
@@ -27131,7 +27165,7 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
             "  ⇒ 确认就是要盖掉:加 --replace(旧的挪进 proposals/_replaced/ 留 %d 天)。\n  ⇒ 什么都没动。"
             % (os.path.basename(src), _clash, os.path.splitext(os.path.basename(src))[0], PUBLISH_REPLACED_DAYS))
     images = _publish_images(src, web)
-    raw = Path(src).read_bytes()
+    raw = BP.read_board_bytes(src)
     zoom = None
     if b"data:image/" in raw.lower():
         original_html = raw.decode("utf-8", errors="surrogateescape")
@@ -27140,8 +27174,7 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
             zoom = zoom_html.encode("utf-8", errors="surrogateescape")
     if datetime.date.today() < _PUBLISH_READABILITY_UNTIL:
         try:
-            with open(src, encoding="utf-8", errors="ignore") as fh:
-                metrics = _publish_readability(fh.read())
+            metrics = _publish_readability(_read_board_path(src, errors="ignore"))
             _board_write_event(src, "publish", [], log_path=BP.state("board-hints.log"),
                                event="publish-readability", page=os.path.basename(src), **metrics)
         except (OSError, ValueError):
@@ -27160,7 +27193,8 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
             _rd = os.path.join(web, "_replaced")
             os.makedirs(_rd, exist_ok=True)
             _bk = os.path.join(_rd, "%s.%s.html" % (os.path.splitext(os.path.basename(src))[0], time.strftime("%Y%m%d-%H%M%S")))
-            shutil.copy2(dst, _bk)
+            with BP.open_board_snapshot(dst, binary=True):
+                shutil.copy2(dst, _bk)
             sys.stderr.write("⚠ 盖掉了 proposals/%s(%s);旧的挪到 %s,留 %d 天。\n" % (os.path.basename(src), _clash, _bk, PUBLISH_REPLACED_DAYS))
         if zoom is not None:
             import tempfile
@@ -27182,7 +27216,7 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
                     # ⛔⛔ 0918(设计系统 v2.9 报):这里**本来就会重链**,缺的是【出声】——
                     #   而脱钩这件事只有在下一次 publish 时才会被发现,期间发出去的 URL 一直是冻结的旧内容。
                     #   典型成因:`git checkout` 会换掉文件的 inode ⇒ 硬链当场断开,**不报任何错**。
-                    if not (_clash or _PUBLISH_ZOOM.encode() in Path(dst).read_bytes()):
+                    if not (_clash or _PUBLISH_ZOOM.encode() in BP.read_board_bytes(dst)):
                         sys.stderr.write(
                         "⚠ %s 之前发布的那一份**已经和源文件脱钩**(inode 不同)——"
                         "这段时间经 8777 打开看到的是**冻结的旧内容**,而且不会有任何报错。\n"
@@ -27193,7 +27227,8 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
                     os.link(src, dst)
                 except OSError:
                     import shutil
-                    shutil.copy2(src, dst)       # 跨卷硬链不了就拷,但拷的会过期 ⇒ 出声
+                    with BP.open_board_snapshot(src, binary=True):
+                        shutil.copy2(src, dst)
                     sys.stderr.write("⚠ %s 跟 boards-web 不在同一卷,只能拷贝 —— 改完源文件要再 publish 一次。\n" % os.path.basename(src))
     except OSError as e:
         die("⛔ 发布失败:%s" % e)
@@ -28543,7 +28578,7 @@ def _deep_local(href):
 
 def _file_sig(path):
     try:
-        return hashlib.sha256(open(path, "rb").read()).hexdigest()[:12]
+        return hashlib.sha256(BP.read_board_bytes(path)).hexdigest()[:12]
     except OSError:
         return None
 
@@ -28739,7 +28774,8 @@ def cmd_deep_ok(a):
     if _ppa:
         die("%s\n  ⇒ 什么都没写。" % _ppa)
     path = assert_canonical(a.path)
-    raw = open(path, "rb").read(); s = raw.decode("utf-8")
+    raw = BP.read_board_bytes(path)
+    s = raw.decode("utf-8")
     hit = [d for d in _deep_pairs(s) if d["ack"] == a.ack]
     if not hit:
         die("⛔ 这块板上没有 data-ack=\"%s\" 的卡,或者那张卡没有方案板入口。\n"
@@ -29125,7 +29161,7 @@ def cmd_ack(path, before=None, all_done=False, dry=False):
         die("ack:要么 --before MM-DD(严格早于),要么 --all-done —— 不猜。")
     if before and not re.fullmatch(r"\d{2}-\d{2}", before):
         die("ack:--before 要写成 MM-DD(和行里「（09-03」同一种写法)。")
-    src = open(path, encoding="utf-8").read()
+    src = _read_board_path(path)
     c = _ack_candidates(src)
     if c is None:
         die("ack:找不到「你交代的」区。")
@@ -29315,7 +29351,7 @@ def _done_slot(src):
 
 def cmd_queue(path, quiet=False):
     path = assert_canonical(path)
-    src = open(path, encoding="utf-8").read()
+    src = _read_board_path(path)
     if not quiet:
         _print_pending_notes(src)
     label = _queue_workline(src)
@@ -29617,7 +29653,7 @@ python3 ~/.claude/scripts/board.py lint <板.html>       # 不过非零退出
 - ⛔ 方案板一律浅色,不许深色底。
 
 ### 改板 / 方案板保持硬链接
-板在仓内与 `~/.claude/boards-web/` 同 inode。⛔ 禁 `perl -pi` / `sed -i`、Python `tempfile` + `os.replace()`、Claude Code Edit / Write:会断链,他看到旧版。用 `open(path,"w")` 原地截断(同 `board.py sync`)。
+板在仓内与 `~/.claude/boards-web/` 同 inode。⛔ 禁 `perl -pi` / `sed -i`、Python `tempfile` + `os.replace()`、Claude Code Edit / Write:会断链,他看到旧版。状态板用 `board.py` 命令改，原地写入会持有 inode 锁。
 副本已断链 ⇒ `board.py adopt <那份副本>` 原地写回正本并恢复链接;不要改动则加 `--discard`;touch 遇此会停。
 改完两件都做:
 ```bash
@@ -29797,7 +29833,7 @@ BRIEFS = {
         "  · 渲图验收:在他真正开着板的那个面板里、按分屏后的实际宽度(~936px)渲**你改的那一块**;",
         "    ⛔ `resize_window` 完必须 `preset:\"desktop\"` 复位(下面每块板的提示里还会再说一遍;全文 help render)",
         "  · 板与方案板靠**硬链接**同时存在于仓里和 boards-web/:改它们 ⛔ 别用 Claude Code 的 Edit / Write、`perl -pi` / `sed -i` /",
-        "    `os.replace()`(都换 inode ⇒ 服务出去的还是旧版,而回执全是成功的);用 `open(path,\"w\")` 原地截断",
+        "    `os.replace()`(都换 inode ⇒ 服务出去的还是旧版,而回执全是成功的);状态板用 `board.py` 命令持锁原地写",
         "  · 板顶那条**同侪条**(别的线要不要他)靠 sync 落地;它坏了的样子 = 那条没出现、或数字明显不对",
         "  · ⭐ 基建改动落地后**同一轮**广播给所有在跑的线 —— 规则是开局一次性注入的,",
         "    改完之后在跑的线手里全是旧版(help broadcast)",
@@ -33861,7 +33897,7 @@ console.log(JSON.stringify(out));
             '<div class="decision" id="q2" data-q="Q"><label class="opt"><input type="radio" name="q2" value="都没建议"></label></div>')
         i0 = srv.index("def _ans_suggestion(")
         fn = srv[i0:srv.index("def _page_mtime(", i0)]
-        ns = {"os": os, "ROOT": d}
+        ns = {"os": os, "ROOT": d, "BP": BP}
         exec(fn, ns)
         f = ns["_ans_suggestion"]
         g = [f("b.html", "ask-a1") == "先做 & 再看", f("b.html", "ask-a2") == "只有一句 建议", f("b.html", "ask-a3") == "手写的", f("b.html", "ask-a4") == "",
@@ -35523,7 +35559,8 @@ console.log(JSON.stringify(out));
         #   POST /_save-image 只收 data:image 或本伺服目录下的图片,只写 ~/Downloads、不覆盖。这里钉接线;真跑(8791 临时伺服 + 浏览器真点)见 bb381ad 之后那次提交说明
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"), encoding="utf-8").read()
         need = ('"/_img-save.js"', 'self._html_with_saver()', '"/_save-image"', 'os.path.realpath(ROOT) + os.sep',
-                'open(os.path.join(dl, name), "xb")', 'except Exception:\n            pass                   # 注入自己出错')
+                'open(os.path.join(dl, name), "xb")', 'body = BP.read_board_bytes(f)',
+                'except Exception:\n                self._send_bytes(200, body, "text/html; charset=utf-8")')
         miss = [n for n in need if n not in src]
         return not miss, miss
 
@@ -41134,7 +41171,7 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         _srl = _stuck_red_lines(_sr0, today=N.date(), now=N)
         _srw = _early_warn_split([], _sr0, today=N.date(), now=N)[0]
         g["1120 他首屏的红每次照印(touch/lint 判定行前 + recheck)"] = (len(_srl) == 2 and "真卡着」1 件" in _srl[0] and "· w [watch]" in _srl[1] and "却没写还差什么" in _srl[1]
-            and any("真卡着 0 件" in x for x in _srw) and "_stuck_red_lines(open(p" in inspect.getsource(cmd_recheck)
+            and any("真卡着 0 件" in x for x in _srw) and "_stuck_red_lines(_read_board_path(p)" in inspect.getsource(cmd_recheck)
             and _stuck_red_lines(_w10_bd([("watch", "w", ' data-eta="11-23" data-wait-for="日子:11-23 周复查"', "周复查", "还差:11-23 再量")]), today=N.date(), now=N) == [])
         bad = [k for k, v in g.items() if not v]
         return not bad, "坏了:%s o1=%s o2=%s h1=%s" % (bad, o1[-300:], o2[-300:], h1)
@@ -49697,9 +49734,9 @@ def main():
                     "   先打开那份看看改了什么(和正本比一下),再决定收还是丢。\n"
                     "   ⇒ 要这些改动:`python3 ~/.claude/scripts/board.py adopt <上面的副本>`(原地写进正本、再挂回链接),然后再 touch;\n"
                     "   ⇒ 不要了:同一条命令加 `--discard`。\n"
-                    "   ⛔ 改板和 .queue.json 用原地写(Python `open(正本, 'r+')`),别用 Edit / Write。"
+                    "   ⛔ 状态板用 board.py 命令持锁原地写；.queue.json 别用 Edit / Write。"
                     % (os.path.basename(p), "\n".join("     · " + x_.replace(_home, "~") for x_ in _splits)))
-            t = open(p, encoding="utf-8").read()
+            t = _read_board_path(p)
             # 否过什么、为什么(12-06):12-05 只认 </body>,可活板由 kit 外壳收尾、本来就没有 </body>
             #   ⇒ 每块板都被判半截,8 块板刷新卡在队列、每 3 分钟报警。认 </body> 或 kit 外壳的结束标记。
             if a.wake_refresh and not (re.search(r"</body\s*>", t, re.I)
@@ -49727,10 +49764,10 @@ def main():
             if QUEUE_BEGIN in t:
                 try:
                     cmd_queue(p, quiet=True)
-                    t = open(p, encoding="utf-8").read()
+                    t = _read_board_path(p)
                     _touch_say_running(p)
                 except SystemExit:
-                    t = open(p, encoding="utf-8").read()
+                    t = _read_board_path(p)
                     _q_ok = False
                     sys.stderr.write(
                         "⚠ %s:「排队中的活」这一轮**没有被刷新**(上面那行说了为什么)。\n"
@@ -49742,9 +49779,9 @@ def main():
             if not a.no_prune:
                 try:
                     cmd_prune(p, quiet=True)
-                    t = open(p, encoding="utf-8").read()
+                    t = _read_board_path(p)
                 except SystemExit:
-                    t = open(p, encoding="utf-8").read()
+                    t = _read_board_path(p)
                     sys.stderr.write("⚠ %s:这一轮**没有搬**做完超过 %d 天的行(上面那行说了为什么),时间戳照更。\n"
                                      % (os.path.basename(p), ARCHIVE_DAYS))
             # ⭐ 0907(CI/AI Review v6.8 报):板顶「的 N 张 open 卡」也挂在 touch 上回写 ——
@@ -49948,7 +49985,7 @@ def main():
             if _oor:
                 _errs = list(_errs) + [_oor]
             if len(a.paths) == 1:          # 1007 E:过期行那段警告挪到判定行之前(单块时;见 _early_warn_split)
-                _early, _warns = _early_warn_split(_warns, open(p, encoding="utf-8").read(), page=os.path.basename(p))
+                _early, _warns = _early_warn_split(_warns, _read_board_path(p), page=os.path.basename(p))
                 for _l in _early:
                     print(_l)
             # 1028 示例-投流达人:gh 拉标签失败 ⇒ queue 拒绝生成、排队区 / 主线停在旧内容,判定照写 PASS,只在前面打一行 ⇒ 判定行自己说出来(退出码不变:网络一时不通别把每次改板都报失败)
@@ -50073,7 +50110,7 @@ def main():
         _lint_log(p, errors)
         head = "✓ PASS" if not errors else "✗ FAIL"
         if len(paths) == 1 and not a.all:      # 1007 E:单块时过期行那段警告印在判定行之前;`lint --all` / 多块版式不动(别的工具按行解析)
-            _early, warns = _early_warn_split(warns, open(p, encoding="utf-8").read(), page=os.path.basename(p))
+            _early, warns = _early_warn_split(warns, _read_board_path(p), page=os.path.basename(p))
             for _l in _early:
                 print(_l)
         print("%s  %s" % (head, os.path.basename(p)))

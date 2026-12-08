@@ -5,6 +5,8 @@ import os
 import shutil
 import sys
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 DEFAULTS = {
@@ -295,23 +297,65 @@ def claude_sessions_root(home=None):
     return os.path.join(base, "Claude", "claude-code-sessions")
 
 
-def lock_fd(fd, blocking=True):
-    """对一个 os.open 出来的 fd 上排他锁;关掉 fd 即放锁。非阻塞且被别人占着 ⇒ 抛 BlockingIOError(与 fcntl.flock 同一个约定)。
+def lock_fd(fd, blocking=True, *, shared=False):
+    """给 fd 上锁，默认排他；shared=True 供读方使用。关掉 fd 即放锁。非阻塞且被别人占着 ⇒ 抛 BlockingIOError(与 fcntl.flock 同一个约定)。
     POSIX = fcntl.flock(原样);Windows = msvcrt.locking 锁第 0 个字节(非阻塞 LK_NBLCK;阻塞 = 每 0.2 秒重试 LK_NBLCK,
     ⛔ 不用 LK_LOCK:它重试 10 秒就抛错,而原来的阻塞语义是「一直等」)。"""
     if os.name == "nt":
         import msvcrt
+        mode = msvcrt.LK_NBRLCK if shared else msvcrt.LK_NBLCK
         while True:
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, mode, 1)
                 return
             except OSError as e:
                 if not blocking:
                     raise BlockingIOError(getattr(e, "errno", 0) or 11, "lock held") from e
                 time.sleep(0.2)
     import fcntl
-    fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    fcntl.flock(fd, mode | (0 if blocking else fcntl.LOCK_NB))
+
+
+_board_write_inodes = ContextVar("board_write_inodes", default=())
+
+
+def _board_file_identity(fd):
+    st = os.fstat(fd)
+    return os.getpid(), st.st_dev, st.st_ino
+
+
+@contextmanager
+def board_write_lock(fd, *, blocking=True):
+    lock_fd(fd, blocking=blocking)
+    previous = _board_write_inodes.set((*_board_write_inodes.get(), _board_file_identity(fd)))
+    try:
+        yield
+    finally:
+        _board_write_inodes.reset(previous)
+
+
+@contextmanager
+def open_board_snapshot(path, *, binary=False, errors="strict"):
+    """用写方同一 inode 上的共享锁读板，硬链接和只读权限均可用。"""
+    options = {} if binary else {"encoding": "utf-8", "errors": errors}
+    with open(path, "rb" if binary else "r", **options) as stream:
+        fd = stream.fileno()
+        # adopt 等会在持有排他锁时核对同一 inode，另开 fd 再加锁会自锁。
+        if _board_file_identity(fd) not in _board_write_inodes.get():
+            lock_fd(fd, shared=True)
+        yield stream
+
+
+def read_board_snapshot(path, *, errors="strict"):
+    with open_board_snapshot(path, errors=errors) as stream:
+        return stream.read()
+
+
+def read_board_bytes(path):
+    with open_board_snapshot(path, binary=True) as stream:
+        return stream.read()
 
 
 def pid_alive(pid):

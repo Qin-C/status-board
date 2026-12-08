@@ -743,7 +743,7 @@ S = B._registry_sessions(); ctx = None; titles = {}
 for f in sorted(glob.glob(os.path.join(B.BP.web_root(), "*.html"))):
     fn = os.path.basename(f)
     if fn.startswith("_"): continue
-    try: src = open(f, encoding="utf-8").read()
+    try: src = B._read_board_path(f)
     except OSError: continue
     if "data-ack" not in src: continue
     owners = {line_of(p) for p in str(B._board_claim(f, src, sessions=S) or "").split("、") if p.strip()}

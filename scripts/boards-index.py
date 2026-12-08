@@ -38,7 +38,7 @@ EXTRA_FILES = []
 def _is_board_file(p):
     """板 = 有 data-gen(kit 外壳)或标题含「状态板」。先蒙 script/style/注释 —— kit 自带 data-gen 字样,不蒙会把方案板也认成板。"""
     try:
-        s = open(p, encoding="utf-8", errors="ignore").read()
+        s = BP.read_board_snapshot(p, errors="ignore")
     except OSError:
         # ⛔ 1122(客户项目甲-总控 #b4e2):读不到原来回 False ⇒ 板被当成方案页、web 根里的板页被清掉(8777 404,不出声)。
         #   和 board.py 的 _is_board_file 同一判法:读不到当板(宁可多挂)。
@@ -107,7 +107,7 @@ def find_boards():
 
 def read_board(p):
     try:
-        s = open(p, encoding="utf-8", errors="replace").read()
+        s = BP.read_board_snapshot(p, errors="replace")
     except Exception as e:
         return {"path": p, "title": os.path.basename(p), "epoch": None, "err": str(e), "pending": None}
     m = re.search(r"<title>(.*?)</title>", s, re.S)
@@ -356,8 +356,7 @@ def main():
             #     直接打开某个 worktree 里的板,这套分级立刻不成立,回来改。
             def _same(a, b):
                 try:
-                    with open(a, "rb") as fa, open(b, "rb") as fb:
-                        return fa.read() == fb.read()
+                    return BP.read_board_bytes(a) == BP.read_board_bytes(b)
                 except OSError:
                     return False
 
@@ -467,7 +466,8 @@ def _link_into(src, dst):
             os.link(src, tmp)                    # 硬链接:同 inode,零漂移
         except OSError:                          # 跨卷之类 → 退回拷贝(拷的会过期,下一轮再换)
             import shutil as _sh
-            _sh.copy2(src, tmp)
+            with BP.open_board_snapshot(src, binary=True):
+                _sh.copy2(src, tmp)
         os.replace(tmp, dst)
     finally:
         if os.path.lexists(tmp):
@@ -565,7 +565,7 @@ def build_webroot(boards, now):
     hosts = {}
     for b in boards:
         try:
-            src = open(b["path"], encoding="utf-8", errors="ignore").read()
+            src = BP.read_board_snapshot(b["path"], errors="ignore")
         except OSError:
             continue
         body = re.sub(r"<script\b.*?</script>|<style\b.*?</style>|<!--.*?-->", " ", src, flags=re.S)

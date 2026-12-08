@@ -48,7 +48,7 @@ def _ans_suggestion(page, ans_id, root=None):
     src = None
     for f in (os.path.join(root or ROOT, pg), os.path.join(root or ROOT, "proposals", pg)):
         try:
-            src = open(f, encoding="utf-8").read()
+            src = BP.read_board_snapshot(f)
             break
         except OSError:
             continue
@@ -638,7 +638,7 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
             return self._send_bytes(200, b'{"qs":[]}')
         hit = self.PLAN_QS_CACHE.get(f)
         if not hit or hit[0] != mt:
-            body = open(f, encoding="utf-8", errors="replace").read()
+            body = BP.read_board_snapshot(f, errors="replace")
             qs = []
             for m in re.finditer(r'<[a-z]+\b[^>]*\bclass="decision\b[^"]*"[^>]*>', body):
                 i = re.search(r'\bid="([^"]+)"', m.group(0))
@@ -681,19 +681,29 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
         return self._send_bytes(200, open(f, "rb").read(), ct)
 
     def _html_with_saver(self):
-        """GET 一个 .html ⇒ 原样加上存图脚本的 <script> 再发;不是 html / 读不了 ⇒ None(交给父类照常发)。"""
+        """GET 一个 .html ⇒ 原样加上存图脚本的 <script> 再发;不是 html ⇒ None(交给父类照常发)。"""
         import urllib.parse
         f = self.translate_path(urllib.parse.urlparse(self.path).path)
         if os.path.isdir(f):
             f = os.path.join(f, "index.html")
-        if not f.endswith(".html") or not os.path.isfile(f):
+            if not os.path.isfile(f):
+                return None
+        if not f.endswith(".html"):
             return None
         try:
-            body = open(f, "rb").read()
+            body = BP.read_board_bytes(f)
+        except FileNotFoundError:
+            self.send_error(404)
+            return True
         except OSError:
-            return None
+            self.send_error(503)
+            return True
         if os.path.dirname(f) == os.path.join(ROOT, "proposals"):
-            body = _proposal_image_urls(body, f)
+            try:
+                body = _proposal_image_urls(body, f)
+            except Exception:
+                self._send_bytes(200, body, "text/html; charset=utf-8")
+                return True
         tag = (b'<script src="/_img-save.js" defer></script><script src="/_ans-img.js" defer></script>'
                b'<script src="/_plan-sub.js" defer></script><script src="/_plan-note.js" defer></script>'
                b'<script src="/_img-zoom.js" defer></script>'
@@ -776,11 +786,8 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
             self._note_fetch()
         except Exception:
             pass
-        try:
-            if self._html_with_saver():
-                return
-        except Exception:
-            pass                   # 注入自己出错 ⇒ 照常发原文件,板不能因为它打不开
+        if self._html_with_saver():
+            return
         return super().do_GET()
 
     def _open_external(self, json):
@@ -1390,8 +1397,7 @@ def _alarm_row_name(board_path, ack, limit=ALARM_NAME_MAX):
     """报警说到的那一行 ⇒ 事名(有 data-name 用它,否则行标题去掉出处与括号);读不到 ⇒ ''。过长截在标点 / 空格处。"""
     try:
         import board
-        with open(board_path, encoding="utf-8") as fh:
-            src = fh.read()
+        src = BP.read_board_snapshot(board_path)
         a, b, z = board._row_span(src, ack)
         f = board._row_facts(src[a:b], src[b:z])
         t = board._html_unescape_attr(f.get("name") or "").strip()
@@ -1518,9 +1524,8 @@ def _wake_alarm(exe, fails, err, *, kind="wake", period=None):
         def landed():
             for path in (board, archive):
                 try:
-                    with open(path, encoding="utf-8") as fh:
-                        if tag in fh.read():
-                            return True
+                    if tag in BP.read_board_snapshot(path):
+                        return True
                 except FileNotFoundError:
                     continue
             return False
@@ -1735,7 +1740,7 @@ def _autoclose_tick(now, reported):
         if path.name.startswith((".", "_")) or path.name.endswith("-留档.html"):
             continue
         try:
-            boards[path] = path.read_text(encoding="utf-8")
+            boards[path] = BP.read_board_snapshot(path)
         except (OSError, ValueError) as exc:
             failed(f"自动收尾读板失败 {path.name}", exc)
 
