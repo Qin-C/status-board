@@ -695,6 +695,13 @@ details.passed-sum>p{margin:2px 0 0 1.2em;font-size:13px;color:var(--ink-3)}
 .crow .txt .why,.crow .txt .act{display:block;margin-top:2px;line-height:1.5}
 .crow .txt .why::before{content:"卡在：";color:var(--ink-3)}
 .crow[data-you="wait"] .txt .why::before{content:"进度：";color:var(--ink-3)}
+/* ⭐ 1208 冷读(只看截图):做完的行开头写「卡在：」,扫一眼像卡住 ⇒「卡在」只留给没做完的行。
+   做完、有结论(.res)⇒ .why 是经过;做完、没写结论 ⇒ .why 就是唯一说结果的那句,标「结果：」(kit.js 给这种行加 .r-nores)。
+   否过什么、为什么:⛔ 做完的行一律「结果：」—— 有 .res 的行结论已在 → 后面,.why 是背景和过程,两处都叫结果读着像两个结论。 */
+.crow[data-status="done"] .txt .why::before{content:"经过：";color:var(--ink-3)}
+.crow[data-status="done"].r-nores .txt .why::before{content:"结果：";color:var(--ink-3)}
+.rlinemiss{display:inline-block;margin-left:6px;font-size:11px;padding:0 7px;border-radius:999px;vertical-align:middle;line-height:1.6;border:1px dashed var(--line);color:var(--ink-3);background:none}
+.rchip.rc-quiet{border-style:dashed;color:var(--ink-3)}
 .crow .txt .act{color:var(--ink);font-weight:600}
 .crow .txt .act::before{content:"你要做：";color:var(--ink-3);font-weight:400}
 .crow .txt .act.act-gen{font-weight:600}
@@ -1028,6 +1035,8 @@ a.fsx-accept-btn:hover{background:#ece6ff}
 .fsx-fold .fsx-h[role=button]{cursor:pointer}
 .fsx-fold .fsx-h[role=button]:hover{background:var(--sunk)}
 .fsx-fold .fsx-h:focus-visible{outline:2px solid var(--tone);outline-offset:-2px}
+/* 1208 冷读:折叠那一行已写区名和件数,折进去的区头不再显示(见 kit.js foldZone) */
+.fold1>.zone{display:none}
 .fold1>summary{cursor:pointer;padding:10px 14px;border:1px dashed var(--ink-3);border-radius:10px;font-size:13.5px;color:var(--ink-2);background:var(--card)}
 .fold1[open]>summary{margin-bottom:8px}
 .fsx-ledger>summary{cursor:pointer;padding:12px 14px;border:1px dashed var(--ink-3);border-radius:10px;font-weight:600;background:var(--card);color:var(--ink)}
@@ -1196,8 +1205,12 @@ a.accept-ans-v b{font-weight:700}
 .fsx-dg-his{min-width:0}
 /* ⭐ 1207 「最近的进展」一眼读得懂(kit.js fsDigest 1207 段):红只给要你动手 / 过了预计;每行下面一句 = 现状 · 等谁;其余只一层 */
 .fsx-dg-red{box-shadow:inset 3px 0 0 var(--crit)}
+/* 1208 冷读:「过了预计 N 天」(球在线上、不要他动手)不再和「等你」同一种红 ⇒ 琥珀边、琥珀标签(kit.js fsDigest 的 lateR);
+   红只留给等你和过了答应时刻(后者 12-08 定为红,tried1208 守)。否过什么、为什么:⛔ 过了预计改灰 —— 拖了几十天的事该一眼看见,只是不该算进要他动手的数 */
+.fsx-dg-late{box-shadow:inset 3px 0 0 var(--warn)}
+.nx-tag.nx-late{background:var(--warn-soft);color:var(--warn)}
 .fsx-dg-wait{color:var(--ink-3)}
-/* 1207 复核四轮 ①:事名前的标签(kit.js fsDigest 的 tagOf)只剩 等你 / 过了预计 N 天 / 等 X / MM-DD 再看。灰底是默认 .nx-tag;等你 / 过了预计用 .nx-red。
+/* 1207 复核四轮 ①:事名前的标签(kit.js fsDigest 的 tagOf)只剩 等你 / 过了预计 N 天 / 等 X / MM-DD 再看。灰底是默认 .nx-tag;等你用 .nx-red,过了预计 1208 起用 .nx-late(琥珀)。
    「好了」绿标和尾巴里的红字「过了预计」撤了(那两个类没有产出了,删)。标签不折行 */
 .fsx-dg-st{min-width:3em;text-align:center;white-space:nowrap}
 .fsx-dg-day{white-space:nowrap}
@@ -1239,3 +1252,6 @@ a.accept-ans-v b{font-weight:700}
 .promise-mark{display:inline-block;margin:0 6px;padding:0 6px;border-radius:4px;font-size:12px;color:var(--dim);border:1px solid var(--line);vertical-align:1px}
 .promise-mark.promise-late{background:var(--crit-soft);color:var(--crit);border-color:var(--crit);font-weight:700}
 .promise-mark.promise-moved,.nx-tag.nx-amber{background:var(--warn-soft);color:var(--warn);border-color:var(--warn);font-weight:700}
+/* 1208 收卡后板顶残字:「要你的」没有作者卡了,板顶还说「等你拍 / 定…」的那一句,touch 包成 .stale-you(board.py _stale_you_apply,字不删,又有卡时拆回);板上不显示。
+   否过什么、为什么:⛔ 改灰显示 —— 灰字照样会被读成「还在等我」;⛔ kit 自己按件数藏 —— 板文件和 lint 看到的仍是旧话,换个读法又露出来 */
+.stale-you{display:none !important}

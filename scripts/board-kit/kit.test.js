@@ -698,19 +698,20 @@ test('recent1207 最近的进展:头部一句话,红只给要你动手和过了�
   await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
   const got = await page.evaluate(() => {
     const probe = document.createElement('span'); probe.style.color = 'var(--crit)'; document.body.appendChild(probe);
-    const crit = getComputedStyle(probe).color; probe.remove();
+    const crit = getComputedStyle(probe).color; probe.style.color = 'var(--warn)'; const warn = getComputedStyle(probe).color; probe.remove();
     return Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
-      const tag = a.querySelector('.nx-tag'), sub = a.querySelector('.fsx-dg-now');
-      return { text: a.textContent, tag: tag ? tag.textContent : '', sub: sub ? sub.textContent : '',
-        red: !!tag && getComputedStyle(tag).color === crit && tag.checkVisibility({ checkVisibilityCSS: true }) };
+      const tag = a.querySelector('.nx-tag'), sub = a.querySelector('.fsx-dg-now'), tc = tag && tag.checkVisibility({ checkVisibilityCSS: true }) ? getComputedStyle(tag).color : '';
+      return { text: a.textContent, tag: tag ? tag.textContent : '', sub: sub ? sub.textContent : '', red: tc === crit, late: tc === warn };
     });
   });
   // ① 头部只一句:最该看的那件(要你动手排在过了预计前面)+ 标红件数;没有大数字
   // 1207 复核四轮 ②:「要你签字的事」行上 data-you=do 但「要你的」里没有挂它的卡 ⇒ 不算等你、不红;只剩过了预计那件红
-  assert.equal(await page.locator('.fsx-dg-say').textContent(), '先看「接口改造 recent1207」:过了预计 1 天。');
+  // 1208 冷读:过了预计不要他动手 ⇒ 头部先说「没有等你的」,写明不用你动手;不再叫「标红」
+  assert.equal(await page.locator('.fsx-dg-say').textContent(), '没有等你的;先看「接口改造 recent1207」:过了预计 1 天,不用你动手,到点机器会催这条线。');
   assert.equal(await page.locator('#fsx-host-digest .fsx-num').count(), 0);
   // ② 红只给要你动手 + 过了预计:恰好 2 行红,且就是那两行
-  assert.deepEqual(got.filter(x => x.red).map(x => x.tag), ['过了预计 1 天'], '红的只有过了预计那件,标签直接写过了几天');
+  assert.deepEqual(got.filter(x => x.late).map(x => x.tag), ['过了预计 1 天'], '琥珀的只有过了预计那件,标签直接写过了几天');
+  assert.deepEqual(got.filter(x => x.red), [], '1208:过了预计不再用和「等你」同一种红');
   const nonow = got.find(x => /游戏机备货天数/.test(x.text));
   assert.ok(nonow, '他问过的那件露在首屏');
   assert.equal(nonow.red, false, '他问过、没过预计、不要他动手 ⇒ 不红');
@@ -846,11 +847,13 @@ test('fde1207 最近的进展:件数同口径、事名不截半截、现状整�
   await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
   const read = sel => page.evaluate(sel => {
     const probe = document.createElement('span'); probe.style.color = 'var(--crit)'; document.body.appendChild(probe);
-    const crit = getComputedStyle(probe).color; probe.remove();
+    const crit = getComputedStyle(probe).color; probe.style.color = 'var(--warn)'; const warn = getComputedStyle(probe).color; probe.remove();
     return Array.from(document.querySelectorAll(sel)).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
       const tag = a.querySelector('.nx-tag'), sub = a.querySelector('.fsx-dg-now'), name = a.querySelector('.nx-t');
+      const tc = tag && tag.checkVisibility({ checkVisibilityCSS: true }) ? getComputedStyle(tag).color : '';
+      // red = 标出来要看的(等你红 / 过了预计琥珀,1208 起两种颜色);crit = 只红那种
       return { text: a.textContent, name: name ? name.textContent.slice(tag ? tag.textContent.length : 0) : '', tag: tag ? tag.textContent : '', sub: sub ? sub.textContent : '',
-        red: !!tag && getComputedStyle(tag).color === crit && tag.checkVisibility({ checkVisibilityCSS: true }) };
+        red: tc === crit || tc === warn, crit: tc === crit };
     });
   }, sel);
   const vis = await read('#fsx-host-digest a.fsx-row');
@@ -864,7 +867,8 @@ test('fde1207 最近的进展:件数同口径、事名不截半截、现状整�
   const restRows = await read('.fsx-dg-rest-l a.fsx-row');
   assert.equal(restRows.length, restN, '「其余 N 件」点开正好 N 行');
   const all = vis.concat(restRows), redAll = all.filter(x => x.red);
-  assert.equal(say, `先看「过了预计的事 fde1207」:过了预计 2 天${redAll.length > 1 ? `(标红的共 ${redAll.length} 件)` : ''}。`);   // 只红 1 件时不另写件数
+  assert.equal(say, `没有等你的;先看「过了预计的事 fde1207」:过了预计 2 天${redAll.length > 1 ? `(过了预计的共 ${redAll.length} 件)` : ''},不用你动手,到点机器会催这条线。`);   // 只 1 件时不另写件数
+  assert.equal(all.some(x => x.crit), false, '1208:没有等你的 ⇒ 一行红都没有(过了预计是琥珀)');
   assert.deepEqual(redAll.map(x => x.name.replace(/\s*fde1207[\s\S]*$/, '')), ['过了预计的事'], '只有真过了预计的那件红');
   assert.equal(redAll[0].tag, '过了预计 2 天', '1207 复核四轮 ①:过了预计写在标签上'); assert.equal(redAll[0].sub, '还在改');
   assert.ok(vis.some(x => x.red), '唯一那件红的露在首屏,不折进其余');
@@ -948,13 +952,13 @@ test('follow1207 最近的进展:状态字、再看日子、你问你说经 X、
   if (await rest.count()) await rest.click();
   const read = () => page.evaluate(() => {
     const color = v => { const p = document.createElement('span'); p.style.color = `var(${v})`; document.body.appendChild(p); const c = getComputedStyle(p).color; p.remove(); return c; };
-    const crit = color('--crit'), good = color('--good'), ink2 = color('--ink-2');
+    const crit = color('--crit'), good = color('--good'), ink2 = color('--ink-2'), warn = color('--warn');
     const lists = Array.from(document.querySelectorAll('#fsx-host-digest .fsx-list, .fsx-dg-rest-l .fsx-list'));
     return lists.map(l => Array.from(l.querySelectorAll(':scope > a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
       const st = a.querySelector('.fsx-dg-st'), sub = a.querySelector('.fsx-dg-now'), src = a.querySelector('.fsx-dg-when');
       const c = st ? getComputedStyle(st).color : '';
-      return { ack: (a.getAttribute('href') || '').replace(/^#(?:row-|bk-)?/, ''), st: st ? st.textContent : '', tone: !st ? '' : c === crit ? 'red' : c === good ? 'green' : c === ink2 ? 'grey' : c,
-        src: src ? src.textContent : '', sub: sub ? sub.textContent : '', red: a.classList.contains('fsx-dg-red') };
+      return { ack: (a.getAttribute('href') || '').replace(/^#(?:row-|bk-)?/, ''), st: st ? st.textContent : '', tone: !st ? '' : c === crit ? 'red' : c === warn ? 'amber' : c === good ? 'green' : c === ink2 ? 'grey' : c,
+        src: src ? src.textContent : '', sub: sub ? sub.textContent : '', red: a.classList.contains('fsx-dg-red'), late: a.classList.contains('fsx-dg-late') };
     }));
   });
   const lists = await read(), all = lists.flat(), by = a => all.find(x => x.ack === a) || assert.fail(`${a} 不在列表里:${all.map(x => x.ack).join(' ')} 头部:${say}`);
@@ -967,7 +971,8 @@ test('follow1207 最近的进展:状态字、再看日子、你问你说经 X、
   assert.equal(by('fw-d3').sub, '已上线', '取不到日子 ⇒ 不显示等日子那段'); assert.equal(by('fw-d3').st, '', '取不到日子 ⇒ 不出标签');
   assert.equal(all.some(x => /定了日子|\d{2}-\d{2}\s+\d{2}-\d{2}/.test(x.sub)), false, '没有「定了日子:」,没有两个日子连写');
   // 再看的日子已过 ⇒ 算过了预计(红),否则头部「没有过了预计」和这一行打架
-  assert.equal(by('fw-d4').red, true); assert.equal(by('fw-d4').st, '过了预计 2 天'); assert.equal(by('fw-d4').tone, 'red');
+  //   1208 冷读:过了预计不要他动手 ⇒ 琥珀(.fsx-dg-late),不和「等你」同一种红
+  assert.equal(by('fw-d4').late, true); assert.equal(by('fw-d4').red, false); assert.equal(by('fw-d4').st, '过了预计 2 天'); assert.equal(by('fw-d4').tone, 'amber');
   assert.equal(by('fw-d4').sub, `已上线 · ${md(now - 2 * D)} 再看:核一次`);
   // ② 标签(1207 复核四轮 ①):只留 等你(有卡)/ 过了预计 N 天 / 等 X(--wait-for)/ MM-DD 再看;从 data-status 推的「在修 / 好了 / 坏着」不出
   //   fw-you 行上 data-you=decide 但「要你的」里没有挂它的卡 ⇒ 不标等你(四轮 ②);fw-ok 挂着验收卡 ⇒ 等你、红
@@ -996,8 +1001,9 @@ test('follow1207 最近的进展:状态字、再看日子、你问你说经 X、
   assert.equal(by('fw-stale2').sub, '', '正文空、预计那句是旧的「你点了」⇒ 不出那句;四轮起也不补 data-status 推的「还没开工」');
   assert.equal(by('fw-later').sub, '下一步:周五试跑跑通后我挂卡让你定发送方式', '「跑通后我挂卡」是以后的打算,照常显示;正文里的下一步先于 data-eta-what(1207 复核 ⑤)');
   // ⑥ 头部和每一行不矛盾:头部点名的就是红行里最该看的那件;没有一行在不红的情况下写着要他
-  assert.match(say, /^先看「验收中的事 follow1207」:等你验收\(标红的共 2 件\)。$/);
-  assert.equal(all.filter(x => x.red).length, 2);
+  //   1208 冷读:等你和过了预计分开数 —— 等你 1 件(红),过了预计 1 件另起一句写明不用你动手(琥珀)
+  assert.match(say, /^先看「验收中的事 follow1207」:等你验收。另有过了预计 1 件,不用你动手,到点机器会催这条线。$/);
+  assert.equal(all.filter(x => x.red).length, 1); assert.equal(all.filter(x => x.late).length, 1);
   for (const x of all) if (!x.red) assert.doesNotMatch(x.sub, /你点|要你|等你/, `${x.ack} 不红却写着要他:${x.sub}`);
   assert.deepEqual(errors, []);
 });
@@ -1282,10 +1288,10 @@ test('redsfirst1207 最近的进展:红行全部先露,头部的红件数和看�
     await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
     const vis = await page.evaluate(() => {
       const probe = document.createElement('span'); probe.style.color = 'var(--crit)'; document.body.appendChild(probe);
-      const crit = getComputedStyle(probe).color; probe.remove();
+      const crit = getComputedStyle(probe).color; probe.style.color = 'var(--warn)'; const warn = getComputedStyle(probe).color; probe.remove();
       return Array.from(document.querySelectorAll('#fsx-host-digest a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
-        const tag = a.querySelector('.nx-tag');
-        return { text: a.textContent, red: !!tag && getComputedStyle(tag).color === crit && tag.checkVisibility({ checkVisibilityCSS: true }) };
+        const tag = a.querySelector('.nx-tag'), tc = tag && tag.checkVisibility({ checkVisibilityCSS: true }) ? getComputedStyle(tag).color : '';
+        return { text: a.textContent, red: tc === crit || tc === warn };   // 标出来的(1208 起过了预计是琥珀、等你是红)
       });
     });
     const say = await page.locator('.fsx-dg-say').textContent();
@@ -1294,10 +1300,10 @@ test('redsfirst1207 最近的进展:红行全部先露,头部的红件数和看�
   };
   // 头部说的红件数必须 ≤ 看得见的红行数,或者明说「这里先列 M 件」且 M = 看得见的红行数
   const lock = ({ say, redVis }) => {
-    const part = /标红 (\d+) 件,这里先列 (\d+) 件/.exec(say), all = /标红的共 (\d+) 件/.exec(say);
+    const part = /(?:等你|过了预计) (\d+) 件,这里先列 (\d+) 件/.exec(say), all = /(?:等你|过了预计)的共 (\d+) 件/.exec(say);
     if (part) { assert.equal(+part[2], redVis, `头部说先列 ${part[2]} 件,看得见 ${redVis} 件`); assert.ok(+part[1] > redVis); }
     else if (all) assert.ok(+all[1] <= redVis, `头部说标红 ${all[1]} 件,看得见只有 ${redVis} 件`);
-    else assert.ok(redVis <= 1 && (redVis === 1) === /^先看/.test(say), say);
+    else assert.ok(redVis <= 1 && (redVis === 1) === /先看/.test(say), say);
   };
   // A:5 件红(超过原来的上限 4)+ 3 件他问过的 ⇒ 5 件红全露在最前,接着是他问过的,头部「标红的共 5 件」
   const a = await render(build(5, 3, 4), 'a');
@@ -1305,12 +1311,12 @@ test('redsfirst1207 最近的进展:红行全部先露,头部的红件数和看�
   assert.equal(a.vis.length, 7);
   assert.deepEqual(a.vis.map(x => x.red), [true, true, true, true, true, false, false]);
   assert.ok(a.vis.slice(5).every(x => x.text.includes('他问过的事')), '红行之后放他说过的非红行');
-  assert.match(a.say, /\(标红的共 5 件\)。$/);
+  assert.match(a.say, /\(过了预计的共 5 件\),不用你动手,到点机器会催这条线。$/);
   // B:9 件红,可见上限 7 ⇒ 7 行全红,头部明说「标红 9 件,这里先列 7 件」
   const b = await render(build(9, 2, 2), 'b');
   lock(b);
   assert.equal(b.vis.length, 7); assert.equal(b.redVis, 7);
-  assert.match(b.say, /\(标红 9 件,这里先列 7 件\)。$/);
+  assert.match(b.say, /\(过了预计 9 件,这里先列 7 件\),不用你动手,到点机器会催这条线。$/);
   assert.deepEqual(errors, []);
 });
 
@@ -1936,4 +1942,112 @@ test('tried1208 没在真入口试过的牌子(行 + 卡顶)与答应的钟点(�
   assert.doesNotMatch(say, /标红的共/, '过了答应时刻的不算进「标红」件数:' + say);
   assert.equal(by('晚点交的事').tag || '', '', '钟点没到不红');
   assert.deepEqual(errors, []);
+});
+
+// ⭐ 1208 冷读老毛病(disp1208,没看过改动的人只看截图指出)+ 收卡后板顶残字。每条换回旧 kit.js 都会红。
+//   ① 做完的行「卡在:」→ 有结论的标「经过:」、没结论的标「结果:」;「卡在:」只留给没做完的
+//   ② / ④ 做完没写结论:灰标写明哪条线补、不用你管(与 board.py _NORES_TAG_FMT 同一句),不用红
+//   ② 「要你的」空态人称统一「你」,写给 AI 的「⚠ 这一区每轮从零重建」不显示
+//   ③ 排队区:只有空态 ⇒ 不折、空态在区头正下方;有内容 ⇒ 折叠那一行只说一次「点开看」,折进去的区头不再显示
+//   收卡残字:--wait-for 等他、「要你的」里没有它的卡 ⇒ 首屏不说「在等你…」;板顶被 touch 收起的 .stale-you 不显示
+test('disp1208 做完的行不像卡住 · 人称统一 · 排队区不重复 · 收卡后板顶不留旧话', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md } = s;
+  const now = Date.now(), H = 36e5, D = 864e5;
+  const crow = (ack, st, inner, extra = '') => `<div class="crow" data-status="${st}" data-ack="${ack}" data-eta="${md(now + D)}"
+    data-created="${stamp(now - 2 * D)}" data-fp0="${stamp(now - 2 * D)}" data-upd="${stamp(now - H)}" data-txt-at="${stamp(now - H)}" ${extra}><span class="mk"></span>
+    <span class="txt">${inner}</span></div>`;
+  const rows = [
+    crow('d-res', 'done', '<b>有结论的做完 disp1208</b><span class="res">合进主干了</span><span class="why">先查了日志</span>'),
+    crow('d-nores', 'done', '<b>没结论的做完 disp1208</b><span class="why">改了两处配置</span>'),
+    crow('b-stuck', 'blocked', '<b>真卡住的 disp1208</b><span class="why">接口还在报错</span>'),
+    crow('w-wait', 'blocked', '<b>等同事的 disp1208</b><span class="why">等同事回报价</span>', 'data-you="wait" data-wait-for="同事回报价"'),
+    crow('w-him', 'blocked', '<b>卡收了还写着等他 disp1208</b><span class="why">网关准备好了</span>', 'data-you="wait" data-wait-for="你拍「查记忆时把内容发给网关」那张隐私卡"'),
+  ];
+  const page = (title, queue) => `<!doctype html><html lang="zh"><meta charset="utf-8"><title>${title} 状态板</title>
+    <link rel="stylesheet" href="/kit.css"><main class="wrap">
+      <p data-gen="${Math.floor(now / 1000)}">disp1208</p>
+      <div class="northstar"><span class="lab">大方向</span><p><b>资料搬出本地 disp1208</b></p>
+        <span class="sub2" id="sy-sub"><span class="stale-you" id="sy" data-stale-you="12-08">等你定网盘后先小批量跑通</span><!--/stale-you--></span></div>
+      <div class="zone"><h2>要你的</h2><span class="n">0 件</span></div>
+      <div class="empty" id="yours-empty"><b>✅ 此刻没有需要他的</b>
+        <span id="yours-ai">⚠ 这一区<b>每轮从零重建</b> —— 拍完 / 做完当轮拿掉;「你交代的」里对应那行改状态。</span></div>
+      <div class="zone"><h2>你交代的</h2></div>
+      <article class="card" data-ack="ledger"><div class="body"><div class="checks">${rows.join('\n')}</div></div></article>
+      ${queue}
+    </main><script src="/kit.js"></script></html>`;
+  const qEmpty = '<div class="zone"><h2>排队中的活</h2></div><div class="empty" id="queue-empty">队列为空</div>';
+  const qFull = '<div class="zone"><h2>排队中的活</h2><span class="n">2 张开卡</span></div>'
+    + '<details class="settled" id="q-list" open><summary>完整队列</summary><div class="inner"><div class="row">① 在做 —— 甲</div><div class="row">② 等某条线 —— 乙</div></div></details>';
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const errors = [];
+  const open = async (name, body) => {
+    const p = await browser.newPage({ viewport: { width: 1280, height: 1400 } });
+    p.on('pageerror', error => errors.push(error.message));
+    await p.route('**/*', route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+      if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+      if (pathname === `/${name}.html`) return route.fulfill({ contentType: 'text/html', body });
+      return route.fulfill({ json: {} });
+    });
+    await p.goto(`https://disp1208.test/${name}.html`);
+    await p.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+    return p;
+  };
+  // 每条单独记、最后一起报:换回旧 kit.js 时能看到哪几条各自红了(红绿证据)
+  const bad = [];
+  const soft = new Proxy(assert, { get: (o, k) => (...args) => { try { return o[k](...args); } catch (e) { bad.push(e.message.split('\n')[0]); } } });
+  const a = await open('a', page('测试', qEmpty));
+  // ① 做完的行:有结论 ⇒「经过：」,没结论 ⇒「结果：」;真卡住的仍是「卡在：」
+  const before = await a.evaluate(() => Object.fromEntries(['d-res', 'd-nores', 'b-stuck'].map(k => {
+    const w = document.querySelector(`.crow[data-ack="${k}"] .why`);
+    return [k, w ? getComputedStyle(w, '::before').content.replace(/"/g, '') : null];
+  })));
+  soft.equal(before['d-res'], '经过：', '做完、有结论:说明那段不叫「卡在」');
+  soft.equal(before['d-nores'], '结果：', '做完、没结论:那段就是结果');
+  soft.equal(before['b-stuck'], '卡在：', '没做完的照旧「卡在」');
+  // ②④ 没写结论:灰标说哪条线补、不用你管;不用红;与 board.py 同一句
+  const miss = await a.evaluate(() => {
+    const m = document.querySelector('.crow[data-ack="d-nores"] .rlinemiss');
+    const p = document.createElement('span'); p.style.color = 'var(--crit)'; document.body.appendChild(p); const crit = getComputedStyle(p).color; p.remove();
+    return m ? { text: m.textContent, crit: getComputedStyle(m).color === crit, vis: m.checkVisibility({ checkVisibilityCSS: true }) } : null;
+  });
+  soft.ok(miss, '没结论的做完行挂着说明标');   // 做完的行默认收在抽屉里,这里只看有没有、说什么、什么色
+  const fmt = (/^_NORES_TAG_FMT = "([^"]+)"/m.exec(fs.readFileSync(path.join(__dirname, '..', 'board.py'), 'utf8')) || [])[1];
+  soft.ok(fmt, 'board.py 有 _NORES_TAG_FMT');
+  soft.equal((miss || {}).text, String(fmt).replace('%s', '测试'), 'kit 与 board.py lint 同一句');
+  soft.equal((miss || {}).crit, false, '不用红');
+  soft.equal(await a.locator('.crow[data-ack="d-res"] .rlinemiss').count(), 0, '有结论的不挂');
+  // ② 空态人称「你」,写给 AI 的那句不显示
+  const yt = await a.locator('#yours-empty').innerText();
+  soft.match(yt, /此刻没有需要你的/); soft.doesNotMatch(yt, /需要他的|每轮从零重建/);
+  soft.equal(await a.locator('#yours-ai').isVisible(), false, '写给 AI 的那句不显示');
+  // ③ 只有空态的排队区:不折,空态在区头正下方看得见,区头只一个
+  soft.equal(await a.locator('#queue-empty').isVisible(), true);
+  soft.equal(await a.locator('details.fold1:has(#queue-empty)').count(), 0, '只有空态 ⇒ 不折');
+  soft.equal(await a.evaluate(() => { const z = document.getElementById('zone-排队中的活'); return !!z && z.nextElementSibling === document.getElementById('queue-empty'); }), true);
+  // 收卡残字:首屏不说「在等你…」;等同事的照常
+  const dg = await a.locator('#fsx-host-digest').innerText();
+  soft.match(dg, /卡收了还写着等他 disp1208/, '那一行还在首屏');
+  soft.doesNotMatch(dg, /你拍|在等你|隐私卡/, '卡收了:首屏不再说在等你拍');
+  soft.match(dg, /等同事回报价/, '等别人的照常写');
+  // 板顶 touch 收起的旧话不显示,大方向主句照常
+  soft.equal(await a.locator('#sy').isVisible(), false, '.stale-you 不显示');
+  soft.equal(await a.getByText('资料搬出本地 disp1208').isVisible(), true);
+  // ③ 有内容的排队区:折叠那一行只说一次「点开看」;点开后区头不再显示一遍
+  const b = await open('b', page('测试', qFull));
+  const sum = await b.locator('details.fold1:has(#q-list) > summary').textContent();
+  soft.equal((sum.match(/点开看/g) || []).length, 1, `折叠那一行:${sum}`);
+  soft.match(sum, /排队中的活 · 2 张开卡/);
+  await b.locator('details.fold1:has(#q-list) > summary').click();
+  soft.equal(await b.locator('#q-list').isVisible(), true);
+  soft.equal(await b.locator('#zone-排队中的活').isVisible(), false, '点开后不再出第二个「排队中的活」大标题');
+  // 区头没写件数(只有内容)⇒ 折叠那一行不出「点开看 —— 点开看全集」
+  const c = await open('c', page('测试', qFull.replace('<span class="n">2 张开卡</span>', '')));
+  const sum2 = await c.locator('details.fold1:has(#q-list) > summary').textContent();
+  soft.equal((sum2.match(/点开看/g) || []).length, 1, `折叠那一行:${sum2}`);
+  soft.deepEqual(errors, []);
+  assert.deepEqual(bad, [], '没过的:\n' + bad.join('\n'));
 });

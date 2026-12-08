@@ -4039,6 +4039,80 @@ def _contradiction_head_claims(sc):
     return out
 
 
+# ⭐⭐ 1208 收卡后板顶残字(AI Harness 转;12-08 一次收掉 42 张旧卡后,两块板「要你的」已 0 张,
+#   其中一块板顶大方向下那行小字还写着「等你定网盘后先小批量跑通」):板顶那几句(大方向 .northstar / .north、那句现状 .say)是作者用
+#   `head` / `dir` 手写的,收卡(answer → touch)只重算「要你的」区和机器段,从来不碰它们;lint 那道「板自相矛盾」只在这条线自己跑 lint 时才说,
+#   还只扫 `.northstar`(有的板用的是 `.north`,扫不到)。⇒ 板顶按现状重算,挂在 touch 上(answer / row / ask 写完都跑 touch):
+#   ① 「要你的」里没有作者卡 ⇒ 板顶说「等你拍 / 定 / 审…」「「要你的」只剩…」的那一句(判法 = _contradiction_head_claims 同一套:
+#      _HEAD_CLAIM_YOU,排掉否定和指向别的板的)包进 `<span class="stale-you" data-stale-you="MM-DD">`,kit 不显示它(kit.css .stale-you);
+#   ② 「要你的」又有作者卡了 ⇒ 先把所有 stale-you 拆回原样再判 —— 字一个不删,每次 touch 都从现状重算,两个方向都对;
+#   ③ lint:原来那道「板自相矛盾」✗ 不变(收起的字还在文件里,照扫照报 —— 话本身还是旧的,这条线得改写);另加一条 ⚠ 列出被收起的句子,
+#      覆盖 .north 和 .say(那道 ✗ 只扫 .northstar)。
+#   否过什么、为什么:⛔ 收卡时直接删掉那句 —— 作者写的话机器不替他删,大方向里常是半句旧半句新,删错比留着更糟;
+#     ⛔ 只在 kit 里按「要你的」件数藏 —— 板文件和 lint 看到的仍是旧话,换个读法(总览页、子板投影)又露出来;
+#     ⛔ 收卡时叫醒这条线改 —— 42 张一次收,叫醒 20 多条线,只为删一句话;下次 touch 本来就会来;
+#     ⛔ 收起后 lint 就不报 ✗ —— 他看不到了,可文件里的话还是错的,别的读法(总览、投影、接班)照样读到;
+#     ⛔ 把 .north / .say 直接并进那道 ✗ —— 新闸先只记不拦(规则:先跑一周看命中),本轮只出 ⚠。
+_STALE_YOU_RE = re.compile(r'<span class="stale-you"[^>]*>(.*?)</span><!--/stale-you-->', re.S)
+
+
+def _stale_you_sentences(text):
+    """一段纯文字里,哪几句是在说「等你拍 / 「要你的」只剩…」⇒ [(起, 止)]。按句号 / 分号 / 问叹号切句。判法同 _contradiction_head_claims。纯函数。"""
+    out, a = [], 0
+    for m in re.finditer(r"[^。;；!！?？]*[。;；!！?？]?", text):
+        sent = m.group(0)
+        if not sent:
+            continue
+        for c in _HEAD_CLAIM_YOU.finditer(sent):
+            lead = text[max(0, m.start() + c.start() - 30):m.start() + c.start()]
+            if re.search(r"(?:没有|没|不|无|零|0\s*[张件])[^。;；,，]{0,4}$", lead[-8:]) or _HEAD_CLAIM_OTHER.search(lead):
+                continue
+            out.append((m.start(), m.end()))
+            break
+    return out
+
+
+def _stale_you_apply(src, today=None):
+    """touch 时板顶按现状重算(见上面 1208 那段)。返回 (新文本, 收起了几句)。纯函数。
+    只动板顶的大方向(第一个 .northstar / .north)和那句现状(第一个 p.say),只包文字、不改字;「要你的」读不到 ⇒ 原样。"""
+    zs = _zone_span(src, "要你的")
+    if not zs:
+        return src, 0
+    nz = _next_zone_start(src, zs[1])
+    author_n = _yours_real_cards(_machine_blank(src)[zs[1]:nz if nz > zs[1] else len(src)])
+    day = (today or datetime.date.today()).strftime("%m-%d")
+    n = 0
+    for classes, tags in ((("northstar", "north"), None), (("say",), ("p",))):
+        el = _head_element(src, classes, tags)
+        zone_at = src.find('<div class="zone"')
+        if not el or (zone_at >= 0 and el[0] > zone_at):
+            continue
+        old_day = {}
+        for m in _STALE_YOU_RE.finditer(src[el[1]:el[2]]):     # 已收起的沿用当初的日子(不然每天 touch 都改一个字,板指纹天天变)
+            d0 = re.search(r'data-stale-you="([^"]*)"', m.group(0))
+            old_day[m.group(1)] = d0.group(1) if d0 else day
+        inner = _STALE_YOU_RE.sub(lambda m: m.group(1), src[el[1]:el[2]])
+        if author_n == 0:
+            parts = re.split(r"(<[^>]+>)", inner)
+            for i in range(0, len(parts), 2):          # 偶数位是标签外的文字
+                spans = _stale_you_sentences(parts[i])
+                for a, b in reversed(spans):
+                    body = parts[i][a:b]
+                    d1 = old_day.get(body, day)
+                    parts[i] = (parts[i][:a] + '<span class="stale-you" data-stale-you="%s" title="「要你的」%s 起没有卡了,这句是旧话,板上不显示">'
+                                % (d1, d1) + body + "</span><!--/stale-you-->" + parts[i][b:])
+                    n += 1
+            inner = "".join(parts)
+        src = src[:el[1]] + inner + src[el[2]:]
+    return src, n
+
+
+def _stale_you_kept(src):
+    """板顶被 touch 收起来的旧话 ⇒ [文字](lint 用它出 ⚠,请这条线改写)。纯函数。"""
+    i = src.find('<div class="zone"')
+    return [re.sub(r"<[^>]+>", "", m.group(1)).strip() for m in _STALE_YOU_RE.finditer(src[:i if i > 0 else len(src)])]
+
+
 def _contradiction_msg(hits, kind):
     """那道闸的报错。两种说法:计数真是 0 / 件数不是 0 但只有机器提醒卡(1001 示例-选品:区头明明 1 件,报错却说「计数是 0」)。"""
     if kind == "zero":
@@ -5194,6 +5268,12 @@ def lint(path):
     _hits, _ckind = _contradiction_gate(s, _pend)
     if _hits:
         errors.append(_contradiction_msg(_hits, _ckind))
+    # 1208 板顶的旧话(「要你的」没有作者卡,板顶还说等你拍 / 定…):touch 收起不显示(见 _stale_you_apply),这里请这条线改写
+    _sy_kept = _stale_you_kept(_stale_you_apply(s)[0])
+    if _sy_kept:
+        warns.append("板顶有 **%d 句**还在说等你(「要你的」里已没有作者卡,多半是卡收了):%s ⇒ touch 时会把它收起(板上不显示,字留在文件里);"
+                     "请按现状改写:`board.py head <板> --dir \"主句|小字\"`(大方向)或 `--say`(那句现状)。"
+                     % (len(_sy_kept), "；".join("「%s」" % x[:40] for x in _sy_kept[:3])))
 
     # ⑧.5 ⭐⭐ 1006:他已经在板上答了、这张卡还挂在「要你的」里(见 _answers_pending 上方那段)。
     #   ⛔ 读不到答案目录 / 文件坏了 ⇒ 当成没有记录(_answers_load 不抛);判定本身万一抛了也只当没有 —— 这道闸不许把 lint 弄崩。
@@ -5623,10 +5703,10 @@ def lint(path):
                               "「我没点开就以为 roadmap 没进展」)。把这几行搬到折叠区外面(kit 已临时把它们提上来并打了黄标,但源码要改)。%s"
                               % (len(_y["folded_active"]), "/".join(sorted(set(_y["folded_active"]))), _yb))
             if _y.get("nores") and new_shape:
-                errors.append("「你交代的」区有 **%d 行** ✓ 做完**没写结论**(缺 `<span class=\"res\">`)。负责人 0907 看 Harness 板:"
+                errors.append(("「你交代的」区有 **%d 行** ✓ 做完**没写结论**(缺 `<span class=\"res\">`)。负责人 0907 看 Harness 板:"
                               "「只有一句我说的话,没有任何具体你是怎么落地的…这是完全不合格的汇报」。"
                               "⇒ 每个 done 行在 .txt 里加 `<span class=\"res\">我做了什么 / 结果在哪〔出处〕</span>`;"
-                              "板上那行同时亮「没写结论」红标(kit)。长结论放 `<details class=\"more\">` 里。%s"
+                              "板上那行同时挂灰标「" + _NORES_TAG_FMT.replace("%s", "<线名>") + "」(kit noresTag;1208 起不用红:该补的是这条线,他不用管)。长结论放 `<details class=\"more\">` 里。%s")
                               % (_y["nores"], _yb))
             try:
                 _sd = os.path.join(canonical_repo_root(path) or os.path.dirname(path), ".claude", "boards",
@@ -5795,9 +5875,10 @@ SKELETON = u'''
 
   <div class="zone"><h2>要你的</h2><span class="n">0 件</span><span class="hint">拍板 + 动手都在这;卡标题 = 一个他能直接回答的问题;要他选 → 建议 / 不决定卡住什么 / 圆片;要他动手 → 分行:起始界面 / 怎么做 / 等多久 / 结果怎么给</span></div>
 
+  <!-- 给写板的 AI:⚠ 这一区每轮从零重建 —— 拍完 / 做完当轮拿掉;「你交代的」里对应那行改状态。
+       1208 冷读:这句原来写在板上(他看得见、不是写给他的),人称也是「他」⇒ 挪进注释;板上只留给他看的那句,人称统一「你」。 -->
   <div class="empty">
-    <b>✅ 此刻没有需要他的</b>
-    <span>⚠ 这一区<b>每轮从零重建</b> —— 拍完 / 做完当轮拿掉;「你交代的」里对应那行改状态。</span>
+    <b>✅ 此刻没有需要你的</b>
   </div>
 
   <div class="zone"><h2>排队中的活</h2><span class="n">0 张开卡</span><span class="hint">全集,不许挑</span></div>
@@ -13211,6 +13292,9 @@ def _chase_after_n(f):
 #     ⛔ 挂满 3 天但没过预计的不叫醒 —— 预计日是 AI 自己写的承诺,没到期就不算拖;挂太久归「N 天没核」那套(首屏照标)。
 #   ⚠ 与 kit `lateRow` 同一规则,改一边必须改另一边(selftest 逐条核)。
 LATE_WHY_HEAD = "过了预计 "
+# ⭐ 1208 做完没写结论的行,kit 在行尾挂的灰标(kit.js noresTag 同字;改一处两处一起改)。原来是红字「没写结论」:
+#   冷读的人看不出该谁补、要不要他管。否过什么、为什么:⛔ 照旧用红 —— 红在这块板上只给要他动手的,这件该补的是线自己,lint 已经在催。
+_NORES_TAG_FMT = "%s 线还没写结论 · 不用你管"
 
 
 def _late_row(f, today):
@@ -34450,6 +34534,35 @@ console.log(JSON.stringify(out));
              "if _q_ok else \"⚠ PASS(排队区 / 主线这一轮没刷新" in inspect.getsource(main)]
         return all(g), g
 
+    def _c_staleyou1208():
+        # ⭐ 1208 收卡后板顶残字:「要你的」没有作者卡 ⇒ touch 把板顶「等你定 / 拍…」那一句收进 .stale-you(字不删);又有卡 ⇒ 拆回原样;
+        #   否定 / 指向别的板的不收;只收板顶(大方向 .northstar / .north、现状 .say),行里的不动;lint 原来那道 ✗ 照扫,另出 ⚠ 列出收起的句子
+        z0 = ('<div class="zone"><h2>要你的</h2><span class="n">0 件</span></div>\n'
+              '<div class="zone"><h2>排队中的活</h2><span class="n">0 张</span></div>')
+        top = ('<div class="northstar"><span class="lab">大方向</span><p><b>资料搬出本地</b></p>'
+               '<span class="sub2">等你定网盘后先小批量跑通,核对完才释放本地</span></div>'
+               '<p class="say">眼下没有等你拍的;方案在它板上卡 ask-79995691 等你拍。先出结尾几版。</p>')
+        b0 = top + z0
+        t1, n1 = _stale_you_apply(b0, today=datetime.date(2026, 12, 8))
+        t1b, n1b = _stale_you_apply(t1, today=datetime.date(2026, 12, 9))          # 第二天再 touch:字和日子都不变
+        north = '<div class="north"><b>大方向：</b>两条路都上线了。上线前等你拍隐私那张卡。</div>'
+        t2, n2 = _stale_you_apply(north + z0)
+        card = '<article class="card" data-ack="ask-dddd4444"><div class="body"><div class="top"><h2 class="q">定网盘?</h2></div></div></article>\n'
+        withcard = t1.replace('<span class="n">0 件</span></div>\n', '<span class="n">1 件</span></div>\n' + card, 1)
+        t3, n3 = _stale_you_apply(withcard)
+        lint_src = inspect.getsource(lint)
+        g = [n1 == 1 and '<span class="stale-you" data-stale-you="12-08"' in t1 and "等你定网盘后先小批量跑通,核对完才释放本地</span><!--/stale-you-->" in t1,
+             _head_plain(t1) == _head_plain(b0),                                   # 只包不改字
+             t1b == t1 and n1b == 1,
+             "眼下没有等你拍的" in t1 and "ask-79995691 等你拍" in t1 and t1.count("stale-you\"") == 1,   # 否定 / 别的板的不收
+             n2 == 1 and "上线前等你拍隐私那张卡。</span>" in t2 and "两条路都上线了。" in t2.split('class="stale-you"')[0],   # .north 也收,只收那一句
+             n3 == 0 and "stale-you" not in t3 and t3 == withcard.replace(_STALE_YOU_RE.search(withcard).group(0), _STALE_YOU_RE.search(withcard).group(1)),
+             _stale_you_kept(t1) == ["等你定网盘后先小批量跑通,核对完才释放本地"] and _stale_you_kept(t3) == [],
+             bool(_contradiction_head_claims(t1)),                                 # 原来那道 ✗ 照扫(话还是旧的,这条线得改写)
+             "_stale_you_kept(_stale_you_apply(s)[0])" in lint_src,
+             "_stale_you_apply(t)" in open(__file__, encoding="utf-8").read()]      # touch 挂上了
+        return all(g), g
+
     def _c_rot1028e():
         # ⭐ 1028 示例-基建 v2.2 + AI Harness:等的话里日期只是预计 ⇒ 照报 · 在做只等日子 ⇒ 写行提醒 · 「要你的」0 件时板顶 / 没做完的行说「等你审 / 要你的只剩」⇒ 矛盾
         now = datetime.datetime(2026, 10, 28, 17, 0)
@@ -34689,6 +34802,7 @@ console.log(JSON.stringify(out));
             ("row", "⭐ 1029 示例-选品转负责人三处:方案页没题的右下角能直接回复 · 从卡进方案页回来回到那张卡 · 答过的卡不挪到最后", _c_review1029),
             ("row", "⭐ 1028 规则验收:新板模板不带示例行 · ask 连方案页没说哪道题 ⇒ 写之前拒(--deep-q none 放行)", _c_drill1028),
             ("row", "⭐ 1028 负责人拍 token 效率:row 的教学话(做完了要不要挂卡 / 记成刚动过)一个会话只印一次;没会话号照印", _c_once1028),
+            ("touch", "⭐ 1208 收卡后板顶残字:「要你的」没有作者卡 ⇒ touch 把板顶「等你定 / 拍…」那句收起(不删字、日子不漂);又有卡 ⇒ 拆回原样;否定 / 别的板的不收;lint ✗ 照扫另出 ⚠", _c_staleyou1208),
             ("row", "⭐ 1028 示例-基建 v2.2 + AI Harness:等的话里日期只是预计照报 · 在做只等日子写行提醒 · 「要你的」0 件时板顶说「等你审 / 要你的只剩」算矛盾", _c_rot1028e),
             ("row", "⭐ 1028 示例-投流达人:主线一句一天没变提醒 · 交给别线的在做行 / 盯着却在等的行写行提醒 · 排队区没刷新判定行说出来", _c_rot1028d),
             ("row", "⭐ 1028 示例-选品 v2.8 第二批:做完改回在做拿掉旧总结 · 现状写「在等」却标在做 ⇒ 写行提醒 · 被拒时 stdout 不印「相对日期已换」", _c_rot1028c),
@@ -49986,6 +50100,21 @@ def main():
                 raise
             except Exception as _e:      # noqa: BLE001 —— 同 _touch_rows_track:附加步骤自己出错不拦 touch,但要出声
                 print("  ⚠ 大方向这一轮**没查**多久没核(%s: %s)—— 报给状态板线。" % (type(_e).__name__, _e))
+            # ⭐ 1208 收卡后板顶残字:「要你的」没有作者卡了,板顶还说「等你拍 / 定…」⇒ 收起那一句(不删字);又有卡了 ⇒ 拆回原样(见 _stale_you_apply)
+            try:
+                _sy_before = len(_stale_you_kept(t))
+                _t_sy, _sy_n = _stale_you_apply(t)
+                if _t_sy != t:
+                    _write_back(p, t, _t_sy, pending=False, raw=True, retry=True)
+                    t = _t_sy
+                if _sy_n != _sy_before:
+                    print("  ✓ 板顶按现状重算:%s" % ("「要你的」里没有卡了,板顶 %d 句还在说等你的旧话已收起(板上不显示);请用 head --dir / --say 改写" % _sy_n
+                                                   if _sy_n else "「要你的」又有卡了,板顶收起的旧话已放回"))
+                    _board_write_event(p, "touch", [], event="stale-you", count_now=_sy_n)
+            except _BoardWriteConflict:
+                raise
+            except Exception as _e_sy:   # noqa: BLE001 —— 同上:附加步骤自己出错不拦 touch,但要出声
+                print("  ⚠ 板顶旧话这一轮**没重算**(%s: %s)—— 报给状态板线。" % (type(_e_sy).__name__, _e_sy))
             if is_three_block(t):
                 _gen_report_wiped(p, _t_pre, t, _st_hand)
             # queue 没跑成 ⇒ 那几段没重建,沿用旧指纹(别把里面可能的手改洗成新基线)

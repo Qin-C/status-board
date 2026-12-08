@@ -408,7 +408,7 @@
         c.setAttribute('data-st', st); c.title = '只看这一类(再点一次取消)';
         c.addEventListener('click', function () {
           if (st === 'old') { filterSt = null; applyFilter(); dOld.open = true; scrollPin(dOld, 'nearest'); return; }   // 1114:跳转一律走 scrollPin(抽屉刚展开、上面变高也对得上)
-          if (st === 'done') {                       // 0921:做完的都收起来了 ⇒ 点它 = 展开收起的那两个抽屉,不做筛选(筛了也是空的)
+          if (st === 'done' || st === 'nores') {     // 0921:做完的都收起来了 ⇒ 点它 = 展开收起的那两个抽屉,不做筛选(筛了也是空的);1208 待补结论的也是做完的行
             filterSt = null; applyFilter();
             [dOld, dDone].forEach(function (d) { if (!d.classList.contains('rdrawer-empty')) d.open = true; });
             scrollPin(dOld, 'nearest'); return;
@@ -446,7 +446,7 @@
       //   去掉;点「✓ 做完」直接把收起的展开(见 chip 的 'done' 分支)。
       if (fresh) chip('rc-new', '有新进展', fresh, 'new');
       if (slip) chip('rc-slip', '做错过·已补', slip, 'slip');     // 0907 负责人拍(Harness 板 case):不加分组不加符号,一个小标 + 一格
-      if (nores) chip('rc-miss', '没写结论', nores, 'miss');      // 0907 负责人拍:✓ 行没写「我做了什么」= 不合格的汇报,板上自己亮出来   // 0907 负责人:「有新进展也应该有个单独的 tab」—— 做完又有进展的两边都出现
+      if (nores) chip('rc-quiet', '件待这条线补结论 · 不用你', nores, 'nores');   // 1208 冷读:不用红、写明谁补(见下面行上的灰标)      // 0907 负责人拍:✓ 行没写「我做了什么」= 不合格的汇报,板上自己亮出来   // 0907 负责人:「有新进展也应该有个单独的 tab」—— 做完又有进展的两边都出现
       dDone.classList.toggle('rdrawer-empty', !dc);
       dDone.firstChild.textContent = '已读、做完的 ' + dc + ' 件 —— 已收起';   // 0916:「留档」专指 prune 搬进留档页(负责人原话),这里别再用这个词
       dOld.classList.toggle('rdrawer-empty', !oc);
@@ -591,9 +591,13 @@
       }
       // 0907 负责人(Harness 板):「只有一句我说的话,没有任何具体你是怎么落地的…这是完全不合格的汇报」
       //   ⇒ ✓ 行必须有 <span class="res">我做了什么 / 结果在哪</span>;没有就当场亮红标(lint 同时报错)。
+      // ⭐ 1208 冷读(没看过改动的人只看截图):红色「没写结论」不说该谁补、要不要他管 ⇒ 写明是这条线缺结论、不用他管,灰虚线不用红;
+      //   这行的 .why 改标「结果：」(见 kit.css .r-nores),不再是「卡在：」。lint 照旧对这条线报错(board.py _NORES_TAG 同一句)。
+      //   否过什么、为什么:⛔ 照旧红色 —— 红在板上只给「等你」(1207 定),这件不要他动手;⛔ 直接不标 —— 缺结论是真缺,板上要看得出是谁欠的。
       if (st === 'done' && !row.querySelector('.res')) {
-        var miss = document.createElement('span'); miss.classList.add('rmiss'); miss.textContent = '没写结论';
-        miss.title = '这行缺 .res:一句他的原话不是结果,要写我做了什么 / 结果在哪';
+        var miss = document.createElement('span'); miss.classList.add('rlinemiss'); miss.textContent = noresTag();
+        miss.title = '这件做完了,但这条线没写做了什么 / 结果在哪;由这条线补(检查会催它),不用你动手';
+        row.classList.add('r-nores');
         txtEl.appendChild(miss); nores++;
       }
       // ⭐ 0914 负责人(记忆助手板):「进行中的事项…一大团堆在一起的文字…是不是也该做点可视化」
@@ -1005,6 +1009,8 @@
     // 1114(协调线:目录条点「排队中的活」完全不滚):目标在关着的折叠(details,比如 board.py 生成的 fold1、台账折叠)里 ⇒ 浏览器滚不过去。
     //   ⇒ 一层层往上,关着的 details 全打开再滚;所有跳转都经这里,不用各处自己记得开。
     for (var dt = el.parentNode; dt; dt = dt.parentNode) { if (dt.tagName === 'DETAILS' && !dt.open) dt.open = true; }
+    // 1208:折进 fold1 / 台账的区头不显示(没有框)⇒ 滚到装着它的那个折叠
+    if (el.getClientRects && !el.getClientRects().length && el.parentNode && el.parentNode.tagName === 'DETAILS') el = el.parentNode;
     el.scrollIntoView({ behavior: 'smooth', block: block });
     evs.forEach(function (e) { window.addEventListener(e, stop, true); });
     iv = setInterval(function () {
@@ -1854,6 +1860,8 @@
     return e < t.getTime();
   }
   function boardLineName() { return String(document.title || '').replace(/\s*状态板[\s\S]*$/, '').trim() || '这条线'; }
+  // 1208 做完却没写结论的行上那枚灰标:写明哪条线欠、不用他管(与 board.py _NORES_TAG 同一句)
+  function noresTag() { var n = boardLineName(); return (n === '这条线' ? '这条线' : n + ' 线') + '还没写结论 · 不用你管'; }
   // ⭐ 1117 J 共用判据 结束
   function rowMovedAt(r) {   // → { t: 毫秒或 null, src: 'txt' | 'upd' | 'fp0' | null }
     var ks = [['data-txt-at', 'txt'], ['data-upd', 'upd'], ['data-fp0', 'fp0']];
@@ -2533,7 +2541,16 @@
     // 空态与区头共用画完后的卡数。静态模板看不到页面补画的卡和子板投影。
     if (zy.parentNode) {
       var blocks = Array.from(zy.parentNode.querySelectorAll('div.empty')).filter(function (el) {
-        return inYours(el) && /^\s*(?:✅\s*)?此刻没有(?:需要他的|要你的)/.test(el.textContent || '');
+        return inYours(el) && /^\s*(?:✅\s*)?此刻没有(?:需要[他你]的|要你的)/.test(el.textContent || '');
+      });
+      // ⭐ 1208 冷读:上下文都在说「你」,这一块写「此刻没有需要他的」⇒ 显示成「你」;模板里写给 AI 的那句
+      //   「⚠ 这一区每轮从零重建 —— 拍完 / 做完当轮拿掉…」(那个「你」是写板的 AI)不给他看。板文件不动,board.py 新板模板同步改成「你」。
+      //   否过什么、为什么:⛔ 只改模板 —— 全机 4 块真板文件里已写着「他」,不重写板就一直是「他」;⛔ 整个 span 都藏 —— 有的板在那里写了真话(MTP-B段「正在自动出图」)。
+      blocks.forEach(function (el) {
+        Array.prototype.forEach.call(el.querySelectorAll('b'), function (b) {
+          if (b.firstChild && b.firstChild.nodeType === 3) b.firstChild.nodeValue = b.firstChild.nodeValue.replace('此刻没有需要他的', '此刻没有需要你的');
+        });
+        Array.prototype.forEach.call(el.querySelectorAll('span'), function (sp) { if (/每轮从零重建/.test(sp.textContent || '')) sp.hidden = true; });
       });
       var cards = Array.from(zy.parentNode.querySelectorAll('.card')).filter(function (cd) {
         return inYours(cd) && isYoursPlaceholder(cd);
@@ -2543,7 +2560,7 @@
         empty = document.createElement('div');
         empty.classList.add('empty');
         var label = document.createElement('b');
-        label.textContent = '✅ 此刻没有需要他的';
+        label.textContent = '✅ 此刻没有需要你的';
         empty.appendChild(label);
         zy.parentNode.insertBefore(empty, zy.nextSibling);
         zoneOf.set(empty, '要你的');
@@ -4435,14 +4452,25 @@
       //   红行超过 DG_VIS 时头部明说「标红 N 件,这里先列 M 件」(M = 实际露出的红行数)。否过:⛔ 红行单独再给一个上限(原 RED_SHOW 4)—— 头部的数和看得见的红行对不上
       reds.forEach(take); amber.forEach(take); his.forEach(take); calm.forEach(take); all.forEach(take);   // 最后一轮补没记过动静的,别让列表空着
       // ⭐ 1208 冷读:过了答应时刻(别的线没做到、机器已追)不算进头部「标红」的件数,另起一句说「不用你」;只剩它时头部不写「先看」
-      var owed = reds.filter(function (x) { return x.red.promise; }), redsH = reds.filter(function (x) { return !x.red.promise; });
-      var redVis = vis.filter(function (x) { return x.red && !x.red.promise; }).length;
+      // ⭐ 1208 冷读(只看截图):「标红的共 N 件」把「过了预计 N 天」(球在线上、不要他动手)和「等你」合在一起数、用同一种红 ⇒ 分开数、分开颜色,
+      //   照上面「过了答应时刻」的做法:等你 = 红,单独数;过了预计 = 琥珀(.fsx-dg-late / .nx-late),另起一句写明不用你动手;只剩它时整块琥珀。
+      //   否过什么、为什么:⛔ 过了预计不标色 —— 拖了 57 天的事他应该一眼看到,只是不该和要他动手的混在一个数里;
+      //     ⛔ 改成「先看」只说等你、过了预计不进头部 —— 头部说「没有等你的」、下面一排琥珀行,读着像漏了。
+      var owed = reds.filter(function (x) { return x.red.promise; }), youR = reds.filter(function (x) { return x.red.you; });
+      var lateR = reds.filter(function (x) { return !x.red.you && !x.red.promise; });
+      var youVis = vis.filter(function (x) { return x.red && x.red.you; }).length, lateVis = vis.filter(function (x) { return x.red && !x.red.you && !x.red.promise; }).length;
       var owedSay = owed.length ? '过了答应时刻 ' + owed.length + ' 件 · 不用你,机器已追' : '';
+      var lateTail = '不用你动手,到点机器会催这条线';
       var say;
-      if (redsH.length) {
-        var r0 = redsH[0], n0 = rowName(r0.it.r, r0.it.title || rowTitleText(r0.it.r));
-        say = '先看「' + n0 + '」:' + redSay(r0) + (redsH.length > redVis ? '(标红 ' + redsH.length + ' 件,这里先列 ' + redVis + ' 件)'
-          : redsH.length > 1 ? '(标红的共 ' + redsH.length + ' 件)' : '') + '。' + (owedSay ? owedSay + '。' : '');
+      if (youR.length) {
+        var r0 = youR[0], n0 = rowName(r0.it.r, r0.it.title || rowTitleText(r0.it.r));
+        say = '先看「' + n0 + '」:' + redSay(r0) + (youR.length > youVis ? '(等你 ' + youR.length + ' 件,这里先列 ' + youVis + ' 件)'
+          : youR.length > 1 ? '(等你的共 ' + youR.length + ' 件)' : '') + '。'
+          + (lateR.length ? '另有过了预计 ' + lateR.length + ' 件,' + lateTail + '。' : '') + (owedSay ? owedSay + '。' : '');
+      } else if (lateR.length) {
+        var l0 = lateR[0], m0 = rowName(l0.it.r, l0.it.title || rowTitleText(l0.it.r));
+        say = '没有等你的;先看「' + m0 + '」:' + redSay(l0) + (lateR.length > lateVis ? '(过了预计 ' + lateR.length + ' 件,这里先列 ' + lateVis + ' 件)'
+          : lateR.length > 1 ? '(过了预计的共 ' + lateR.length + ' 件)' : '') + ',' + lateTail + '。' + (owedSay ? owedSay + '。' : '');
       } else if (owedSay) say = '没有等你的;' + owedSay + '。';
       else say = null;   // 见下面 shownLatest:列表画完再填
       // 头部和每行的状态字同一口径(1207 复核 ②⑥):红的只有「等你」和过了预计;头部写「等你定 / 等你做」,行上状态字写「等你」、下面一句写「要你定」
@@ -4495,11 +4523,22 @@
       //   否过什么:⛔「在修 / 好了 / 坏着 / 等日子」从 data-status 推(二、三轮的做法)—— 行的 status 常年不准:做完的、在等人的、停下的都标在做(doing),
       //     冷读看到「在修」、正文却是「已合入」,推错比不标更糟;「还没开工」(todo)同理,一并撤。
       //     ⛔ 标签写「等别人」—— 不说等谁他还得读下一行;--wait-for 有就写出来(太长的写「在等」+ 尾巴)。
+      // ⭐ 1208 收卡后残字(AI Harness 转;12-08 收掉 42 张旧卡后一块板首屏还写「在等你拍「查记忆时…」那张隐私卡」):
+      //   --wait-for 写的是等他,「要你的」里却没有挂这一行的卡(走到这里 = 上面 cardOf 没认出卡)⇒ 卡已收,这句是旧的,首屏不说「在等你…」。
+      //   判法同 board.py _WAIT_HIM_RE(写板时拒写同一种,lint 出 ⚠);引号里的不算(「等你拍」是引的原话);写了卡号(卡挂在别的线板上)照常显示。
+      //   否过什么、为什么:⛔ 照旧显示 —— 他会去「要你的」找那张卡,找不到;⛔ 改成「卡已收」显示出来 —— 他不需要知道,这件事现在等谁由这条线改写。
+      var WAIT_HIM = /(?<!不用|不再|不必|没在|别|不)(?:^\s*(?:等)?你(?!们)|等你(?!们)|还差你|他自己|(?<![给帮替向跟和问对让])你(?:拍|定|答|验|试|点头|确认|在|把|哪天|说|决定))/;
+      function waitsOnHim(t) {
+        t = String(t || '');
+        if (/\bask-[0-9a-f]{8}\b/.test(t)) return false;
+        return WAIT_HIM.test(t.replace(/「[^」]*」|“[^”]*”|"[^"]*"/g, function (q) { return ' '.repeat(q.length); }));
+      }
       function tagOf(x) {
         var it = x.it, wt, dp, m;
         if (x.done) return { tag: '', wait: '' };
         if (x.red && x.red.you) return { tag: '等你', wait: x.red.label };
         wt = waitTxt(it); dp = dayParts(it);
+        if (wt && waitsOnHim(String(it.f.waitFor || '').trim())) wt = '';   // 1208:见上面 waitsOnHim
         if (x.red && x.red.late) return { tag: x.red.label, wait: dp ? dp.full : wt ? cjkJoin('在等', wt) : '', wf: dp ? '' : wt };
         if (x.amber) return { tag: x.amber, wait: dp ? dp.full : wt ? cjkJoin('在等', wt) : '', wf: dp ? '' : wt, amber: 1 };   // 1208 改了钟点、新钟点没到
         if (dp) return { tag: dp.tag, wait: dp.why };
@@ -4652,7 +4691,7 @@
       function dgRow(x) {
         var it = x.it, r = it.r, h = x.his, full = it.title || rowTitleText(r), tg = null;
         var a = el('a', 'fsx-row nx-row fsx-dg-row'); a.href = '#' + (r.id || ''); a.title = full;
-        if (x.red) a.classList.add('fsx-dg-red');
+        if (x.red) a.classList.add(x.red.you || x.red.promise ? 'fsx-dg-red' : 'fsx-dg-late');   // 1208:过了预计用琥珀,红只给等你(过了答应时刻照 12-08 定的仍红)
         if (h) a.classList.add('fsx-dg-his');
         a.addEventListener('click', function (ev) { ev.preventDefault(); jumpToRow(r); });
         var t = el('span', 'nx-t');
@@ -4661,7 +4700,7 @@
         var S = tagOf(x);
         if (S.tag) {
           tg = el('span', 'nx-tag fsx-dg-st', S.tag);
-          if (x.red) tg.classList.add('nx-red');
+          if (x.red) tg.classList.add(x.red.you || x.red.promise ? 'nx-red' : 'nx-late');
           if (S.amber) tg.classList.add('nx-amber');
           t.appendChild(tg);
         }
@@ -4706,7 +4745,7 @@
         });
         return best;
       }
-      var blk = el('section', 'fsx-blk fsx-digest ' + (redsH.length ? 'fsx-red' : owed.length ? 'fsx-amber' : 'fsx-teal')); blk.id = 'fsx-host-digest';
+      var blk = el('section', 'fsx-blk fsx-digest ' + (youR.length ? 'fsx-red' : lateR.length || owed.length ? 'fsx-amber' : 'fsx-teal')); blk.id = 'fsx-host-digest';
       var h = el('div', 'fsx-h'), ht = el('div', 'fsx-ht');
       ht.appendChild(el('strong', '', '最近的进展'));
       var sayEl = el('small', 'fsx-dg-say', say || ''); ht.appendChild(sayEl);
@@ -5721,11 +5760,18 @@
   // ⭐ 1020 负责人(板上答):「我基本上下来基本只看那个要你的这个块…首屏四块已经把事项都已经覆盖了的话…可以给它折叠起来…
   //   但是我有时会想知道…到底还有多少事情…还卡着」⇒ 「主线任务」「排队中的活」各收成一行,那一行直接写现状 / 件数,点开还是原样。
   //   ⛔ 只在页面上收,源文件不动(touch / lint / 别的函数照旧按原结构读)。
+  // ⭐ 1208 冷读(只看截图):折起来那一行写「排队中的活 · 点开看 —— 点开看全集」,点开里面又一个大标题「排队中的活」,
+  //   「队列为空」掉在框外 ⇒ ① 区头(标题 / 件数 / 写给 AI 的提示)只在折叠那一行说一次,折进去的区头不显示(kit.css .fold1 > .zone);
+  //   ② 区头后面紧跟的空态(div.empty)一起收进折叠;区里只有空态 ⇒ 不折(区头下面直接一句空态);有内容又有空态、区头没件数 ⇒ 折叠那一行写空态那句。
+  //   否过什么、为什么:⛔ 删掉区头元素 —— 目录条、跳转、touch 都按 #zone-排队中的活 找它(跳过去时 scrollPin 改滚到折叠那一行);
+  //     ⛔ 空态留在框外 —— 折起来时它像是整块板的结论。
   function foldZone(name, label) {
     var z = document.getElementById('zone-' + name);
     if (!z || !z.parentNode || z.closest('details.fold1')) return;
     var kids = [], e = z.nextElementSibling;
-    while (e && (e.tagName === 'ARTICLE' || (e.tagName === 'DETAILS' && !e.classList.contains('fsx-ledger')) || e.classList.contains('warnbox'))) { kids.push(e); e = e.nextElementSibling; }
+    while (e && (e.tagName === 'ARTICLE' || (e.tagName === 'DETAILS' && !e.classList.contains('fsx-ledger')) || e.classList.contains('warnbox') || (e.tagName === 'DIV' && e.classList.contains('empty')))) { kids.push(e); e = e.nextElementSibling; }
+    // 只有空态(或什么都没有)⇒ 不折:折起来那一行和点开后说的是同一句,点开什么也看不到;区头 + 空态原样留在板上,空态在区头正下方
+    if (!kids.some(function (k) { return !(k.tagName === 'DIV' && k.classList.contains('empty')); })) return;
     var d = document.createElement('details'); d.classList.add('fold1');
     var s = document.createElement('summary'); s.textContent = label(z, kids); d.appendChild(s);
     z.parentNode.insertBefore(d, z); d.appendChild(z); kids.forEach(function (k) { d.appendChild(k); });
@@ -5736,9 +5782,11 @@
       var now = (c.match(/现在[:：]\s*([^\n]+)/) || [])[1] || '';
       return '主线 ' + n + (now ? ' · 现在:' + now.slice(0, 40) : '') + ' —— 点开看全文';
     });
-    foldZone('排队中的活', function (z) {
+    foldZone('排队中的活', function (z, kids) {
       var n = ((z.querySelector('.n') || {}).textContent || '').replace(/\s+/g, ' ').trim();
-      return '排队中的活 · ' + (n || '点开看') + ' —— 点开看全集';
+      var emp = kids.filter(function (k) { return k.tagName === 'DIV' && k.classList.contains('empty'); })[0];
+      var et = emp ? (emp.textContent || '').replace(/\s+/g, ' ').trim().replace(/[。.]$/, '') : '';
+      return '排队中的活' + (n ? ' · ' + n : et ? ' · ' + et : '') + ' —— 点开看全集';
     });
   } catch (e) { try { console.warn('foldMainQueue', e); } catch (_) {} } }
   foldMainQueue();
