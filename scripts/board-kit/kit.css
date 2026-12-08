@@ -620,6 +620,9 @@ details.settled .row b{color:var(--ink);font-weight:600}
 .rmiss,.rslip{display:inline-block;margin-left:6px;font-family:"IBM Plex Mono",monospace;font-size:10.5px;padding:1px 7px;border-radius:999px;vertical-align:middle;line-height:1.5}
 .rmiss{border:1px solid var(--crit);color:var(--crit);background:var(--crit-soft)}
 .rslip{border:1px solid var(--warn);color:var(--warn);background:var(--warn-soft)}
+/* 1208 欠账小标:改稿中灰,过约定时间琥珀;不用红(改稿中是线欠他,不是等他) */
+.rowe{display:inline-block;margin-left:6px;font-size:11.5px;padding:1px 7px;border-radius:999px;vertical-align:middle;line-height:1.5;border:1px solid var(--line);color:var(--ink-3);background:var(--sunk)}
+.rowe.rowe-late{border-color:var(--warn);color:var(--warn);background:var(--warn-soft)}
 .crow .txt .res{display:block;margin-top:2px;color:var(--ink-2)}
 .crow .txt .res::before{content:"→ ";color:var(--ink-3)}
 /* 1020 负责人:做完的行先写结论再写原话(kit.js doneResFirst):结论当大字,原话退成一行灰字 */
@@ -876,7 +879,8 @@ a.autolink{color:inherit;text-decoration:underline;text-underline-offset:2px;ove
 .ans-undo{font:inherit;font-size:12px;color:var(--ink-3);background:none;border:0;padding:2px 0;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
 .ans-undo:hover{color:var(--crit)}
 /* 已答的卡淡一档(比「已看过」的 .62 浅),鼠标 / 焦点进卡就回满 —— 仍可改 */
-.card.ans-done{opacity:.74}
+/* 1208 盲读 ②:停手到点也算交以后,淡下去的卡多了;.74 字看不清 ⇒ 只淡一点点,仍一眼认得出已交 */
+.card.ans-done{opacity:.9}
 .ans-qlist{margin:6px 0 10px;padding:6px 10px;border-left:3px solid #1d4ed8;background:rgba(29,78,216,.06);border-radius:0 6px 6px 0;font-size:13px;line-height:1.6}
 .ans-qlist-h{font-weight:600;color:#1d2433}
 .ans-qlist-go{margin-left:10px;font-weight:600;color:#1d4ed8;text-decoration:none}

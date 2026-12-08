@@ -1323,7 +1323,7 @@ def _wake_result(result, wake_logs=()):
             "queued": queued, "refresh_queued": refresh_queued}
 
 
-_WAKE_NOTICE_KINDS = {"answer-expired", "chase-reconcile", "recovery-not-reconciled"}
+_WAKE_NOTICE_KINDS = {"answer-expired", "chase-reconcile", "recovery-not-reconciled", "owe-reconcile"}
 
 
 # ⭐ 1208 报警行要负责人一眼看懂(负责人 12-08 截状态板线自己的板:四行标红,正文全是同一句「收到一条待核对的报警」,
@@ -1337,6 +1337,7 @@ _ALARM_TITLES = {
     "wake": "板上回答转给各线时连续出错",
     "answer-expired": "你点的回答没按时送到那条线",
     "chase-reconcile": "到期的事催过还没人接",
+    "owe-reconcile": "欠他新稿的账,板上和账上对不上",   # 1208 欠账第一步:流水是正本,板上 data-owe 是显示;对不上归状态板线查
     "recovery-not-reconciled": "故障已恢复,自动收尾没跟上",
     "launch-heal": "桌面 ▶ 入口坏了没修好",
     "answers": "你点的回答存盘出错",
@@ -1451,6 +1452,18 @@ def _alarm_summary(kind, fails, err):
                     else "%s等 %d 件催过还没人接,不用你管" % (where, len(gaps)))
         else:
             text = "有到期的事催过还没人接,不用你管"
+    elif kind == "owe-reconcile":
+        # board.py _owe_daily 报 "欠账两边对不上: [(板路径, 行号, 原因), ...]"
+        try:
+            gaps = [g for g in ast.literal_eval(str(err).partition(":")[2].strip()) if len(g) >= 2]
+        except (ValueError, SyntaxError, TypeError):
+            gaps = []
+        if gaps:
+            where = _alarm_where(gaps[0][0], gaps[0][1])
+            text = ("%s欠账板上账上对不上,不用你管" % where if len(gaps) == 1
+                    else "%s等 %d 件欠账对不上,不用你管" % (where, len(gaps)))
+        else:
+            text = "欠账板上账上对不上,不用你管"
     elif kind == "recovery-not-reconciled":
         head = str(err).split(" 恢复 ", 1)[0]
         page, _, ack = head.rpartition("/")

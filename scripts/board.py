@@ -377,7 +377,7 @@ def kit_css_imbalance_confirmed():
 
 
 # 否过什么、为什么：12-04 09:11 扫完有三条提醒，统一退出 1 误报连续失败。
-_WAKE_NOTICE_KEYS = frozenset({"answer-expired", "chase-reconcile", "recovery-not-reconciled"})
+_WAKE_NOTICE_KEYS = frozenset({"answer-expired", "chase-reconcile", "recovery-not-reconciled", "owe-reconcile"})
 # ⭐ 1208 预算用完只是「剩下的下一轮接着扫」,不是失败(12-07 21:22 起每轮到点该追就占 30–60 秒,
 #   wake-lines 次次退出 1,伺服连数两轮就在负责人板上写「板上回答叫醒连续失败」;当晚 5 条回答其实都按时送到了)。
 #   回答真没送到由回答对账(answer-expired)按条报,不靠「退出码 1」猜。伺服另从日志「⚠ wake-lines 已用」认出续扫(budget_deferred)。
@@ -6384,7 +6384,7 @@ def _archive_title(slug):
     return re.sub(r"[-·\s]*状态板[-·\s]*", " ", slug).strip() or "板"
 
 
-def _prune_plan(src, store, now_ms, today, days=ARCHIVE_DAYS):
+def _prune_plan(src, store, now_ms, today, days=ARCHIVE_DAYS, owed=None):
     """⭐ 负责人 0916 拍:「做完超过 7 天没点过已读的,直接留档……如果跟后续事项没关系,甚至直接清理掉就好了。不然真的越攒越多,这是必然的。」
 
     挑出「你交代的」区里该搬走的行。返回 (moves, kept):moves = [(起, 止, ack, 标题, 天数)](下标对 src),kept = {留下的原因: 行数}。
@@ -6438,6 +6438,11 @@ def _prune_plan(src, store, now_ms, today, days=ARCHIVE_DAYS):
         rec = store.get("r|" + ack) or {}
         if rec.get("popped"):
             keep("有新进展弹回来了")
+            continue
+        # ⭐ 1208 欠账:还欠他新稿的行不收(owed = 流水里开着的行;行上的 data-owe 是显示,两样任一在就留)。
+        #   否过什么:⛔ 只看行上的 data-owe —— 流水才是正本,显示被谁改掉了也不能让留档把这件事收走。
+        if 'data-owe="' in mm.group(1) or (owed and ack in owed):
+            keep("还欠他新稿")
             continue
         # ⛔ 0916(Handoff 报,误搬了它当天做完的「📒 账本挂点」那行):伺服端 `first` 是 kit 第一次见到时拿行里的「(MM-DD」回填的,
         #   旧解析把将来的日子(09-17 到期)算成去年 ⇒ first = 2025-09-17。板机制 08-26 才有 ⇒ 比 120 天还早的 first 一律不可信。
@@ -6663,7 +6668,8 @@ def cmd_prune(path, dry=False, quiet=False, now=None):
     p = assert_canonical(path)
     src = open(p, encoding="utf-8").read()
     _now = time.time() if now is None else now          # 1116:每天一次的全机收(_prune_sweep_daily)与自检传同一个 now
-    moves, kept = _prune_plan(src, _ack_store_for(p), int(_now * 1000), datetime.date.fromtimestamp(_now))
+    moves, kept = _prune_plan(src, _ack_store_for(p), int(_now * 1000), datetime.date.fromtimestamp(_now),
+                              owed=_owe_open_rows(os.path.basename(p)))
     why = "、".join("%s %d" % kv for kv in sorted(kept.items(), key=lambda kv: -kv[1]))
     if not moves:
         if not quiet and not dry:
@@ -6709,7 +6715,8 @@ def _prune_reconcile(path, before, moves, now):
             absent.append(ack)
         if ack in rows:
             retained.append(ack)
-    remaining, _ = _prune_plan(after, _ack_store_for(path), int(now * 1000), datetime.date.fromtimestamp(now))
+    remaining, _ = _prune_plan(after, _ack_store_for(path), int(now * 1000), datetime.date.fromtimestamp(now),
+                               owed=_owe_open_rows(os.path.basename(path)))
     gaps = "归档缺 %s，原板仍有 %s，其余超期 %s" % (absent, retained, [m[2] for m in remaining]) if absent or retained or remaining else None
     return len(moves) - len(set(absent) | set(retained)), gaps
 
@@ -6747,7 +6754,8 @@ def _prune_sweep_daily(now=None, stamp=None, boards=None, dry=False, *, deadline
             continue
         try:
             src = open(p, encoding="utf-8").read()
-            moves, _kept = _prune_plan(src, _ack_store_for(p), int(now * 1000), datetime.date.fromtimestamp(now))
+            moves, _kept = _prune_plan(src, _ack_store_for(p), int(now * 1000), datetime.date.fromtimestamp(now),
+                                       owed=_owe_open_rows(fn))
             if not moves:
                 continue
             if not dry:
@@ -9561,6 +9569,478 @@ def _answer_settle(board, records, evidence, *, closed_at=None):
         _answer_settlement_append(None, entries)
 
 
+# ⭐ 1208 欠账流水(负责人 12-07 19:02 要「彻底解决」事情沉底;12-08 11:37 卡 ask-92b97657 批方案 sink-rootfix-1207「照这版开工」)。
+#   本段是上线三步里的第一步:只记账,不追线、不出汇总、不上他的「要你的」。
+#   他打回 / 写了补充 / 追问 ⇒ 这件事(板上那一行;卡没挂行时退到卡号)记一笔「这条线欠他新稿、几点交」;
+#   只有两种情况了结:他对新的一版没加补充点了通过(看过了),或明说不要了(同意不做 / 先不管)。
+#   流水 owe-ledger.jsonl(只追加)是正本;板行上的 data-owe / data-owe-kind 只是显示。两边对不上报给状态板线(_owe_reconcile)。
+#   否过什么、为什么:
+#     ⛔ 只在板行上记 data-owe —— 找板会因超时跳过整个根(_bounded_board_walk),行一被收 / 留档 / 换板,欠账就悄悄没了;
+#     ⛔ 另造一套事项编号 —— 要和板上行号两边对着改,迟早对不上;板上的行本来就是一件事;
+#     ⛔ 看过 / 批准发消息 / 对方回「收到」就清账 —— 只证明办完其中一步(方案页第 3、7 节);
+#     ⛔ 让 AI 自己判一件事完没完 —— 以前试过两回,误报多、真漏少;了结必须有他本人的动作;
+#     ⛔ 第一步就追线 / 出每日汇总 —— 先只记账跑满 3 天,看开出多少、误开多少再上第二步(方案页第 4 节)。
+OWE_DUE_S = 24 * 3600        # 依据: 方案页第 3 节「没写交付时间的 …… 其余 24 小时内给第一次进展」
+OWE_DUE_QA_S = 2 * 3600      # 依据: 方案页第 3 节「简单问答 2 小时内答」;回答卡上的追问按它算
+OWE_SUMMARY_S = 48 * 3600    # 依据: 方案页第 3 节「48 小时仍没人处置才进你每天一条的汇总」,从到期那一刻算
+OWE_SAID_MAX = 120           # 依据: 流水里留他原话的开头够认出是哪件事;全文仍在 answers-consumed.jsonl
+OWE_DROP_NOTE_MAX = 60       # 依据: 12-08 回放 12-01 以来 388 笔,「先不管 / 算了」这类都在 60 字内;更长的多半夹着别的要求,照开账
+OWE_DAILY_S = 86400          # 依据: 方案页第 4 节第一步「每天出数」
+_OWE_PASS = ("通过", "都通过", "看过了")
+_OWE_ACK_RE = re.compile(r"\s*(好的?|好滴|可以|行|ok|OK|收到|谢谢|辛苦了?|👍|没问题|嗯+|对|是的?)[。.!！~～]*\s*")
+_OWE_DROP_RE = re.compile(r"先不(用)?管|不用管|不用了|算了|不做了|不要了|先不做|可以先不|不用再|别管了|不需要了")
+
+
+def _owe_file():
+    return BP.state("board-server", "owe-ledger.jsonl")
+
+
+def _owe_append(entries):
+    """一次追加一条(O_APPEND),收卡进程和每日核对各自留证,不互相改写。写不成 ⇒ 出一声报警,不抛(收卡已经成了)。"""
+    entries = [e for e in entries or () if e]
+    if not entries:
+        return
+    log = Path(_owe_file())
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("ab", buffering=0) as stream:
+            for entry in entries:
+                stream.write((json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
+    except OSError as e:
+        _sweep_alert("owe-ledger", e)
+
+
+def _owe_events():
+    out = []
+    try:
+        with open(_owe_file(), encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    e = json.loads(line)
+                    if isinstance(e, dict) and e.get("key") and e.get("ev"):
+                        out.append(e)
+                except ValueError:
+                    _sweep_alert("owe-ledger", "欠账流水含不可读记录")
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        _sweep_alert("owe-ledger", e)
+    return out
+
+
+def _owe_key(board, row, card):
+    return "%s#%s" % (board, row or ("card:%s" % card))
+
+
+def _owe_fold(events):
+    """流水 ⇒ {键: 这件事现在的样子}。开着的 open=True;新稿挂出来记过 deliver 的有 delivered_at(=等他点)。纯函数。
+    同一件还开着时又来一笔打回 / 补充:新稿还没交 ⇒ 期限不往后推(不能靠他多说一句就延期);新稿已交、他又打回 ⇒ 新一轮,期限重算。"""
+    st = {}
+    for e in events:
+        k, ev = e.get("key"), e.get("ev")
+        cur = st.get(k)
+        if ev == "open":
+            if cur and cur.get("open") and not cur.get("delivered_at"):
+                cur["n"] = cur.get("n", 1) + 1
+                cur["said"] = e.get("said") or cur.get("said")
+                cur["last_at"] = e.get("at")
+                cur["answer_ts"] = e.get("answer_ts") or cur.get("answer_ts")
+                continue
+            st[k] = dict(e, open=True, opened_at=e.get("at"), delivered_at=None, closed_at=None,
+                         n=(cur or {}).get("n", 0) + 1, reopened=bool(cur and not cur.get("open")))
+        elif cur is None:
+            continue
+        elif ev == "deliver" and cur.get("open"):
+            cur["delivered_at"] = e.get("at")
+        elif ev == "close" and cur.get("open"):
+            cur.update(open=False, closed_at=e.get("at"), why=e.get("why"))
+        elif ev == "due" and cur.get("open") and e.get("due"):
+            cur["due"] = e["due"]          # 第二步的口子:负责线写新日子(方案页「到期只能二选一:交付,或写新日子和理由」)
+    return st
+
+
+def _owe_open(board=None, events=None):
+    st = _owe_fold(_owe_events() if events is None else events)
+    return {k: o for k, o in st.items() if o.get("open") and (board is None or o.get("board") == board)}
+
+
+def _owe_open_rows(board, events=None):
+    """这块板上账上还开着的行号。读流水出错只报警、当没有(收行照旧按行上的 data-owe 挡)。"""
+    try:
+        return {o["row"] for o in _owe_open(board, events).values() if o.get("row")}
+    except Exception as e:
+        _sweep_alert("owe-ledger", "%s: %s" % (type(e).__name__, e))
+        return set()
+
+
+def _owe_classify(rec, tag=""):
+    """他的一条回答 ⇒ ("open", 打回 / 补充 / 追问) | ("close", 通过 / 不要了) | (None, "")。纯函数。
+    tag = 那张卡的开标签(回答卡 data-asked="1" 上的不通过 / 补充算「追问」,按简单问答的期限算)。"""
+    choice, note, exc = _late_answer_version(rec or {})
+    quiet = not note or bool(_OWE_ACK_RE.fullmatch(note))
+    asked = bool(re.search(r'\bdata-asked="1"', tag or ""))
+    if choice == "同意不做":
+        return "close", "不要了"
+    if note and not exc and choice != "不通过" and len(note) <= OWE_DROP_NOTE_MAX and _OWE_DROP_RE.search(note):
+        return "close", "不要了"
+    if choice in _OWE_PASS and not exc and quiet:
+        return "close", "通过"
+    if choice == "不通过" or exc:
+        return "open", "追问" if asked else "打回"
+    if not quiet:
+        return "open", "追问" if asked else "补充"
+    return None, ""
+
+
+def _owe_iso(t):
+    return datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+
+
+def _owe_row_tag(src, ack):
+    for m in re.finditer(r'<div\b[^>]*\bclass\s*=\s*"[^"]*\bcrow\b[^"]*"[^>]*>', src or ""):
+        if re.search(r'\bdata-ack="%s"' % re.escape(ack), m.group(0)):
+            return m.group(0)
+    return None
+
+
+def _owe_plan(board, src, out, records, rows, *, tag="", card=None, now=None, display=True, kind_src="answer"):
+    """收掉他的回答时记账:records = {(页, 题号): 回答}(收卡那一刻读到的版本),rows = 这些回答对应的行(没挂行 ⇒ [])。
+    返回 (改好的板文本, 要追加的流水)。板上只动那几行的 data-owe / data-owe-kind,别的一个字不动;流水由调用方写盘后追加。
+    小修卡「都通过」带打回(except「行号|他的话」)⇒ 打回的那几行开账,其余几行了结。"""
+    now = time.time() if now is None else now
+    recs = sorted(((k, r) for k, r in (records or {}).items() if isinstance(r, dict)),
+                  key=lambda kv: _ans_ts_epoch(kv[1].get("ts")) or 0)
+    if not recs:
+        return out, []
+    (page, rid), rec = recs[-1]
+    decision, kind = _owe_classify(rec, tag)
+    if decision is None:
+        return out, []
+    rows = [r for r in dict.fromkeys(rows or []) if r]
+    backs = _small_backs(rec, rows) if rec.get("except") else {}
+    opened = _owe_open(board)
+    at = _owe_iso(now)
+    events = []
+    for row in rows or [None]:
+        key = _owe_key(board, row, card or rid)
+        d, k = (("open", "打回") if row in backs else ("close", "通过")) if backs else (decision, kind)
+        tag_row = _owe_row_tag(out, row) if row else None
+        if d == "close":
+            cur = opened.get(key)
+            if cur is None and not (tag_row and 'data-owe="' in tag_row):
+                continue
+            # 他点的这一版早于他打回 / 补充的那一刻 ⇒ 不是对新稿的通过,账不清(_accept_pass 另把这种挡在机器快收之前)
+            if cur and _owe_older(rec, cur):
+                continue
+            events.append(dict(ev="close", key=key, board=board, row=row, card=card or rid, at=at, why=k,
+                               answer_ts=rec.get("ts"), src=kind_src))
+            if tag_row:
+                out = _board_text_attr(out, row, owe=None, owe_kind=None, owe_sent=None)
+            continue
+        said_at = _ans_ts_epoch(rec.get("ts"))
+        due = min(now, said_at or now) + (OWE_DUE_QA_S if k == "追问" else OWE_DUE_S)   # 从他说的那一刻算,收卡晚了不顺延
+        cur = opened.get(key)
+        if cur and not cur.get("delivered_at") and cur.get("due"):
+            due = min(due, _ans_ts_epoch(cur["due"]) or due)
+        said = re.sub(r"\s+", " ", backs.get(row) or str(rec.get("note") or rec.get("choice") or "")).strip()
+        shown = bool(display and tag_row)
+        events.append(dict(ev="open", key=key, board=board, row=row, card=card or rid, at=at, kind=k,
+                           owner=board[:-5] if board.endswith(".html") else board, due=_owe_iso(due),
+                           said=said[:OWE_SAID_MAX], q=re.sub(r"\s+", " ", str(rec.get("q") or ""))[:60],
+                           answer_ts=rec.get("ts"), src=kind_src, display=shown))
+        if shown:
+            out = _board_text_attr(out, row, owe=time.strftime("%Y-%m-%dT%H:%M", time.localtime(due)), owe_kind=k, owe_sent=None)
+    return out, events
+
+
+def _owe_notes(events, no_row=False):
+    """给收卡的线看的一两句(印在收卡输出里)。"""
+    notes = []
+    for e in events:
+        where = "行 %s" % e["row"] if e.get("row") else "卡 %s(没挂行)" % e.get("card")
+        if e["ev"] == "open":
+            notes.append("记账:%s 欠他新稿(他%s了),%s 前交;他对新稿点通过、或明说不要了才了结 —— 新稿挂回这一行(row --review)"
+                         % (where, e["kind"], _ans_when(e["due"])))
+        elif e["ev"] == "close":
+            notes.append("记账:%s 这笔欠账了结(他%s)" % (where, e.get("why")))
+    if no_row and any(e["ev"] == "open" for e in events):
+        notes.append("⚠ 他这条是打回 / 补充,却用了 --no-row:欠账照记,行上不显示;改好的新稿挂回原来那一行(1208 起只记不拦)")
+    return notes
+
+
+def _owe_card_rows(src, card_ack, row=None):
+    """一张卡对应的行:--row › 卡里链到的行 › 标着这张卡的行;批量验收卡再加 data-accept-rows。读不出 ⇒ []。"""
+    head, end = _yours_zone_span(src)
+    card = ""
+    if head:
+        card = next((c.group(0) for c in _yours_cards(src[head.end():end])
+                     if _card_attr(c.group(0).split(">", 1)[0], "data-ack") == card_ack), "")
+    try:
+        main = _answer_card_row(src, card, card_ack, row) if (card or row) else None
+    except ValueError:
+        main = None
+    return card.split(">", 1)[0], [r for r in dict.fromkeys([main, *_accept_batch_rows(src, card_ack)]) if r]
+
+
+def _owe_older(rec, cur):
+    """他这条回答早于开账那条(他打回 / 补充的那一刻;没有再退到开账时刻)。同一刻 = 同一条回答,不算早。
+    否过什么:⛔ 跟开账时刻(收卡时刻)比 —— 收卡比他说话晚,他在两者之间对新稿点的通过会被当成旧的。"""
+    t = _ans_ts_epoch((rec or {}).get("ts"))
+    ref = _ans_ts_epoch(cur.get("answer_ts") or cur.get("opened_at"))
+    return t is not None and ref is not None and t < ref
+
+
+def _owe_stale_pass(board, rows, rec, events=None):
+    """他点的通过早于这几行上开着的欠账 ⇒ 那是对旧稿的通过,机器别快收(返回开着的那几行)。"""
+    opened = _owe_open(board, events)
+    return [r for r in rows if r and _owe_key(board, r, None) in opened and _owe_older(rec, opened[_owe_key(board, r, None)])]
+
+
+def _owe_late(page, cid, rec, bpath, now=None):
+    """卡收掉之后他又补了字(验收已收后补的字已投知会)⇒ 这件重新开账(方案页「已经收掉的事又收到你的补充,会重新打开」)。
+    行号从流水里这张卡最近一笔找,没有再从收卡回执里找;写不上板 ⇒ 只记账(display=False),每日核对照样数得到。"""
+    decision, kind = _owe_classify(rec)
+    if decision != "open":
+        return []
+    board = os.path.basename(page)
+    events0 = _owe_events()
+    if any(e.get("board") == board and e.get("card") == cid and e.get("answer_ts") == rec.get("ts") for e in events0):
+        return []                                # 同一版补充只记一次(待投重试会再走到这里)
+    row = None
+    for e in reversed(events0):
+        if e.get("board") == board and e.get("card") == cid:
+            row = e.get("row")
+            break
+    if row is None:
+        _, closed = _answer_settlements(None)
+        row = ((closed.get((page, cid)) or {}).get("evidence") or {}).get("row")
+    try:
+        src = open(bpath, encoding="utf-8").read()
+    except OSError:
+        src = ""
+    out, events = _owe_plan(board, src, src, {(page, cid): rec}, [row] if row else [], card=cid, now=now, kind_src="late")
+    if out != src:
+        try:
+            _write_back(bpath, src, out, pending=False, maintenance=True, blocking=False)
+        except (OSError, SystemExit, BlockingIOError, _BoardWriteConflict):
+            for e in events:
+                e["display"] = False
+    for e in events:
+        if e["ev"] == "open":
+            e["reopen"] = True
+    _owe_append(events)
+    return events
+
+
+def _owe_board_rows(src):
+    return [(m.group(1), m.group(0)) for m in re.finditer(
+        r'<div\b[^>]*\bclass\s*=\s*"[^"]*\bcrow\b[^"]*"[^>]*\bdata-ack="([^"]+)"[^>]*>', src or "")]
+
+
+def _owe_reconcile(state=None, web=None):
+    """账上开着的欠账 vs 板上的 data-owe ⇒ [(板路径, 行号, 原因)]。只读。
+    原因:板不在了 / 行不在板上了(被收、留档或删)/ 板上没标欠账 / 板上标着欠、账上没有。
+    否过什么、为什么:⛔ 按 board_roots 走全机找板 —— 走根会超时跳过(这正是要防的漏扫);只读网页根里的板文件(每块板都在那里有一份)。"""
+    web = web or BP.web_root()
+    state = _owe_open(None) if state is None else state
+    boards, gaps, owed = {}, [], set()
+
+    def load(name):
+        if name not in boards:
+            try:
+                with open(os.path.join(web, name), encoding="utf-8") as fh:
+                    boards[name] = fh.read()
+            except OSError:
+                boards[name] = None
+        return boards[name]
+    for o in state.values():
+        if not o.get("open") or not o.get("row") or o.get("display") is False:
+            continue
+        name, row = o["board"], o["row"]
+        owed.add((name, row))
+        src, path = load(name), os.path.join(web, name)
+        if src is None:
+            gaps.append((path, row, "板不在了"))
+            continue
+        tag = _owe_row_tag(src, row)
+        if tag is None:
+            gaps.append((path, row, "行不在板上了"))
+        elif 'data-owe="' not in tag:
+            gaps.append((path, row, "板上没标欠账"))
+    try:
+        names = sorted(n for n in os.listdir(web) if n.endswith(".html") and not n.startswith("_") and not n.endswith("-留档.html"))
+    except OSError:
+        names = []
+    for name in names:
+        src = load(name)
+        if not src or 'data-owe="' not in src:
+            continue
+        for ack, tag in _owe_board_rows(src):
+            if 'data-owe="' in tag and (name, ack) not in owed:
+                gaps.append((os.path.join(web, name), ack, "板上标着欠、账上没有"))
+    return gaps
+
+
+def _owe_stats(now=None, events=None, web=None):
+    """欠账日报的数:新开 / 了结 / 欠线 / 等他 / 逾期 / 若开汇总会列几件(第三步才开汇总,这里先把数记下)。
+    新稿挂回那一行(那一行上有链着它的卡)⇒ 记一笔 deliver(=现在等他点),只记第一次。返回 (数, 要追加的 deliver 流水)。"""
+    now = time.time() if now is None else now
+    events = _owe_events() if events is None else events
+    web = web or BP.web_root()
+    st = _owe_fold(events)
+    cache, deliver = {}, []
+    for k, o in st.items():
+        if not o.get("open") or o.get("delivered_at") or not o.get("row"):
+            continue
+        name = o["board"]
+        if name not in cache:
+            try:
+                with open(os.path.join(web, name), encoding="utf-8") as fh:
+                    cache[name] = fh.read()
+            except OSError:
+                cache[name] = ""
+        if _row_linked_cards(cache[name], o["row"]):
+            o["delivered_at"] = _owe_iso(now)
+            deliver.append(dict(ev="deliver", key=k, board=name, row=o["row"], card=o.get("card"), at=o["delivered_at"]))
+    since = now - OWE_DAILY_S
+    fresh = [e for e in events if e.get("ev") == "open" and (_ans_ts_epoch(e.get("at")) or 0) >= since]
+    openv = [o for o in st.values() if o.get("open")]
+    line = [o for o in openv if not o.get("delivered_at")]
+    late = [o for o in line if now > (_ans_ts_epoch(o.get("due")) or now)]
+    by_line = {}
+    for o in line:
+        by_line[o.get("owner") or "?"] = by_line.get(o.get("owner") or "?", 0) + 1
+    stats = dict(day=time.strftime("%Y-%m-%d", time.localtime(now)), at=_owe_iso(now),
+                 new=sum(e.get("src") != "backfill" for e in fresh),
+                 backfill=sum(e.get("src") == "backfill" for e in fresh),
+                 reopened=sum(bool(e.get("reopen")) for e in fresh),
+                 closed=sum(1 for e in events if e.get("ev") == "close" and (_ans_ts_epoch(e.get("at")) or 0) >= since),
+                 owe_line=len(line), wait_him=len(openv) - len(line), overdue=len(late),
+                 summary=sum(now >= (_ans_ts_epoch(o.get("due")) or now) + OWE_SUMMARY_S for o in line),
+                 no_row=sum(not o.get("row") for o in openv), hidden=sum(o.get("display") is False for o in openv),
+                 by_line=dict(sorted(by_line.items(), key=lambda kv: -kv[1])))
+    return stats, deliver
+
+
+def _owe_daily(now=None, *, force=False):
+    """一天一次:出欠账日报(写 owe-daily.jsonl + board-wake.log,不上板、不发消息)、核对两边,对不上报给状态板线。
+    没到一天 ⇒ None。"""
+    now = time.time() if now is None else now
+    stamp = BP.state("board-server", "owe-daily.json")
+    if not force:
+        try:
+            last = float(json.load(open(stamp, encoding="utf-8")).get("ts") or 0)
+        except (OSError, ValueError, AttributeError, TypeError):
+            last = 0.0
+        if now - last < OWE_DAILY_S:
+            return None
+    events = _owe_events()
+    stats, deliver = _owe_stats(now, events)
+    _owe_append(deliver)
+    gaps = _owe_reconcile(_owe_open(None, events + deliver))
+    stats["gaps"] = len(gaps)
+    try:
+        f = BP.state("board-server", "owe-daily.jsonl")
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(stats, ensure_ascii=False) + "\n")
+        _launch_json_save(stamp, {"ts": now})
+    except OSError as e:
+        _sweep_alert("owe-daily", e)
+    _wake_log("✓ 欠账日报 %s:新开 %d(旧账捞回 %d)· 了结 %d · 欠线 %d · 等他 %d · 逾期 %d · 若开汇总会列 %d · 两边对不上 %d"
+              % (stats["day"], stats["new"], stats["backfill"], stats["closed"], stats["owe_line"], stats["wait_him"],
+                 stats["overdue"], stats["summary"], len(gaps)))
+    if gaps:
+        _sweep_alert("owe-reconcile", "欠账两边对不上: %r" % (gaps[:20],))
+    return stats
+
+
+def cmd_owe(as_json=False, daily=False):
+    """只读:列开着的欠账和今天的数。--daily ⇒ 现在就出一次日报(写日志、核对两边)。"""
+    if daily:
+        stats = _owe_daily(force=True)
+    else:
+        stats, _ = _owe_stats()
+    opened = sorted(_owe_open().values(), key=lambda o: o.get("due") or "")
+    if as_json:
+        print(json.dumps(dict(stats=stats, open=opened), ensure_ascii=False, indent=1))
+        return 0
+    print("欠账:新开 %(new)d · 了结 %(closed)d · 欠线 %(owe_line)d · 等他 %(wait_him)d · 逾期 %(overdue)d · 若开汇总会列 %(summary)d" % stats)
+    for o in opened:
+        print("  %s %s · %s · %s前交 · 他%s:%s" % ("等他" if o.get("delivered_at") else "欠线", o.get("owner"),
+              o.get("row") or "卡 %s" % o.get("card"), _ans_when(o.get("due")), o.get("kind"), _clause(o.get("said") or "", 40)))
+    return 0
+
+
+def _owe_answer_hook(a, s, out, page, notes):
+    """answer 收卡(含机器快收、小修卡、一次收多张)时记账;只在要写的板文本上改行属性,流水等写盘后由 _answer_after_write 追加。
+    出任何错只报警、照常收卡(第一步只记账,不能因为记账挡住收卡)。"""
+    a._owe_events = []
+    try:
+        records = getattr(a, "_settlement_records", None) or {}
+        mine = {k: r for k, r in records.items() if k == (page, a.ack)} or records
+        tag, rows = _owe_card_rows(s, a.ack, a.row)
+        no_row = bool(getattr(a, "no_row", False))
+        out2, events = _owe_plan(page, s, out, mine,
+                                 rows, tag=tag, card=a.ack, display=not no_row)
+        a._owe_events = events
+        if no_row and any(e["ev"] == "open" for e in events):
+            # ⭐ 方案页定「--no-row 禁止用于非通过的答复」;1208 起先只记不拦,跑一周看命中再改成拦(全机规矩:新闸先只记)
+            _board_write_event(os.path.join(BP.web_root(), page), "answer", [], event="owe-no-row", card=a.ack,
+                               kind=next(e["kind"] for e in events if e["ev"] == "open"))
+        notes.extend(_owe_notes(events, no_row))
+        return out2
+    except Exception as e:
+        _sweep_alert("owe-answer", "%s: %s" % (type(e).__name__, e))
+        return out
+
+
+def _owe_row_hook(p, s, out, ack, settlement, review=False):
+    """row 收行(引用他的点击收掉)与 row --review(新稿挂回这一行)时记账。返回 (板文本, 流水, 给线看的话)。只记不拦。"""
+    board = os.path.basename(p)
+    try:
+        out2, events = _owe_plan(board, s, out, settlement, [ack], kind_src="row")
+        opened = _owe_open(board)
+        key = _owe_key(board, ack, None)
+        notes = _owe_notes(events)
+        cur = opened.get(key)
+        if cur and not any(e["key"] == key for e in events):
+            if review and not cur.get("delivered_at"):
+                events.append(dict(ev="deliver", key=key, board=board, row=ack, card=cur.get("card"), at=_owe_iso(time.time())))
+                if _owe_row_tag(out2, ack) and 'data-owe="' in _owe_row_tag(out2, ack):
+                    out2 = _board_text_attr(out2, ack, owe_sent=time.strftime("%Y-%m-%dT%H:%M"))   # 显示:新稿已交、等他看(不再写「在改」)
+                notes.append("记账:行 %s 欠他的新稿已挂回(现在等他点),他对新稿点通过才了结" % ack)
+            else:
+                start, body, end = _row_span(out2, ack)
+                if not _row_facts(out2[start:body], out2[body:end])["open"]:
+                    _board_write_event(p, "row", [], event="owe-row-done", row=ack, kind=cur.get("kind"))
+                    notes.append("⚠ 行 %s 还欠他新稿(他%s了,%s 前交):标做完不清这笔账,要他对新稿点通过才了结(1208 起只记不拦)"
+                                 % (ack, cur.get("kind"), _ans_when(cur.get("due"))))
+        return out2, events, notes
+    except Exception as e:
+        _sweep_alert("owe-row", "%s: %s" % (type(e).__name__, e))
+        return out, [], []
+
+
+def _owe_replaced(page, old_id, new_id, records, row):
+    """ask --replaces 换卡:旧卡上他的补充算开一笔账,新卡就是交上来的新稿(记 deliver);行上已开着的账也记 deliver。只记不拦。"""
+    try:
+        rec, linked = records
+        rec = rec if isinstance(rec, dict) else linked if isinstance(linked, dict) else None
+        board = os.path.basename(page)
+        now = time.time()
+        events = []
+        if rec is not None and _owe_classify(rec)[0] == "open":
+            _, events = _owe_plan(board, "", "", {(page, old_id): rec}, [row] if row else [], card=old_id, now=now,
+                                  display=False, kind_src="replace")
+        key = _owe_key(board, row, old_id)
+        if events or key in _owe_open(board):
+            events.append(dict(ev="deliver", key=key, board=board, row=row, card=new_id, at=_owe_iso(now)))
+        _owe_append(events)
+    except Exception as e:
+        _sweep_alert("owe-replace", "%s: %s" % (type(e).__name__, e))
+
+
 def _wake_due(ans_dir, shown, woken, now, *, expired=None, submitted=None, settlements=None):
     """该叫的回答 —— {页面文件名: {题 id: 记录}}:答案文件 WAKE_FRESH_S 内动过、记录 WAKE_MAX_AGE_S 内写的、他交了、
     还没印给 AI 看过(shown 同 ts)、没叫过(woken 同 ts)。纯读,不抛。"""
@@ -10231,6 +10711,10 @@ def _accept_late_sweep(adir, woken, now, dry=False, sess_dir=None, *, clean_hist
                     ctx = _wake_ctx(sess_dir)
                 sdir, live, state, writes = ctx
                 own = _accept_owner_for_pass(page, bpath, src, state, writes, live, sdir, quiet=True)
+            try:                                 # 1208 欠账:已收掉的事又收到他的补充 ⇒ 重新开账(投知会成不成都开;同一版只记一次)
+                _owe_late(page, cid, rec, bpath)
+            except Exception as e:
+                _sweep_alert("owe-late", "%s: %s" % (type(e).__name__, e))
             if _accept_late_forward(page, cid, rec, old, own, adir, deadline=deadline):
                 n += 1
             else:                                # 已进待投:这一版交给待投重试
@@ -10312,6 +10796,10 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
     if not link:
         return False
     row = link.group(1)
+    # ⭐ 1208 欠账:否过什么 ⛔ 快收前不看账 —— 旧稿上的一次通过会把后来打回开的账一起收掉
+    if _owe_stale_pass(os.path.basename(board_path), [row, *_accept_batch_rows(src, card_ack)], rec):
+        _accept_log("✗ 验收快收:他这次通过早于这一行上开着的欠账,不快收 board=%s 卡=%s" % (os.path.basename(board_path), card_ack))
+        return False
     a, b, z = _row_span(src, row)
     import html as _html
     title = _html.unescape(_row_facts(src[a:b], src[b:z]).get('title') or '交代的事项')
@@ -11533,6 +12021,11 @@ def _wake_maintenance(now, deadline):
                                                  ("· 没收成:" + "、".join("%s(%s)" % x for x in _ps["failed"])) if _ps["failed"] else ""))
         except Exception as e:
             _sweep_alert("prune-failed", "%s: %s" % (type(e).__name__, e))
+    if _wake_time_left(deadline) > 0 and os.environ.get("BOARD_OWE_DAILY") != "0":   # 1208 欠账第一步:每天出一次数 + 两边核对
+        try:
+            _owe_daily(now)
+        except Exception as e:
+            _sweep_alert("owe-daily", "%s: %s" % (type(e).__name__, e))
     if _wake_time_left(deadline) > 0 and os.environ.get("BOARD_KIT_GC") != "0":
         try:
             _kit_asset_audit(now)
@@ -14778,6 +15271,8 @@ def _answer_plan(a, p, s, why_rows, checks):
         for target in dict.fromkeys([row, *why_rows, *_accept_batch_rows(s, a.ack)]):
             if target in present:
                 out = _board_text_attr(out, target, live=evidence)
+    if not checks.items:
+        out = _owe_answer_hook(a, s, out, _answer_page, notes)
     return _answer_page, out, notes
 
 
@@ -14906,6 +15401,7 @@ def _answer_after_write(a, p, _answer_page, s, notes):
                    dict(command="answer", card=a.ack, row=getattr(a, "row", None), answer=a.res,
                         result=getattr(a, "why", None) or getattr(a, "sum", None) or a.res),
                    closed_at=getattr(a, "_settlement_at", None))
+    _owe_append(getattr(a, "_owe_events", None))     # 1208 欠账:写盘成了才追加(没写成 ⇒ 板和账都没动)
     rec = snapshot.get((_answer_page, a.ack))
     _dr = _answers_drop(_answer_page, a.ack, work_source=work_source, expected=rec or object())
     deep = getattr(a, "_deep_answers", ())
@@ -20963,6 +21459,7 @@ def cmd_row(a):
     settlement = {} if _new else _row_settlement_records(os.path.basename(p), s, out, a.ack, old_fact)
     # 收行已核过的原点击直接留版本；避免写盘后重读成后来才改的答案。
     settlement.update({key: rec for key, rec in cited_answers.items() if _production_answer(key[1], rec)})
+    out, _owe_ev, _owe_say = (out, [], []) if _new else _owe_row_hook(p, s, out, a.ack, settlement, review=bool(_review))
     if _new:
         out = _write_work_item(p, s, out, a.ack, _title, "row", source=getattr(a, "source", None), row=a.ack, cards=cards)
     else:
@@ -20974,6 +21471,9 @@ def cmd_row(a):
     checks.commit(None if cards and not a.no_touch else receipt, out)
     _answer_settle(os.path.basename(p), settlement,
                    dict(command="row", row=a.ack, result=getattr(a, "sum", None) or a.say, covered_by=_cov))
+    _owe_append(_owe_ev)
+    for _ow in _owe_say:
+        print("  " + _ow)
     if _review and _drop is None and not _small:
         _same_board_card_hints(p, s, out, "row")
     if _answer_card and len(_because) > 400:
@@ -22632,6 +23132,7 @@ def cmd_ask(a):
             source = _work_items(_page, s).get((_page, replaces), {}).get("source")
             _record_card_replacement(_page, replaces, card_id, replacement[1],
                                      work_source=_work_label(source) if source else None)
+            _owe_replaced(_page, replaces, card_id, replacement[1], _row)
         except (OSError, ValueError) as e:
             print("  ⛔ 换卡已写进板，但旧卡记录没处理完（退出码 3）：%s" % e)
             history_rc = 3
@@ -47212,6 +47713,9 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_claim.add_argument("--ack", required=True, help="原卡或原行号")
     p_claim.add_argument("--to", required=True, help="接手板文件名")
     p_claim.add_argument("--no-touch", action="store_true", help="只登记，不盖戳")
+    p_owe = sub.add_parser("owe", help="1208 欠账(只读):开着的欠账和今天的数;--daily 现在出一次日报并核对板和账")
+    p_owe.add_argument("--json", action="store_true")
+    p_owe.add_argument("--daily", action="store_true")
     p_answers = sub.add_parser(
         "answers", help="⭐ 他在板上 / 方案页上直接点的回答里,还没消化的(只读;--mark 才写)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -47631,6 +48135,8 @@ def main():
     if a.cmd == "batch":
         return cmd_batch(a, ap)
 
+    if a.cmd == "owe":
+        sys.exit(cmd_owe(a.json, a.daily))
     if a.cmd == "answers":
         return cmd_answers(a)
 

@@ -1745,3 +1745,74 @@ test('copycard1208 多行复制块:复制结果含换行、行数与原文一致
   assert.equal(onWin['ask-cc1208-mac'], mac.replace(/\n/g, '\r\n'), '在 Windows 上打开板 ⇒ 一律 \\r\\n');
   assert.equal(onWin['ask-cc1208-mac'].replace(/\r\n/g, '\n'), mac, '换行之外一字不差');
 });
+
+// owe1208:方案 sink-rootfix-1207 第一步 —— ④ 普通卡停手到点(写了字 10 分钟)页面要跟伺服一样算「交给这条线了」,点过「记下」的写明这条线看得到;
+//   欠账行上的小标:改稿中灰、过约定时间琥珀(不标红)、新稿已交写「等你看」。
+test('owe1208 普通卡停手到点显示已交、记下写明看得到;欠账行小标三态且不标红', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now();
+  const iso = ms => new Date(ms).toISOString();
+  const card = id => `<article class="card" data-ack="${id}" data-since="${stamp(now - 3600e3)}"><div class="stripe s-warn"></div><div class="body">
+    <div class="top"><div class="chips"><span class="chip id">无卡号</span></div><h2 class="q">主图换白底这样行吗 owe1208 ${id}?</h2>
+    <p class="lede">主图换白底这样行吗?</p></div></div></article>`;
+  const yours = ['ask-owe-idle', 'ask-owe-kept', 'ask-owe-draft'].map(card).join('\n');
+  const answers = {
+    'ask-owe-idle': { choice: '', note: '背景再白一点 owe1208', ts: iso(now - 12 * 60e3) },
+    'ask-owe-kept': { choice: '', note: '标题改中文 owe1208', ts: iso(now - 30e3), keep: iso(now - 30e3) },
+    'ask-owe-draft': { choice: '', note: '还在写 owe1208', ts: iso(now - 30e3) },
+  };
+  const row = (ack, extra, title, eta = md(now + 864e5)) => `<div class="crow" data-status="doing" data-ack="${ack}"${eta ? ` data-eta="${eta}"` : ''} data-created="${stamp(now - 864e5)}" ${extra}>
+    <span class="mk"></span><span class="txt"><b>${title}</b><span class="why">在改。下一步:本线交新稿</span></span></div>`;
+  const rows = [
+    row('r-owe-doing', `data-owe="${stamp(now + 5 * 36e5)}" data-owe-kind="打回"`, '主图换白底 owe1208'),
+    row('r-owe-noeta', `data-owe="${stamp(now + 5 * 36e5)}" data-owe-kind="打回"`, '没写预计日 owe1208', ''),
+    row('r-owe-late', `data-owe="${stamp(now + 5 * 36e5)}" data-owe-kind="补充"`, '标题改中文 owe1208', md(now - 2 * 864e5)),
+    row('r-owe-sent', `data-owe="${stamp(now - 36e5)}" data-owe-kind="打回" data-owe-sent="${stamp(now - 60e3)}" data-you="decide"`, '价格改上限 owe1208'),
+    row('r-owe-sent2', `data-owe="${stamp(now - 36e5)}" data-owe-kind="打回" data-owe-sent="${stamp(now - 60e3)}"`, '新稿已交但没标要你 owe1208'),
+    row('r-owe-none', '', '没欠账的行 owe1208'),
+  ];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 900, height: 1400 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+  await page.route('**/*', route => {
+    const req = route.request(), { pathname } = new URL(req.url());
+    if (pathname === '/owe1208.html') return route.fulfill({ contentType: 'text/html', body: shell(yours, rows, now) });
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_answers') return route.fulfill({ json: { answers } });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://owe1208.test/owe1208.html');
+  const mark = id => page.locator(`article[data-ack="${id}"] .ans-mark`);
+  await mark('ask-owe-idle').waitFor();
+  await page.waitForFunction(() => document.querySelectorAll('.ans-mark').length >= 3 && [...document.querySelectorAll('.ans-mark')].every(m => m.textContent));
+  assert.match(await mark('ask-owe-idle').textContent(), /交给这条线了/, '写了字停手 10 分钟 = 伺服算交 ⇒ 页面也算交');
+  assert.match(await mark('ask-owe-kept').textContent(), /记下了,这条线下次醒来会看到/);
+  assert.equal(await page.locator('article[data-ack="ask-owe-idle"] .ans-save').textContent(), '补一句', '已交的卡按钮写补一句');
+  assert.equal(await page.locator('article[data-ack="ask-owe-draft"] .ans-save').textContent(), '记下');
+  assert.ok(Number(await page.locator('article[data-ack="ask-owe-idle"]').evaluate(el => getComputedStyle(el).opacity)) >= 0.9, '已交的卡别淡到读不清');
+  assert.match(await mark('ask-owe-draft').textContent(), /已存,还没交/);
+  const badge = ack => page.locator(`.crow[data-ack="${ack}"] .rowe`);
+  assert.equal(await badge('r-owe-doing').textContent(), '你打回了 · 在改', '行上有预计日 ⇒ 小标不另写时刻(一行一个时间)');
+  assert.match(await badge('r-owe-noeta').textContent(), /^你打回了 · 在改,\d\d-\d\d \d\d:\d\d 前交$/);
+  assert.equal(await badge('r-owe-late').textContent(), '你补充了 · 已过约定时间', '逾期按行的预计日算,不按欠账时刻');
+  assert.equal(await badge('r-owe-sent').textContent(), '你打回了 · 新稿已交,等你看');
+  assert.equal(await badge('r-owe-sent2').textContent(), '你打回了 · 新稿已交', '行上没标要你就不写等你看');
+  assert.doesNotMatch(await badge('r-owe-doing').evaluate(el => getComputedStyle(el).fontFamily), /mono/i, '小标不用等宽字体');
+  assert.equal(await page.locator('.crow[data-ack="r-owe-none"] .rowe').count(), 0);
+  assert.equal(await badge('r-owe-late').evaluate(el => el.classList.contains('rowe-late')), true);
+  assert.equal(await badge('r-owe-sent').evaluate(el => el.classList.contains('rowe-late')), false, '新稿已交不再算逾期');
+  const colors = await page.evaluate(() => {
+    const probe = document.createElement('span'); probe.className = 'rmiss'; document.body.appendChild(probe);
+    const crit = getComputedStyle(probe).color; probe.remove();
+    return { crit, doing: getComputedStyle(document.querySelector('.crow[data-ack="r-owe-doing"] .rowe')).color,
+             late: getComputedStyle(document.querySelector('.crow[data-ack="r-owe-late"] .rowe')).color };
+  });
+  assert.notEqual(colors.doing, colors.crit, '改稿中不标红');
+  assert.notEqual(colors.late, colors.crit, '逾期也只是琥珀,不标红(第一步不上他的首屏)');
+  assert.notEqual(colors.doing, colors.late);
+  assert.deepEqual(errors, []);
+});

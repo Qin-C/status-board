@@ -561,6 +561,27 @@
         var tb = txtEl.querySelector('b'); if (tb) tb.insertAdjacentElement('afterend', sl); else txtEl.appendChild(sl);
         slip++;
       }
+      // ⭐ 1208 欠账(方案 sink-rootfix-1207 第一步):他打回 / 补充 / 追问过、这条线还欠新稿的行,board.py 在行上写 data-owe(约定交的时刻)和 data-owe-kind。
+      //   灰色小标「你打回了 · 在改,MM-DD HH:MM 前交」;过了约定时间换琥珀色「…已过约定时间」。账以 board.py 的流水为准,这里只照行上的显示画。
+      //   否过什么、为什么:⛔ 标红 / 进「要你的」—— 改稿中是线欠他、不是等他;方案页定只有逾期才首屏标出,那是第二、三步的事;
+      //     ⛔ 页面自己判欠没欠 —— 两处判就会两处不一样,流水才是正本。
+      if (row.hasAttribute('data-owe') && !row.querySelector('.rowe')) {
+        var owAt = row.getAttribute('data-owe') || '', owK = row.getAttribute('data-owe-kind') || '打回';
+        var owM = /^\d{4}-(\d\d)-(\d\d)T(\d\d:\d\d)/.exec(owAt), owT = Date.parse(owAt);
+        var owWhen = owM ? owM[1] + '-' + owM[2] + ' ' + owM[3] : '';
+        // 1208 盲读 ⑤:行上已有预计日(data-eta,行尾「还剩 N 天 / 超了」按它算)⇒ 小标不另写时刻、逾期也按它算,一行只有一个时间;没有预计日才用欠账约定的时刻。
+        var owEta = /^(\d\d)-(\d\d)$/.exec(row.getAttribute('data-eta') || ''), owEnd = NaN;
+        if (owEta) { var owN = new Date(), owD = new Date(owN.getFullYear(), +owEta[1] - 1, +owEta[2], 23, 59, 59);
+          if (owD - owN > 180 * 864e5) owD.setFullYear(owD.getFullYear() - 1); else if (owN - owD > 180 * 864e5) owD.setFullYear(owD.getFullYear() + 1);
+          owEnd = owD.getTime(); owWhen = ''; }
+        var ow = document.createElement('span'); ow.classList.add('rowe');
+        // 盲读 ④:新稿已交时,只有行上标着要他拍 / 要他动手(data-you=decide|do)才写「等你看」,免得和「不用你做」打架
+        var owSent = row.hasAttribute('data-owe-sent'), owDue = owEta ? owEnd : owT, owLate = !owSent && !isNaN(owDue) && Date.now() > owDue;
+        if (owLate) ow.classList.add('rowe-late');
+        ow.textContent = '你' + owK + '了 · ' + (owSent ? '新稿已交' + (/^(decide|do)$/.test(row.getAttribute('data-you') || '') ? ',等你看' : '') : owLate ? '已过约定时间' + (owWhen ? '(' + owWhen + ')' : '') : '在改' + (owWhen ? ',' + owWhen + ' 前交' : ''));
+        ow.title = '这条线欠你一版新稿:你对新稿点通过、或明说不要了,这件事才算了结';
+        var tbo = txtEl.querySelector('b'); if (tbo) tbo.insertAdjacentElement('afterend', ow); else txtEl.appendChild(ow);
+      }
       // 0907 负责人:「我交代过的事项里面,最好能直接跳出来,比如等我的事情,点一下直接跳到等你拍」
       // ⚠ 可选的 id 别用字面量直接传给 getElementById —— lint 扫到字面量就会要求页面里必须有它(三块旧板 0907 当场红)
       // ⛔ 0908(#4495):五区形态的 zone-等你拍 回退已删 —— 只认三块形态的「要你的」区。
@@ -2329,17 +2350,23 @@
     var ef = ansEff(rec), a = ef && ef.a;
     if (a && typeof a === 'object') {
       var choice = String(a.choice || ''), note = String(a.note || '');
-      // 否过什么、为什么：展示和换页由明确交付保护，服务端的到时处理仍沿用既有规则。
-      var cnt = ef.via ? ansCounted(a) : !!(ansSubbed(a) || a.copied);
+      // ⭐ 1208(方案 sink-rootfix-1207 ④):普通卡原来只认点过「交给这条线」⇒ 停手到点(只点选项 1 分钟 / 写了字 10 分钟)伺服早算交了、
+      //   那条线也照办了,页面还写「已存,还没交」(12-01 起被收的 1197 条答复里 515 条到收走一直这样显示)。⇒ 与方案页那路同用 ansCounted(= board.py _ans_submitted)。
+      //   否过什么、为什么:⛔ 原注释「展示和换页由明确交付保护」—— 保护的是他正在打的字(keepInput / localEdit 照旧管),不该让已交的显示成没交;
+      //     ⛔ 改伺服的算交规则去迁就页面 —— 两边各写一份同一条规则,页面跟伺服走,selftest「1115 大扫除 C3」比对两边常数。
+      var cnt = !!(ansCounted(a) || a.copied);
+      var kept = !cnt && !ef.via && !!a.keep && Date.parse(a.keep) >= Date.parse(a.ts);   // = board.py _ans_kept:点过「记下」⇒ answers 已列给这条线看,只是不为它叫醒
       // 1026 晚:没交的(卡上「记下」了、或在方案页答了还没交)不算已答 —— 「要你的」照数、右下角按钮替他交(见 ansUnsub)
       if (cnt) rec.cd.classList.add('ans-done'); else rec.cd.classList.remove('ans-done');
+      // 1208 盲读 ③:已交给这条线的普通卡,框下按钮写「补一句」(改了再点 = 新的一版,照旧先算草稿);验收卡一存就交,不改字
+      if (rec.saveBtn && !ansIsAccept(rec)) rec.saveBtn.textContent = cnt ? '补一句' : '记下';
       rec.cd.classList.remove('ans-viaprop'); if (rec.undo) rec.undo.hidden = false; rec.cntd = cnt;
       rec.pick = choice || (rec.opts.length ? '' : undefined);
       if (!keepInput) rec.note.value = note;
       rec.sent = ansSig(choice, note) + (rec.small ? smallPaint(rec, a, keepInput) : ''); rec.skip = null; rec.subSig = (!ef.via && ansSubbed(a)) ? rec.sent : null;
       rec.keepSig = (!ef.via && a.keep && Date.parse(a.keep) >= Date.parse(a.ts)) ? rec.sent : null;
       var said = choice ? ((rec.lab && rec.lab[choice]) || choice) + (note ? '(另有补充)' : '') : (note.length > 20 ? note.slice(0, 20) + '…' : note);
-      rec.mark.textContent = '你 ' + ansWhen(a.ts) + (ef.via ? (cnt ? ' 答了(在' + ef.via + ')' : ' 在' + ef.via + '答了(还没发给 AI)') : cnt ? ' 交给这条线了' : ' 已存,还没交') + ':' + said;
+      rec.mark.textContent = '你 ' + ansWhen(a.ts) + (ef.via ? (cnt ? ' 答了(在' + ef.via + ')' : ' 在' + ef.via + '答了(还没发给 AI)') : cnt ? ' 交给这条线了' : kept ? ' 记下了,这条线下次醒来会看到' : ' 已存,还没交') + ':' + said;
       rec.copied.textContent = a.copied ? '这条线已处理 · ' + ansWhen(a.copied, true) : '';   // copied = 这条线 answers --mark / answer 收过(1115:原文「已复制去交给」是复制粘贴年代的说法)
       rec.copied.hidden = !a.copied;
       rec.head.hidden = false;
@@ -2365,7 +2392,7 @@
       if (rec.small) smallPaint(rec, null, keepInput);             // 1116 小修卡:撤回 ⇒ 打回的框一起清
       rec.sent = null;
       if (!localEdit) rec.skip = ansSig('', rec.note.value.trim()); // 撤回留下的字不自动再记；正在编辑时收到空映射也不能跳过新字
-      rec.mark.textContent = ''; rec.copied.textContent = ''; rec.copied.hidden = true; rec.head.hidden = true;
+      rec.mark.textContent = ''; rec.copied.textContent = ''; rec.copied.hidden = true; rec.head.hidden = true; if (rec.saveBtn && !ansIsAccept(rec)) rec.saveBtn.textContent = '记下';
     }
     if (localEdit) rec.pick = pick;
     if (rec.retryInput && !keepInput) {
@@ -2500,7 +2527,7 @@
         try {
           ansPropFetch();
           var ch = false;
-          ANS_CARDS.forEach(function (rec) { var ef = ansEff(rec); if (ef && ef.a && rec.cntd === false && ef.via && ansCounted(ef.a)) { ansPaintCard(rec, true); ch = true; } });
+          ANS_CARDS.forEach(function (rec) { var ef = ansEff(rec); if (ef && ef.a && rec.cntd === false && ansCounted(ef.a)) { ansPaintCard(rec, true); ch = true; } });   // 1208 ④:普通卡停手到点也跟上
           if (ch) ansRefresh(); else ansFab();
         } catch (e) {}
       }, 30000);
@@ -3040,7 +3067,7 @@
     rec.note.setAttribute('aria-label', rec.note.placeholder);
     box.appendChild(rec.note);
     var foot = ansEl('div'); foot.classList.add('ans-foot');
-    var saveBtn = ansEl('button', '记下'); saveBtn.classList.add('ans-save'); saveBtn.type = 'button';   // 1026 晚:只存不交;交 = 右下角「交给这条线」(ansFab)
+    var saveBtn = ansEl('button', '记下'); saveBtn.classList.add('ans-save'); saveBtn.type = 'button'; rec.saveBtn = saveBtn;   // 1026 晚:只存不交;交 = 右下角「交给这条线」(ansFab)
     foot.appendChild(saveBtn);
     rec.hint = ansEl('span'); rec.hint.classList.add('ans-hint'); rec.hint.setAttribute('aria-live', 'polite'); foot.appendChild(rec.hint);
     box.appendChild(foot);
