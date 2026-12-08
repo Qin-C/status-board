@@ -11336,7 +11336,7 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
 #   入口:cmd_wake_lines 转完回答再跑这里;boards-server 的 _wake_loop 空闲也定期开一轮。
 #   一条线一天最多叫一次(记 state_dir/board-server/chase-woken.json:{线名: 叫过那天});到点的几件合成一条。
 #   选人与转回答同一套(_wake_pick_sid / _wake_pick_child / _wake_live_sessions / _wake_send,⛔ 签名不改:inbox.js 也在调);
-#   那条线正在跑(busy)⇒ 这一轮不叫、不记,下一轮再试;没有开着的会话 ⇒ 投它信箱【要你做#xxxx】--by today(到点没读看门会叫醒)。
+#   那条线正在跑(busy)⇒ 这一轮不叫、不记,下一轮再试;活跃但没开会话 ⇒ 投带期限的信；不活跃 ⇒ 一天只投一封无期限的信。
 #   送到之后给到点的行记 data-chase-due=<那天>(已有的不盖:「叫过那天」只记第一次);次日起它没被处理(计时没重置、没交验收、没挂卡)
 #   ⇒ kit 在他板顶首屏「卡着的」标红「等了 N 天没人追」(_chase_overdue / kit chaseOverdue)。关掉:board-config 写 "wake_chase": false。
 # 依据: 负责人 11-13 18:17 卡 ask-ee1ae1b3，保留 board_paths 的追办周期常量。
@@ -11353,16 +11353,88 @@ def _chase_state_file():
     return BP.state("board-server", "chase-woken.json")
 
 
+# 暂定。12-08 23:08 到点该追叫醒了已经沉底的线。
+# 否过什么、为什么：会话 lastActivityAt 会被机器叫醒本身刷新，越叫越像活跃；
+# 只看会话进程开着正是当晚误叫的原因。只读负责人亲手发话的 _said。
+ACTIVE_H = 48
+
+
+def _line_activity(board, now):
+    """返回 (是否活跃, 自己和父板最后一次亲手发话的较新时刻)。"""
+    try:
+        web = Path(BP.web_root())
+    except (KeyError, OSError, ValueError):
+        return False, None
+    board = Path(board)
+    page = board.name if board.name.endswith(".html") else board.name + ".html"
+    if board.is_file() and board.parent.resolve() != web.resolve():
+        # 同名板在网页目录带仓名前缀，按硬链身份找，不能借到另一块板的发话记录。
+        for candidate in (web / page, *web.glob("*__" + glob.escape(page))):
+            try:
+                if candidate.samefile(board):
+                    page = candidate.name
+                    break
+            except OSError:
+                continue
+        else:
+            if (web / page).exists():
+                return False, None
+    children = _launch_json_load(web / "_children.json")
+    pages = [page]
+    pages.extend(parent for parent, entries in children.items() if isinstance(entries, list)
+                 and any(isinstance(entry, dict) and entry.get("file") == page for entry in entries))
+    stamps = []
+    for name in pages:
+        stamp = _launch_json_load(web / "_said" / (Path(name).stem + ".json")).get("t")
+        if (isinstance(stamp, str) and (last := _parse_stamp(stamp)) is not None
+                and last.timestamp() <= now):
+            stamps.append(last)
+    last = max(stamps, default=None)
+    return last is not None and now - last.timestamp() <= ACTIVE_H * 3600, last
+
+
+def cmd_line_active(board):
+    active, last = _line_activity(board, time.time())
+    print("%s %s" % ("active" if active else "idle", last.isoformat(timespec="minutes") if last else "-"))
+    return 0 if active else 1
+
+
+def _wake_machine_activity(paths, now):
+    checks = [_line_activity(path, now) for path in set(paths)]
+    last = max((last for _, last in checks if last is not None), default=None)
+    if any(active for active, _ in checks):
+        return True, "负责人最后发话 %s" % last.isoformat(timespec="minutes")
+    if last is None:
+        return False, "读不到负责人在这条线的有效发话时间"
+    return False, "负责人 %d 天没在这条线说话" % int((now - last.timestamp()) // 86400)
+
+
+def _wake_idle_mail(line, text, day):
+    """沿用信箱读回去重，追办与钟点共用同一线的日标记。None 表示已有今日投递。"""
+    if not line:
+        return "认不出主人线"
+    marker = "【状态板待办 %s】" % day
+    lock = BP.state("board-server", "wake-idle-mail.lock")
+    try:
+        with _wake_refresh_lock(lock, blocking=False):
+            if _inbox_has(line, marker):
+                return None
+            return _chase_inbox(line, "知会", marker + "\n" + text)
+    except OSError as err:
+        return str(err)
+
+
 def _chase_inbox(line, tag, text, frm='状态板(机器:到点该追)'):
-    """没有开着的会话 ⇒ 投那条线的信箱【要你做#xxxx】--by today。成了回 "",没成回原因(⛔ 不抛)。frm = 信里写的发信方。"""
+    """追办投信箱；要你做带期限，知会无期限。成了回空字符串，失败回原因。"""
     import subprocess
     # 无主人汇总可能和昨天同文,每日的提醒各投一次。
     since_ms = int(datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
     if _inbox_has(line, text, since_ms=since_ms):
         return ''
     try:
-        r = subprocess.run([_node_bin(), os.path.expanduser('~/.claude/scripts/inbox.js'), 'send', '--to', line, '--tag', tag, '--by', 'today',
-                            '--text', text, '--from', frm], capture_output=True, text=True, timeout=CHASE_INBOX_TIMEOUT)
+        schedule = ['--fyi'] if tag == '知会' else ['--by', 'today']
+        r = subprocess.run([_node_bin(), os.path.expanduser('~/.claude/scripts/inbox.js'), 'send', '--to', line, '--tag', tag,
+                            *schedule, '--text', text, '--from', frm], capture_output=True, text=True, timeout=CHASE_INBOX_TIMEOUT)
         return '' if r.returncode == 0 else (r.stderr.strip() or r.stdout.strip() or '退出码 %s' % r.returncode)
     except (OSError, subprocess.TimeoutExpired) as e:
         if isinstance(e, subprocess.TimeoutExpired) and _inbox_has(line, text, since_ms=since_ms):
@@ -12324,7 +12396,8 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
         sid = g["sid"]
         sid = sid if sid in live else None
         what = " ".join("%s/%s" % (os.path.basename(bp), f.get("ack")) for bp, f, _w in g["items"])
-        if sid and live.get(sid, ("", "", ""))[2] == "busy":
+        active, reason = _wake_machine_activity((bp for bp, _, _ in g["items"]), now)
+        if active and sid and live.get(sid, ("", "", ""))[2] == "busy":
             disposition(g["items"], "busy")
             if dry:
                 print("到点该追 %s → 先不叫:那条线正在跑(下一轮再试)" % key)
@@ -12336,15 +12409,27 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
             unowned.append((key, g))
             continue
         if dry:
-            print("到点该追 %s → %s:%s" % (key, sid or "信箱", what))
+            route = "叫" if active and sid else "不叫"
+            mail = "" if active and sid else ("，投到期信箱" if active else "，只进信箱")
+            print("到点该追 %s → %s (%s%s):%s" % (key, route, reason, mail, what))
             continue
         if _wake_time_left(deadline) <= 0:
             break
-        if sid and sid in live:
-            err, how = _wake_send(live[sid][0], live[sid][1], text), "叫了"
-        elif g["line"]:
-            err, how = _chase_inbox(g["line"], "要你做#%s" % code, text), "投了信箱"
-        _wake_log("%s 到点该追 线=%s sid=%s %s" % (("✓ " + how) if not err else "✗ 没叫(%s;下一轮再试)" % str(err)[:200], key, (sid or "-")[:8], what))
+        if not active:
+            err = _wake_idle_mail(g["line"], text, day)
+            if err is None:
+                disposition(g["items"], "idle-mail-today")
+                continue
+            outcome = "✗ 没叫(%s,进了信箱)" % reason
+        elif sid:
+            err = _wake_send(live[sid][0], live[sid][1], text)
+            outcome = "✓ 叫了"
+        else:
+            err = _chase_inbox(g["line"], "要你做#%s" % code, text)
+            outcome = "✓ 投了信箱"
+        if err:
+            outcome = "✗ 没叫(%s;下一轮再试)" % str(err)[:200]
+        _wake_log("%s 到点该追 线=%s sid=%s %s" % (outcome, key, (sid or "-")[:8], what))
         if err:
             complete = False
             disposition(g["items"], "send-failed")
@@ -13147,6 +13232,7 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
             continue
         if _wake_time_left(deadline) <= 0:
             continue                       # 留下原回答和 woken,下一轮再叫
+        # 他亲手提交的回答照常转交，不走机器追办的活跃判据。
         err = _wake_send(live[sid][0], live[sid][1], _wake_text(bpath, items, via=via)) if sid else "没有开着的会话"
         _wake_log("%s board=%s sid=%s %s" % ("✓ 叫了" if not err else "✗ 没叫(%s;%d 分钟后再试)" % (err, WAKE_RETRY_S // 60),
                                              bname, (sid or "-")[:8], what))
@@ -22123,18 +22209,30 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
         code = hashlib.sha1(("ontime|%s|%s" % (name, now_dt.isoformat(timespec="minutes"))).encode("utf-8")).hexdigest()[:4]
         text = _ontime_text(g["line"], items, code)
         what = " ".join("%s/%s" % (os.path.basename(bp), f["ack"]) for bp, f, _h in items)
-        if dry:
-            print("答应的钟点 %s → %s:%s" % (name, g["sid"] or "信箱", what))
-            continue
+        active, reason = _wake_machine_activity((bp for bp, _, _ in items), now)
         live = ctx[0] if ctx else {}
-        if g["sid"] and g["sid"] in live:
-            err, how = _wake_send(live[g["sid"]][0], live[g["sid"]][1], text), "叫了"
+        sid = g["sid"] if g["sid"] in live else None
+        if dry:
+            route = "叫" if active and sid else "不叫"
+            mail = "" if active and sid else ("，投到期信箱" if active else "，只进信箱")
+            print("答应的钟点 %s → %s (%s%s):%s" % (name, route, reason, mail, what))
+            continue
+        if not active:
+            err = _wake_idle_mail(g["line"], text, today)
+            if err is None:
+                continue
+            outcome = "✗ 没叫(%s,进了信箱)" % reason
+        elif sid:
+            err = _wake_send(live[sid][0], live[sid][1], text)
+            outcome = "✓ 叫了"
         elif g["line"]:
-            err, how = _chase_inbox(g["line"], "要你做#%s" % code, text), "投了信箱"
+            err = _chase_inbox(g["line"], "要你做#%s" % code, text)
+            outcome = "✓ 投了信箱"
         else:
-            err, how = "认不出主人线", "没叫"
-        _wake_log("%s 答应的钟点 线=%s sid=%s %s" % (("✓ " + how) if not err else "✗ 没叫(%s;下一轮再试)" % str(err)[:200],
-                                               name, (g["sid"] or "-")[:8], what))
+            err, outcome = "认不出主人线", ""
+        if err:
+            outcome = "✗ 没叫(%s;下一轮再试)" % str(err)[:200]
+        _wake_log("%s 答应的钟点 线=%s sid=%s %s" % (outcome, name, (sid or "-")[:8], what))
         if err:
             continue
         n += 1
@@ -32069,6 +32167,7 @@ def _tried_selftest():
         def backdate(name, hhmm):                      # 写板记的是真钟点;假钟测试把「几点答应 / 几点答」挪回假钟之前
             board.write_text(re.sub(r'%s="[^"]*"' % name, '%s="%sT%s"' % (name, today.isoformat(), hhmm), board.read_text(encoding="utf-8")), encoding="utf-8")
         backdate("data-eta-at-set", "15:50")
+        _launch_json_save(Path(tmp, "_said", mark + ".json"), {"t": today.isoformat() + "T15:00"})
         ns = argparse.Namespace(eta="16:30")
         _promise_normalize(ns, today=datetime.date(2026, 12, 9))
         yield (ns.eta, ns._eta_at) == ("12-09", "16:30"), "--eta \"16:30\" ⇒ 当天", vars(ns)
@@ -38316,6 +38415,7 @@ const submit = eval(grab('projSubmitPages') + grab('ansSubmitAll') + '\nansSubmi
                 ("watch", "c", ' data-eta="12-30" data-wait-for="同事甲回分工" data-wait-since="2026-11-16T09:00"', "等分工", "问了"),
                 ("watch", "e", ' data-eta="11-18" data-wait-for="日子:试跑满一周" data-wait-since="2026-11-11T09:00"', "试跑", "在跑")], "") + '</div>'
             now = datetime.datetime(2026, 11, 18, 10, 0).timestamp()
+            _launch_json_save(os.path.join(BP.web_root(), "_said", "测试-追.json"), {"t": "2026-11-18T09:00"})
             st = {"live": {"S": ("sock", "tok", "idle")}, "sid": "S"}
             globals()["_wake_live_sessions"] = lambda _d: dict(st["live"])
             globals()["_wake_pick_sid"] = lambda *a: st["sid"]
@@ -39543,6 +39643,7 @@ console.log(JSON.stringify(o));
                 org = os.path.join(tmp, "registry", "acct", "org")
                 os.makedirs(org)
                 now = datetime.datetime(2026, 11, 18, 10).timestamp()
+                _launch_json_save(os.path.join(BP.web_root(), "_said", "测试-总控.json"), {"t": "2026-11-18T09:00"})
                 row = ("watch", "a", ' data-eta="12-30" data-wait-for="平台审核"'
                        ' data-wait-since="2026-11-13T09:00" data-upd="2026-11-17T09:00"', "等平台审核", "已交")
                 peers = {"owner": ("owner-sock", "token", "idle"), "writer": ("writer-sock", "token", "idle")}
@@ -40649,6 +40750,7 @@ console.log(JSON.stringify({lines:lines,unit:[doneFirstHours(ROWS[0],new Date(20
                 ("watch", "l", ' data-eta="12-30" data-wait-for="同事乙寄样" data-fp0="2026-11-03T09:00" data-wait-since="2026-11-17T09:00"', "等样品", "11-17 追了:群里问了"),
                 ("watch", "e", ' data-eta="11-30" data-wait-for="日子:试跑满一周" data-wait-first="2026-10-01T09:00"', "试跑", "在跑")], "") + '</div>'
             now = datetime.datetime(2026, 11, 18, 10, 0).timestamp()
+            _launch_json_save(os.path.join(BP.web_root(), "_said", "测试-追.json"), {"t": "2026-11-18T09:00"})
             globals()["_wake_live_sessions"] = lambda _d: {"S": ("sock", "tok", "idle")}
             globals()["_wake_pick_sid"] = lambda *a: "S"
             globals()["_wake_send"] = lambda sock, tok, text, timeout=3.0: (sent.append(text) or "")
@@ -49855,6 +49957,8 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     sub.add_parser("wake-refresh", help=argparse.SUPPRESS)
     p_wk = sub.add_parser("wake-lines", help="⭐ 1026 他在板上交了回答 ⇒ 叫醒那条线开着的会话(boards-server 每 30 秒叫一次;一条回答只叫一次)")
     p_wk.add_argument("--dry-run", action="store_true", help="只列会叫谁、叫什么,不发、不记")
+    p_active = sub.add_parser("line-active", help="查负责人最近是否在这条线亲手发话")
+    p_active.add_argument("board", help="板路径或板名")
     p_reviewed = sub.add_parser("answer-reviewed", help="追加逐条人工核过的回答版本")
     p_reviewed.add_argument("source", help="含 page/id/ts/decision/evidence 的 JSONL")
     p_lh = sub.add_parser("launch-heal", help="▶ 按钮自愈:按住户会话认板,各线的 ▶ 没了 / 被拷来的别人的顶掉就补回(boards-server 每分钟跑一次)")
@@ -49929,6 +50033,8 @@ def main():
         return cmd_launch_heal(dry=a.dry_run, quiet=a.quiet)
     if a.cmd == "wake-lines":
         return cmd_wake_lines(dry=a.dry_run)
+    if a.cmd == "line-active":
+        return cmd_line_active(a.board)
     if a.cmd == "wake-refresh":
         return cmd_wake_refresh()
     if a.cmd == "answer-reviewed":
