@@ -26,6 +26,7 @@
 from contextlib import ExitStack, contextmanager, nullcontext
 import argparse
 from contextvars import ContextVar
+from copy import deepcopy
 from functools import lru_cache, wraps
 from pathlib import Path
 import io
@@ -1690,7 +1691,7 @@ def _row_facts(attrs, body, today=None):
     late = (today - eta).days if (is_open and eta and eta < today) else 0
     age = (today - td).days if (is_open and td) else None
     open_subs = sum(1 for x in subs if x != "done") if st == "done" else 0
-    return dict(st=st, open=is_open, you=you, eta=eta, eta_raw=eta_raw, late=late, age=age, why=why, act=act, wait_for=wait_for,
+    return dict(st=st, open=is_open, you=you, eta=eta, eta_raw=eta_raw, eta_at=attr("data-eta-at"), late=late, age=age, why=why, act=act, wait_for=wait_for,
                 present_fp=attr("data-present-fp"), present_at=attr("data-present-at"),
                 title=title, asked=attr("data-asked") == "1", answer_seen=attr("data-answer-seen") == "1", live=attr("data-live"), name=attr("data-name"), td=td, subs=subs, open_subs=open_subs, missing=missing, ack=attr("data-ack"), ref=attr("data-ref"),
                 wait_reviewed=attr("data-wait-reviewed"), baton=attr("data-baton"), after=after, you_since=attr("data-you-since"),
@@ -1931,6 +1932,13 @@ def _ledger_bounds(src, masked):
 
 
 def _yours_zone_rows(src, today=None):
+    # 12-09 #b0a1：一次 lint / row 会反复解析相同 HTML；缓存仅按完整快照和日期命中。
+    # 否过什么、为什么：按文件名缓存会读到旧行；直接返回共享对象会泄漏调用方对行事实的修改。
+    return deepcopy(_parse_yours_zone_rows(src, today or datetime.date.today()))
+
+
+@lru_cache(maxsize=8)
+def _parse_yours_zone_rows(src, today):
     """「你交代的」区的行级事实。找不到区返回 None;否则 dict:
        iz/end 绝对下标 · capped(有没有下一个 zone 收口)· total(crow 行数,已排除机器块)
        · tagged(带 data-status 的行数)· rows=[(status, data-ref 或 None)] · machine(机器块里被排除的行数)
@@ -4307,6 +4315,7 @@ def lint(path):
     errors.extend(_row_multiple_card_errors(s_raw))
     warns.extend(_sinking_duplicate_warnings(s_raw))
     warns.extend(_markdown_table_warnings(s_raw))
+    warns.extend(_ask_steps_warnings(s_raw))
     s, _kit_missing = _kit_inflate(s_raw)
     if _kit_missing:
         errors.append("板引用的 kit 文件不在:%s —— 这块板打开会**没有样式、脚本不跑**。"
@@ -8343,6 +8352,29 @@ def _ask_card_bits_tail(bits, q, rec, cost, opts, why, steps, deep, deep_why, de
                         % ((":" + _esc(_ct.strip())) if _ct.strip() else "", _esc(_cb).replace("\n", "<br>")))
 
 
+ASK_STEP_WARN_LENGTH = 120
+
+
+def _ask_steps_warnings(src):
+    if "要你做的步骤" not in src:
+        return []
+    head, end = _yours_zone_span(src)
+    if not head:
+        return []
+    out = []
+    for card in _yours_cards(src[head.end():end]):
+        steps = re.search(r'<b>要你做的步骤</b>\s*<ul class="sub">(.*?)</ul>', card[0], re.S)
+        if not steps:
+            continue
+        for raw in re.findall(r"<li>(.*?)</li>", steps[1], re.S):
+            length = len(_html_unescape_attr(re.sub(r"<[^>]+>", "", raw)).strip())
+            if length > ASK_STEP_WARN_LENGTH:
+                cid = _card_attr(card[0].split(">", 1)[0], "data-ack")
+                out.append("动手卡 %s 的 --steps 单段 %d 字，超过 %d 字，建议按编号拆短。"
+                           % (cid, length, ASK_STEP_WARN_LENGTH))
+    return out
+
+
 ASK_DO_STEPS = ("起始界面", "怎么做", "等多久", "结果怎么给我")
 
 # 1024(AI Harness 转,负责人原话:「你这种时候跟我说换棒改成会话变差的迹象，但是你们并没有告诉我说你准备怎么去做这个变差的迹象。
@@ -11466,7 +11498,15 @@ def _chase_inbox(line, tag, text, frm='状态板(机器:到点该追)'):
         schedule = ['--fyi'] if tag == '知会' else ['--by', 'today']
         r = subprocess.run([_node_bin(), os.path.expanduser('~/.claude/scripts/inbox.js'), 'send', '--to', line, '--tag', tag,
                             *schedule, '--text', text, '--from', frm], capture_output=True, text=True, timeout=CHASE_INBOX_TIMEOUT)
-        return '' if r.returncode == 0 else (r.stderr.strip() or r.stdout.strip() or '退出码 %s' % r.returncode)
+        if r.returncode == 0:
+            return ''
+        # 12-09 wake-lines 因同号未读反复失败。沿用 inbox.js 实际拒写的证据，
+        # 文案可能已变，按正文查重会漏掉；其他拒写仍回报原错误。
+        duplicate = re.fullmatch(r"⛔ 「(.+)」信箱里已有一条没读的 #([0-9a-f]{4}),换个编号,或先 withdraw。", r.stderr.strip())
+        if r.returncode == 2 and duplicate and tag.lower() == "要你做#" + duplicate[2]:
+            _wake_log("✓ 已在信箱 线=%s #%s" % (duplicate[1], duplicate[2]))
+            return ''
+        return r.stderr.strip() or r.stdout.strip() or '退出码 %s' % r.returncode
     except (OSError, subprocess.TimeoutExpired) as e:
         if isinstance(e, subprocess.TimeoutExpired) and _inbox_has(line, text, since_ms=since_ms):
             return ''
@@ -11671,7 +11711,7 @@ def _row_alert_reason(why):
 #       内容变了 mtime 不变;ctime 写入即变、改不回去,所以签名必带 ctime。
 #     · 跳过整块板不读 —— 追办要板原文判暂停、主人、关联卡,只省解析不省读取。
 #     · 缓存坏了就报错 —— 缓存只是加速,读不了 / 版本不对就当没有,照全量算。
-_SCAN_CACHE_VERSION = 2  # 行事实新增提问标记和回答收卡记录。
+_SCAN_CACHE_VERSION = 3  # 行事实新增预计钟点，旧快照不能用来判等日子。
 
 
 def _stat_sig(st):
@@ -13544,7 +13584,7 @@ def _chase_due(f, today, now=None):
         return None
     kind = _wait_kind(f.get("st"), f.get("you"), f.get("wait_for"))
     if kind == "date" or (f.get("st") in ("doing", "todo") and _WAIT_DATE_PREFIX.match(f.get("wait_for") or "")):
-        if f.get("eta") and f["eta"] <= today:
+        if not f.get("eta_at") and f.get("eta") and f["eta"] <= today:
             return "date", "等的日子 %s 到了" % f["eta"].strftime("%m-%d")
         return None
     if kind == "ext" and _WAIT_DATEISH.search(str(f.get("wait_for") or "")):
@@ -17994,6 +18034,32 @@ def _review_img_problem(url, imgs):
             '  照抄改路径:python3 ~/.claude/scripts/board.py row <板> --ack <行> --review --q "…" --got "…" --url "<入口>" --check "哪一页 → 哪个页签 → 哪一块,看到什么算对" --img <截图.png>' % where)
 
 
+# 12-09 #e5a1-3：界面验收要有图，也要写在他会打开的入口试过。
+# 否过什么、为什么：只查有 URL 的卡会漏无链接的界面改动；只靠关键词直接拒写会误拦数据和流程验收。
+# 12-09 回放超过 10%，本轮只记 board-hints.log。12-16 转拦。
+_UI_REVIEW = re.compile(r"页面|界面|按钮|表格|页签|卡片|首屏|弹窗|截图")
+_UI_REVIEW_ENTRY = re.compile(r"https?://\S+|[\w「」『』]{2,}(?:页面|页签|界面|面板|状态板|页)|(?:打开|进入|前往)\s*[「『][^」』]+[」』]")
+
+
+def _ui_review_missing(url, texts, explicit_img, tried, check=None):
+    if not url and not any(_UI_REVIEW.search(str(text or "")) for text in texts):
+        return []
+    entry = _TRIED_ARROW.split(str(tried or ""), maxsplit=1)[0]
+    if url:
+        name = re.sub(r"^(?:打开|进入|前往|点开?)\s*", "", _TRIED_ARROW.split(str(check or ""), maxsplit=1)[0].strip())
+        has_entry = bool(re.search(re.escape(url) + r"(?=$|[\s，。；）)」』])", entry))
+        if not re.search(r"https?://", entry) and len(name) >= 3:
+            has_entry = has_entry or name in entry
+    else:
+        has_entry = bool(_UI_REVIEW_ENTRY.search(entry))
+    missing = []
+    if not explicit_img:
+        missing.append("img")
+    if not has_entry or _tried_problem(tried):
+        missing.append("tried-entry")
+    return missing
+
+
 def _review_steps_problem(check):
     """给了 --url 时 --check 要写成分步(至少一个 → 或 ;);不是 ⇒ 一句为什么,是 ⇒ None。纯函数。"""
     if any(m in str(check or "") for m in REVIEW_STEP_MARKS):
@@ -20200,20 +20266,46 @@ def _consumed_pages(cid, adir=None):
     return out
 
 
-def _cover_other_cite(cid, bname, rec):
+# 12-09 #f1c4-1：别板收掉的真实选择可以结掉同一件事。
+# 否过什么、为什么：补充文字、转述和未收的点击不是这次跨板撤项的授权。
+_COVER_DROP = re.compile(r"(?:收掉|不做了?|以后再说|同意不做)(?:[，,、；;：: ]+(?:以后(?:要做再提|再说)|先收掉))?[。.]?$")
+_COVER_CARD_REF = re.compile(r"(?:(?P<page>[^/\\]+\.html):)?(?P<cid>ask-[0-9a-f]{8})$")
+
+
+def _cover_drop_choice(rec):
+    return (rec and _production_answer("", rec) and bool(rec.get("ts"))
+            and bool(_COVER_DROP.fullmatch(str(rec.get("choice") or "").strip())))
+
+
+def _external_drop_ref(page, reference):
+    match = _COVER_CARD_REF.fullmatch(str(reference or ""))
+    if not match:
+        return False
+    pages = _consumed_pages(match["cid"])
+    here = os.path.basename(page)
+    if match["page"]:
+        return match["page"] != here and _cover_drop_choice(pages.get(match["page"]))
+    if here not in pages and not _his_click(here, match["cid"]) and len(pages) == 1:
+        return _cover_drop_choice(next(iter(pages.values())))
+    return False
+
+
+def _cover_other_cite(cid, bname, rec, *, consumed=False):
     """别的板上那张卡 ⇒ 引用的一句(写明哪块板、哪天点的);他点的不是通过类 ⇒ ValueError(说清他选了什么)。"""
     import html as _h
     lab = bname[:-5] if bname.endswith(".html") else bname
     ch = re.sub(r"\s+", " ", str((rec or {}).get("choice") or "")).strip()
     note = re.sub(r"\s+", " ", str((rec or {}).get("note") or "")).strip()
-    if ch not in COVER_PASS:
+    dropped = consumed and _cover_drop_choice(rec)
+    if ch not in COVER_PASS and not dropped:
         said = ("选的是「%s」" % ch) if ch else "没选选项、只写了补充"
-        raise ValueError('%s:他在「%s」板上当时%s%s —— 别的板上的卡只认他点了通过 / 都通过 / 看过了;照他的话接着办,或挂验收卡让他点'
+        raise ValueError('%s:他在「%s」板上当时%s%s —— 别的板上的卡只认他点了通过 / 都通过 / 看过了，或已收的收掉 / 不做类选择;照他的话接着办,或挂验收卡让他点'
                          % (cid, lab, said, (",补充原文:「%s」" % _clause(note, 120)) if note else "")
                          + "\n  把 --covered-by 里的这一项换成同一件事已有的通过卡号；没有凭据就去掉 --covered-by，改走 --review 送验收。")
     ts = str(rec.get("ts") or "")
     when = ("%s %s" % (ts[5:10], ts[11:16])) if len(ts) >= 16 else "之前"
-    return '你 %s 在「%s」板的「%s」点了「%s」' % (when, lab, _accept_title(_h.unescape(str(rec.get("q") or cid)), 30), ch)
+    label = '不做了:' if dropped else ''
+    return label + '你 %s 在「%s」板的「%s」点了「%s」%s' % (when, lab, _accept_title(_h.unescape(str(rec.get("q") or cid)), 30), ch, '（依据 %s）' % cid if dropped else '')
 
 
 def _cover_row_cite(src, page, reference, rid, board_name=None):
@@ -20305,10 +20397,12 @@ def _covered_cites(src, page, ids, adir=None, *, receipts=None):
             if _bn == os.path.basename(str(page)):
                 cid = _aid                                          # 写的就是本板 ⇒ 照本板的认法
             else:
-                _rec = _his_click(_bn, _aid, adir)
+                accepted_drop = _consumed_pages(_aid, adir).get(_bn)
+                dropped = _cover_drop_choice(accepted_drop)
+                _rec = accepted_drop if dropped else _his_click(_bn, _aid, adir)
                 if not _rec:
                     raise ValueError('%s:「%s」板的回答里找不到他在这张卡上点过 —— 只认他亲手点过的卡' % (cid, _bn[:-5]))
-                out.append(_cover_other_cite(_aid, _bn, _rec))
+                out.append(_cover_other_cite(_aid, _bn, _rec, consumed=bool(dropped)))
                 if receipts is not None:
                     receipts[_bn, _aid] = _rec
                 continue
@@ -20319,7 +20413,7 @@ def _covered_cites(src, page, ids, adir=None, *, receipts=None):
                 _oth = {k: v for k, v in _consumed_pages(cid, adir).items() if k != os.path.basename(str(page))}
                 if len(_oth) == 1:
                     (_ob, _orec), = _oth.items()
-                    out.append(_cover_other_cite(cid, _ob, _orec))
+                    out.append(_cover_other_cite(cid, _ob, _orec, consumed=True))
                     if receipts is not None:
                         receipts[_ob, cid] = _orec
                     continue
@@ -22088,14 +22182,14 @@ def _tried_gate(checks, *, skip=False):
 #   16:10 没核,16:27 才说赶不上,第一次说的还不是真原因)。
 #   --eta "12-08 16:30" / "16:30"(当天)⇒ data-eta 照旧 MM-DD,钟点记 data-eta-at;行上显示「答应 HH:MM」。
 #   到点前 ONTIME_WARN_MIN 分钟还没交验收 ⇒ wake-lines 的 ontime 段叫醒那条线(走到点该追同一条送达路:开着的会话直发,不在投信箱),
-#     要它当轮写 --on-time "赶得上" 或 --on-time "赶不上:<卡在哪>,改到 HH:MM";赶不上 ⇒ 原答应的钟点不动,另记 data-eta-at-new。
+#     要它在到点前交结果,或写 --on-time "赶不上:<卡在哪一步>,改到 HH:MM";赶不上保留原钟点。
 #   到点还没交验收 ⇒ 他首屏那一行标红「过了答应的时刻 HH:MM」(kit dgRed / promiseLate)。
 #   否过什么、为什么:
 #     ⛔ 钟点写进 data-eta —— 全仓几十处按 MM-DD 解析 data-eta(_eta_pushed、kit mdDate…),塞钟点会让它们全都认不出预计日;
-#     ⛔ 并进「到点该追」那一轮 —— 那条一天一条线只叫一次、按天去重,赶不上 20 分钟的窗口;另一个暂存在改那段,这里只加独立一段;
+#     ⛔ 并进「到点该追」那一轮 —— 那条一天一条线只叫一次、按天去重,会错过 15 分钟的窗口;保留独立扫描,复用送达和活跃判据;
 #     ⛔ 写了「赶不上」就把答应的钟点改成新的 —— 他要看到的是「答应了什么、没做到」,所以原钟点留着、新钟点另记。
-ONTIME_WARN_MIN = 20   # 暂定、未验证:到点前 20 分钟叫醒,够写一句赶不赶得上、赶不上还来得及先告诉他;12-15 看 tried-gate / 叫醒记录再定
-ONTIME_TICK_S = 120    # 依据: 窗口 20 分钟,2 分钟扫一轮最多晚 2 分钟;每轮读全机板,别跟着 30 秒一轮的回答转发跑
+ONTIME_WARN_MIN = 15   # 暂定:12-09 #e5a1-1 要求在到点前留出报告卡点或交结果的时间
+ONTIME_TICK_S = 120    # 依据: 窗口 15 分钟,2 分钟扫一轮最多晚 2 分钟;每轮读全机板,别跟着 30 秒一轮的回答转发跑
 _ETA_AT_RE = re.compile(r"^\s*(?:(\d{1,2})-(\d{1,2})\s+)?(\d{1,2})[:：](\d{2})\s*$")
 _ONTIME_RE = re.compile(r"^\s*(赶得上|赶不上)\s*(?:[:：，,]\s*(.*?))?\s*$", re.S)
 _ONTIME_NEW = re.compile(r"[，,;；\s]*改(?:到|成)\s*(\d{1,2})[:：](\d{2})\s*[。.]?\s*$")
@@ -22153,8 +22247,29 @@ def _ontime_gate(checks):
     if kind is None:
         checks.add("on-time-format", why)
         checks.holes["on_time"] = "赶不上:<卡在哪>,改到 <HH:MM>"
+    if getattr(checks.original, "eta", None) is not None:
+        checks.add("on-time-eta", "--on-time 和 --eta 分开写，先改答应的钟点或回复这次赶不赶得上。")
     if getattr(checks.original, "new", False):
         checks.add("on-time-new", "--on-time 答的是已有行答应的钟点赶不赶得上;新行用 --eta \"MM-DD HH:MM\" 答应钟点")
+
+
+def _promise_push_day(attr, old_fact, new_clock, new_day, reason, now):
+    """12-09 #e5a1-1：同日二次延后，按步骤和时长检查剩余计划。"""
+    old_clock = attr("data-eta-at-new") or attr("data-eta-at")
+    old_day = (old_fact or {}).get("eta")
+    proposed_day = _md_to_date(*new_day.split("-"), now.date(), "near")
+    if not (old_clock and old_day and proposed_day and (proposed_day, new_clock) > (old_day, old_clock)):
+        return None
+    today = now.date().isoformat()
+    # 否过什么、为什么：无条件要求耗时会拦住第一次调整；原地重写或提前不计为延后。
+    legacy_push = attr("data-eta-at-new") and (attr("data-ontime-at") or "").startswith(today)
+    if attr("data-eta-push-day") == today or legacy_push:
+        steps = re.search(r"步|(?:^|[\s；;。])\s*\d+[.、)）]|[①-⑳]", reason or "")
+        duration = re.search(r"\d+(?:\.\d+)?\s*(?:秒钟?|分钟?|小时|钟头|[hms]\b)", reason or "", re.I)
+        if not (steps and duration):
+            die('同一行今天第二次往后挪钟点，--why 要写剩余每一步和当天实测耗时。'
+                '例如 --why "第1步：导出，当天实测 8 分钟；第2步：安装和复核，当天实测 12 分钟"。')
+    return today
 
 
 def _tried_row_apply(out, a, notes, old_fact=None):
@@ -22169,7 +22284,8 @@ def _tried_row_apply(out, a, notes, old_fact=None):
     def attr(name):
         m = _row_attr_pattern(name).search(tag)
         return _html_unescape_attr(m.group(1)) if m else None
-    stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")
+    now = datetime.datetime.now().replace(second=0, microsecond=0)
+    stamp = now.isoformat(timespec="minutes")
     if tried:
         if attr("data-untried") is not None:
             notes.append("在真入口试过了,摘掉「没在真入口试过」牌子")
@@ -22179,10 +22295,12 @@ def _tried_row_apply(out, a, notes, old_fact=None):
         notes.append("行和卡顶挂「没在真入口试过」牌子(之后补 --tried 自动摘)")
     promise_attrs = ("data-eta-at", "data-eta-at-set", "data-eta-at-new", "data-eta-at-new-due", "data-ontime", "data-ontime-for", "data-ontime-why", "data-ontime-at")
     if at:
+        if push_day := _promise_push_day(attr, old_fact, at, a.eta, getattr(a, "push_why", None), now):
+            tag = _attr_set(tag, "data-eta-push-day", push_day)
         for name in promise_attrs:
             tag = _attr_set(tag, name, None)
         tag = _attr_set(_attr_set(tag, "data-eta-at", at), "data-eta-at-set", stamp)
-        notes.append("答应 %s %s 交;到点前 %d 分钟还没交验收会叫醒本线问赶不赶得上" % (a.eta, at, ONTIME_WARN_MIN))
+        notes.append("答应 %s %s 交;到点前 %d 分钟还没交验收会叫醒本线交结果或报告卡点" % (a.eta, at, ONTIME_WARN_MIN))
     elif getattr(a, "eta", None) and attr("data-eta-at") and old_fact and a.eta != (old_fact.get("eta_raw") or a.eta):
         for name in promise_attrs:                     # 改了日子却没再写钟点 ⇒ 原来答应的钟点不再算数
             tag = _attr_set(tag, name, None)
@@ -22193,15 +22311,18 @@ def _tried_row_apply(out, a, notes, old_fact=None):
         if not promise:
             die("行 %s 没答应过钟点,--on-time 无从答。先 --eta \"MM-DD HH:MM\" 写答应几点交。" % a.ack)
         due = attr("data-eta-at-new") or promise
-        tag = _attr_set(_attr_set(_attr_set(tag, "data-ontime", kind), "data-ontime-for", due), "data-ontime-at", stamp)
-        tag = _attr_set(tag, "data-ontime-why", _clause(why, 60) if why else None)
         if kind == "miss":
+            new_due = _next_promise_clock(now, new)
+            if push_day := _promise_push_day(attr, old_fact, new, new_due.strftime("%m-%d"),
+                                             getattr(a, "push_why", None), now):
+                tag = _attr_set(tag, "data-eta-push-day", push_day)
             tag = _attr_set(tag, "data-eta-at-new", new)
-            new_due = _next_promise_clock(datetime.datetime.fromisoformat(stamp), new)
             tag = _attr_set(tag, "data-eta-at-new-due", new_due.isoformat(timespec="minutes"))
-            notes.append("赶不上答应的 %s:原钟点留着,新钟点 %s;到点前 %d 分钟再问一次" % (promise, new, ONTIME_WARN_MIN))
+            notes.append("赶不上答应的 %s:原钟点留着,新钟点 %s" % (promise, new))
         else:
             notes.append("记下赶得上 %s;到点还没交验收他首屏标红" % due)
+        tag = _attr_set(_attr_set(_attr_set(tag, "data-ontime", kind), "data-ontime-for", due), "data-ontime-at", stamp)
+        tag = _attr_set(tag, "data-ontime-why", _clause(why, 60) if why else None)
     return out[:ra] + tag + out[rb:]
 
 
@@ -22229,28 +22350,21 @@ def _ontime_due(attrs, f, now_dt):
     if due_dt is None or due_dt.date() not in (now_dt.date(), (now_dt + datetime.timedelta(days=1)).date()):
         return None
     warn = due_dt - datetime.timedelta(minutes=ONTIME_WARN_MIN)
-    if now_dt < warn or attrs.get("data-ontime-for") == due:
+    if not warn <= now_dt < due_dt:
         return None
-    set_at = attrs.get("data-ontime-at") if attrs.get("data-eta-at-new") else attrs.get("data-eta-at-set")
-    try:
-        if set_at and datetime.datetime.fromisoformat(set_at) >= warn:
-            return None                                # 窗口里才答应的钟点,刚说过,不再问
-    except ValueError:
-        pass
     return promise, due, int((due_dt - now_dt).total_seconds() // 60)
 
 
 def _ontime_text(line, items, code):
     import shlex as _shx
-    out = ["【要你做#%s】%s【答应的钟点快到了】下面 %d 件你答应了几点交,还没交验收。这一轮就在板上写一句赶不赶得上"
+    out = ["【要你做#%s】%s【答应的钟点快到了】下面 %d 件你答应了几点交,还没交验收。到点前二选一：交结果，或报告赶不上、卡在哪一步、新钟点"
            "(改板就是回复,不用回【回执】;没写算没处理,到点还没交验收他首屏标红「过了答应的时刻」):" % (code, ("发给 %s:" % line) if line else "", len(items))]
     for i, (bp, f, (promise, due, left)) in enumerate(items, 1):
         base = ["row", bp, "--ack", f["ack"], "--on-time"]
         out.append("%d. %s 行 %s「%s」答应 %s%s,%s" % (
             i, os.path.basename(bp), f["ack"], _clause(_html_unescape_attr(f.get("title")), 30), promise,
             ("(上次改到 %s)" % due) if due != promise else "", ("还有 %d 分钟" % left) if left >= 0 else "已经过了 %d 分钟" % -left))
-        out.append("   赶得上:python3 ~/.claude/scripts/board.py " + _shx.join(base + ["赶得上"]))
-        out.append("   赶不上:python3 ~/.claude/scripts/board.py " + _shx.join(base + ["赶不上:<卡在哪>,改到 <HH:MM>"]))
+        out.append("   赶不上:python3 ~/.claude/scripts/board.py " + _shx.join(base + ["赶不上:<卡在哪一步>,改到 <HH:MM>"]))
     out.append("做完了就直接交验收(row --review),不用再答。")
     return "\n".join(out)
 
@@ -22268,6 +22382,7 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
     woken = _launch_json_load(state_path) if not dry else {}
     today = now_dt.date().isoformat()
     woken = {k: v for k, v in woken.items() if isinstance(v, str) and v.startswith(today)}
+    legacy_woken = {key.rsplit("|", 1)[0] for key in woken if re.search(r"\|\d{2}:\d{2}$", key)}
     groups, ctx = {}, None
     for bp in sorted(set(all_boards() if boards is None else boards)):
         if _wake_time_left(deadline) <= 0:
@@ -22294,8 +22409,9 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
             attrs = {n: _html_unescape_attr(m.group(1)) for n in ("data-eta-at", "data-eta-at-new", "data-eta-at-new-due", "data-eta-at-set", "data-ontime", "data-ontime-for", "data-ontime-at")
                      if (m := _row_attr_pattern(n).search(tag))}
             hit = _ontime_due(attrs, f, now_dt)
-            key = "%s|%s|%s" % (bp, f["ack"], hit[1] if hit else "")
-            if hit and key not in woken:
+            key = "%s|%s" % (bp, f["ack"])
+            # 旧记录带钟点后缀，升级当天也沿用已有的送达记录。
+            if hit and key not in woken and key not in legacy_woken:
                 due.append((f, hit, key))
         if not due:
             continue
@@ -22391,6 +22507,16 @@ def cmd_row(a):
     # 报警正文和定时报告是机器观察，原样记入；人工用 --review 交付仍要线上证据。
     _live_issue = ["live-proof"] if not machine_delivery and _live_gate(original, _proof_fields) else []
     _drop = getattr(a, 'drop', None)
+    supplied_cover = getattr(a, "covered_by", None)
+    drop_ref = supplied_cover or (_drop if _COVER_CARD_REF.fullmatch(str(_drop or "")) else None)
+    if _drop is not None and drop_ref:
+        approved_drop = _external_drop_ref(str(a.path), drop_ref)
+        supplied_cover = drop_ref if approved_drop else None
+        if approved_drop:
+            a.sum = str(getattr(a, "sum", None) or ("这件已按你的选择停办"))
+            _drop = None
+        elif _drop == drop_ref:
+            _drop = "拟停止这件事，请确认是否收掉这行"
     _merge = getattr(a, "merge_into", None) is not None or getattr(a, "unmerge", None) is not None
     _dup = getattr(a, "dup_of", None) is not None
     if getattr(a, "mistaken_split", None) is not None and not _merge:
@@ -22671,8 +22797,8 @@ def cmd_row(a):
         checks.defer("验收入口的截图要求")
     if _review and _review_entry(_url)[0] == 'deep' and _deep_local(str(_url).strip()) is None:
         checks.add("review-page-missing", '--url 指的方案页在本机找不到对应文件(%s)—— 先 `board.py publish <源文件>` 拿到地址再挂,否则他点开是 404。\n  ⇒ 什么都没写。' % str(_url)[:100])
-    _cov = [x.strip() for x in str(getattr(a, 'covered_by', None) or '').split(',') if x.strip()]
-    if getattr(a, 'covered_by', None) is not None:
+    _cov = [x.strip() for x in str(supplied_cover or '').split(',') if x.strip()]
+    if supplied_cover is not None:
         # 1114 凌晨(示例-选品 #d4b8):他已经在别的卡 / 别的行点过通过的事,再挂一张卡让他点一遍 = 白花他的注意力(ask-8d3f00ad:「要我验收通过什么东西啊?」)
         if not _cov:
             checks.add("covered-by-empty", '--covered-by 要写他点过通过的卡号或行号(ask-xxxxxxxx / rMMDD-xxxx / 别的板上的卡或行加 <板文件名>: 前缀,逗号分隔)\n  ⇒ 什么都没写。')
@@ -22855,6 +22981,10 @@ def cmd_row(a):
             checks.add("covered-by-proof", e)
         else:
             a.status, a._selftest_done = 'done', True
+            summary = getattr(a, "sum", None)
+            if summary and any(cite.startswith("不做了:") and "（依据 ask-" in cite for cite in _cites):
+                if not summary.startswith("不做了"):
+                    a.sum = "不做了:" + summary
             a.say = '不用再验:' + ';'.join(_cites) + ('。' + a.say.strip() if str(a.say or '').strip() else '')
     if _review:
         if _new:
@@ -22883,6 +23013,14 @@ def cmd_row(a):
                 checks.add("review-other-half", problem)
                 if _other_half is None:
                     checks.holes["other_half"] = "<填 row:跟进行号、done:证据 或 none:原因>"
+    if _review and _drop is None and not checks.preview:
+        fields = [getattr(checks.original, "q", None), *(getattr(checks.original, "got", None) or []),
+                  *_rtitles, *_half_texts]
+        if missing := _ui_review_missing(_url, fields, bool(_imgs_arg and _imgs), getattr(a, "tried", None), _check):
+            log = BP.state("board-hints.log")
+            if not os.path.realpath(p).startswith(_tmp_roots()) or os.path.realpath(log).startswith(_tmp_roots()):
+                _board_write_event(p, "row", [], log_path=log, ack=a.ack, event="ui-review",
+                                   decision="hint", missing=missing, block_from="12-16")
     if _review and _drop is None and (_other_half or "").startswith("none:"):
         _running = _running_codex_rows(p, _batch or [a.ack])
         if _running:
@@ -22967,9 +23105,12 @@ def cmd_row(a):
             if product_notice:
                 out = _product_notice_attach(out, _ack, _ack, kind, product, day, a.say, new=True)
         else:
+            push_why = getattr(a, "push_why", None)
+            clock_only = (getattr(a, "_eta_at", None) and old_fact and a.eta == old_fact.get("eta_raw")
+                          or getattr(a, "on_time", None) is not None)
             out, notes = _row_apply(s, a.ack, strict_you=True, summary=getattr(a, "sum", None), need_sum=True, say=row_say, status=a.status, eta=a.eta, you=a.you, act=a.act,
                                     wait_for=a.wait_for, no_you=a.no_you, after=_after, no_after=_no_after,
-                                    need_wait=True, path_hint=p, chase=getattr(a, "chase", None), push_why=getattr(a, "push_why", None),
+                                    need_wait=True, path_hint=p, chase=getattr(a, "chase", None), push_why=None if clock_only else push_why,
                                     chase_after=getattr(a, "chase_after", None), escalate=getattr(a, "escalate", None),
                                     eta_what=eta_what, wait_progress=_wait_progress, report=checks.add)
         if a.say or a.act or a.wait_for:                       # 1023 选品:没做完的行里写网址 ⇒ 不写(见 _open_row_url_problem)
@@ -32274,7 +32415,7 @@ def _tried_selftest():
         rc2, msg2, *_ = run(["--ack", "r1208-a1b2", "--eta", T + " 25:30", "--eta-what", "给能装的版本"])
         yield rc2 == 2 and "HH:MM" in msg2, "钟点写错 ⇒ 拒写并说新写法", (rc2, msg2[-300:])
 
-        # B ② 到点前 20 分钟叫醒(假钟今天 16:10);同一钟点只叫一次;答「赶不上…改到 17:30」⇒ 不再叫,到 17:10 再叫
+        # B ② 到点前 15 分钟叫醒；同一行当天只叫一次。
         sent = []
         def wake(at):
             t = datetime.datetime.combine(today, datetime.time(*at)).timestamp()
@@ -32295,20 +32436,26 @@ def _tried_selftest():
         ns = argparse.Namespace(eta="16:30")
         _promise_normalize(ns, today=datetime.date(2026, 12, 9), now=datetime.datetime(2026, 12, 9, 15, 50))
         yield (ns.eta, ns._eta_at) == ("12-09", "16:30"), "--eta \"16:30\" ⇒ 当天", vars(ns)
-        n0 = wake((16, 5))
-        n1 = wake((16, 10))
-        n2 = wake((16, 12))
+        n0 = wake((16, 14))
+        n1 = wake((16, 16))
+        n2 = wake((16, 18))
         text = sent[0] if sent else ""
-        yield (n0 == 0 and n1 == 1 and n2 == 0 and len(sent) == 1 and "答应 16:30" in text and "--on-time '赶得上'" in text
-               and "'赶不上:<卡在哪>,改到 <HH:MM>'" in text), "16:10 叫醒问赶不赶得上(16:05 不叫,16:12 不重叫)", (n0, n1, n2, text)
+        yield (n0 == 0 and n1 == 1 and n2 == 0 and len(sent) == 1 and "答应 16:30" in text and "到点前二选一" in text
+               and "'赶不上:<卡在哪一步>,改到 <HH:MM>'" in text), "提前 16 分钟不叫，14 分钟叫，同天不重叫", (n0, n1, n2, text)
         rc, msg, after, changed = run(["--ack", "r1208-a1b2", "--on-time", "赶不上:同事的笔记本还没装上新版,改到 17:30"], fresh=False)
         r = row(after)
         backdate("data-ontime-at", "16:14")
         backdate("data-eta-at-new-due", "17:30")
         yield (rc == 0 and 'data-eta-at="16:30"' in r and 'data-eta-at-new="17:30"' in r and 'data-ontime="miss"' in r), \
             "答「赶不上…改到 17:30」⇒ 原钟点留着、新钟点另记", (rc, msg[-300:], r)
-        n3, n4 = wake((16, 20)), wake((17, 11))
-        yield n3 == 0 and n4 == 1 and "上次改到 17:30" in (sent[-1] if sent else ""), "答过后 16:20 不再叫,新钟点前 20 分钟(17:11)再叫", (n3, n4, sent[-1:])
+        n3, n4 = wake((16, 20)), wake((17, 16))
+        yield n3 == n4 == 0, "当天改钟点也不再叫", (n3, n4)
+        eta_args = ["--ack", "r1208-a1b2", "--eta-what", "给能装的版本", "--eta"]
+        rc1, msg1, *_ = run(eta_args + [T + " 16:45"], extra=' data-eta-at="16:30"')
+        rc2, msg2, _, changed2 = run(eta_args + [T + " 17:00", "--why", "第1步导出"], fresh=False)
+        rc3, msg3, after3, _ = run(eta_args + [T + " 17:00", "--why", "第1步导出实测 8 分钟；第2步安装复核实测 12 分钟"], fresh=False)
+        yield (rc1, rc2, rc3) == (0, 2, 0) and not changed2 and "当天实测耗时" in msg2 and 'data-eta-at="17:00"' in row(after3), \
+            "当天第二次延后须带步骤和实测耗时", (rc1, rc2, rc3, msg1[-150:], msg2[-450:], msg3[-450:])
         rc, msg, *_ = run(["--ack", "r1208-a1b2", "--on-time", "赶不上"])
         yield rc == 2 and "改到 HH:MM" in msg, "「赶不上」不写卡在哪 / 新钟点 ⇒ 拒写", (rc, msg[-300:])
         rc, msg, *_ = run(["--ack", "r1208-a1b2", "--on-time", "赶得上"])
@@ -43761,7 +43908,9 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
 
     def _sweepD1115_bounce():
         # D3a:信箱看门对机器发信人的退信 ⇒ 投「状态板」本线信箱,一天每条收件线合一条,不往机器名信箱写;node 真跑 inbox.js due
+        import shlex
         import subprocess as _spb, tempfile as _tfb
+        from pathlib import Path
         ij = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inbox.js")
         if not os.path.isfile(ij):
             return True, "inbox.js 不在,跳过"
@@ -43773,8 +43922,16 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
                 json.dump({"sessionId": "local_c%d" % i, "cliSessionId": "c%d" % i, "title": t, "lastActivityAt": 1}, open(os.path.join(reg, "local_c%d.json" % i), "w"), ensure_ascii=False)
             fake = os.path.join(d, "fake.js")
             io.open(fake, "w", encoding="utf-8").write("let s='';process.stdin.on('data',c=>s+=c).on('end',()=>console.log(JSON.stringify({status:'dead'})));")
+            # 811aaa98 后，只有活跃线会进入「尝试叫醒，失败就退信」的支路。
+            # 这条旧用例测退信合并；活跃判据由 line-active 的专门回归覆盖。
+            Path(d, "board.py").write_text(
+                "import sys\nassert sys.argv[1:] == ['line-active', '测试板.html']\n"
+                "print('active 2026-11-10T09:00+08:00')\n", encoding="utf-8")
+            boardrows = shlex.join([_node_bin(), "-e",
+                                    "console.log(JSON.stringify({boards:['测试板.html'],rows:[]}))"])
             env = dict(os.environ, TZ="Asia/Shanghai", INBOX_DIR=os.path.join(d, "box"), INBOX_REGISTRY=os.path.join(d, "reg"), INBOX_LOG=os.path.join(d, "dl.log"),
-                       INBOX_SESS_DIR=os.path.join(d, "sess"), INBOX_WAKE_CMD="%s %s" % (_node_bin(), fake), CLAUDE_CODE_SESSION_ID="")
+                       INBOX_SESS_DIR=os.path.join(d, "sess"), INBOX_BOARD_DIR=d, INBOX_BOARDROWS_CMD=boardrows,
+                       INBOX_WAKE_CMD="%s %s" % (_node_bin(), fake), CLAUDE_CODE_SESSION_ID="")
             T0 = int(datetime.datetime(2026, 11, 10, 10, 0).timestamp() * 1000)
             def run(args, at):
                 e = dict(env, INBOX_NOW=str(at))
@@ -49876,7 +50033,7 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_rowc.add_argument("--todo", action="append", default=None,
                         help="和 --review 一起用:验收卡上「还要你做」一条(他点通过以外还得亲手做的;可给多次、最多 %d 条)" % REVIEW_TODO_MAX)
     p_rowc.add_argument("--drop", default=None,
-                        help="想不做这件了:挂「不做了,同意吗」卡(--q 可省,卡标题机器写;给 --q 则补在「为什么问你」;理由原样上卡;--ack r1,r2 一张卡问几件)。他点同意不做 ⇒ 机器收成不做了并引用他那次点击;点接着做 ⇒ 叫醒本线")
+                        help="想不做这件了。可用 --drop <卡号> 或 --drop <理由> --covered-by <卡号> 引用别板已收的收掉类答复；否则挂「不做了,同意吗」卡(--q 可省,卡标题机器写;给 --q 则补在「为什么问你」;理由原样上卡;--ack r1,r2 一张卡问几件)。他点同意不做 ⇒ 机器收成不做了并引用他那次点击;点接着做 ⇒ 叫醒本线")
     p_rowc.add_argument("--small", action="store_true",
                         help="和 --review 一起用:这件是小修(改叫法 / 改一个参数 / 清旧文件 / 换棒,一两句话说得完、他不用打开页面就能判)⇒ "
                              "不单挂卡,并进今天那张小修卡(一天一张,满 %d 件开第二张);他点「都通过」一起收,哪件不对单独打回。"
@@ -49904,7 +50061,7 @@ def _board_parser(parser_class=argparse.ArgumentParser):
                         help="与 --merge-into 同用，只收 AI 误拆的一行。确认从未挂卡也从未答过用 never-card；曾误挂卡须先收卡，填卡号核对无答复记录。")
     p_rowc.add_argument("--unmerge", help="撤回一行合并，搬回它的原状态和原现状")
     p_rowc.add_argument("--covered-by", dest="covered_by", default=None,
-                        help="他已经点过通过的卡号 / 行号(别板可写 <板文件名>:rMMDD-xxxx,逗号分隔)⇒ 这一行引用那次点击直接收,不再挂卡;要带 --sum")
+                        help="他已经点过通过的卡号 / 行号，或别板已收的收掉类卡号(别板可加 <板文件名>: 前缀，逗号分隔)⇒ 这一行引用那次点击直接收,不再挂卡;要带 --sum")
     p_rowc.add_argument("--check", help="有 --url 时必填:去哪看、看到什么算对(出在入口按钮旁)")
     p_rowc.add_argument("--img", action="append", default=[],
                         help='和 --review 一起用:验收卡上放本地截图，可写 --img "说明|/路径.png"，最多 4 张。'

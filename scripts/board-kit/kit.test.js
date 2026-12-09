@@ -2124,3 +2124,95 @@ test('disp1208 做完的行不像卡住 · 人称统一 · 排队区不重复 ·
   soft.deepEqual(errors, []);
   assert.deepEqual(bad, [], '没过的:\n' + bad.join('\n'));
 });
+
+async function fde1209OpenCard(t, { playwright, css, shell }, card, now, viewport) {
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport });
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/board.html') {
+      const html = shell(card, [], now).replace('<meta charset="utf-8">',
+        '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">');
+      return route.fulfill({ contentType: 'text/html', body: html });
+    }
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://fde1209.test/board.html');
+  return page;
+}
+
+test('客户项目甲1209 动手卡编号各占一行，原文放在图和按钮之间', { timeout: 60000 }, async t => {
+  const setup = hf1205Setup();
+  if (!setup) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { stamp } = setup;
+  const now = Date.now();
+  const card = `<article class="card" data-ack="ask-fde12090" data-since="${stamp(now)}"><div class="body"><div class="top">
+    <h2 class="q">客户项目甲1209-e4c71a 动手回归</h2><div class="checks">
+    <div class="crow"><span class="txt"><b>要你做的步骤</b><ul class="sub">
+    <li>起始界面:设置页</li><li>怎么做:①打开设置 ②选账号 ③检查名称 ④打开权限 ⑤保存 ⑥回首页 ⑦核对</li>
+    <li>等多久:一分钟</li><li>结果怎么给我:点做完了</li></ul></span></div></div>
+    <div class="cimgs"><img alt="占位图"></div>
+    <div class="otext"><div class="otext-h">背景</div><div class="otext-b">第一段<br>第二段</div></div>
+    </div></div></article>`;
+  const page = await fde1209OpenCard(t, setup, card, now, { width: 1120, height: 850 });
+  const displayed = page.locator('[data-ack="ask-fde12090"]');
+  const steps = displayed.locator('.vz-do-steps');
+  await steps.waitFor();
+  assert.equal(await steps.locator('.vz-step-how > div').count(), 7);
+  const layout = await steps.evaluate(el => [...el.children].map(tile => ({
+    top: tile.offsetTop, left: tile.offsetLeft, width: tile.offsetWidth, gridWidth: el.offsetWidth
+  })));
+  const [start, how, wait, result] = layout;
+  assert.ok(start.top < how.top && how.top < wait.top && wait.top === result.top, JSON.stringify(layout));
+  assert.equal(start.width, start.gridWidth);
+  assert.equal(how.width, how.gridWidth);
+  assert.ok(wait.left < result.left);
+  assert.equal(await displayed.locator('.otext').evaluate(el => el.previousElementSibling.classList.contains('cimgs')), true);
+  assert.equal(await displayed.locator('.otext').evaluate(el => el.nextElementSibling.classList.contains('checks')), true);
+  await page.setViewportSize({ width: 375, height: 800 });
+  assert.equal(await steps.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), 1);
+});
+
+test('客户项目甲1209 原文卡在 375×812 首屏显示建议和选项，全文可展开', { timeout: 60000 }, async t => {
+  const setup = hf1205Setup();
+  if (!setup) return t.skip('安装 Playwright 后运行浏览器用例');
+  const now = Date.now();
+  const lines = Array.from({ length: 48 }, (_, i) => `第 ${i + 1} 行：客户项目甲1209-e4c71a 待核对的原文`);
+  const card = `<article class="card" data-ack="ask-fde12091" data-since="${setup.stamp(now)}"><div class="body"><div class="top">
+    <h2 class="q">要按这个建议做吗？请核对下面的原文后选一个</h2>
+    <div class="checks">
+      <div class="crow"><span class="txt"><b>我的建议</b><span class="res">先按建议试一遍</span></span></div>
+      <div class="crow"><span class="txt"><b>选一个</b><div class="opts">
+        <div class="opt pick" data-val="照建议做"><b>照建议做</b></div>
+        <div class="opt" data-val="先等等"><b>先等等</b></div>
+      </div></span></div>
+    </div>
+    <div class="otext"><div class="otext-h">背景</div><div class="otext-b">${lines.join('<br>')}</div></div>
+    </div></div></article>`;
+  const page = await fde1209OpenCard(t, setup, card, now, { width: 375, height: 812 });
+  const displayed = page.locator('[data-ack="ask-fde12091"]');
+  const firstOption = displayed.locator('.vz-action .opt').first();
+  await firstOption.waitFor();
+  // 从打开的卡顶量首屏，避免总览区或其他卡的高度替代卡面断言。
+  await displayed.evaluate(el => el.scrollIntoView({ block: 'start', behavior: 'instant' }));
+  const optionTop = await firstOption.evaluate(el => el.getBoundingClientRect().top);
+  assert.ok(optionTop >= 0 && optionTop < 812, `选项顶边 ${optionTop}px`);
+  for (const label of ['要你选一个', '我的建议']) {
+    const bounds = await displayed.getByText(label, { exact: label === '我的建议' }).boundingBox();
+    assert.ok(bounds && bounds.y >= 0 && bounds.y + bounds.height <= 812, `${label} ${JSON.stringify(bounds)}`);
+  }
+  const toggle = displayed.getByRole('button', { name: '展开全文' });
+  await toggle.waitFor();
+  const text = displayed.locator('.otext-b');
+  const preview = await text.evaluate(el => el.parentElement.clientHeight);
+  assert.ok(preview < await text.evaluate(el => el.clientHeight));
+  await toggle.click();
+  assert.equal(await displayed.getByRole('button', { name: '收起全文' }).getAttribute('aria-expanded'), 'true');
+  assert.ok(await text.evaluate(el => el.parentElement.clientHeight) > preview);
+  assert.ok((await text.textContent()).includes(lines.at(-1)));
+  await displayed.getByRole('button', { name: '收起全文' }).click();
+  assert.equal(await text.evaluate(el => el.parentElement.clientHeight), preview);
+});

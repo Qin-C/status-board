@@ -824,6 +824,11 @@ details.passed-sum>p{margin:2px 0 0 1.2em;font-size:13px;color:var(--ink-3)}
 .vz-steps{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
 .vz-step{flex:1 1 150px;border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:13px;background:var(--card)}
 .vz-step em{font-style:normal;display:inline-block;width:18px;height:18px;border-radius:50%;background:var(--signal);color:#fff;text-align:center;line-height:18px;font-size:11px;margin-right:6px}
+.vz-do-steps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.vz-do-steps .vz-step{min-width:0;overflow-wrap:anywhere}
+.vz-do-steps .vz-step:first-child,.vz-step-how{grid-column:1/-1}
+.vz-step-how>div{margin:4px 0 0 24px;white-space:pre-line}
+@media(max-width:767px){.vz-do-steps{grid-template-columns:minmax(0,1fr)}}
 /* ⭐ 0923 可视化④前一半:大卡问题放最前、其余一行一段(不放回复框) */
 .vz-big{background:var(--sunk);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:4px 0 10px}
 .vz-q{background:var(--crit-soft);border-radius:8px;padding:6px 10px;margin:5px 0;font-size:14px;line-height:1.5}
@@ -926,7 +931,10 @@ a.rafter:hover{border-color:var(--signal);color:var(--signal)}
 /* ask --text:要他过目的原文。换行在源码里是 <br>,pre-wrap 只为留住原文里的连续空格;长网址 / 长串不许把卡撑出去 */
 .otext{margin-top:10px;min-width:0}
 .otext-h{font-size:12px;font-weight:600;color:var(--ink-3);letter-spacing:.04em;margin-bottom:5px}
-.otext-b{border-left:3px solid var(--ink-3);background:var(--line-soft);border-radius:0 8px 8px 0;padding:9px 13px;font-size:14.5px;line-height:1.65;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
+.otext-preview,.otext-b{font-size:14.5px;line-height:1.65}
+.otext-b{border-left:3px solid var(--ink-3);background:var(--line-soft);border-radius:0 8px 8px 0;padding:9px 13px;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
+.otext-preview:not([data-expanded]){max-height:calc(4lh + 9px);overflow:clip}
+.otext-expand{margin-top:4px;padding:2px 0;border:0;background:none;color:var(--signal);font:inherit;font-size:13px;text-decoration:underline;cursor:pointer}
 .otext-b + .otext-b{margin-top:8px}
 /* 1020:原文块的「复制」(wireOtextCopy) */
 .otext-b{position:relative}

@@ -870,11 +870,61 @@
   //   形状二(board.py ask 出的卡):「选一个」的选项和「起点 / 怎么做 / 结果」步骤挪到卡最上面一块红底里,「不决定会卡住什么」缩成一个小标。
   //   原行只是藏起来(display:none),搜索照样搜得到;lint 读的是源文件,不受影响。
   var VZ_STEP = /^(起始界面|起点|怎么做|等多久|结果怎么给我|结果)/;
+  // 12-09 #b7e3：保留旧卡原文和复制按钮，移动现有节点；重新生成文字会丢段落和复制内容。
+  function vzAskText(checks) {
+    var top = checks.parentElement;
+    var texts = top.querySelectorAll(':scope > .otext:not(.ocopy)');
+    if (!texts.length) return;
+    var images = top.querySelector(':scope > .cimgs');
+    if (images) top.insertBefore(images, checks);
+    Array.prototype.forEach.call(texts, function (text) {
+      top.insertBefore(text, checks);
+      var blocks = text.querySelectorAll(':scope > .otext-b');
+      if (!blocks.length) return;
+      // 12-09 冷读：整段原文把选项推出手机首屏。原节点留在卡上，复制仍读全文。
+      var preview = document.createElement('div'); preview.classList.add('otext-preview');
+      text.insertBefore(preview, blocks[0]);
+      Array.prototype.forEach.call(blocks, function (block) { preview.appendChild(block); });
+      var toggle = document.createElement('button'); toggle.type = 'button'; toggle.classList.add('otext-expand');
+      toggle.textContent = '展开全文'; toggle.setAttribute('aria-expanded', 'false');
+      text.appendChild(toggle);
+      function refresh() {
+        // 末尾的内边距被裁掉时，短原文仍不需要展开按钮。
+        toggle.hidden = !preview.hasAttribute('data-expanded') && preview.scrollHeight <= preview.clientHeight + 9;
+      }
+      toggle.addEventListener('click', function () {
+        var expanded = preview.toggleAttribute('data-expanded');
+        toggle.setAttribute('aria-expanded', String(expanded));
+        toggle.textContent = expanded ? '收起全文' : '展开全文';
+        refresh();
+      });
+      refresh();
+      if (typeof ResizeObserver === 'function') new ResizeObserver(refresh).observe(preview);
+    });
+  }
+  function vzAskStep(text, i) {
+    var tile = document.createElement('div'); tile.classList.add('vz-step');
+    var number = document.createElement('em'); number.textContent = String(i + 1); tile.appendChild(number);
+    var how = text.match(/^(怎么做[：:]?)([\s\S]*)$/);
+    if (!how) {
+      tile.appendChild(document.createTextNode(text));
+      return tile;
+    }
+    tile.classList.add('vz-step-how');
+    tile.appendChild(document.createElement('b')).textContent = how[1];
+    var items = how[2].split(/(?=[①-⑳]|(?:^|[\s；;。])\s*\d{1,2}[、)）．]|(?:^|[\s；;。])\s*\d{1,2}\.(?!\d))/)
+      .map(function (part) { return part.trim(); }).filter(Boolean);
+    items.forEach(function (item) {
+      tile.appendChild(document.createElement('div')).textContent = item;
+    });
+    return tile;
+  }
   function vzAsks() { try {
     Array.prototype.forEach.call(document.querySelectorAll('article.card'), function (card) {
       if ((zoneOf.get(card) || '').indexOf('要你的') < 0 || card.hasAttribute('data-vz')) return;
       card.setAttribute('data-vz', '1');
       var checks = card.querySelector('.checks'); if (!checks) return;   // ⚠ ask 卡的 .checks 在 .top 里,queue 卡的在 .body 下 —— 别写死层级(0922 第一版实撞)
+      vzAskText(checks);
       var rows = Array.prototype.slice.call(checks.querySelectorAll(':scope > .crow'));
       var lab = function (r) { return ((r.querySelector('.txt > b') || {}).textContent || '').trim(); };
       var acts = rows.filter(function (r) { return /^(要你拍|要你动手)$/.test(lab(r)); });
@@ -925,10 +975,9 @@
         box.appendChild(sw);
       }
       if (stepRow) {
-        var sw2 = document.createElement('div'); sw2.classList.add('vz-steps');
+        var sw2 = document.createElement('div'); sw2.classList.add('vz-steps', 'vz-do-steps');
         Array.prototype.forEach.call(stepRow.querySelectorAll('ul.sub > li'), function (li, i) {
-          var st = document.createElement('div'); st.classList.add('vz-step'); var em = document.createElement('em'); em.textContent = String(i + 1); st.appendChild(em);
-          st.appendChild(document.createTextNode((li.textContent || '').replace(/\s+/g, ' ').trim())); sw2.appendChild(st);   // 全文,不截:步骤里的界面名 / 动作截掉一半他就照不着做
+          sw2.appendChild(vzAskStep((li.textContent || '').trim(), i));
         });
         box.appendChild(sw2); stepRow.style.display = 'none';
       }
@@ -6027,6 +6076,8 @@
           if (ok) { btn.textContent = '已复制'; setTimeout(function () { btn.textContent = '复制'; }, 2500); return; }
           var ta = b.parentNode.querySelector('textarea.otext-manual');
           if (!ta) { ta = document.createElement('textarea'); ta.classList.add('otext-manual'); ta.setAttribute('readonly', ''); b.parentNode.insertBefore(ta, b.nextSibling); }
+          var preview = b.closest('.otext-preview:not([data-expanded])');
+          if (preview) preview.nextElementSibling.click();
           ta.value = raw; ta.rows = Math.min(12, raw.split('\n').length + 1);
           btn.textContent = '没能自动复制,下面已选好,按 ⌘C';
           try { ta.focus(); ta.select(); } catch (e) {}
