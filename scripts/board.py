@@ -913,6 +913,9 @@ def _board_terms_problem(board_path, values):
     if not board_path:
         return None
     path = os.path.abspath(os.path.expanduser(str(board_path)))
+    # 1209(AI Harness #c79e):boards-web 下那份是真板的硬链,从它往上找不到仓 ⇒ 同一块板换个路径写,禁用叫法就漏拦。
+    #   先按 inode 反查真落点(`_web_twin`,lint / assert_canonical 认 boards-web 路径用的同一个映射);不是 boards-web 的路径原样。
+    path = _web_twin(path) or path
     roots = [canonical_repo_root(path)]
     if os.path.basename(os.path.dirname(path)) == "boards":
         roots.append(os.path.dirname(os.path.dirname(os.path.dirname(path))))   # 不在 git 里的板:<根>/.claude/boards/x.html
@@ -27358,36 +27361,55 @@ def _scratch_copies(root, name):
 
 _SNC_WALKS = [0]    # 自检用:退回整仓走了几次
 
+# ⭐ 1209(示例-基建 #b0a1:示例-选品板 lint / touch / row 一次 2 分钟以上):那个仓几十棵 worktree,慢路逐棵走 ⇒ 一次约 30 秒、
+#   一块板 4 个方案页链接各走一遍(实测冷跑 128 秒,其中 124 秒在这)。它只为一条警告 ⇒ 每个进程里慢路**合计**最多走这么久,
+#   超了就停、交回「没走完」,调用方不下「仓里有同名却没一份是 8777 那份」的结论(记一行 board-hints.log)。
+#   ⚠ 暂定 3 秒(12-09):够走完眼镜仓主检出之外的小仓;按 board-hints.log 里 snc-walk-partial 的条数再定。
+SNC_WALK_BUDGET_S = 3.0
+_SNC_SPENT = [0.0]  # 本进程慢路已花的秒数(合计,跨调用)
+
 
 def _same_name_copies_walk(root, name):
     """慢路:逐棵树 os.walk 找同名文件(剪构建目录、别的 git 仓、各树里的 worktrees 目录 —— 那些是单独的树)。
     只在快路找不到源、而发布那份还连着别的硬链时用(眼镜仓全走一遍 31 秒)。
+    返回 (找到的路径, 走完没有)。本进程合计超过 SNC_WALK_BUDGET_S ⇒ 停走,走完没有 = False(找到的那几份照样交回)。
     ⚠ 仓根是家目录(~/.claude 那个仓)时只走 ~/.claude:整个家目录(Library 之类)走不起,而那个仓的东西都在 ~/.claude 里。"""
     _SNC_WALKS[0] += 1
     home = os.path.expanduser("~")
     trees = [os.path.join(home, ".claude")] if os.path.realpath(root) == os.path.realpath(home) else _tree_roots(root)
     out = []
-    for t in trees:
-        for dp, dirs, files in os.walk(t):
-            if dp != t and (".git" in dirs or ".git" in files):
-                dirs[:] = []
-                continue                          # 别的 git 仓(或另一棵树),不算这个仓的副本
-            dirs[:] = [d for d in dirs if d not in _PRUNE_DIRS
-                       and not (d == "worktrees" and os.path.basename(dp) in (".claude", ".codex"))]
-            if name in files:
-                out.append(os.path.join(dp, name))
-    return out
+    t0 = time.monotonic()
+    deadline = t0 + max(0.0, SNC_WALK_BUDGET_S - _SNC_SPENT[0])
+    try:
+        for t in trees:
+            for dp, dirs, files in os.walk(t):
+                if time.monotonic() >= deadline:
+                    return out, False
+                if dp != t and (".git" in dirs or ".git" in files):
+                    dirs[:] = []
+                    continue                          # 别的 git 仓(或另一棵树),不算这个仓的副本
+                dirs[:] = [d for d in dirs if d not in _PRUNE_DIRS
+                           and not (d == "worktrees" and os.path.basename(dp) in (".claude", ".codex"))]
+                if name in files:
+                    out.append(os.path.join(dp, name))
+        return out, True
+    finally:
+        _SNC_SPENT[0] += time.monotonic() - t0
 
 
 # ⭐ 1105(示例-选品 v3.2 转:每条 row / answer 25–30 秒,改 11 行 + 收 8 张卡要 5 分钟,他已经在看了):
 #   量出来 lint 18.8 秒,其中 12 秒是下面这条慢路把全机走了 3 遍(23 万个目录):那 3 个方案页的源不在快路看的地方,次次都退回整仓走。
-#   ⇒ 结果按「仓 + 文件名 + 发布那份的 inode / 硬链数 / 改动时间」记 1 小时:硬链变了、页面改了立刻重走;只是多了一份不相干的同名文件,最多晚 1 小时报(只是警告)。
+#   ⇒ 结果按「仓 + 文件名 + 发布那份的设备 / inode / 硬链数」记 1 小时:硬链变了立刻重走;只是多了一份不相干的同名文件,最多晚 1 小时报(只是警告)。
+#   1209:键里拿掉了改动时间 —— 慢路找的是「哪些路径和它是同一份 / 同名」,页面内容改了(sync / publish 原地重写,inode 不变)
+#     不改变答案;而示例-选品板的方案页一天重写几次,带改动时间的键几乎不命中。publish 换了文件(新 inode)、加减硬链(硬链数变)照样重走。
+#   没走完(超了 SNC_WALK_BUDGET_S)的结果也记,带 done=False:1 小时内同一份不再花这几秒,也照样不下结论。
 SNC_CACHE_S = 3600
 
 
 def _snc_walk_cached(root, name, st):
+    """返回 (找到的路径, 走完没有, 这次是不是现走的)。"""
     f = BP.state("board-cache", "snc-walk.json")
-    key = "%s|%s|%s|%s|%s" % (root, name, st.st_ino, st.st_nlink, int(st.st_mtime))
+    key = "%s|%s|%s|%s|%s" % (root, name, st.st_dev, st.st_ino, st.st_nlink)
     try:
         d = json.load(open(f, encoding="utf-8"))
         d = d if isinstance(d, dict) else {}
@@ -27396,10 +27418,10 @@ def _snc_walk_cached(root, name, st):
     now = time.time()
     hit = d.get(key)
     if isinstance(hit, dict) and now - float(hit.get("t") or 0) < SNC_CACHE_S:
-        return list(hit.get("copies") or [])
-    copies = _same_name_copies_walk(root, name)
+        return list(hit.get("copies") or []), hit.get("done", True) is not False, False
+    copies, done = _same_name_copies_walk(root, name)
     d = {k: v for k, v in d.items() if isinstance(v, dict) and now - float(v.get("t") or 0) < SNC_CACHE_S}
-    d[key] = dict(t=now, copies=copies)
+    d[key] = dict(t=now, copies=copies, done=done)
     try:
         os.makedirs(os.path.dirname(f), exist_ok=True)
         with open(f + ".tmp", "w", encoding="utf-8") as fh:
@@ -27407,7 +27429,7 @@ def _snc_walk_cached(root, name, st):
         os.replace(f + ".tmp", f)
     except OSError:
         pass
-    return copies
+    return copies, done, True
 
 
 def _untracked_but_on_main(src):
@@ -27459,8 +27481,14 @@ def _published_source_issue(pub, repo_root):
         #   ⛔ 别在这里直接报「都不是同一份」:它明明连着一份,只是不在快路看的地方 —— 那是误报。
         src = _linked(_scratch_copies(repo_root, os.path.basename(pub)))
         if src is None:
-            copies = _snc_walk_cached(repo_root, os.path.basename(pub), st)
+            copies, _done, _fresh = _snc_walk_cached(repo_root, os.path.basename(pub), st)
             src = _linked(copies)
+            if src is None and not _done:
+                # 1209:慢路超时没走完 ⇒ 源可能就在没走到的地方,⛔ 不报「都不是同一份」(那会是误报);现走的才记一行(缓存命中不重复记)
+                if _fresh:
+                    _board_write_event(pub, "lint", [], log_path=BP.state("board-hints.log"), event="snc-walk-partial",
+                                       repo=repo_root, budget_s=SNC_WALK_BUDGET_S, found=len(copies))
+                return None
     home = os.path.expanduser("~")
     if src is None:
         if copies:
@@ -34529,7 +34557,7 @@ console.log(JSON.stringify(out));
              w3 == "CCC1 已上架 · AAA 已上架;BBB1 提审中", re.search(r"^.{6,}?[。;；!！?？]", w3).group(0) == "CCC1 已上架 · AAA 已上架;",
              "/^.{6,}?[。;；!！?？]/" in kj,
              'a.why, a.why_add = a.why_add, True' in src and src.index("a.why, a.why_add = a.why_add, True") < src.index("_answer_selfdo_problem"),
-             "copies = _snc_walk_cached(repo_root, os.path.basename(pub), st)" in inspect.getsource(_published_source_issue),
+             "copies, _done, _fresh = _snc_walk_cached(repo_root, os.path.basename(pub), st)" in inspect.getsource(_published_source_issue),
              'if a.cmd == "batch":' in inspect.getsource(main)]
         return all(g), g
 
@@ -46857,7 +46885,7 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
         os.remove(_pub3); os.makedirs(os.path.join(_gr3, "scratch"))
         _sc3 = os.path.join(_gr3, "scratch", "q.html"); open(_sc3, "w").write("vs"); os.link(_sc3, _pub3)
         _s3 = _published_source_issue(_pub3, _gr3) is None and _SNC_WALKS[0] == _w0 + 1
-        # 1105:同一份再查 ⇒ 不再走全机;硬链数变了 ⇒ 重走(缓存键含 inode / 硬链数 / 改动时间)
+        # 1105:同一份再查 ⇒ 不再走全机;硬链数变了 ⇒ 重走(缓存键含设备 / inode / 硬链数;1209 起不含改动时间)
         _s3 = _s3 and _published_source_issue(_pub3, _gr3) is None and _SNC_WALKS[0] == _w0 + 1
         _ln3 = _sc3 + ".lnk"; os.link(_sc3, _ln3)
         _s3 = _s3 and _published_source_issue(_pub3, _gr3) is None and _SNC_WALKS[0] == _w0 + 2
