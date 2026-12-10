@@ -561,26 +561,63 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
 }).catch(function(){});
 })();"""
 
-    IMG_ZOOM_JS = (
-        "(function(){if(window.__qiz)return;window.__qiz=1;if(location.pathname.indexOf('/proposals/')<0)return;"
-        "var ov=null,im=null,cap=null,list=[],at=0;"
-        "function ok(t){return t&&t.tagName==='IMG'&&!t.closest('a,button,.float,.q-img-zoom')&&!(t.naturalWidth&&t.naturalWidth<48);}"
-        "function show(i){at=(i+list.length)%list.length;var t=list[at];im.src=t.currentSrc||t.src;im.alt=t.alt||'';"
-        "cap.textContent=(t.alt?t.alt+'  ':'')+(list.length>1?(at+1)+' / '+list.length+'  ←/→ 翻页 · Esc 关':'Esc 关');}"
-        "function close(){if(ov){ov.remove();ov=null;}}"
-        # 页面自己会放大(手写页自带一套)⇒ 让它的先跑,等一拍看有没有别的全屏层冒出来,有就不开 —— 10-28 内容助理那页实测两层叠在一起
-        "function other(){return [].some.call(document.body.children,function(x){if(x===ov)return false;var c=getComputedStyle(x);"
-        "return c.position==='fixed'&&c.display!=='none'&&c.visibility!=='hidden'&&x.offsetWidth>innerWidth*.8&&x.offsetHeight>innerHeight*.8;});}"
-        "document.addEventListener('click',function(e){var t=e.target;if(ov){close();e.preventDefault();return;}if(!ok(t)||e.defaultPrevented)return;"
-        "setTimeout(function(){if(ov||other())return;open(t);},0);},false);"
-        "function open(t){list=[].filter.call(document.images,ok);"
-        "ov=document.createElement('div');ov.className='q-img-zoom';ov.setAttribute('style','position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.9);display:flex;align-items:center;justify-content:center;cursor:zoom-out');"
-        "im=document.createElement('img');im.setAttribute('style','max-width:96vw;max-height:92vh;object-fit:contain;border-radius:6px');"
-        "cap=document.createElement('div');cap.setAttribute('style','position:fixed;left:0;right:0;bottom:12px;text-align:center;color:#ddd;font:13px system-ui');"
-        "ov.appendChild(im);ov.appendChild(cap);document.body.appendChild(ov);show(Math.max(0,list.indexOf(t)));}"
-        "document.addEventListener('keydown',function(e){if(!ov)return;if(e.key==='Escape')close();else if(e.key==='ArrowRight')show(at+1);else if(e.key==='ArrowLeft')show(at-1);else return;e.preventDefault();});"
-        "var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,.float img{cursor:pointer}';document.head.appendChild(st);})();"
-    )
+    # ⭐ 1210 #d41c(负责人 18:39 在审稿页点图:「我点开只能是这个小的，然后再按加号也放大不了」):
+    #   原先只有一档「max-width:96vw」⇒ 小图点开还是小图,也没有任何放大手段。
+    #   改成:点开默认按屏幕铺满(小图也放大到铺满);点图 / 滚轮 / 触控板捏合 / 双指 / + 键放大(至少到原图 1:1,
+    #   原图本就比屏幕小时放到铺满的 3 倍),放大后拖动看;- / 0 / 再点一下回到铺满;点黑底、× 或 Esc 关;←/→ 翻页。
+    #   否过什么、为什么:⛔ 不靠浏览器自带缩放(手机上 fixed 层里双指缩的是整页,图不跟着放大;他按加号没反应就是这个)。
+    IMG_ZOOM_JS = r"""(function(){if(window.__qiz)return;window.__qiz=1;if(location.pathname.indexOf('/proposals/')<0)return;
+var ov=null,im=null,cap=null,list=[],at=0,s=1,s0=1,tx=0,ty=0,nw=0,nh=0,pts={},drag=null,pinch=null,moved=false;
+function ok(t){return t&&t.tagName==='IMG'&&!t.closest('a,button,.float,.q-img-zoom')&&!(t.naturalWidth&&t.naturalWidth<48);}
+function W(){return ov.clientWidth;}function H(){return ov.clientHeight;}
+function smax(){return Math.max(1,s0*3);}
+function paint(){var w=nw*s,h=nh*s;
+if(w<=W())tx=(W()-w)/2;else tx=Math.min(0,Math.max(W()-w,tx));
+if(h<=H())ty=(H()-h)/2;else ty=Math.min(0,Math.max(H()-h,ty));
+im.style.transform='translate('+tx+'px,'+ty+'px) scale('+s+')';im.style.cursor=s>s0*1.01?'grab':'zoom-in';}
+function fit(){if(!nw)return;s0=Math.min((W()-24)/nw,(H()-56)/nh);s=s0;paint();}
+function zoomAt(ns,cx,cy){ns=Math.max(s0,Math.min(smax(),ns));tx=cx-(cx-tx)*ns/s;ty=cy-(cy-ty)*ns/s;s=ns;paint();}
+function show(i){at=(i+list.length)%list.length;var t=list[at];nw=0;im.style.transform='scale(0)';
+im.onload=function(){nw=im.naturalWidth||1;nh=im.naturalHeight||1;im.style.width=nw+'px';im.style.height=nh+'px';fit();};
+im.src=t.currentSrc||t.src;im.alt=t.alt||'';
+cap.textContent=(t.alt?t.alt+'  ':'')+(list.length>1?(at+1)+' / '+list.length+'  ':'')+'点图放大 · 滚轮或双指缩放 · 拖动看 · '+(list.length>1?'←/→ 翻页 · ':'')+'Esc 关';}
+function close(){if(ov){ov.remove();ov=null;}}
+function other(){return [].some.call(document.body.children,function(x){if(x===ov)return false;var c=getComputedStyle(x);
+return c.position==='fixed'&&c.display!=='none'&&c.visibility!=='hidden'&&x.offsetWidth>innerWidth*.8&&x.offsetHeight>innerHeight*.8;});}
+document.addEventListener('click',function(e){var t=e.target;if(ov)return;if(!ok(t)||e.defaultPrevented)return;
+setTimeout(function(){if(ov||other())return;open(t);},0);},false);
+function btn(txt,css,fn){var b=document.createElement('button');b.type='button';b.textContent=txt;
+b.setAttribute('style','padding:6px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.5);background:rgba(30,30,30,.7);color:#fff;font:600 15px/18px system-ui,-apple-system,sans-serif;cursor:pointer;'+(css||''));
+b.addEventListener('click',function(e){e.stopPropagation();fn();});b.addEventListener('pointerdown',function(e){e.stopPropagation();});return b;}
+function open(t){list=[].filter.call(document.images,ok);
+ov=document.createElement('div');ov.className='q-img-zoom';ov.setAttribute('role','dialog');
+ov.setAttribute('style','position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.92);overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none');
+im=document.createElement('img');im.draggable=false;im.setAttribute('style','position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;max-height:none;border-radius:4px;will-change:transform');
+cap=document.createElement('div');cap.setAttribute('style','position:absolute;left:0;right:0;bottom:12px;text-align:center;color:#ddd;font:13px system-ui;pointer-events:none;text-shadow:0 1px 2px #000');
+var bar=document.createElement('div');bar.setAttribute('style','position:absolute;top:10px;left:12px;display:flex;gap:8px');
+bar.appendChild(btn('－','',function(){zoomAt(s/1.6,W()/2,H()/2);}));
+bar.appendChild(btn('＋','',function(){zoomAt(s*1.6,W()/2,H()/2);}));
+bar.appendChild(btn('铺满','',fit));
+bar.appendChild(btn('× 关闭','',close));
+ov.appendChild(im);ov.appendChild(cap);ov.appendChild(bar);document.body.appendChild(ov);
+ov.addEventListener('wheel',function(e){e.preventDefault();var r=ov.getBoundingClientRect();zoomAt(s*Math.exp(-e.deltaY*(e.ctrlKey?0.01:0.002)),e.clientX-r.left,e.clientY-r.top);},{passive:false});
+ov.addEventListener('pointerdown',function(e){ov.setPointerCapture&&ov.setPointerCapture(e.pointerId);pts[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(pts);
+if(k.length===1)drag={x:e.clientX,y:e.clientY,tx:tx,ty:ty};
+else if(k.length===2){var a=pts[k[0]],b=pts[k[1]];pinch={d:Math.hypot(a.x-b.x,a.y-b.y)||1,s:s};drag=null;}});
+ov.addEventListener('pointermove',function(e){if(!pts[e.pointerId])return;pts[e.pointerId]={x:e.clientX,y:e.clientY};var k=Object.keys(pts),r=ov.getBoundingClientRect();
+if(pinch&&k.length>=2){var a=pts[k[0]],b=pts[k[1]];moved=true;zoomAt(pinch.s*Math.hypot(a.x-b.x,a.y-b.y)/pinch.d,(a.x+b.x)/2-r.left,(a.y+b.y)/2-r.top);}
+else if(drag){var dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(Math.abs(dx)+Math.abs(dy)>5)moved=true;if(moved){tx=drag.tx+dx;ty=drag.ty+dy;paint();}}});
+function up(e){delete pts[e.pointerId];if(Object.keys(pts).length<2)pinch=null;if(!Object.keys(pts).length)drag=null;}
+ov.addEventListener('pointerup',up);ov.addEventListener('pointercancel',up);
+ov.addEventListener('click',function(e){if(moved){moved=false;return;}var r=ov.getBoundingClientRect(),cx=e.clientX-r.left,cy=e.clientY-r.top;
+var onImg=cx>=tx&&cx<=tx+nw*s&&cy>=ty&&cy<=ty+nh*s;
+if(!onImg){close();return;}if(s>s0*1.01)fit();else zoomAt(Math.max(1,s0*2.5),cx,cy);});
+show(Math.max(0,list.indexOf(t)));}
+addEventListener('resize',function(){if(ov&&nw){var f=s<=s0*1.01;s0=Math.min((W()-24)/nw,(H()-56)/nh);if(f)s=s0;s=Math.max(s,s0);paint();}});
+document.addEventListener('keydown',function(e){if(!ov)return;var k=e.key;
+if(k==='Escape')close();else if(e.key==='ArrowRight')show(at+1);else if(e.key==='ArrowLeft')show(at-1);
+else if(k==='+'||k==='=')zoomAt(s*1.6,W()/2,H()/2);else if(k==='-'||k==='_')zoomAt(s/1.6,W()/2,H()/2);else if(k==='0')fit();else return;e.preventDefault();e.stopPropagation();},true);
+var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,.float img{cursor:pointer}';document.head.appendChild(st);})();"""
 
     PLAN_NOTE_JS = (
         "(function(){if(window.__qpn)return;window.__qpn=1;"
