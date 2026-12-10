@@ -1964,6 +1964,7 @@ def _parse_yours_zone_rows(src, today):
     ms = list(pat.finditer(seg))
     linked = None
     awaiting_review = _completed_review_rows(src)
+    review_pending = _review_pending_rows(src)
     for k, mm in enumerate(ms):
         attrs = mm.group(1)
         st = re.search(r'data-status\s*=\s*"([^"]*)"', attrs)
@@ -1981,11 +1982,12 @@ def _parse_yours_zone_rows(src, today):
                 linked = _rowyou_card_links(masked_nm)
             _f["you_linked"] = _f["ack"] in linked
         _f["awaiting_review"] = _f["ack"] in awaiting_review
+        _f["review_pending"] = _f["ack"] in review_pending
         facts.append(_f)
         _lb = _row_label(_f)
         if _f["missing"]:
             open_missing.append((_lb, _f["missing"]))
-        if _f["late"]:
+        if _f["late"] and not _review_waits_on_him(_f):     # 1210:等他点验收的不算过期(见 _review_waits_on_him)
             late.append((_lb, _f["late"]))
         if _f["open_subs"]:
             done_open_sub.append((_lb, _f["open_subs"]))
@@ -2058,7 +2060,7 @@ def _prev_baton_rows(src, today=None, y=None):
     # 1008(负责人,示例-基建 v1.6:7 行写着「明天核完更新这里」挂了三天没人回头;过期提醒卡把球抛给了他,AI 这侧 touch 照样绿)
     #   ⇒ 球在 AI 这边的过期行一律报错,不再要求「是上一棒留下的」。球在他那边的(data-you = decide / do / nudge / stuck)
     #   照旧只是 ⚠ + 「要你的」里的提醒卡 —— 那是他的动作,不该用 AI 这侧的闸逼出一个改日期。
-    late = [f for f in y["facts"] if f["open"] and f["late"] > 0
+    late = [f for f in y["facts"] if f["open"] and f["late"] > 0 and not _review_waits_on_him(f)
             and (f.get("you") in (None, "wait") or (board and f.get("baton") and f["baton"] != board))]
     return board, late, unchecked
 
@@ -2948,7 +2950,7 @@ def _first_screen_waits(src, today=None, now=None, page=None, *, facts=None):
 
     result = {}
     for ack, f in by_ack.items():
-        if not f["open"] or f.get("awaiting_review"):
+        if not f["open"] or f.get("awaiting_review") or _review_waits_on_him(f):
             continue
         wait = _html_unescape_attr(f["wait_for"]).strip()
         if wait.lower() in _WAIT_EMPTY_TEXT:
@@ -3142,7 +3144,7 @@ def _recheck_rows(facts, now=None):
         if f.get("you") in _BALL_HIS and f.get("st") != "doing" and not card:
             continue
         due = bool(f.get("eta") and f["eta"] == today)
-        late = f.get("late") or 0
+        late = 0 if _review_waits_on_him(f) else f.get("late") or 0
         days, at, src = None, None, None
         edited = bool(f.get("txt") and f.get("txt_now") and f["txt"] != f["txt_now"])
         if f.get("st") in _RECHECK_ST and not edited and not _obs_row(f, today):   # 1117 J6:观察中的不报「N 天没核」(到日子机器叫醒;同 kit chkDays)
@@ -10156,7 +10158,13 @@ def _answer_late_receipt(rec, entry, exact=None):
         return _answer_same_content(rec, prior)
     choice, note, exceptions = _late_answer_version(rec)
     result = str(entry["evidence"].get("answer") or "").strip()
-    return not exceptions and bool(result) and (choice, note) in ((result, ""), ("", result))
+    if exceptions or not result:
+        return False
+    # 12-10:收卡时那条线已在证据里写了「选「X」」,他稍后点的正是 X ⇒ 同一选择已送达,不再报没送到。
+    # 只认带引号的原文或 4 字以上的整段原文，短选项不按子串硬配；带补充或例外的仍按新内容送。
+    return (choice, note) in ((result, ""), ("", result)) or bool(choice and not note and (
+        any(quoted % choice in result for quoted in ("「%s」", "“%s”", "\"%s\""))
+        or (len(choice) >= 4 and choice in result)))
 
 
 def _answer_settle(board, records, evidence, *, closed_at=None):
@@ -13729,7 +13737,7 @@ _NORES_TAG_FMT = "%s 线还没写结论 · 不用你管"
 def _late_row(f, today):
     """过了预计、球在 AI 这边、不在等 ⇒ True(见上面那段)。纯函数。"""
     return bool(f.get("open") and f.get("st") in ("todo", "doing", "blocked") and f.get("you") not in ROW_YOU_MINE
-                and not _wait_kind(f.get("st"), f.get("you"), f.get("wait_for")) and f.get("eta") and f["eta"] < today)
+                and not _review_waits_on_him(f) and not _wait_kind(f.get("st"), f.get("you"), f.get("wait_for")) and f.get("eta") and f["eta"] < today)
 
 
 # 依据: 负责人 11-20 #0663，机器汇总卡里的行满 24 小时还没人改或挂卡，沿用「到点该追」。
@@ -21847,14 +21855,23 @@ def _row_col_one(v):
     return t.rstrip("。；;，, ")
 
 
+def _row_next_read(why):
+    """一段现状里最后一句「下一步:」(作者最近写的那步);没有 ⇒ None。kit.js lastNext 的移植,两边逐条比对。纯函数。"""
+    found = None
+    for found in _ROW_COL_RE["下一步"].finditer(str(why or "")):
+        pass
+    return found.group(1).strip() if found else None
+
+
 def _row_cols_parse(why):
-    """一段现状里已有的「现状: / 下一步: / 要你:」三栏 ⇒ {dest: 值}。纯函数。"""
+    """一段现状里已有的「现状: / 下一步: / 要你:」三栏 ⇒ {dest: 值}。下一步取最后一句(同首屏)。纯函数。"""
     t = _html_unescape_attr(why or "")
     out = {}
     for dest, lab in ROW_COLS:
-        m = _ROW_COL_RE[lab].search(t)
-        if m:
-            out[dest] = m.group(1).strip()
+        m = _ROW_COL_RE[lab].search(t) if dest != "col_next" else None
+        value = m.group(1).strip() if m else _row_next_read(t) if dest == "col_next" else None
+        if value:
+            out[dest] = value
     return out
 
 
@@ -21868,8 +21885,12 @@ def _row_cols_compose(given, say=None, old_why=None):
         return say
     cols = _row_cols_parse(old_why) if old_why else {}
     cols.update({k: _row_col_one(v) for k, v in given.items()})
-    head = "".join("%s:%s。" % (lab, cols[dest]) for dest, lab in ROW_COLS if cols.get(dest))
     tail = re.sub(r"\s+", " ", str(say or "")).strip()
+    # ⭐ 1210 这次 --say 里自己写了「下一步:」⇒ 那是新的一步,旧行带过来的「下一步:」丢掉,一行只留一句。
+    #   (12-10 全机 184 行两句「下一步:」,首屏取的是带过来的旧那句;没写 ⇒ 照旧带旧的,_row_cols_parse 只取最后一句。)
+    if "col_next" not in given and _row_next_read(tail):
+        cols.pop("col_next", None)
+    head = "".join("%s:%s。" % (lab, cols[dest]) for dest, lab in ROW_COLS if cols.get(dest))
     return head + tail
 
 
@@ -24787,6 +24808,29 @@ def _board_author_cards(src):
         if cid and cid not in YOURS_MACHINE_ACKS and not _is_placeholder_card(card):
             cards.append((cid, card))
     return cards
+
+
+def _review_pending_rows(src):
+    """挂着验收卡(他还没点、卡还在板上)的行,不论交的是全部还是一部分。投影来的卡和弃卡不算。"""
+    if 'data-accept="1"' not in src:
+        return set()
+    rows = set()
+    for _, card in _board_author_cards(src):
+        if (_card_attr(card, "data-accept") != "1" or _card_attr(card, "data-proj-from")
+                or _card_attr(card, "data-drop") == "1"):
+            continue
+        rows.update((_card_attr(card, "data-accept-rows") or "").split())
+        rows.update(re.findall(r'<a\b[^>]*\shref\s*=\s*"#row-([^"]+)"', _mask_noncontent(card)))
+    return rows
+
+
+# ⭐ 1210 交了验收、等他点的行不算这条线拖期:标着要他拍(data-you=decide)、挂着他还没点的验收卡 ⇒ 球在他那。
+#   lint「你交代的」过期段 / 上一棒过期报错、首屏「卡着的」过了预计红条、到点该追(_late_row)、核行名单的「过期 N 天」都用这一个判定排除。
+#   12-10 全机 66 行这种行过了预计(多是「做完了,等你验收」+ 卡上 data-done-state=partial)被算成拖期,首屏标红、lint 叫线去改日期。
+#   否过什么:⛔ 只认完成牌 done 的卡(_completed_review_rows)—— 交了一部分(partial)的卡同样在等他点,球照样在他那;
+#     ⛔ 只看现状写了「等你验收」—— 文字会过期,卡还挂着才是真在等他。
+def _review_waits_on_him(f):
+    return bool(f.get("open") and f.get("you") == "decide" and f.get("review_pending"))
 
 
 def _completed_review_rows(src):

@@ -4199,7 +4199,7 @@
     }
     // 卡在 / 下一步栏:超过 30 字就去掉括号里的细节(示意里这两栏都是一句话;括号里的原文在台账那一行)
     function noParen(x) { x = deid(x); if (Array.from(x).length <= 30) return x; var y = x.replace(/\s*[（(][^（）()]*[）)]/g, '').trim(); return y || x; }
-    var NEXT_RE = /(?:^|[\s。，；;、·,])下一步\s*[:：]\s*([^\n。；;]+)/, YOU_RE = /(?:^|[\s。，；;、·,])要你\s*[:：]\s*([^\n。；;]+)/;
+    var YOU_RE = /(?:^|[\s。，；;、·,])要你\s*[:：]\s*([^\n。；;]+)/;
     // 切句:引号 / 括号里的句号不切(「从「…;…」中拆出」那种);写板命令追加的「· 预计改到 X:…」「· 并进了 N 件:…」不算正文
     function sentences(t) {
       var out = [], cur = '', depth = 0;
@@ -4283,7 +4283,7 @@
     }
     function isCols(txt) { return /^(?:现状|下一步|要你)\s*[:：]/.test(String(txt || '').trim()); }   // 分栏写法拼出来的现状以栏名打头
     function nxNext(r, f, txt, wantDay, watch) {
-      var dd = el('dd'), m = NEXT_RE.exec(txt);
+      var dd = el('dd'), m = lastNext(txt);
       var s = (m ? m[1].split(/\s*(?:[，,·]|\s)\s*要(?:不要)?你\s*[:：]/)[0] : (r.getAttribute('data-eta-what') || '')).replace(/\s*·\s*(?:预计改到|并进了)[\s\S]*$/, '').trim();
       var day = nxDay(s, f);
       // 折叠里「修完了等到点自动核」「定了日子到时再看」的行:没写下一步时,盯的那天就是下一步,不写「没写」
@@ -4763,7 +4763,7 @@
         // 1207 复核 ⑤:下一步先取正文里作者最近一次写的「下一步:」,没有才退 data-eta-what —— --eta-what 是单独的属性,改 --say 时常不跟着改;
         //   12-07 示例-基建「同事本周落地短信和AI外呼」正文已写「16:09 已按原文私信同事…下一步:同事在任务卡上回进度」,
         //   data-eta-what 还停在「12-07 挂发她的原文卡，你点了当轮私信」⇒ 首屏读着像要他今天去点,和头部「没有等你的」打架。
-        var nm = NEXT_RE.exec(plain(it.f.why)), nx0 = nm ? nm[1].split(/\s*(?:[，,·]|\s)\s*要(?:不要)?你\s*[:：]/)[0].replace(/\s*·\s*(?:预计改到|并进了)[\s\S]*$/, '').trim() : '';
+        var nm = lastNext(plain(it.f.why)), nx0 = nm ? nm[1].split(/\s*(?:[，,·]|\s)\s*要(?:不要)?你\s*[:：]/)[0].replace(/\s*·\s*(?:预计改到|并进了)[\s\S]*$/, '').trim() : '';
         var nx = humanWait(nx0 || it.r.getAttribute('data-eta-what') || '');
         if (!mine && youNow(nx)) nx = '';
         if (nx) return '下一步:' + padMD(noParen(nx));
@@ -4996,6 +4996,14 @@
   //   否过什么:⛔ 继续打分挑句(nxNow)—— 95 行里 60 行答非所问是 12-02 诊断量过的,打分只是把错句挑得更像结论;
   //     ⛔ 退回取第一句(fsFirst)—— 第一句多半是流水 / 背景,同一个毛病(12-07 晚改判:只认「现状:」整块板都成了「没写现状」更没用,
   //        没写那一栏时退回第一整句;写板那边 board.py 用同一个取句规则查这句够不够短、有没有行话);⛔ 另读 data-now 属性 —— board.py 没有这个属性(见 board.py ROW_COLS 上方「否过什么」)。
+  // ⭐ 1210 一行两句「下一步:」(row --now 带过来的旧那句 + --say 细节里新写的那句)⇒ 首屏取最后一句,那是作者最近写的。
+  //   board.py _row_next_read 是它的移植(board-tests/test_small_1210.py 逐条比对);否过取第一句 —— 全机 184 行首屏显示的都是过期的那步。
+  function lastNext(t) {
+    var re = /(?:^|[\s。，；;、·,])下一步\s*[:：]\s*([^\n。；;]+)/g, m, last = null;
+    t = String(t || '');
+    while ((m = re.exec(t))) last = m;
+    return last;
+  }
   function ownNow(x) {
     var t = typeof x === 'string' ? x : '';
     if (x && typeof x !== 'string') {
@@ -5950,7 +5958,7 @@
   // ⭐ 1120 在等谁 结束
   function deliveryWhat(r, f) {
     var say = f.why ? f.why.textContent : '';
-    var next = /(?:^|[\s。，；;、·,])下一步\s*[:：]\s*([^\n。；;]+)/.exec(say);
+    var next = lastNext(say);
     return (r.getAttribute('data-eta-what') || (next ? next[1].split(/\s*(?:[，,·]|\s)\s*要(?:不要)?你\s*[:：]/)[0] : '')).trim();
   }
   function todayDelivery(r, f) { return '今天交:' + (deliveryWhat(r, f) || '未写交付物'); }
