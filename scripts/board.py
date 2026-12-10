@@ -8189,7 +8189,7 @@ def _ask_card_html(q, rec, cost=None, opts=(), card=None, why=None, steps=None, 
     id_title = ("%s\0%s" % (row, q)) if accept_fmt2 and accept_fmt2.get("drop") else q
     ack = "ask-%s" % hashlib.sha1((id_title + time.strftime("%Y%m%d%H%M%S", now)).encode("utf-8")).hexdigest()[:8]
     # 1020:卡连着方案页的一道题 ⇒ 记下页面和题号,kit 让两边的答案成为同一份(见 kit.js ansLinkFetch)
-    _lk = (' data-deep-q="%s" data-deep-page="%s"' % (_esc(str(deep_q)), _esc(str(deep_page)))) if (deep_q and deep_page) else ""
+    _lk = (' data-deep-q="%s" data-deep-page="%s"' % (_esc(str(deep_q)).replace('"', "&quot;"), _esc(str(deep_page)).replace('"', "&quot;"))) if (deep_q and deep_page) else ""
     if acceptance is not None:
         import html as _accept_html
         _lk += ' data-accept="1" data-accept-url="%s" data-accept-check="%s"' % tuple(_accept_html.escape(str(v), quote=True) for v in acceptance)
@@ -8271,7 +8271,7 @@ def _ask_opts_html(opts, vals=None):
         _t, _sep, _d = str(_o).partition("|")
         _v = str(vals[_i]).strip() if vals and _i < len(vals) else ""     # 1117 回答卡:按钮写「看过了」、记的值是「通过」;一样或没给 ⇒ 不出 data-val,卡面一字不变
         _ops.append('<div class="opt%s"%s><b>%s</b>%s</div>'
-                    % (" pick" if _i == 0 else "", (' data-val="%s"' % _esc(_v)) if _v and _v != _t.strip() else "", _esc(_t.strip()),
+                    % (" pick" if _i == 0 else "", (' data-val="%s"' % _esc(_v).replace('"', "&quot;")) if _v and _v != _t.strip() else "", _esc(_t.strip()),
                        ('<small>%s</small>' % _esc(_d.strip())) if _d.strip() else ""))
     return ('<div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b>'
             '<div class="opts">%s</div></span></div>' % "".join(_ops))
@@ -8481,6 +8481,39 @@ def _ask_how_log(board, q, how, deep, hinted):
 #   区头「要你拍」算成 0、「要你的」里却有 1 张 ⇒ 同一件事两处说法打架。
 #   ⇒ 挂卡时那一行(没做完、还没标着要他拍 / 动手 / 去催)改标 decide,并记下是哪张卡标的(data-you-card);
 #     他答完 `answer --why` / `--done` 照常改掉;`answer --no-row` 只拿卡时,卡标的那一行一起改回来(_answer_apply)。
+_ASK_Q_PUNCT = str.maketrans({
+    "，": ",", "、": ",", "。": ".", "？": "?", "！": "!", "：": ":", "；": ";",
+    "（": "(", "）": ")", "【": "[", "】": "]", "「": '"', "」": '"', "『": '"', "』": '"',
+    "“": '"', "”": '"', "‘": "'", "’": "'", "—": "-", "–": "-", "－": "-", "～": "~",
+    "《": "<", "》": ">",
+})
+
+
+def _ask_q_norm(text):
+    """卡标题归一:去空白、全半角标点归一,用于判同板是否已挂同一问句(#d4a1)。纯函数。"""
+    import unicodedata as _ud
+    s = _ud.normalize("NFKC", _html_unescape_attr(str(text or "")))
+    s = s.translate(_ASK_Q_PUNCT)
+    return re.sub(r"\s+", "", s)
+
+
+def _ask_same_q_card(src, q):
+    """「要你的」里已有未收的卡且 --q 归一后相同 ⇒ 已有卡号;否则 None(#d4a1)。纯函数。"""
+    target = _ask_q_norm(q)
+    if not target:
+        return None
+    for cid, card in _board_author_cards(src):
+        if re.search(r'^<article\b[^>]*\bdata-proj-(?:from|page)=', card):
+            continue
+        m = (re.search(r'<h2\b[^>]*class="[^"]*\bq\b[^"]*"[^>]*>(.*?)</h2>', card, re.S)
+             or re.search(r'<h[23][^>]*>(.*?)</h[23]>', card, re.S))
+        if not m:
+            continue
+        if _ask_q_norm(re.sub(r"<[^>]+>", "", m.group(1))) == target:
+            return cid
+    return None
+
+
 def _ask_same_page_card(src, page):
     """「要你的」里已经连着这个方案页的卡的编号;没有 ⇒ None。认 data-deep-page 和指向 proposals/<页> 的链接(--deep-q none 的卡只有链接)。纯函数。"""
     import urllib.parse as _up
@@ -13756,6 +13789,32 @@ def _you_idle_last(f, since):
     return max([since] + [t for k in ("txt_at", "upd", "card_at") if (t := _parse_stamp(f.get(k))) is not None])
 
 
+# #2c26(12-10):等真人且预计日未到不算到点;与「等 AI 线 / 帮手 / 平台 / 日子:」区分
+_WAIT_AI_LINE_RE = re.compile(
+    r"基建|选品|投流|AI\s*平台|Harness|运维|状态板|总控|iOS|会议线|cc控制|设计系统|内容助理|个人助理|"
+    r"别的线|那条线|工作线|codex|claude|子代理|子线|subagent|副线程"
+    + "".join("|" + re.escape(name) for name in BP.wait_line_aliases()),
+    re.I,
+)
+
+
+def _wait_on_person(wait_for):
+    """在等某个真人(wait-for 不是日子:、不是 AI 线 / 帮手、不是平台)⇒ True。纯函数。"""
+    wf = str(wait_for or "").strip()
+    if not wf or _WAIT_DATE_PREFIX.match(wf) or _WAIT_DATEISH.search(wf):
+        return False
+    if _WAIT_AI_LINE_RE.search(wf):
+        return False
+    if _PLATFORM_WAIT_RE.match(wf) or _NAMED_PLATFORM_RE.match(wf):
+        return False
+    return True
+
+
+def _wait_person_before_eta(f, today):
+    """行在等某个真人且预计日未到(eta > today)⇒ True(#2c26)。纯函数。"""
+    return bool(f and f.get("eta") and f["eta"] > today and _wait_on_person(f.get("wait_for")))
+
+
 def _chase_due(f, today, now=None):
     """到点该追 ⇒ (kind, 说明);没到 ⇒ None。机器汇总卡按满 24 小时，其余沿用等外部 / 等日子 / 超预计的规则。纯函数。"""
     if not f.get("open"):
@@ -13776,6 +13835,8 @@ def _chase_due(f, today, now=None):
     if kind == "ext" and _WAIT_DATEISH.search(str(f.get("wait_for") or "")):
         return None                                  # 像在等日子却没写「日子:」⇒ 不叫醒,lint 让主人补前缀(见 _WAIT_DATEISH)
     if kind == "ext":
+        if _wait_person_before_eta(f, today):        # #2c26:等真人且预计日未到 ⇒ 不算到点
+            return None
         t = _wait_since_dt(f)
         if t is None:
             return None
@@ -13911,8 +13972,8 @@ def _wait_stall(f, today):
     """等外部从第一次开始等满 STALL_WORKDAYS(的整数倍)个工作日、这一轮还没换过路 ⇒ {n 工作日, chases 追过几次, rnd 第几轮, who};否则 None。纯函数。"""
     if not f.get("open") or _wait_kind(f.get("st"), f.get("you"), f.get("wait_for")) != "ext":
         return None
-    if _WAIT_DATEISH.search(str(f.get("wait_for") or "")):
-        return None                                  # 像在等日子却没写「日子:」⇒ 同 _chase_due,不按等外部算
+    if _WAIT_DATEISH.search(str(f.get("wait_for") or "")) or _wait_person_before_eta(f, today):
+        return None                                  # 像在等日子 / 等真人且预计日未到 ⇒ 同 _chase_due,不算到点
     t = _wait_first_dt(f)
     if t is None:
         return None
@@ -14298,13 +14359,15 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
             notes.append("等满 %s 个工作日叫醒" % int(str(chase_after).strip()))
         elif not _nk:
             tag2 = _attr_set(tag2, "data-chase-after", None)
-        # 叫过之后:重置了计时 / 不再等 / 等日子的行把日子挪了 ⇒ 不再算「叫过没人追」
+        # 叫过之后:重置了计时 / 不再等 / 等日子的行把日子挪了 / 改了预计日或 --wait-for(#2c26) ⇒ 同步清掉旧 data-chase-due
         # 1119:过了预计、球在 AI 这边(不在等)的行,光 --checked / 只动别的属性不算处理 ⇒ 记号留着(次日首屏照标红);改字、挪预计、换状态 / 类别才清
         _late_same = bool(not _nk and not _ok and say is None and push_why is None and new_eta == attr("data-eta")
                           and new_st == old_st and new_you == attr("data-you"))
         if _late_push and push_why is not None:
             notes.append("预计挪到 %s,写了新出现了什么" % new_eta)
-        if attr("data-chase-due") and (not _nk or _since != _since0 or _pushed) and not _late_same:
+        _eta_changed = eta is not None and new_eta != attr("data-eta")
+        _wait_changed = wait_for is not None and new_wait != attr("data-wait-for")
+        if attr("data-chase-due") and (not _nk or _since != _since0 or _pushed or _eta_changed or _wait_changed) and not _late_same:
             tag2 = _attr_set(tag2, "data-chase-due", None)
         if eta is not None:
             notes.append("预计 %s" % new_eta)
@@ -21818,16 +21881,14 @@ def _row_handed_to(a, checks):
 #   ① row 加栏:--now 现状 / --next 下一步 / --need-you 要你 / --stuck-on 卡在(= --wait-for 换个名字),外加 --name 事名(≤24 字,首屏用它,标题留他的原话)。
 #      前三栏拼进 .why:「现状:…。下一步:…。要你:…。」,给了 --say 就接在后面当细节 ⇒ 板 / rows / lint / 留档读到的仍是一段现状,kit 按栏名取。
 #      只改其中一栏 ⇒ 其余栏从这一行原有的「现状: / 下一步: / 要你:」带过来;原来没分栏的那段不带(要留就同时给 --say)。
-#   ② 新检查一律只记不拦(ai-dev-loop「加新的拦截先只记不拦跑一周」):印一句「  · 」开头的提示,board-hints.log 记检查名(cols-*),12-10 按命中和误伤定拦不拦。
-#      cols-jargon 只进 board-hints.log、不往终端印(12-03 回放命中 1467/5774,这周只为攒数,每印一句都是全机 token)。
-#      检查名:cols-name-long 事名超 24 字 · cols-jargon 行里有内部词 · cols-missing 分栏缺栏 · cols-say-only 只写了一段 --say(提示迁移)·
-#      cols-long 一栏超字数 · cols-need-you 挂在他身上却没写要他干什么 · cols-done-open 现状说做完 / 结案 / 搁置,行还开着 ·
-#      cols-day-ne-eta 下一步写的交付日和预计日不是同一天 · cols-wait-ai 在等的是自己的 AI 帮手(Codex / 子线),不算在等别人。
+#   ② 12-10 负责人卡 ask-0cffefda 选「撤 6 留 4」:撤掉 cols-jargon / cols-missing / cols-say-only / cols-long / cols-done-open / name-from-quote,
+#      保留 4 条只记不拦(印「  · 」一句,board-hints.log 记检查名):cols-name-long(剥完出处超 30 字,ntc- 不查) · cols-need-you ·
+#      cols-day-ne-eta(只比本次新写的下一步) · cols-wait-ai(doing 及链里有真人不报)。
 #   否过什么:⛔ 另存 data-now / data-next 属性 —— rows / lint / 留档 / 换棒核对 / 到点叫醒读的都是 .why,另开属性要改十几处读法,两份现状还会对不上;
 #     ⛔ 把老 --say 自动切成三栏 —— 一段流水账切不出「结论」(诊断:95 行里 60 行第一句答非所问),机器切等于替作者编现状;只提示迁移并给出骨架;
 #     ⛔ 进 _HINT_KEYS —— 那一套同一行挂满 24 小时会在他首屏标红,只记不拦的检查不该让他看到红;
 #     ⛔ 新检查直接拒写 —— 没有一周命中数,误伤率不知道(12-03 回放全机近 7 天写板命令,数字见 scratch/status-board/rowrules-1203/result.md)。
-ROW_NAME_MAX = 24        # 依据: 诊断第 7 节规格 2「事名 ≤24 字」,1100 宽首屏一行放得下(负责人 12-03 11:17 批)
+ROW_NAME_MAX = 30        # 依据: 12-10 负责人卡 ask-0cffefda 选「撤 6 留 4」,cols-name-long 事名上限放宽到 30 字(原 12-03 为 24 字)
 ROW_COL_MAX = 40         # 依据: 规格 3 / 4「现状 / 下一步一句 ≤40 字」;要你同口径
 ROW_STUCK_MAX = 30       # 依据: 规格 6「卡在写真人或平台加等对方给什么(≤30 字)」
 ROW_COLS = (("col_now", "现状"), ("col_next", "下一步"), ("col_you", "要你"))
@@ -21894,12 +21955,32 @@ def _row_cols_compose(given, say=None, old_why=None):
     return head + tail
 
 
-def _row_title_short(title):
-    """行标题去掉出处前缀(「12-02 你说:」「(17:0x 问)」「经 X 线:」),与 kit fsCols `nxName` 同一意思的简化版。纯函数。"""
+def _row_title_short(title, today=None):
+    """行标题去掉出处前缀(「12-02 你说:」「(17:0x 问)」「经 X 线:」「你 12-08 定:」)与句尾出处括号,与 kit fsCols `nxName` 一致。纯函数。"""
     s = re.sub(r"\s+", " ", _html_unescape_attr(title or "")).strip()
     s = re.sub(r"\s*[（(]\d{2}-\d{2}[）)]\s*$", "", s)          # row --new 自动加的「(MM-DD)」
-    t = _ROW_TITLE_SRC.sub("", s, count=1).strip()
-    t = re.sub(r"\s*[（(][^（）()]{0,40}[）)]\s*$", lambda m: "" if re.search(r"\d{1,2}:\d|\d{2}-\d{2}|你|问|说|聊天|录音|转", m.group(0)) else m.group(0), t).strip()
+    m_pre = re.match(r"^(?:\d{2}-\d{2}\s*)?(?:\d{1,2}:\d[\dx]\s*)?", s)
+    pre = m_pre.group(0) if m_pre else ""
+    rest = s[len(pre):]
+    past = bool(pre) and (":" not in pre) and (pre.strip() < (today or datetime.date.today()).strftime("%m-%d"))
+    if past or (pre and re.match(r"^(?:[（(]|经|(?:你|他|负责人)?\s*(?:说|问|交代|定|要|提|报|追问|打回)\s*(?:[（(]|[:：])|[^\s:：（）()]{1,10}转)", rest)):
+        t = rest
+    else:
+        t = s
+    t = re.sub(r"^经\s*((?:[^:：（）()「」『』]|[（(][^（）()]{0,80}[）)]){1,60}?)[:：]\s*(?=\S)",
+               lambda m: "" if re.search(r"线|员|群|转|#|[（(]|v\d|\s", m.group(1)) else m.group(0), t, count=1)
+    t = re.sub(r"^经\s*[^:：]{1,40}?线\s*(?:[（(][^（）()]{0,80}[）)])?\s*[:：]\s*", "", t, count=1)
+    t = re.sub(r"^经\s*[^\s:：（）()]{1,12}\s*[:：]\s*", "", t, count=1)
+    t = re.sub(r"^[^:：（）()]{1,12}?转来?(?:\s*[（(][^（）()]{0,40}[）)])?\s*[:：]\s*", "", t, count=1)
+    t = re.sub(r"^[（(][^（）()]{0,24}[）)]\s*", "", t, count=1)
+    t = re.sub(r"^(?:经\S{1,8}转\s*)?(?:你|他|负责人)?\s*(?:说|问|交代|定|要|提|报|追问|打回)(?:\s*[（(][^（）()]{0,40}[）)])?\s*[:：]\s*", "", t, count=1)
+    t = re.sub(r"^[^\s:：（）()]{1,10}转(?:\s*[（(][^（）()]{0,40}[）)])?\s*[:：]\s*", "", t, count=1)
+    t = re.sub(
+        r"^(?:你|他|负责人)\s*(\d{2}-\d{2}\s*)?(\d{1,2}:\d[\dx]\s*)?(?:截图|当面|亲口|在群里|私聊|语音)?\s*"
+        r"(?:说|问|交代|定|提|报|让|要求|追问|打回)(的?\s*[（(][^（）()]{0,40}[）)]\s*[:：]|的\s*[:：]|了?\s*[:：]|了?\s*(?=[「“『]))?\s*",
+        lambda m: "" if (m.group(1) or m.group(2) or m.group(3)) else m.group(0), t, count=1)
+    t = re.sub(r"\s*[（(][^（）()]{0,40}[）)]\s*$",
+               lambda m: "" if re.search(r"\d{1,2}:\d|\d{2}-\d{2}|你|问|说|聊天|录音|转|经|线", m.group(0)) else m.group(0), t).strip()
     return t or s
 
 
@@ -22029,10 +22110,10 @@ def _row_readable_problems(*, new, title, name, given, say, why, old, review, dr
         bad = _row_name_problem(shown)
         if bad and name is not None:
             out.append(("row-name-src", "--name 不是一件事:「%s」%s,他首屏认不出是哪件。写成他认得的那件事(≤%d 字),例:「杭州服务器晚高峰内存挤满」"
-                        "(依据: ROW_NAME_MAX 规格 2「事名 ≤24 字」)" % (_clause(shown, 30), bad, ROW_NAME_MAX), {"row_name": ROW_NAME_HOLE}, {}))
+                        "(依据: ROW_NAME_MAX 规格 2「事名 ≤%d 字」)" % (_clause(shown, 30), bad, ROW_NAME_MAX, ROW_NAME_MAX), {"row_name": ROW_NAME_HOLE}, {}))
         elif bad:
             out.append(("row-name-src", "缺 --name。标题「%s」%s,他首屏认不出是哪件事。加 --name \"哪件事(≤%d 字)\",标题照旧留他的原话"
-                        "(依据: ROW_NAME_MAX 规格 2「事名 ≤24 字」)" % (_clause(shown, 30), bad, ROW_NAME_MAX), {"row_name": ROW_NAME_HOLE}, {}))
+                        "(依据: ROW_NAME_MAX 规格 2「事名 ≤%d 字」)" % (_clause(shown, 30), bad, ROW_NAME_MAX, ROW_NAME_MAX), {"row_name": ROW_NAME_HOLE}, {}))
     said = re.sub(r"\s+", " ", str(say or "")).strip()
     if not given and not said:
         return out                                     # 这次没写现状那段(只改状态 / 预计日 / 在等)⇒ 不查
@@ -22117,30 +22198,63 @@ def _brackets_closed(text):
 def _row_next_days(text, today):
     """下一步里写的所有交付日(今天及以后),按出现先后。规则同 _row_next_day。纯函数。"""
     out = []
-    for m in re.finditer(r"(?<!\d)(\d{1,2})-(\d{1,2})(?!\d)|(今[天晚日]|今早)|(明[早天晚日])", str(text or "")):
-        d = today if m.group(3) else today + datetime.timedelta(days=1) if m.group(4) else _md_to_date(m.group(1), m.group(2), today, "near")
+    pat = r"(?<!\d)(\d{1,2})-(\d{1,2})(?!\d)|(?<!\d)(\d{1,2})月(\d{1,2})[日号]?(?!\d)|(今[天晚日]|今早)|(明[早天晚日])"
+    for m in re.finditer(pat, str(text or "")):
+        if m.group(5):
+            d = today
+        elif m.group(6):
+            d = today + datetime.timedelta(days=1)
+        elif m.group(3):
+            d = _md_to_date(m.group(3), m.group(4), today, "near")
+        else:
+            d = _md_to_date(m.group(1), m.group(2), today, "near")
         if d is not None and d >= today and d not in out:
             out.append(d)
     return out
 
 
+def _row_next_in_say(text):
+    """从本次 --say 原文里取最后一句「下一步:」(放宽前置标点,不拿旧栏带过来的)。没有 ⇒ ""。纯函数。"""
+    s = _html_unescape_attr(str(text or ""))
+    found = _row_next_read(s)
+    if found:
+        return found
+    last = None
+    for last in re.finditer(r"(?:^|[\s。，；;、·,）)…!！?？])下一步\s*[:：]\s*([^\n。；;]+)", s):
+        pass
+    return last.group(1).strip() if last else ""
+
+
+def _row_wait_only_ai(wait_text):
+    """卡在写的全是在等自己的 AI 帮手(没有并列或串联的真人/外部环节)⇒ True。纯函数。"""
+    text = str(wait_text or "").strip()
+    if not text or not _ROW_WAIT_AI.search(text):
+        return False
+    outside = re.sub(r"[（(][^（）()]*[）)]", "", text).strip()
+    if not _ROW_WAIT_AI.search(outside):
+        return False
+    parts = [p.strip() for p in re.split(
+        r"[;；]|(?:\s+|、)(?:和|及|以及)\s*|→|->|(?:之?后|然后|再)[，,、\s]*|[，,]\s*(?=(?:等|找|让|请|告诉|通知|发给|交给|由))",
+        text,
+    ) if p.strip()]
+    for p in parts:
+        p_out = re.sub(r"[（(][^（）()]*[）)]", "", p).strip()
+        if _ROW_WAIT_AI.search(p_out) or re.match(r"^(?:本线|我这边|我方|自动)", p_out):
+            continue
+        return False
+    return True
+
+
 def _row_next_day(text, today):
     """下一步里写的交付日:按出现先后取第一个今天及以后的 —— MM-DD、「今天 / 今晚 / 今日」= 今天、「明早 / 明天 / 明晚」= 明天;都没有 ⇒ None。
     (12-03 回放:「今天交 A,明天出 B」原先只认「明天」⇒ 误报;先后顺序才是第一件交付。)纯函数。"""
-    for m in re.finditer(r"(?<!\d)(\d{1,2})-(\d{1,2})(?!\d)|(今[天晚日]|今早)|(明[早天晚日])", str(text or "")):
-        if m.group(3):
-            return today
-        if m.group(4):
-            return today + datetime.timedelta(days=1)
-        d = _md_to_date(m.group(1), m.group(2), today, "near")
-        if d is not None and d >= today:
-            return d
-    return None
+    days = _row_next_days(text, today)
+    return days[0] if days else None
 
 
-def _row_col_hints(f, *, new=False, title=None, name=None, given=None, say_given=False, wait_given=None,
+def _row_col_hints(f, *, new=False, title=None, name=None, given=None, say_given=False, say_text=None, wait_given=None,
                    review=False, drop=False, push_why=None, today=None, linked=False):
-    """⭐ 1203 分栏的几条新检查(只记不拦)。f = 写完之后这一行的 _row_facts;其余是这次命令给了什么。
+    """⭐ 12-10 负责人卡 ask-0cffefda 选「撤 6 留 4」后的 4 条分栏只记检查。f = 写完之后这一行的 _row_facts;其余是这次命令给了什么。
     ⇒ [(检查名, 提示)];没有 ⇒ []。纯函数(回放脚本也直接调它)。"""
     today = today or datetime.date.today()
     given = given or {}
@@ -22149,66 +22263,30 @@ def _row_col_hints(f, *, new=False, title=None, name=None, given=None, say_given
     cols = _row_cols_parse(why)
     st, you = f.get("st"), f.get("you")
     is_open = bool(f.get("open"))
-    # 依据:12-07 选品/客户项目甲 首屏坏例。
-    # 否过什么:直接拒写 —— 新闸先只记一周(ai-dev-loop 规矩)。
-    raw_title = _html_unescape_attr(f.get("title") or "").strip()
-    if is_open and not str(f.get("name") or "").strip() and re.match(
-            r"^(?:你\s*\d{2}-\d{2}\b|经\s*[^:：]{1,40}?线\s*(?:[（(][^（）()]{0,80}[）)])?\s*[:：])", raw_title):
-        out.append(("name-from-quote", ""))
-    shown = name if name is not None else (_row_title_short(title) if new and title else None)
-    if shown is not None and len(_row_col_one(shown)) > ROW_NAME_MAX:
-        out.append(("cols-name-long", "事名 %d 字(上限 %d):首屏一行放不下。加 --name \"哪件事\"(≤%d 字,不带日期 / 你说 / 出处),标题照旧留他的原话"
-                    % (len(_row_col_one(shown)), ROW_NAME_MAX, ROW_NAME_MAX)))
-    fields = []
-    if shown is not None:
-        fields.append(("事名", shown))
-    if given or say_given:
-        fields += [(lab, cols[d]) for d, lab in ROW_COLS if cols.get(d)] if "col_now" in cols else [("现状", why)]
-    if wait_given:
-        fields.append(("卡在", wait_given))
-    jar = [(lab, h) for lab, v in fields for h in [_row_plain_hits(v)] if h]
-    if jar and (is_open or review):                # 收了的行不上他首屏(12-03 回放:done 行占误报)
-        out.append(("cols-jargon", "行里有他看不懂的内部词:%s —— 写他能看到的结果(别写编号 / 工具名 / 流程名);%s"
-                    % (";".join("%s「%s」" % (lab, "、".join(h[:4])) for lab, h in jar), PLAIN_EXAMPLE)))
-    if is_open and not review and not drop and (given or say_given):
-        if given:
-            need = ["现状", "下一步", "要你"] if st in ("todo", "doing") else ["下一步", "要你"]
-            miss = [lab for d, lab in ROW_COLS if lab in need and not cols.get(d)]
-            if miss:
-                out.append(("cols-missing", "分栏缺:%s —— 他首屏这几栏会显示「没写」。补上:%s"
-                            % ("、".join(miss), " ".join('%s "…"' % {"现状": "--now", "下一步": "--next", "要你": "--need-you"}[m] for m in miss))))
-        elif ("col_now" not in cols and not (0 < len(_row_now_shown(why)) <= ROW_COL_MAX)   # 1207 三轮:首屏取得到一句够短的现状(kit ownNow 同判)⇒ 不提示
-              and (len(why) > ROW_COL_MAX or re.search(r"[。；;\n].", why))):   # 一句短话本身就是现状(12-03 回放)
-            import shlex as _shx
-            nx = _next_step(why)
-            ym = _ROW_COL_RE["要你"].search(why)
-            out.append(("cols-say-only", "只写了一段 --say:他首屏要从这段里猜哪句是现状。改用分栏(--say 可留作细节):\n"
-                        "      --now \"一句结论,≤%d 字\" --next %s --need-you %s"
-                        % (ROW_COL_MAX, _shx.quote(nx) if nx else '"谁 哪天 交什么"', _shx.quote(ym.group(1).strip()) if ym else '"不用 / 要你定什么 / 要你做什么"')))
-    for d, lab in ROW_COLS:
-        if d in given and len(_row_col_one(given[d])) > ROW_COL_MAX:
-            out.append(("cols-long", "%s %d 字(上限 %d):一栏一句,细节放 --say" % (lab, len(_row_col_one(given[d])), ROW_COL_MAX)))
-    _wt = re.sub(r"\s+", " ", re.sub(r"^\s*日子\s*[:：]\s*(?:\d{1,2}-\d{1,2})?\s*(?:\d{1,2}:\d{2})?\s*", "", str(wait_given or ""))).strip()
-    if wait_given and is_open and len(_wt) > ROW_STUCK_MAX:      # 「日子:MM-DD HH:MM」前缀是机器读的,不算字数
-        out.append(("cols-long", "卡在 %d 字(上限 %d):写真人或平台 + 等对方给什么,经过放 --say" % (len(_wt), ROW_STUCK_MAX)))
+    ack = str(f.get("ack") or "")
+    if not ack.startswith("ntc-"):
+        shown = name if name is not None else (_row_title_short(title, today=today) if new and title else None)
+        if shown is not None and len(_row_col_one(shown)) > ROW_NAME_MAX:
+            out.append(("cols-name-long", "事名 %d 字(上限 %d):首屏一行放不下。加 --name \"哪件事\"(≤%d 字,不带日期 / 你说 / 出处),标题照旧留他的原话"
+                        % (len(_row_col_one(shown)), ROW_NAME_MAX, ROW_NAME_MAX)))
     if (is_open and not review and you in ROW_YOU_MINE and not cols.get("col_you") and not str(f.get("act") or "").strip()
             and not linked and not _ROW_YOU_SAID.search(why)):
         out.append(("cols-need-you", "这一行挂在他身上(%s),却没写要他干什么 —— 加 --need-you \"要你定 / 做的那一件事\",并挂卡" % ROW_YOU_MINE[you]))
-    if is_open and not review and not drop and (given or say_given):
-        first = cols.get("col_now") or re.split(r"[。;；\n]", why)[0]
-        dm = _ROW_DONE_LIKE.match(first.strip())
-        if dm:
-            out.append(("cols-done-open", "现状说「%s」,这一行却还开着 —— 做完了当轮 `--review` 交验收;他定了不做 / 搁置 ⇒ `--drop \"为什么\"`;"
-                        "只做完一部分 ⇒ 现状先写还差什么" % _clause(dm.group(0), 12)))
-    if is_open and not review and (given or say_given) and f.get("eta") and not push_why and st in ("todo", "doing", "waiting-you"):
-        nx = cols.get("col_next") or _next_step(why)   # 只认写明的下一步(12-03 回放:从整段背景或预计日说明里抓日子 ⇒ 误报)
+    if is_open and not review and (given or say_given or say_text) and f.get("eta") and not push_why and st in ("todo", "doing", "waiting-you"):
+        if "col_next" in given:
+            nx = _row_col_one(given["col_next"])
+        elif say_text is not None:
+            nx = _row_next_in_say(say_text)
+        elif say_given and not given:
+            nx = _row_next_in_say(why)
+        else:
+            nx = ""
         nds = _row_next_days(nx, today)
         nd = nds[0] if nds else None
         if nd and f["eta"] not in nds:          # 下一步分几步写(「12-03 合,12-08 报」)、预计日是其中一步 ⇒ 不算(12-03 回放)
             out.append(("cols-day-ne-eta", "下一步写的交付日 %s,预计日却是 %s —— 交付挪了就 `--eta %s`(往后挪加 --why);两件不同的事 ⇒ 下一步写明为什么不是同一天"
                         % (nd.strftime("%m-%d"), f["eta"].strftime("%m-%d"), nd.strftime("%m-%d"))))
-    _wparts = [p for p in re.split(r"[;；]|(?:\s+|、)(?:和|及|以及)\s*", str(wait_given or "")) if p.strip()]
-    if wait_given and is_open and _ROW_WAIT_AI.search(str(wait_given)) and all(_ROW_WAIT_AI.search(p) for p in _wparts):
+    if wait_given and is_open and st != "doing" and _row_wait_only_ai(wait_given):
         out.append(("cols-wait-ai", "在等的是自己的 AI 帮手(「%s」)—— 不算在等别人,他首屏会把这行放回在推进。行标在做(`--status doing`),下一步写它哪天交回来、你拿到后交什么"
                     % _clause(_ROW_WAIT_AI.search(str(wait_given)).group(0), 12)))
     return out
@@ -23667,15 +23745,11 @@ def cmd_row(a):
         _hk = list(_hk) + ["small-maybe-mech"]
     try:                                                 # 1203 分栏的新检查:只记不拦(印一句、board-hints.log 记 cols-*);出错也不影响已写好的行
         _cfa, _cfb, _cfz = _row_span(out, a.ack)
+        _orig_say = getattr(checks.original, "say", None)
         for _ck, _cm in _row_col_hints(_row_facts(out[_cfa:_cfb], out[_cfb:_cfz]), new=_new, title=_title, name=_name, given=_cols_given,
-                                       say_given=bool(str(getattr(checks.original, "say", None) or "").strip()), wait_given=a.wait_for,
+                                       say_given=bool(str(_orig_say or "").strip()), say_text=_orig_say, wait_given=a.wait_for,
                                        review=_review, drop=_drop is not None, push_why=getattr(a, "push_why", None),
                                        linked=a.ack in _rowyou_linked(out)[0]):
-            if _ck in ("cols-jargon", "name-from-quote"):  # 只进 board-hints.log
-                _hk = list(_hk) + [_ck]
-                continue
-            if _ck == "cols-say-only" and not _once_per_session("cols-say-only"):
-                _cm = _cm.split("\n")[0].split(":")[0] + "(分栏写法见本会话第一次的提示;`help row` 也有)"   # 老行一写一条,骨架只印一次
             print("  · " + _cm)
             _hk = list(_hk) + [_ck]
     except ValueError:
@@ -25304,6 +25378,11 @@ def cmd_ask(a):
     if _same_card:
         checks.add("deep-page-duplicate", "这个方案页已经挂了卡 %s。一页只挂一张卡:卡上自动列这一页全部题和进度,他在页面上一次答完(负责人 11-09 打回过一页三题开三张卡)。\n"
                    "   要换卡 ⇒ 先 `answer --ack %s --res \"重挂\" --no-row` 撤掉那张。" % (_same_card, _same_card))
+    # #d4a1(12-10 负责人):同板已有未收的卡且 --q 归一后相同 ⇒ 拒挂,印出已有卡号并提示 --replaces
+    _dup_q_card = _ask_same_q_card(replacement_src, a.q)
+    if _dup_q_card and not any(k == "ask-row-open-card" and _dup_q_card in str(msg) for k, msg in checks.items):
+        checks.add("ask-dup-q", "这块板「要你的」里已经有同一问题的未收卡 %s。不要重复挂两张相同的卡；"
+                   "要换掉旧卡 ⇒ 加 --replaces %s。" % (_dup_q_card, _dup_q_card))
     checks.add("ask-row-recent", _ask_row_recent_problem(s, _row, getattr(a, "not_row", False)))
     # #5b2e:卡面只有标题 ⇒ 拒写(与 lint 同一个 _card_blank)。机器挂的卡(--row 行上带来源 / --source)同样拒,另记 board-hints.log 一行
     try:
@@ -25365,7 +25444,7 @@ def cmd_ask(a):
                            prepare=prepare_ask, not_same=getattr(a, "not_same", ()) or (), cards=(card_id,))
     replaced_label = "，已替换旧卡 %s" % replaces if replacement else ""
     receipt = "✓ 卡已挂上:%s%s%s" % (card_id, row_label, replaced_label)
-    checks.commit(receipt if a.no_touch else None, out)
+    checks.commit(None, out)
     _same_board_card_hints(p, s, out, "ask")
     if _decision_problem and _one_decision:
         _board_write_event(p, "ask", [], event="one-decision-override",
@@ -25422,14 +25501,15 @@ def cmd_ask(a):
         print("  ⚠ 没盖戳(--no-touch)⇒ 记得 `board.py touch` 一次,否则面板上还是旧的。")
         if _op_hint:
             print(_op_hint)
+        print(receipt, flush=True)
         return history_rc
     rc = max(history_rc, _touch_child(p, "卡"))                                   # 1021 晚:失败原因摘进同一句(见 _touch_child)
     _verify_written_cards(p, (card_id,))
-    print(receipt, flush=True)
     print(zone_receipt)
     print(_ask_link_line(p))
     if _op_hint:                                             # 1021 ①:只给一个 --opt ⇒ 排在最后提示
         print(_op_hint)
+    print(receipt, flush=True)                               # #d4a1:成功回执固定放最后一行,避免 touch/lint 长输出截断后调用方误判重挂
     return rc
 
 
@@ -30691,9 +30771,9 @@ python3 ~/.claude/scripts/board.py row <板> --ack <行> --now "一句结论" --
 ```
 - `--now` 现状、`--next` 下一步、`--need-you` 要你:各一句、各 ≤40 字,拼成「现状:…。下一步:…。要你:…。」;`--say` 还能用,给了就接在后面当细节。只给其中几栏 ⇒ 其余栏从原行带过来。
 - `--stuck-on` 卡在 = `--wait-for`(同一个参数,≤30 字):真人或平台 + 等对方给什么;Codex / 子线是自己的帮手,不算「别人」,写成在做。
-- `--name` 事名 ≤24 字:首屏显示的「哪件事」,不带日期 / 你说 / 出处;标题照旧留他的原话(落 data-name)。
+- `--name` 事名 ≤30 字:首屏显示的「哪件事」,不带日期 / 你说 / 出处;标题照旧留他的原话(落 data-name)。
 - 挂在他身上的行(--you decide / do / nudge)必写 `--need-you`(写「不用」= `--no-you`;写要他做的事 = 标记不变、「要你的」那句换成它);做完当轮 `--review`,他定了不做 `--drop`,别留在做;`--next` 写的交付日要和 `--eta` 同一天。
-- 新检查只记不拦(印「  · 」一句 —— cols-jargon 不印、只记,board-hints.log 记检查名,12-10 按命中定拦不拦):cols-name-long · cols-jargon · cols-missing · cols-say-only · cols-long · cols-need-you · cols-done-open · cols-day-ne-eta · cols-wait-ai。
+- 新检查只记不拦(印「  · 」一句,board-hints.log 记检查名;12-10 撤 6 留 4):cols-name-long · cols-need-you · cols-day-ne-eta · cols-wait-ai。
 - 先做 X 再做 Y ⇒ Y 写 `--after <X 那一行的 data-ack>`;已有行用 `row <板> --ack <Y> --after <X>`,去掉用 `--no-after`。可省预计日,免挂太久提醒。
 - X 做完或消失 ⇒ lint / touch 报错:现在开工 `row … --ack <Y> --status doing --no-after --say "…" --eta MM-DD`,或 `ask … --row <Y>` 请他定。⛔ 不得指不存在 / 自己 / 已完行或成环,会拒写。
 - 他答卡 ⇒ `board.py answer <板> --ack <卡> --res "他怎么答的" (--why "这一行现在到哪了" | --done)`;`--why` 写现状,别覆盖同行其他事项;「以后再做」仍留行。
@@ -35357,7 +35437,7 @@ console.log(JSON.stringify(out));
         g = ["data-sum" not in _rw5(o2, "k3") and any("拿掉了做完时的总结" in x for x in n2), "data-sum" not in _rw5(o1, "k3"),
              any("blocked" in x for x in h),
              src_row.index("print(_rdfix)") > src_row.index('checks.commit(None if cards and not a.no_touch else receipt, out)'),
-             src_ask.index("print(_rdfix)") > src_ask.index('checks.commit(receipt if a.no_touch else None, out)')]
+             src_ask.index("print(_rdfix)") > src_ask.index('checks.commit(None, out)')]
         return all(g), g
 
     def _c_rot1028d():
@@ -39026,7 +39106,7 @@ const submit = eval(grab('projSubmitPages') + grab('ansSubmitAll') + '\nansSubmi
             p = os.path.join(bdir, "测试-追.html")
             src = '<title>测试-追 状态板</title><div class="wrap">' + _w10_bd([
                 ("watch", "a", ' data-eta="12-30" data-wait-for="平台审核" data-wait-since="2026-11-13T09:00" data-upd="2026-11-17T09:00"', "等平台审核", "交了"),
-                ("blocked", "b", ' data-eta="12-30" data-you="wait" data-wait-for="同事乙寄样" data-wait-since="2026-11-12T09:00"', "等样品", "催了"),
+                ("blocked", "b", ' data-eta="11-18" data-you="wait" data-wait-for="同事乙寄样" data-wait-since="2026-11-12T09:00"', "等样品", "催了"),
                 ("watch", "c", ' data-eta="12-30" data-wait-for="同事甲回分工" data-wait-since="2026-11-16T09:00"', "等分工", "问了"),
                 ("watch", "e", ' data-eta="11-18" data-wait-for="日子:试跑满一周" data-wait-since="2026-11-11T09:00"', "试跑", "在跑")], "") + '</div>'
             now = datetime.datetime(2026, 11, 18, 10, 0).timestamp()
@@ -39230,7 +39310,7 @@ console.log(JSON.stringify({lines:lines,doing:rows(db).map(l=>l.children[0].text
         # ② 到点该追给 late:说明以「过了预计 」开头;叫醒消息三个出口,没有「去问他」;等外部的原样
         f1 = _l19_f(_L19_CASES[4][1]); f2 = _l19_f(_L19_CASES[13][1]); f3 = _l19_f({"data-status": "watch", "data-eta": "11-10"})
         d1, d2, d3 = _chase_due(f1, _L19T), _chase_due(f2, _L19T), _chase_due(f3, _L19T)
-        fe = _l19_f({"data-status": "blocked", "data-you": "wait", "data-wait-for": "同事甲回", "data-eta": "11-30", "data-wait-since": "2026-11-12T10:00"})
+        fe = _l19_f({"data-status": "blocked", "data-you": "wait", "data-wait-for": "同事甲回", "data-eta": "11-20", "data-wait-since": "2026-11-12T10:00"})
         de = _chase_due(fe, _L19T)
         f1["title"] = "过期的那件"
         tx = _chase_text("示例-基建", [("/x/示例-基建.html", f1, d1[1])], "ab12") if d1 else ""
@@ -41362,7 +41442,7 @@ console.log(JSON.stringify({lines:lines,unit:[doneFirstHours(ROWS[0],new Date(20
             src = '<title>测试-追 状态板</title><div class="wrap">' + _w10_bd([
                 ("blocked", "s", ' data-eta="12-30" data-you="wait" data-wait-for="平台工单" data-wait-first="2026-11-02T09:00" data-wait-since="2026-11-17T09:00" data-chase-n="1" data-upd="2026-11-17T09:00"', "等平台工单", "11-17 追了:又发邮件问了"),
                 ("watch", "a", ' data-eta="12-30" data-wait-for="平台审核" data-wait-since="2026-11-13T09:00"', "等平台审核", "交了"),
-                ("watch", "l", ' data-eta="12-30" data-wait-for="同事乙寄样" data-fp0="2026-11-03T09:00" data-wait-since="2026-11-17T09:00"', "等样品", "11-17 追了:群里问了"),
+                ("watch", "l", ' data-eta="11-18" data-wait-for="同事乙寄样" data-fp0="2026-11-03T09:00" data-wait-since="2026-11-17T09:00"', "等样品", "11-17 追了:群里问了"),
                 ("watch", "e", ' data-eta="11-30" data-wait-for="日子:试跑满一周" data-wait-first="2026-10-01T09:00"', "试跑", "在跑")], "") + '</div>'
             now = datetime.datetime(2026, 11, 18, 10, 0).timestamp()
             _launch_json_save(os.path.join(BP.web_root(), "_said", "测试-追.json"), {"t": "2026-11-18T09:00"})
@@ -47389,9 +47469,9 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
                                   and _rc5 == 0 and '<a href="#row-k2">那一行</a>' in _rd7(_b7))
             _wr7(_b7, _src7)
             _rc6, _o6 = _run7(cmd_ask, _ns_ask(q="明天发吗?"))
-            _rc6b, _o6b = _run7(cmd_ask, _ns_ask(opt=["今晚发|快", "10-07 发"]))
-            _rc6c, _o6c = _run7(cmd_ask, _ns_ask(steps="打开设置|昨天那个开关点一下"))
-            _o6d = [_run7(cmd_ask, _ns_ask(**{_k6: "今早那一版先别动"})) for _k6 in ("rec", "cost", "why")]
+            _rc6b, _o6b = _run7(cmd_ask, _ns_ask(q="选项用哪一版?", opt=["今晚发|快", "10-07 发"]))
+            _rc6c, _o6c = _run7(cmd_ask, _ns_ask(q="步骤按哪版做?", steps="打开设置|昨天那个开关点一下"))
+            _o6d = [_run7(cmd_ask, _ns_ask(q="这一栏(%s)确认吗?" % _k6, **{_k6: "今早那一版先别动"})) for _k6 in ("rec", "cost", "why")]
             _a6 = _rd7(_b7)
             _rc7, _o7 = _run7(cmd_ask, _ns_ask(q="他说「明天发」,行吗?"))
             # 1020 起:不再拒写,换成日期照写(碰板的轮里 4% 是被拒后重写);守的还是同一件事 —— 板上不留会过期的相对日期
@@ -48939,13 +49019,16 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
             first = cli("ask", *ask_args("r1123-abcd", q))
             ids = _row_linked_cards(first[2], "r1123-abcd")
             cid = ids[0] if ids else "missing-card"
-            checks1123.append(case("A 挂卡回执首行含卡号和行标题", first[0] == 0 and
-                first[1] == "✓ 卡已挂上:%s(行 r1123-abcd「%s」)" % (cid, title[:20]), first))
+            checks1123.append(case("A 挂卡回执末行含卡号和行标题", first[0] == 0 and
+                bool(first[3].splitlines()) and first[3].splitlines()[-1] == "✓ 卡已挂上:%s(行 r1123-abcd「%s」)" % (cid, title[:20]), first))
             retry = cli("ask", *ask_args("r1123-abcd", "白底 配图，要不要换上？！"))
             checks1123.append(case("B 同行同问题忽略空白标点，拒绝重复挂",
                 retry[0] == ("exit", 2) and retry[2] == first[2] and cid in retry[3] and "--replaces" in retry[3], retry))
-            other = cli("ask", *ask_args(machine, q))
-            checks1123.append(case("B 同题换行可挂且卡号不同",
+            same_q_other = cli("ask", *ask_args(machine, q))
+            checks1123.append(case("B 同板同题换行亦拒挂并提示换卡",
+                same_q_other[0] == ("exit", 2) and same_q_other[2] == first[2] and cid in same_q_other[3] and "--replaces" in same_q_other[3], same_q_other))
+            other = cli("ask", *ask_args(machine, "盘点机器提醒要不要换新图?"))
+            checks1123.append(case("B 不同题换行可挂且卡号不同",
                 other[0] == 0 and _row_linked_cards(other[2], machine) not in ([], [cid]), other))
             rec = {"choice": "换新版", "ts": datetime.datetime.now().isoformat(), "submitted": True}
             _answers_save(page, {cid: rec})
@@ -49075,7 +49158,8 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
             with open(_answers_consumed_file(), encoding="utf-8") as fh:
                 history = [json.loads(line) for line in fh]
             checks1123.append(case("同次挂新退旧并按替换原因留存旧记录",
-                swapped[0] == 0 and b_id != a_id and a_id not in swapped[2] and b_id in swapped[1]
+                swapped[0] == 0 and b_id != a_id and a_id not in swapped[2]
+                and bool(swapped[3].splitlines()) and b_id in swapped[3].splitlines()[-1]
                 and _answers_raw(page) == {} and history[-1].get("rec") == a_rec
                 and history[-1].get("id") == a_id and history[-1].get("replaced_by") == b_id
                 and history[-1].get("reason") == "被新卡替换", swapped))
