@@ -80,6 +80,19 @@ JS_END = "// /board-kit"
 KIT_WEB_SUB = "_kit"
 KIT_CSS_REF_RE = re.compile(r'@import url\("\./_kit/kit-([0-9a-f]{12})\.css"\);')
 KIT_JS_REF_RE = re.compile(r'<script src="\./_kit/kit-([0-9a-f]{12})\.js" data-board-kit="\1"></script>')
+VIEWPORT_META = '<meta name="viewport" content="width=device-width, initial-scale=1">'
+_VIEWPORT_RE = re.compile(r'<meta\b[^>]*\bname\s*=\s*(?:"viewport"|\'viewport\'|viewport(?=\s|>|/))[^>]*>', re.I)
+_CHARSET_META_RE = re.compile(r'(<meta\s+charset\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)\s*/?>)', re.I)
+
+
+def _ensure_viewport_meta(head, existing=None):
+    """在 <meta charset=...> 后补上手机视口标签；已有 viewport 不重复加，不破坏 charset 注释。"""
+    if _VIEWPORT_RE.search(head):
+        return head
+    tag = existing if existing else VIEWPORT_META
+    if _CHARSET_META_RE.search(head):
+        return _CHARSET_META_RE.sub(lambda m: m.group(1) + "\n" + tag, head, count=1)
+    return tag + "\n" + head
 
 
 def _kit_dir():
@@ -1122,6 +1135,8 @@ def sync(path, kit, quiet=False):
     )
 
     head = kit["head.html"]
+    m_vp = _VIEWPORT_RE.search(re.sub(r"<!--.*?-->", "", src[:b0], flags=re.S))
+    head = _ensure_viewport_meta(head, m_vp.group(0) if m_vp else None)
     # 原板的 <title> 要保住 —— 那是它的身份,不是外壳
     m_title = re.search(r"<title>(.*?)</title>", src, re.S)
     if m_title:
@@ -4536,6 +4551,10 @@ def lint(path):
                 warns.append("外壳缺「%s」(找不到 %s)—— sync 会补上" % (why, " / ".join(names)))
         return errors, warns   # ⚠ 下面是标记级检查,对外来方言必然假阳性,不做
 
+    if not _VIEWPORT_RE.search(re.sub(r"<!--.*?-->", "", s_raw, flags=re.S)):
+        errors.append('缺 <meta name="viewport" content="width=device-width, initial-scale=1"> —— '
+                      '手机上会按 980 宽整页缩小、字和按钮看不清。跑 `board.py sync` 补上')
+
     for names, why in KIT_FEATURES:
         if not any(n in s for n in names):
             # ⚠ 措辞刻意不说「sync 坏了?」—— 旧文案这么写,而 2026-08-28 真红的那次
@@ -6456,7 +6475,7 @@ def cmd_new(name, repo, parent=None, parent_row=None):
     if _par:
         body = _set_parent_decl(body, _par, parent_row)
     kit = read_kit_checked()
-    head = re.sub(r"<title>.*?</title>", "<title>%s</title>" % title, kit["head.html"], flags=re.S)
+    head = _ensure_viewport_meta(re.sub(r"<title>.*?</title>", "<title>%s</title>" % title, kit["head.html"], flags=re.S))
     _create_board(path, head + "<style>\n</style>\n" + body)
     sync(path, kit)
     _brief("new")                      # ⛔ 摘要在判定行**之前**;判定行永远最后一行
@@ -6971,7 +6990,7 @@ def _prune_apply(p, src, moves, kit, when, before=None, archive_rows=None):
         # ⛔ 标题里不能出现「状态板」三个字:索引按「标题含状态板 = 板」认板 ⇒ 名字叫「…-状态板」的线(本线就是)
         #   它的留档页会被当成一块新板收进总览、分到别名(0916 本线首跑实撞)。
         _t = _archive_title(slug)
-        head = re.sub(r"<title>.*?</title>", "<title>%s · 已留档</title>" % _t, kit["head.html"], flags=re.S)
+        head = _ensure_viewport_meta(re.sub(r"<title>.*?</title>", "<title>%s · 已留档</title>" % _t, kit["head.html"], flags=re.S))
         a_out = (head + "<style>\n</style>\n"
                  '<div class="wrap">\n<h1>%s · 已留档</h1>\n'
                  '<p class="lede">从状态板搬来的做完事项和合并记录。最新搬来的在最上面。</p>\n'

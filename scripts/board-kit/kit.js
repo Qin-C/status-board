@@ -932,8 +932,12 @@
       var h = document.createElement('div'); h.classList.add('vz-a-h'); h.textContent = opts ? '☑ 要你选一个' : (isDo ? '✋ 要你动手 · 做完点「做完了」' : '✋ 要你复制下面这段'); box.appendChild(h);
       var meta2 = document.createElement('div'); meta2.classList.add('vz-meta');
       // ⛔ 0922 第一版从全卡文字里抠「约 N 分钟」当耗时,抠到了正文里一句无关的话 —— 靠文字猜必错;要花多久在「等多久」那一步里
-      rows.forEach(function (r) { if (lab(r) === '不决定会卡住什么') { var c4 = document.createElement('span'); c4.classList.add('vz-chip'); c4.classList.add('warn'); var whyNode = r.querySelector('.res') || r.querySelector('.txt'); var whyTxt = (whyNode.textContent || '').replace(/^不决定会卡住什么[:：\s]*/, '').replace(/\s+/g, ' ').trim(); c4.textContent = '不定会卡住:' + whyTxt; meta2.appendChild(c4); r.style.display = 'none'; } });
+      rows.forEach(function (r) { if (lab(r) === '不决定会卡住什么') { var c4 = document.createElement('span'); c4.classList.add('vz-chip'); c4.classList.add('warn'); var whyNode = r.querySelector('.res') || r.querySelector('.txt'); var whyTxt = (whyNode.textContent || '').replace(/^不决定会卡住什么[:：\s]*/, '').replace(/\s+/g, ' ').trim(); c4.textContent = '不定会卡住：' + whyTxt; meta2.appendChild(c4); r.style.display = 'none'; } });
       if (meta2.childNodes.length) box.appendChild(meta2);
+      // ca3b:负责人先读建议再选 —— 把「我的建议」行挪到选项与记下按钮前面(只动 DOM 顺序，不改文字，新旧卡通用)
+      rows.forEach(function (r) { if (/^我的建议[:：]?$/.test(lab(r))) box.appendChild(r); });
+      // ca3b 冷读:挪走建议后，原位置剩下的最后一个看得见的行不再画底线(否则卡底多一条线)
+      var vis = rows.filter(function (r) { return r.parentNode !== box && r.style.display !== 'none'; }); if (vis.length) vis[vis.length - 1].classList.add('crow-last');
       if (steps.length) {
         var sw = document.createElement('div'); sw.classList.add('vz-steps');
         steps.forEach(function (r, i) { var st = document.createElement('div'); st.classList.add('vz-step'); var em = document.createElement('em'); em.textContent = String(i + 1); st.appendChild(em);
@@ -3129,7 +3133,7 @@
       var btn = ansEl('button', '打回'); btn.type = 'button'; btn.classList.add('small-back');
       var box = ansEl('div'); box.classList.add('small-back-box'); box.hidden = true;
       var ta = ansEl('textarea'); ta.classList.add('small-back-note'); ta.rows = 1; ta.maxLength = 180;
-      ta.placeholder = '这件哪里不对,写一句(交给那条线回去改)'; ta.setAttribute('aria-label', ta.placeholder);
+      ta.placeholder = '这件哪里不对，写一句(交给那条线回去改)'; ta.setAttribute('aria-label', ta.placeholder);
       box.appendChild(ta); it.appendChild(btn); it.appendChild(box);
       var resave = function () { if (rec.pick) ansSave(rec, true); };
       btn.addEventListener('click', function () {
@@ -3243,7 +3247,7 @@
     var box = ansEl('div'); box.classList.add('ans-box');
     rec.note = ansEl('textarea'); rec.note.classList.add('ans-note');
     rec.note.rows = 2; rec.note.maxLength = 8000; rec.note.name = 'ans-note';
-    rec.note.placeholder = cd.getAttribute('data-do-card') === '1' ? '没做成、卡住了,写一句原因' : opts ? '想补一段、或者都不选自己说一个,就写在这里' : '直接写你的答复';
+    rec.note.placeholder = cd.getAttribute('data-do-card') === '1' ? '没做成、卡住了，写一句原因' : opts ? '想补一段、或者都不选自己说一个，就写在这里' : '直接写你的答复';
     rec.note.setAttribute('aria-label', rec.note.placeholder);
     box.appendChild(rec.note);
     var foot = ansEl('div'); foot.classList.add('ans-foot');
