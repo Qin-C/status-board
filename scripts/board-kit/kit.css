@@ -545,7 +545,7 @@ details.settled .row b{color:var(--ink);font-weight:600}
 .phone .row.ok .dot{background:var(--good)}
 .phone .row.warn .dot{background:var(--warn)}
 .phone .row.crit .dot{background:var(--crit)}
-.phone .t{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.phone .t{flex:1 1 auto;min-width:0;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;color:var(--ink)}
 .phone .m{flex:0 0 auto;font-family:"IBM Plex Mono",monospace;font-size:10px;color:var(--ink-3)}
 .phone .bar{display:block;height:8px;border-radius:4px;background:var(--sunk)}
 .phone .gap{display:block;height:5px}
@@ -722,7 +722,6 @@ details.passed-sum>p{margin:2px 0 0 1.2em;font-size:13px;color:var(--ink-3)}
 .crow.r-seen:hover{opacity:.85}
 .crow.r-seen.r-open{opacity:.85}
 .crow .txt .res .rline{display:block}
-.crow .txt > b .rtl-more{font-weight:400;font-size:12px;color:var(--ink-3);text-decoration:none;white-space:nowrap}
 .crow .txt .ropen{margin-left:6px}
 .crow .txt ul{margin:3px 0 0;padding-left:1.2em}
 .crow .txt li{font-size:13px;line-height:1.5}
@@ -736,7 +735,6 @@ details.passed-sum>p{margin:2px 0 0 1.2em;font-size:13px;color:var(--ink-3)}
 .rchip.rc-warn{border-color:var(--warn);color:var(--warn)}
 .crow .txt .rn.rn-date{background:none;border-color:transparent;padding:0 2px 0 0;color:var(--ink-3)}
 .crow .txt .rnow .rprog{margin-left:0}
-.crow .txt > b .rtl-rest{font-weight:inherit}
 /* 0915 状态板 v1.1 自查第 1 条:行号互指补上那一行标题的第一句(kit.js linkRowRefs) */
 .xref{color:inherit;text-decoration:none;border-bottom:1px dotted var(--ink-3);cursor:pointer}
 .xref:hover{border-bottom-style:solid}
@@ -829,18 +827,12 @@ details.passed-sum>p{margin:2px 0 0 1.2em;font-size:13px;color:var(--ink-3)}
 .vz-do-steps .vz-step:first-child,.vz-step-how{grid-column:1/-1}
 .vz-step-how>div{margin:4px 0 0 24px;white-space:pre-line}
 @media(max-width:767px){.vz-do-steps{grid-template-columns:minmax(0,1fr)}}
-/* ⭐ 0923 可视化④前一半:大卡问题放最前、其余一行一段(不放回复框) */
-.vz-big{background:var(--sunk);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:4px 0 10px}
-.vz-q{background:var(--crit-soft);border-radius:8px;padding:6px 10px;margin:5px 0;font-size:14px;line-height:1.5}
-.vz-q b{color:var(--crit)}
-.vz-rest-h{font-size:12px;color:var(--ink-3);font-weight:600;margin:10px 0 4px}
-.vz-line{padding:4px 0;border-top:1px solid var(--line-soft);font-size:13.5px;line-height:1.55}
-.vz-lines .vz-line:first-child{border-top:0}
-.vz-no{display:inline-block;min-width:1.4em;color:var(--ink-3)}
-.vz-full{margin:4px 0 8px;padding:8px 10px;background:var(--card);border-radius:8px;font-size:13px}
-.vz-line > span{white-space:pre-line}
+/* 12-10 bad-1210b2:负责人拍板不要「展开全文」，大卡背景不再收折（原 vz-big/vz-q/vz-rest-h/vz-line/vz-lines/vz-no/vz-full 已撤） */
 /* 1001(负责人:「没有办法点进方案板去看」):写成文字的网址由 kit 变成可点(linkifyBare);长网址(一串百分号编码)允许在任意处折行,别撑出卡外 */
-a.autolink{color:inherit;text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere;word-break:break-all}
+a.autolink{color:var(--signal);font-weight:600;text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere;word-break:break-all}
+/* 1210 #d41d:方案页链接做成按钮(负责人:「藏在这个字里,我老是看不到」) */
+a.autolink.plan-btn{display:inline-block;margin:2px 4px;padding:3px 12px;border-radius:999px;background:var(--signal);color:#fff;font-weight:600;font-size:.95em;line-height:1.5;text-decoration:none;word-break:keep-all;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,.18)}
+a.autolink.plan-btn:hover{filter:brightness(1.1)}
 /* ⭐⭐ 1006(负责人:「点了当场记到板上,这个我觉得是 OK 的」):「要你的」卡上直接答 —— 选项可点、补充框、已答标记、板顶「你已答 N 件」那一条。
    类全部由 kit.js 的 initAnswers 那一块运行时加上;⚠ 加类必须在这里有样式(lint 孤儿类),他的面板只有 700–900px 宽 ⇒ 一律不设定宽、不加侧栏。 */
 .opt.ans-opt{cursor:pointer;user-select:none;-webkit-user-select:none;transition:border-color .12s,background .12s}
@@ -931,10 +923,7 @@ a.rafter:hover{border-color:var(--signal);color:var(--signal)}
 /* ask --text:要他过目的原文。换行在源码里是 <br>,pre-wrap 只为留住原文里的连续空格;长网址 / 长串不许把卡撑出去 */
 .otext{margin-top:10px;min-width:0}
 .otext-h{font-size:12px;font-weight:600;color:var(--ink-3);letter-spacing:.04em;margin-bottom:5px}
-.otext-preview,.otext-b{font-size:14.5px;line-height:1.65}
-.otext-b{border-left:3px solid var(--ink-3);background:var(--line-soft);border-radius:0 8px 8px 0;padding:9px 13px;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
-.otext-preview:not([data-expanded]){max-height:calc(4lh + 9px);overflow:clip}
-.otext-expand{margin-top:4px;padding:2px 0;border:0;background:none;color:var(--signal);font:inherit;font-size:13px;text-decoration:underline;cursor:pointer}
+.otext-b{font-size:14.5px;line-height:1.65;border-left:3px solid var(--ink-3);background:var(--line-soft);border-radius:0 8px 8px 0;padding:9px 13px;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
 .otext-b + .otext-b{margin-top:8px}
 /* 1020:原文块的「复制」(wireOtextCopy) */
 .otext-b{position:relative}
@@ -962,7 +951,7 @@ a.rafter:hover{border-color:var(--signal);color:var(--signal)}
   background:var(--card);border:1px solid var(--line);border-left:3px solid var(--signal);color:var(--ink);font-size:13px;line-height:1.5}
 .dgt-row[hidden]{display:none}
 .dgt-row:hover{border-color:var(--ink-3)}
-.dgt-text{flex:1 1 0;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dgt-text{flex:1 1 0;min-width:0;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
 .dgt-when,.dgt-eta{flex:none;font-size:11.5px;color:var(--ink-3);white-space:nowrap}
 .dgt-eta.dgt-late{color:var(--crit);font-weight:600}
 .dgt-flag{flex:none;font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;background:var(--warn);color:var(--card);white-space:nowrap}
@@ -1005,7 +994,7 @@ a.fsx-accept-btn:hover{background:#ece6ff}
 .fsx-row{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:10px;row-gap:2px;padding:9px 14px;border-top:1px solid var(--line-soft);color:var(--ink);text-decoration:none;cursor:pointer;min-width:0}
 .fsx-row:hover{background:var(--sunk)}
 .fsx-row:focus-visible{outline:2px solid var(--tone);outline-offset:-2px}
-.fsx-t{grid-column:1;font-size:13.5px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.fsx-t{grid-column:1;font-size:13.5px;line-height:1.45;display:block;overflow:visible;overflow-wrap:anywhere}
 .fsx-meta{grid-column:1;font-size:12px;line-height:1.4;color:var(--ink-3);overflow-wrap:anywhere}
 .fsx-meta.fsx-m-red{color:var(--crit);font-weight:600}
 .fsx-meta.fsx-m-amber{color:var(--warn)}
@@ -1027,6 +1016,8 @@ a.fsx-accept-btn:hover{background:#ece6ff}
 .fsx-sub{grid-column:1;font-size:12px;line-height:1.45;color:var(--ink-2);display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .fsx-sub.fsx-child-stall{color:var(--crit)}
 .fsx-sub.fsx-wrap{display:block;overflow:visible;color:var(--ink-3)}
+/* 12-10 bad-1210b1:取消 4 行截断改为全文换行;上面旧规则行暂留待 board.py 自检同步清理 */
+.fsx-sub{display:block;-webkit-line-clamp:none;-webkit-box-orient:initial;overflow:visible}
 .fsx-blk:not(.fsx-open) .fsx-over{display:none}
 .fsx-empty{padding:2px 14px 14px;font-size:13px;color:var(--ink-3)}
 .fsx-more{margin-top:auto;padding:9px 14px;border:0;border-top:1px solid var(--line-soft);background:none;text-align:left;font:inherit;font-size:12.5px;font-weight:600;color:var(--tone);cursor:pointer}
@@ -1049,11 +1040,7 @@ a.fsx-accept-btn:hover{background:#ece6ff}
 .fold1[open]>summary{margin-bottom:8px}
 .fsx-ledger>summary{cursor:pointer;padding:12px 14px;border:1px dashed var(--ink-3);border-radius:10px;font-weight:600;background:var(--card);color:var(--ink)}
 
-/* 1020 晚:大卡的背景一键全部展开(kit.js vzBig);没写要他答什么的卡先说一句 */
-button.vz-rest-h{display:block;margin:8px 0 2px;padding:5px 12px;border:1px solid var(--line);border-radius:999px;background:var(--card);font:inherit;font-size:12.5px;font-weight:600;color:var(--signal);cursor:pointer}
-button.vz-rest-h:hover{border-color:var(--signal)}
-.vz-noq{margin:4px 0 6px;font-size:13px;font-weight:600;color:var(--warn)}
-.vz-line .vz-full{white-space:pre-line;display:block}   /* 1119:行内 span 带内边距 + 白底,折行时白块盖住上下行的字 */
+/* 12-10 bad-1210b2:大卡背景展开按钮与 vz-noq 样式随 vzBig 折叠一并撤掉 */
 /* 1105 暂停的线:首屏收成一句(paintFirstScreen) */
 .fsx-paused{padding:12px 14px;border:1px solid #d9d9d6;border-radius:10px;background:#f6f6f4;color:#55554f;font-size:14px;line-height:1.6}
 .fsx-paused-off{display:none !important}
@@ -1172,12 +1159,12 @@ a.accept-ans-v b{font-weight:700}
 /* 1203 首屏分栏(kit.js fsCols;负责人 12-03 11:17 选「按这个改,分两步」,示意 readability-1202/mock2):
    事名一行(截断带…)+ 栏名 / 内容两列;正文黑灰不上色,红只在事名前那枚短标签上;缺的栏是虚线框「没写」 */
 .fsx-row.nx-row{display:block}
-.nx-t{display:block;font-size:13.5px;line-height:1.5;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nx-t{display:block;font-size:13.5px;line-height:1.5;font-weight:600;color:var(--ink);white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
 .nx-tag{display:inline-block;margin-right:6px;padding:0 7px;border-radius:4px;background:var(--sunk);color:var(--ink-2);font-size:11.5px;font-weight:600;line-height:1.6;vertical-align:1px}
 .nx-tag.nx-red{background:var(--crit-soft);color:var(--crit)}
 .nx-kv{display:grid;grid-template-columns:3.3em minmax(0,1fr);column-gap:8px;row-gap:1px;margin:3px 0 0;font-size:12.5px;line-height:1.5}
 .nx-kv dt{color:var(--ink-3);font-weight:400}
-.nx-kv dd{margin:0;color:var(--ink-2);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.nx-kv dd{margin:0;color:var(--ink-2);overflow-wrap:anywhere;display:block;overflow:visible}
 .nx-kv dd.nx-you{color:var(--ink)}
 .nx-y0{color:var(--ink-3)}
 .nx-y1{font-weight:600;color:var(--ink)}

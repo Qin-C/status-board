@@ -65,6 +65,15 @@ PAGE_MAX = 2200       # 依据: 11-15 至 11-28 已核回答的方案页，通�
 CARD_MAX = 330        # 依据: board.py ask 的 --why 170 字 + --how 4 条 × 40 字，与页面统计一样不计标题。
 # 依据: 80a39ab54 的plan-kit/README.md规定超过800字的页面至少有一张外露图。
 NOFIG_MAX = 800       # 超过这么多字的页面至少要有一张图
+# 依据: 12-10 负责人「干脆不要搞展开全文了…真的需要展开全文，你给我放一个方案版」；
+# ask 卡上露出的正文(背景 + 前因后果 + 建议 + 怎么做，去空白)默认直接沿用 NOFIG_MAX(改一处同时生效)；
+# 若日后卡和页需分开调阈值，直接改这里的整数即可。
+ASK_BODY_MAX = None
+
+
+def ask_body_limit():
+    """ask 卡露出的正文上限；未单设时直接复用 NOFIG_MAX。"""
+    return NOFIG_MAX if ASK_BODY_MAX is None else ASK_BODY_MAX
 # 依据: 80a39ab54 的plan-kit/README.md规定单句超过45字警告，严格模式按错误处理。
 SENT_MAX = 45         # 一句话上限(warn)
 PARA_SENTS = 6        # 一段句数上限(warn)
@@ -1176,8 +1185,8 @@ def has_figure(blocks, tables=False):
 #   ⇒ 判「这一页该不该先有图」只有一处:nofig_verdict。lint_doc(Markdown 草稿)和 board.py publish(成品网页,经 html_fig_check)都调它。
 #   网页那一侧怎么数字、怎么认图见 html_fig_stats;口径对齐草稿这一侧:fold(收起的 <details>)里的字和图都不算,图里的字不算字。
 #   与草稿那侧不同的一处:网页里表格的字照算 —— 手写页的大宽表正是「全是字」(1012 两页就是 Markdown 表格直转)。
-#   否过什么:⛔ 不把 svg 小图标算图(宽高都写明且都 ≤ HTML_ICON_MAX ⇒ 是图标);⛔ 不把方案板工具出的页再判一遍(出页时草稿已过 page-nofig,
-#     网页里的题和选项是字,再按网页数会把过了检查的页拦下来)。
+#   否过什么:⛔ 不把 svg 小图标算图(宽高都写明且都 ≤ HTML_ICON_MAX ⇒ 是图标)。
+#   12-10 回放全机板引用的 29 个本机页面后撤掉「plan.py 出的页一律不查」豁免:仅 1 页确实零图长页变 page-nofig、2 页首屏无图变提示。
 FIRST_SCREEN_MAX = 1500   # 依据: 任务书「首屏 = 页面开头到第一个 section 结束,或前 ~1500 字」;本文件原来没有首屏判法,这里是第一份
 HTML_ICON_MAX = 32        # 依据: 常见图标 16–24 px;宽高都不超过 32 的 svg / img 当图标,不算图
 HTML_FIG_TAGS = ("svg", "img", "canvas", "video", "picture")
@@ -1275,9 +1284,9 @@ def html_fig_stats(page):
 
 
 def html_fig_check(page):
-    """成品网页 → (nofig_verdict 的结论, html_fig_stats 的数)。本工具出的页不再判(出页时草稿已过 page-nofig)。纯函数。"""
+    """成品网页 → (nofig_verdict 的结论, html_fig_stats 的数)。与 board.py 共用唯一判定，不再豁免 plan.py 出的页。纯函数。"""
     st = html_fig_stats(page)
-    return (None if st["plan"] else nofig_verdict(st["chars"], st["figs"], st["first_figs"])), st
+    return nofig_verdict(st["chars"], st["figs"], st["first_figs"]), st
 
 
 # 1117 数字格:开头是个量(可带「约 / 近 / ≈ / ¥」之类前缀和 % / 万 / 次 / 天 / ms / GB 之类单位)。

@@ -7542,27 +7542,16 @@ def _bare_proposal_urls(s):
     return out
 
 
-# 未验证: c11a9552a 未说明无图页为何以600字为界，下次方案页验收时回放误拦与漏拦样本。
-_WALL_MIN_CHARS = 600
-
-
 def _page_wall_of_text(path):
-    """这一页是不是「全是字的手写页」:不是 plan.py 出的 + 一张图都没有 + 露出的字超过 _WALL_MIN_CHARS。
+    """这一页是不是「全是字的字墙页」:唯一判定与阈值均在 plan.py(html_fig_check / nofig_verdict / NOFIG_MAX)。
     是 ⇒ (字数, 图数);不是 / 读不到 ⇒ None。纯函数(只读那一个文件)。
-    ⭐ 1012(负责人对示例-选品:「这个方案板做的可视化几乎为0…全部打回去重做」):那两页是 Markdown 直接转的网页,
-      `publish` 的提示被 `| grep` 滤掉,`ask --deep` 不看页面 ⇒ 一路全绿。
-    ⚠ 表格不算图(那两页正是大宽表);以图为主的对照页 / 快审页(有 <img> / <svg>)不归这条管。"""
+    ⭐ 1012(负责人对示例-选品:「这个方案板做的可视化几乎为0…全部打回去重做」);12-10 合并进 plan.py 同一口径、不再豁免 plan.py 出的页。"""
     try:
         h = _read_board_path(path, errors="replace")
     except (OSError, TypeError):
         return None
-    if 'content="plan.py"' in h[:4000]:
-        return None
-    vis = len(re.findall(r"<(?:img|svg|canvas|video|picture)\b", h, re.I))
-    txt = re.sub(r"(?is)<(script|style)\b.*?</\1>", "", h)
-    txt = re.sub(r"(?s)<!--.*?-->", "", txt)
-    n = len(re.sub(r"\s+", "", re.sub(r"<[^>]+>", "", txt)))
-    return (n, vis) if (vis == 0 and n > _WALL_MIN_CHARS) else None
+    verdict, st = _board_plan_module().html_fig_check(h)
+    return (st["chars"], st["figs"]) if verdict == "page-nofig" else None
 
 
 _WALL_HOWTO = ("写一份短 Markdown 草稿,让方案板工具出页面(结论在最前、图和对照表是现成零件、要他定的题就地可点):\n"
@@ -7626,7 +7615,7 @@ def _ask_deep_problem(deep, deep_why, local=None, report=None):
     if _LOCAL_URL_RE.match(str(deep).strip()):
         _wall = _page_wall_of_text(local(str(deep).strip()))
         if _wall:
-            problem = ("--deep 指的那一页全是字:%d 字、一张图都没有,也不是方案板工具出的 —— 他点开只能从头读到尾"
+            problem = ("--deep 指的那一页全是字:%d 字、一张图都没有 —— 他点开只能从头读到尾"
                     "(负责人 10-12:「可视化几乎为0…全部打回去重做」)。\n   ⇒ %s" % (_wall[0], _WALL_HOWTO))
             if report is None:
                 return problem
@@ -7672,8 +7661,15 @@ def _why_fold_preview(why):
 @lru_cache(maxsize=1)
 def _board_plan_module():
     import importlib.util
-    spec = importlib.util.spec_from_file_location("_plan_for_board", Path(__file__).with_name("plan.py"))
+    plan_path = Path(__file__).with_name("plan.py").resolve()
+    existing = sys.modules.get("plan")
+    if existing is not None and getattr(existing, "__file__", None):
+        if Path(existing.__file__).resolve() == plan_path:
+            return existing
+    spec = importlib.util.spec_from_file_location("plan", plan_path)
     module = importlib.util.module_from_spec(spec)
+    if "plan" not in sys.modules:
+        sys.modules["plan"] = module
     spec.loader.exec_module(module)
     return module
 
@@ -18582,6 +18578,72 @@ def _ask_body_problem(why, how, report=None, *, shortened=None):
     return None
 
 
+# ⭐ 12-10 bad-1210b2(负责人 17:27 原话:「干脆不要搞展开全文了，你这个状态板上的所有事情全部给我讲清楚不就好了吗？
+#   真的需要展开全文，你给我放一个方案版」;截图同句在背景与不定会卡住里各写一遍):
+#   ① 同一句话在多个栏重复 ⇒ 拒挂(全机 90 张未收卡回放 0 误伤,截图原卡 1/1 命中)。
+#   ② 卡上露出的正文(背景 + 前因后果 + 建议 + 怎么做,去空白)超过 plan.ask_body_limit() ⇒ 拒挂并要求放方案页
+#      (全机 90 张未收卡回放超 800 字 5 张:4 张长背景卡全为真问题,1 张 --to 发消息原文不能挪进方案页)。
+ASK_FIELD_DUP_MIN = 6   # 依据: 归一后 ≥6 字的句子在两个以上栏相同才判重复,避免短词误伤
+_ASK_FIELD_DUP_TRANS = str.maketrans({
+    "，": ",", "。": ".", "；": ";", "：": ":", "！": "!", "？": "?",
+    "（": "(", "）": ")", "【": "[", "】": "]", "“": '"', "”": '"',
+    "‘": "'", "’": "'", "、": ",", "～": "~", "－": "-", "—": "-",
+})
+_ASK_FIELD_DUP_SPLIT = re.compile(r"[。；;\n]+")
+_ASK_FIELD_DUP_TAIL = re.compile(r"[。；;！？!?,，:：.、…\-—~～]+$")
+
+
+def _ask_field_norm_sentence(text):
+    """按全半角标点、去空白、去句末标点归一单个句子。纯函数。"""
+    import unicodedata as _ud
+    s = _ud.normalize("NFKC", str(text or "")).translate(_ASK_FIELD_DUP_TRANS)
+    s = re.sub(r"\s+", "", s)
+    return _ASK_FIELD_DUP_TAIL.sub("", s)
+
+
+def _ask_field_dup_problem(texts=None, cost=None, why=None, rec=None, how=None, opts=None):
+    """同一句话(归一后 ≥ ASK_FIELD_DUP_MIN 字)在卡的 ≥2 个栏里重复 ⇒ 一句报错;否则 None。纯函数。"""
+    fields = (
+        ("背景(--text)", texts or ()),
+        ("不决定会卡住什么(--cost)", (cost,) if cost else ()),
+        ("前因后果(--why)", (why,) if why else ()),
+        ("建议(--rec)", (rec,) if rec else ()),
+        ("批了以后怎么做(--how)", _ask_how_items(how)),
+        ("选项说明(--opt)", [str(o).partition("|")[2] for o in (opts or ()) if "|" in str(o)]),
+    )
+    by_sent = {}
+    for label, chunks in fields:
+        seen = set()
+        for chunk in chunks:
+            for part in _ASK_FIELD_DUP_SPLIT.split(str(chunk or "")):
+                norm = _ask_field_norm_sentence(part)
+                if len(norm) >= ASK_FIELD_DUP_MIN and norm not in seen:
+                    seen.add(norm)
+                    by_sent.setdefault(norm, []).append((label, part.strip()))
+    dups = [(locs[0][1], [lbl for lbl, _ in locs]) for locs in by_sent.values() if len(locs) >= 2]
+    if not dups:
+        return None
+    detail = "；".join("「%s」同时出现在 %s" % (sent, " 与 ".join(cols)) for sent, cols in dups[:3])
+    return ("同一句话在卡的多个栏里重复写：%s。\n"
+            "   ⇒ 每栏只写这一栏该说的，把重复的那句删掉只留在一栏。" % detail)
+
+
+def _ask_body_too_long_problem(texts=None, why=None, rec=None, how=None, to=None):
+    """卡上露出的正文(背景 + 前因后果 + 建议 + 怎么做,去空白)超过 plan.ask_body_limit() ⇒ 一句报错;否则 None。
+    --to 稿卡的 --text 是「请你过目的原文」(发消息闸按它逐字核对,不能挪进方案页),不计作「背景」。纯函数。"""
+    pl = _board_plan_module()
+    limit = pl.ask_body_limit()
+    bg = "" if to else "".join(str(x or "") for x in (texts or ()))
+    how_txt = "".join(_ask_how_items(how))
+    total = pl.nchars(bg) + pl.nchars(str(why or "")) + pl.nchars(str(rec or "")) + pl.nchars(how_txt)
+    if total <= limit:
+        return None
+    return ("卡上露出的正文有 %d 字，超过上限 %d 字 —— 负责人不要卡上「展开全文」，长的部分放方案页。\n"
+            "   ⇒ 卡上留结论和要他定的，长文用 `python3 ~/.claude/scripts/plan.py render 草稿.md -o 方案.html` 出页、"
+            "`board.py publish` 拿链接，ask 加 `--deep <链接> --deep-why \"点进去能看到什么\"`。"
+            % (total, limit))
+
+
 def _ask_soft_hints(q, why, how, deep):
     """只提醒不拦的一条(1114 只 AI 懂的词;带 --deep 没写 --how 1115 起改成拒写,见 _ask_deep_how_problem):[(记号, 一行提示)]。纯函数。"""
     out = []
@@ -25346,6 +25408,14 @@ def cmd_ask(a):
     _tx_err = _ask_text_problem(_texts)
     if _tx_err:
         checks.add("text-url", "%s\n   ⇒ 什么都没写。" % _tx_err)
+    _fdup = _ask_field_dup_problem(texts=_texts, cost=a.cost, why=getattr(a, "why", None),
+                                   rec=a.rec, how=getattr(a, "how", None), opts=a.opt)
+    if _fdup:
+        checks.add("ask-field-dup", "%s\n   ⇒ 什么都没写。" % _fdup)
+    _blong = _ask_body_too_long_problem(texts=_texts, why=getattr(a, "why", None),
+                                        rec=a.rec, how=getattr(a, "how", None), to=_to)
+    if _blong:
+        checks.add("ask-body-long", "%s\n   ⇒ 什么都没写。" % _blong)
     _, _imgs = _card_imgs_prepare(getattr(a, "img", None), report=checks.add, opts=a.opt if image_opts else ())
     if image_opts:
         checks.add("image-choice-coverage", _ask_image_choice_problem(
@@ -28341,7 +28411,7 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False, text_only=No
     print("✓ 已发布 → %s" % url)
     _wall = None if is_pdf else _page_wall_of_text(path)
     if _wall and not os.path.basename(path).endswith("-留档.html"):
-        print("⚠ 这一页全是字:%d 字、一张图都没有,也不是方案板工具出的。要给他看的话,`ask --deep` 挂卡时会被拒。\n   ⇒ %s"
+        print("⚠ 这一页全是字:%d 字、一张图都没有。要给他看的话,`ask --deep` 挂卡时会被拒。\n   ⇒ %s"
               % (_wall[0], _WALL_HOWTO))
     if _fig_hint:
         print(_fig_hint)
@@ -33597,18 +33667,22 @@ def cmd_selftest():
         d = _tf.mkdtemp(prefix="wall-")
         def w(name, body):
             f = os.path.join(d, name); open(f, "w", encoding="utf-8").write(body); return f
-        long_ = "字" * 700
+        lim = _board_plan_module().NOFIG_MAX
+        long_ = "字" * (lim + 50)
         wall = w("a.html", "<html><body><table><tr><td>%s</td></tr></table><style>.x{}</style></body></html>" % long_)
         img = w("b.html", "<html><body><p>%s</p><img src='a.png'></body></html>" % long_)
-        plan = w("c.html", '<html><head><meta name="generator" content="plan.py"></head><body>%s</body></html>' % long_)
+        plan_nofig = w("c.html", '<html><head><meta name="generator" content="plan.py"></head><body><p>%s</p></body></html>' % long_)
+        plan_fig = w("cf.html", '<html><head><meta name="generator" content="plan.py"></head><body><svg viewBox="0 0 100 40"></svg><p>%s</p></body></html>' % long_)
         short = w("d.html", "<html><body><p>%s</p></body></html>" % ("字" * 300))
         css = w("e.html", "<html><body><style>%s</style><script>%s</script><p>短</p></body></html>" % (long_, long_))
-        g = [_page_wall_of_text(x) for x in (wall, img, plan, short, css, os.path.join(d, "none.html"), None)]
+        g = [_page_wall_of_text(x) for x in (wall, img, plan_nofig, plan_fig, short, css, os.path.join(d, "none.html"), None)]
         e = (_ask_deep_problem(_DU, "看什么", local=lambda u: wall), _ask_deep_problem(_DU, "看什么", local=lambda u: img),
-             _ask_deep_problem(_DU, "看什么", local=lambda u: plan), _ask_deep_problem("https://example.com/a", "看什么", local=lambda u: wall))
+             _ask_deep_problem(_DU, "看什么", local=lambda u: plan_nofig), _ask_deep_problem(_DU, "看什么", local=lambda u: plan_fig),
+             _ask_deep_problem("https://example.com/a", "看什么", local=lambda u: wall))
         shutil.rmtree(d, ignore_errors=True)
-        return (g[0] == (700, 0) and g[1:] == [None] * 6 and bool(e[0]) and "plan.py render" in e[0]
-                and e[1] is None and e[2] is None and bool(e[3]) and "外部网址" in e[3]), (g, [bool(x) for x in e])
+        return (g[0] == (lim + 50, 0) and g[1] is None and g[2] == (lim + 50, 0) and g[3:] == [None] * 5
+                and bool(e[0]) and "plan.py render" in e[0]
+                and e[1] is None and bool(e[2]) and e[3] is None and bool(e[4]) and "外部网址" in e[4]), (g, [bool(x) for x in e])
 
     def _c_local_urls():
         g = _local_urls("方案板:%s，带截图" % _DU, "按 https://example.invalid/install.md 安装", None, "板在 http://localhost:8777/a.html")
@@ -38224,8 +38298,8 @@ console.log(JSON.stringify(out));
             ("不拼 innerHTML", "innerHTML" not in fn and "insertAdjacentHTML" not in fn),
             ("⭐ 没开工的分两种:带 data-after 的算在等,什么都不带的单列", "if (f.st === 'todo') {" in code and "if (f.after) {" in code
              and "it.chip = '没写在等谁'; it.hot = true; idle.push(it); return;" in code
-             # 1110:写了 data-wait-for 的没开工行算在等,判在「没写在等谁」之前
-             and 0 <= code.find("if (f.waitFor) { it.chip = '在等 ' + f.waitFor.slice(0, 24); waiting.push(it); return; }")
+             # 1110:写了 data-wait-for 的没开工行算在等,判在「没写在等谁」之前;12-10 撤掉 24 字截断
+             and 0 <= code.find("if (f.waitFor) { it.chip = '在等 ' + f.waitFor; waiting.push(it); return; }")
              < code.find("it.chip = '没写在等谁'; it.hot = true; idle.push(it); return;")),
             # 1021:长期看着(watch)本来就是定了日子才做的(每周复查要攒一周的数),写明日子是为了让他看得见 ⇒ 只在 watch 那几行里许用预计日;
             #   卡着 / 没开工的照旧 ⛔ 不写「排到几号」(10-13 负责人:能做的就该立刻做)
@@ -38270,7 +38344,8 @@ console.log(JSON.stringify(out));
             ("长期看着的显示观察到哪天", "observationUntil(f)" in code and "定在" not in code and "' 做'" not in code),
             ("1113 待验收:首屏保留在推进,不画做完", "[[b1, b3, bExternal], [b4]]" in code and "[b2, b4]" not in code),   # 1114 第 3 步:验收块并进 b1
             # 1020 负责人:「跳转到下方以后…那个字还是收起的,我还要再点一次展开」「标题…应该先写结论,再写我当时的原话」
-            ("跳到一行就把它收起的段全展开", bool(re.search(r"function jumpToRow\(row\) \{[\s\S]{0,1200}?querySelectorAll\('\.tame-more'\)[\s\S]{0,200}?m\.click\(\)", _kit_js))),
+            # 12-10 bad-1210b2:负责人拍板不要「展开全文」,tameAll 已不再收折段落,jumpToRow 保持存在即可
+            ("跳到一行函数存在", "function jumpToRow(row) {" in _kit_js),
             ("做完的行结论在前、原话退成灰字", "t.insertBefore(r, t.firstChild);" in _kit_js and "    doneResFirst();\n" in _kit_js
                  and '.crow .txt.res-first > b::before,.crow .txt.sum-first > b::before{content:"你当时说:"}' in css),
             ("1113 待验收:台账保留人话总结,首屏不画做完", "hd.classList.add('rsum'); hd.textContent = sm;" in _kit_js and "block('done'" not in code),
@@ -38280,9 +38355,9 @@ console.log(JSON.stringify(out));
             ("有更新自己换上:不摆点此刷新按钮;停手 4 秒、不在输入框里才换;换上后按视口顶那张卡对回去",
                  "点此刷新" not in _kit_js and "updPending = true;" in _kit_js and "editingNow() || Date.now() - lastAct < UPD_IDLE" in _kit_js
                  and "history.scrollRestoration = 'manual'" in _kit_js and "if (Date.now() - lastAct > UPD_IDLE) reloadIfChanged" in _kit_js),
-            ("大卡背景一个按钮全部展开成全文,不再一段一个「全文」;没写要他答什么的先说一句",
-                 "ol.hidden = true;" in _kit_js and "classList.add('vz-open')" not in _kit_js and "这张卡没写要你答什么" in _kit_js
-                 and "button.vz-rest-h{" in css),
+            # 12-10 bad-1210b2:负责人拍板不要「展开全文」,vzBig 不再把六段以上大卡背景收折隐藏
+            ("大卡背景全文直接显示,不再收折成折叠按钮",
+                 "ol.hidden = true;" not in _kit_js and "classList.add('vz-open')" not in _kit_js),
             ("台账里不再叠区头 / 动过的那排 / 唯一一张卡的卡头", ".fsx-ledger .fsx-trim,.fsx-ledger > .zone,.fsx-ledger > .rtoday{display:none !important}" in css
                  and "if (ledCards.length === 1)" in code and ":scope > .body > .top, :scope > .ack" in code)) if not v]
         return not bad, ("对不上:" + "、".join(bad)) if bad else ""
@@ -38313,18 +38388,16 @@ console.log(JSON.stringify(out));
         i2 = _kit_js.find("\n  function hideDupLede() {")
         hd = _kit_js[i2:_kit_js.find("\n  function tameAll() {", i2)] if i2 >= 0 else ""
         ta = _kit_js[_kit_js.find("\n  function tameAll() {"):]
+        ta_body = ta.split("\n  }\n", 1)[0]
         w8 = "清理:① 删插件和它开会话时的后台同步,每个会话常驻约 43 MB,摘要还在花你的额度;② 关掉两个从没用过的连接器;③ 删示例业务仓里 0 次调用的插件和 24 条残留登记;④ 把记忆卡提交备份"
         p8, pshort = _why_fold_preview(w8), _why_fold_preview("短")
         p1 = _why_fold_preview("当时定好等新加坡迁完再定放哪台。" + "后面还有字" * 30)
         p2 = _why_fold_preview("第②条已经改了。" + "后面还有字" * 30)      # 只有一个圈号 ⇒ 不当清单
         p3 = _why_fold_preview("① 先做这个;② 再做那个。" + "后面还有字" * 30)   # 两项 ⇒ 还不算清单(门槛 3)
         bad = [k for k, v in (
-            ("kit 认 ①②③ 清单的函数在", bool(ns) and "if (idx.length < 3) return null;" in ns and "NUM_MARKS[want]" in ns),
-            ("tameBlock:清单 ⇒ 露开头一句、展开一项一行、链接照搬", "nums = segs ? null : numSegments(full)" in tb and "' 展开(共 ' + nums.items.length + ' 项)'" in tb
-                 and "classList.add('tame-num')" in tb and "el.querySelectorAll('a[href]')" in tb and "!segs && !nums && full.length - sum.length < 30" in tb),
             ("灰字与标题一字不差 ⇒ 不显示", "n(q) === n(l)" in hd and "l.hidden = true" in hd and ".lede[data-dup] { display: none; }" in css),
-            ("去重先于收折", ta.find("hideDupLede();") >= 0 and ta.find("hideDupLede();") < ta.find("tameBlock(")),
-            ("清单第一项不高亮", ".tame-num li:first-child { border-left-color: var(--line); }" in css),
+            # 12-10 bad-1210b2:负责人拍板不要「展开全文」,tameAll 不再调用 tameBlock 收折 .why/.res 等正文块
+            ("tameAll 去重但不收折正文", "hideDupLede();" in ta_body and "tameBlock(" not in ta_body),
             ("回显:清单 ⇒ 开头一句 + 共几项", bool(p8) and "共 4 项" in p8 and "「清理:" in p8 and "拆成几张卡" in p8),
             ("回显:≤90 字不收 ⇒ 不出声", pshort is None),
             ("回显:普通长段 ⇒ 第一句 + 剩几字", bool(p1) and "「当时定好等新加坡迁完再定放哪台。」" in p1 and "收进「展开」" in p1),
@@ -39546,9 +39619,9 @@ console.log(JSON.stringify([run({'data-ack':'nudge-generated'}),run({'data-ack':
         except ValueError:
             return False, "node: " + r.stderr[-300:]
         css = _kit.get("kit.css", "")
-        g = [d[0] == {"big": False, "noq": False}, d[1] == {"big": False, "noq": False}, d[2] == {"big": False, "noq": False},
-             d[3] == {"big": True, "noq": False}, d[4] == {"big": True, "noq": True},
-             ".vz-line .vz-full{white-space:pre-line;display:block}" in css and ".vz-act-h > a{flex:1 1 100%" in css]
+        # 12-10 bad-1210b2:负责人拍板不要「展开全文」,六段以上大卡不再收折成 .vz-big / .vz-noq
+        g = [x == {"big": False, "noq": False} for x in d] + [
+             ".vz-act-h > a{flex:1 1 100%" in css]
         return all(g), "got=%s node=%s" % (g, d)
 
     def _l19_say():
@@ -41876,7 +41949,7 @@ YOURS_ORDER.push(accept);
             return ("企业微信调研" not in rows and any(x["t"] == "企业微信调研" and x["red"] for x in dd["queued"])), str(dd["queued"])
         if which == "long-after":
             row = next((x for x in dd["queued"] if x["t"] == "排在长标题之后"), {})
-            return row.get("m") == "排在「你说：涨价跑成固定流程…」后面，那件还卡着", str(row)
+            return row.get("m") == "排在「你说：涨价跑成固定流程（某店乙 价格豁免已开放商家自助申请）」后面，那件还卡着", str(row)
         if which == "summary":
             row = next((x for x in dd["doing"] if x["t"] == "任务板周报"), {})
             st, ack, attrs, title = rs[0]
@@ -46199,15 +46272,12 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
     fails += (not ok)
     cases.append((ok, "adopt", "⭐⭐ 别的工作目录里的本板副本:纯旧快照放行并接回 · 盖戳后改过的拦 · 比正本新的拦(0921 iOS 面板 36 分钟没刷新)", _snd))
 
-    # ⭐ 0921:kit 显示层的可读性处理 —— JS 跑不了,钉结构:三类块都收 · 散写的也收 · 两种大方向类名都认 · 加粗超 2 处去粗
+    # ⭐ 12-10 bad-1210b2:负责人拍板不要「展开全文」,tameAll 保留去重、散写包装、链接可点,不再调用 tameBlock 收折 .why/.res/.northstar
     _kj2 = _kit.get("kit.js", "")
-    ok = all(x in _kj2 for x in ("function tameAll", ".crow .txt > .why", "wrapLoose(t)", "'.northstar, .north').forEach(function (e) { tameBlock",   # ⚠ 钉到这一行:同一串字在找锚点那行也有(0921 变异没咬才发现)
-                                  
-                                  "querySelectorAll('b, strong').length > 2", "logSegments(full)"))
-    # ⛔ 0921 负责人截图:展开后第一句没藏住、全文又整段出一遍(CSS 的 display 盖掉了 [hidden])—— 钉住那条隐藏规则
-    ok = ok and (".tame-sum[hidden] { display: none; }" in _kit.get("kit.css", "") and ".tame-full[hidden] { display: none; }" in _kit.get("kit.css", ""))
+    _ta2 = _kj2.split("function tameAll()", 1)[-1].split("\n  }\n", 1)[0]
+    ok = ("function tameAll" in _kj2 and "wrapLoose(t)" in _ta2 and "linkifyBare();" in _ta2 and "tameBlock(" not in _ta2)
     fails += (not ok)
-    cases.append((ok, "yours", "⭐⭐ kit 显示层保证可读:长块只露第一句 · 流水账只露最新一段 · 散写文字也收 · 到处加粗就去粗(0921 负责人截图)", ""))
+    cases.append((ok, "yours", "⭐⭐ kit 显示层不再收折正文:tameAll 保留 wrapLoose/linkifyBare,撤掉 tameBlock 对长块收折(12-10 负责人原话)", ""))
 
     # ⭐ 0921:「要你的」区头 N 由 touch 按真卡数写(占位卡不算)。两侧:写错的要改对 · 本来对的原样不动。
     _yz = ('<div class="zone"><h2>要你的</h2><span class="n">%s 件</span></div>\n%s\n'

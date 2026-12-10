@@ -525,21 +525,7 @@
       Array.prototype.forEach.call(txtEl.childNodes, function (nd) {
         if (nd.nodeType === 3 && nd.nextSibling && nd.nextSibling.classList && nd.nextSibling.classList.contains('res')) nd.nodeValue = nd.nodeValue.replace(/\s*[—–]+\s*$/, ' ');
       });
-      // ㊴ 第 7 条:标题(他的原话)太长 ⇒ 露在外面只放**第一整句**,后面折起来,给一个看得见的「展开全文」。
-      //   ⛔ 0914 负责人看总控提醒卡:「至少要把一句话放完…不要用这种三个点,后面的话让我自己猜」⇒ 不截断、不用「…」、不靠他猜能点。
-      //   只拆纯文本标题;文字仍在 DOM 里(搜索与已读指纹照旧);第一句找不到或本身就长 ⇒ 整句放完、不拆。
-      if (tb1 && !tb1.querySelector('.rtl-rest') && tb1.childNodes.length === 1 && tb1.firstChild.nodeType === 3) {
-        var full = tb1.firstChild.nodeValue, cut = -1, mm2 = /[。；！？;!?]/g, hit2;
-        while ((hit2 = mm2.exec(full))) { if (hit2.index >= 8) { cut = hit2.index + 1; break; } }
-        if (full.length > 40 && cut > 0 && cut <= 60 && full.length - cut >= 6) {
-          tb1.textContent = '';
-          var h1 = document.createElement('span'); h1.textContent = full.slice(0, cut);
-          var h2 = document.createElement('span'); h2.classList.add('rtl-rest'); h2.textContent = full.slice(cut); h2.hidden = true;
-          var tg2 = document.createElement('a'); tg2.classList.add('rtl-more'); tg2.href = '#'; tg2.textContent = ' 展开全文';
-          tg2.addEventListener('click', function (ev) { ev.preventDefault(); h2.hidden = !h2.hidden; tg2.textContent = h2.hidden ? ' 展开全文' : ' 收起'; });
-          tb1.appendChild(h1); tb1.appendChild(h2); tb1.appendChild(tg2);
-        }
-      }
+      // 12-10 bad-1210b1:负责人拍板行标题全文直接显示，不再按首句折叠或出「展开全文」。
       // 原需求:露在外面的结论也分行 —— 结论里有「;」或 ①② 且较长 ⇒ 每段一行(只改显示,只在标签深度 0 处切)
       var resEl = txtEl.querySelector('.res');
       if (resEl && !resEl.querySelector('.rline')) {
@@ -871,6 +857,7 @@
   //   原行只是藏起来(display:none),搜索照样搜得到;lint 读的是源文件,不受影响。
   var VZ_STEP = /^(起始界面|起点|怎么做|等多久|结果怎么给我|结果)/;
   // 12-09 #b7e3：保留旧卡原文和复制按钮，移动现有节点；重新生成文字会丢段落和复制内容。
+  // 12-10 bad-1210b1：负责人拍板去掉裁剪与「展开全文」，卡上原文整段直接显示。
   function vzAskText(checks) {
     var top = checks.parentElement;
     var texts = top.querySelectorAll(':scope > .otext:not(.ocopy)');
@@ -879,27 +866,6 @@
     if (images) top.insertBefore(images, checks);
     Array.prototype.forEach.call(texts, function (text) {
       top.insertBefore(text, checks);
-      var blocks = text.querySelectorAll(':scope > .otext-b');
-      if (!blocks.length) return;
-      // 12-09 冷读：整段原文把选项推出手机首屏。原节点留在卡上，复制仍读全文。
-      var preview = document.createElement('div'); preview.classList.add('otext-preview');
-      text.insertBefore(preview, blocks[0]);
-      Array.prototype.forEach.call(blocks, function (block) { preview.appendChild(block); });
-      var toggle = document.createElement('button'); toggle.type = 'button'; toggle.classList.add('otext-expand');
-      toggle.textContent = '展开全文'; toggle.setAttribute('aria-expanded', 'false');
-      text.appendChild(toggle);
-      function refresh() {
-        // 末尾的内边距被裁掉时，短原文仍不需要展开按钮。
-        toggle.hidden = !preview.hasAttribute('data-expanded') && preview.scrollHeight <= preview.clientHeight + 9;
-      }
-      toggle.addEventListener('click', function () {
-        var expanded = preview.toggleAttribute('data-expanded');
-        toggle.setAttribute('aria-expanded', String(expanded));
-        toggle.textContent = expanded ? '收起全文' : '展开全文';
-        refresh();
-      });
-      refresh();
-      if (typeof ResizeObserver === 'function') new ResizeObserver(refresh).observe(preview);
     });
   }
   function vzAskStep(text, i) {
@@ -966,12 +932,12 @@
       var h = document.createElement('div'); h.classList.add('vz-a-h'); h.textContent = opts ? '☑ 要你选一个' : (isDo ? '✋ 要你动手 · 做完点「做完了」' : '✋ 要你复制下面这段'); box.appendChild(h);
       var meta2 = document.createElement('div'); meta2.classList.add('vz-meta');
       // ⛔ 0922 第一版从全卡文字里抠「约 N 分钟」当耗时,抠到了正文里一句无关的话 —— 靠文字猜必错;要花多久在「等多久」那一步里
-      rows.forEach(function (r) { if (lab(r) === '不决定会卡住什么') { var c4 = document.createElement('span'); c4.classList.add('vz-chip'); c4.classList.add('warn'); c4.textContent = '不定会卡住:' + firstSentence(((r.querySelector('.res') || r.querySelector('.txt')).textContent || ''), 34); meta2.appendChild(c4); r.style.display = 'none'; } });
+      rows.forEach(function (r) { if (lab(r) === '不决定会卡住什么') { var c4 = document.createElement('span'); c4.classList.add('vz-chip'); c4.classList.add('warn'); var whyNode = r.querySelector('.res') || r.querySelector('.txt'); var whyTxt = (whyNode.textContent || '').replace(/^不决定会卡住什么[:：\s]*/, '').replace(/\s+/g, ' ').trim(); c4.textContent = '不定会卡住:' + whyTxt; meta2.appendChild(c4); r.style.display = 'none'; } });
       if (meta2.childNodes.length) box.appendChild(meta2);
       if (steps.length) {
         var sw = document.createElement('div'); sw.classList.add('vz-steps');
         steps.forEach(function (r, i) { var st = document.createElement('div'); st.classList.add('vz-step'); var em = document.createElement('em'); em.textContent = String(i + 1); st.appendChild(em);
-          st.appendChild(document.createTextNode(firstSentence(r.querySelector('.txt').textContent.replace(VZ_STEP, '').replace(/^[:：\s]+/, ''), 60))); st.title = r.querySelector('.txt').textContent.trim(); sw.appendChild(st); r.style.display = 'none'; });
+          st.appendChild(document.createTextNode(r.querySelector('.txt').textContent.replace(VZ_STEP, '').replace(/^[:：\s]+/, '').replace(/\s+/g, ' ').trim())); st.title = r.querySelector('.txt').textContent.trim(); sw.appendChild(st); r.style.display = 'none'; });
         box.appendChild(sw);
       }
       if (stepRow) {
@@ -1002,64 +968,8 @@
   //   问题只从卡上已有的句子里挑(以 ?/? 结尾的那句),作者不用多写;没挑出来就只做压行,不硬造问题。
   var VZ_CIRC = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳';
   function vzBig(card, checks, rows, lab) {
-    // ⭐ 1119 负责人(bad case):机器卡每一行就是要他看的那件事,没有「背景」⇒ 不收成「背景 N 段」、不挂「这张卡没写要你答什么」。
-    //   ⚠ 正则就地写(ANS_MACHINE 声明在后面,vzAsks 若早于它跑会读到 undefined、整段被 try 吞掉)
-    if (/^(stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-|yours-empty)/.test(card.getAttribute('data-ack') || '')) return;
-    var vis = rows.filter(function (r) { return r.style.display !== 'none' && lab(r) !== '选一个' && !r.querySelector('.opts'); });
-    if (vis.length < 6) return;
-    var qs = [];
-    // 卡上没有「选一个」时,标题里的问句就是头一问(上架卡:「要不要单拉一条『上架』常驻线?」)
-    if (!card.querySelector('.opts')) { var hq = ((card.querySelector('h2.q') || {}).textContent || '').match(/^[^？?]{4,}[？?]/); if (hq) qs.push(hq[0].trim()); }
-    vis.forEach(function (r) {
-      var t = (r.querySelector('.txt').textContent || '').replace(/\s+/g, ' ');
-      var add = function (q) { q = q.replace(/^[\s:：·,，;；]+/, '').replace(/[;；。\s]+$/, '').trim(); if (q.length >= 4 && qs.indexOf(q) < 0) qs.push(q); };
-      // ① 「要你定 / 要你拍 / 要你选 / 等你定」后面跟着的 ①②③ 分项,各算一问 —— 真实大卡(09-21 上架卡)要他定的四件全是这种写法,一个问号都没有
-      //    「还没定 / 待定:a、b」没有圈号 ⇒ 整段原话算一问(同一张上架卡:「还没定:线怎么拉、样板那 10 个品用哪批货」)
-      var reMk = /(要你定|要你拍|要你选|等你定|等你拍|还没定|待定)[^：:。（(]{0,8}[：:]/g, mk;
-      while ((mk = reMk.exec(t))) {
-        var tail = t.slice(mk.index + mk[0].length).split(/。/)[0];
-        var items = tail.split(/(?=[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳])/).filter(function (x) { return /^[①-⑳]/.test(x); });
-        if (items.length) items.forEach(function (x) { add(x.replace(/^[①-⑳]\s*/, '').split(/[；;]/)[0]); });
-        else { var pre = t.slice(0, mk.index).split(/[：:；;。，,]/).pop().replace(/^[\s①-⑳·]+/, '');   // 「⑤ 分工待定:」⇒ 带上「分工」
-          add(pre + mk[1] + ':' + tail.split(/[；;]/)[0]); }   // ⛔ 不按顿号 / 逗号拆:「分工待定:关键词、商详谁主做」一拆就丢了「关键词」、意思变了(0923 夹具实撞)——整段原话算一问
-      }
-      // ② 以问号结尾的句子
-      (t.match(/[^。；;！!？?]{4,}[？?]/g) || []).forEach(add);
-    });
-    var box = document.createElement('div'); box.classList.add('vz-big');
-    if (qs.length) {
-      var h = document.createElement('div'); h.classList.add('vz-a-h'); h.textContent = '要你答的 ' + qs.length + ' 问(在聊天里说「问1 …」就能对上)'; box.appendChild(h);
-      qs.slice(0, 12).forEach(function (q, i) { var d = document.createElement('div'); d.classList.add('vz-q'); var b = document.createElement('b'); b.textContent = '问' + (i + 1) + ' '; d.appendChild(b); d.appendChild(document.createTextNode(q)); box.appendChild(d); });
-    }
-    // ⭐⭐ 1020 晚 负责人(看 AI平台-总控一张 8 段的卡):「每个东西都要我点开全文,那我怎么可能每个东西都有空去点开全文呢?」
-    //   ⇒ 背景整体收成一个按钮,一点全部展开成全文(不再一段一个「全文」);卡上没挑出任何要他答的 ⇒ 先说一句「这张卡没写要你答什么」。
-    if (!qs.length && !card.querySelector('.opts') && card.getAttribute('data-accept') !== '1') {   // 1119:验收 / 回答 / 小修卡要他点的在卡顶,不挂这句
-      var nq = document.createElement('div'); nq.classList.add('vz-noq'); nq.textContent = '这张卡没写要你答什么 —— 下面只是背景,可以先跳过'; box.appendChild(nq);
-    }
-    var rh = document.createElement('button'); rh.type = 'button'; rh.classList.add('vz-rest-h');
-    var rhLab = '背景 ' + vis.length + ' 段 · 全部展开'; rh.textContent = rhLab; box.appendChild(rh);
-    var ol = document.createElement('div'); ol.classList.add('vz-lines'); ol.hidden = true;
-    rh.addEventListener('click', function (ev) { ev.preventDefault(); ol.hidden = !ol.hidden; rh.textContent = ol.hidden ? rhLab : '收起背景'; });
-    vis.forEach(function (r, i) {
-      var l = lab(r), body = (r.querySelector('.txt').textContent || '').replace(/\s+/g, ' ').replace(/^[·\s]+/, '');
-      if (l && body.indexOf(l) === 0) body = body.slice(l.length).replace(/^[\s:：]+/, '');
-      var line = document.createElement('div'); line.classList.add('vz-line');
-      var no = document.createElement('span'); no.classList.add('vz-no'); no.textContent = VZ_CIRC.charAt(i) || String(i + 1); line.appendChild(no);
-      if (l) { var lb = document.createElement('b'); lb.textContent = l.replace(/^🔴\s*/, '') + ' '; line.appendChild(lb); }
-      // ⛔⛔ 0923 负责人(经示例-上架线【急】):「这个事情需要直接扩展为全文,不需要再给我复制一份,然后再展示全文,这没有意义。」
-      //   第一版点「全文」是在下面另弹一个框、cloneNode 一份原行 —— ① 抄了一遍;② cloneNode 不带监听,框里的「展开(还有 N 字)」
-      //   一点就走 href="#" 跳回页顶,他两条路都看不到完整标题。⇒ 就在这一行原地换成全文(纯文字,不复制 DOM),再点收起。
-      var fullTxt = (function () { var c = r.querySelector('.txt').cloneNode(true);
-        Array.prototype.forEach.call(c.querySelectorAll('.tame-sum, .tame-more, .rtl-more, .xref-t'), function (x) { x.remove(); });
-        Array.prototype.forEach.call(c.querySelectorAll('br'), function (x) { x.replaceWith('\n'); });   // 原行里的换行照留(标题一行、说明一行)
-        var t2 = (c.textContent || '').replace(/[ \t\r\f\v]+/g, ' ').replace(/ *\n */g, '\n').replace(/^[·\s]+/, '');
-        if (l && t2.indexOf(l) === 0) t2 = t2.slice(l.length).replace(/^[\s:：]+/, '');
-        return t2.trim(); })();
-      var bodySpan = document.createElement('span'); bodySpan.classList.add('vz-full'); bodySpan.textContent = fullTxt; line.appendChild(bodySpan);   // 展开就是全文,不再一段一个「全文」
-      ol.appendChild(line); r.style.display = 'none';
-    });
-    box.appendChild(ol);
-    checks.insertBefore(box, checks.firstChild);
+    // 12-10 bad-1210b2:负责人拍板不要「展开全文」，六段以上大卡背景不再收折，全文直接显示。
+    return;
   }
   // ⭐⭐ 1006 负责人两句抱怨(状态板 v1.5):① 行很多,看不出今天哪几行动过;② 新一任接手后旧行原样挂着,分不清哪些是新一任确认过的。
   //   数全是 board.py touch 记在行上的(_rows_track_apply),作者一个字不填,这里只管画:
@@ -1137,7 +1047,7 @@
       if (tgt && tgt !== r) {
         var t = rowTitleText(tgt) || x;
         tg = document.createElement('a'); tg.classList.add('rafter'); tg.href = '#' + (tgt.id || '');
-        tg.textContent = '排在「' + (t.length > AFTER_CUT ? t.slice(0, AFTER_CUT) + '…' : t) + '」后面';
+        tg.textContent = '排在「' + t + '」后面';
         tg.title = '这一件排在「' + t + '」后面:那一件做完之前先不开工(点了跳到那一行)';
         tg.addEventListener('click', function (ev) { ev.preventDefault(); jumpToRow(tgt); });
       } else {
@@ -1192,7 +1102,7 @@
     hit.forEach(function (x, i) {
       var t = rowTitleText(x.r) || '(没写标题的行)', a = document.createElement('a'); a.classList.add('rtoday-i');
       a.href = '#' + (x.r.id || '');
-      a.textContent = t.length > TODAY_CUT ? t.slice(0, TODAY_CUT) + '…' : t;
+      a.textContent = t;
       a.title = t + '(今天 ' + String(x.t).slice(11, 16) + ' 动的,点了跳到这一行)';
       a.addEventListener('click', function (ev) { ev.preventDefault(); jumpToRow(x.r); });
       if (i >= TODAY_SHOW) a.hidden = true;
@@ -1763,7 +1673,7 @@
       var b = r.querySelector('.txt > b'), title = ((b && b.textContent) || r.textContent || '').trim();
       if (!r.id) r.id = 'bk-' + (r.getAttribute('data-rkey') || r.getAttribute('data-ack') || Math.random().toString(36).slice(2));
       items.push({ mine: youish, tier: 2, ord: 1e6, target: r, who: youish ? '你' : (fx.waitFor || '别的线'),
-                   text: title.slice(0, 60), days: fx.age,
+                   text: title, days: fx.age,
                    act: (fx.act && (fx.act.textContent || '').trim()) || (youish ? '点进去看要你做什么' : '') });
     });
     if (!items.length) { if (host) { host.textContent = ''; host.style.display = 'none'; } return; }
@@ -1799,11 +1709,11 @@
         setTimeout(function () { it.target.classList.remove('bk-flash'); }, 1600);
       });
       var w = document.createElement('span'); w.classList.add('bk-who');
-      w.textContent = it.mine ? '等你' : ('等' + String(it.who).slice(0, 14));
+      w.textContent = it.mine ? '等你' : ('等' + String(it.who));
       a.appendChild(w);
       var x = document.createElement('span'); x.classList.add('bk-text'); x.textContent = it.text; a.appendChild(x);
       if (it.days) { var d = document.createElement('span'); d.classList.add('bk-age'); d.textContent = '挂了 ' + it.days + ' 天'; a.appendChild(d); }
-      if (it.act) { var ac = document.createElement('span'); ac.classList.add('bk-act'); ac.textContent = it.act.slice(0, 48); a.appendChild(ac); }
+      if (it.act) { var ac = document.createElement('span'); ac.classList.add('bk-act'); ac.textContent = it.act; a.appendChild(ac); }
       host.appendChild(a);
     });
   }
@@ -2278,15 +2188,10 @@
       if (t.closest('details:not([open])')) return;
       wrapLoose(t);
     });
-    document.querySelectorAll('.crow .txt > .tame-loose').forEach(function (e) { tameBlock(e, TAME_MAX); });
-    document.querySelectorAll('.crow .txt > .why, .crow .txt > .res, .crow .txt > .act, .crow .txt > .sub2').forEach(function (e) { tameBlock(e, TAME_MAX); });
-    document.querySelectorAll('.lede').forEach(function (e) { tameBlock(e, TAME_MAX + 30); });   // 卡外的说明段也算(0921 Handoff 板漏网一个)
-    // ⚠ 「大方向」框有两种写法:13 块板里 10 块 `.northstar`、3 块 `.north`(cc控制 / 记忆助手 / 总控,0921 实查)
-    document.querySelectorAll('.northstar, .north').forEach(function (e) { tameBlock(e, TAME_MAX + 30); });
-    document.querySelectorAll('.crow .txt:not(.res-first):not(.sum-first) > b').forEach(function (e) {   // 行标题(含机器提醒卡里整句引用的原话);做完行的「你当时说」整句露出(1020 负责人:「这句话又没讲完」)
-      if ((e.textContent || '').length > 60) tameBlock(e, 60);
-    });
+    // 12-10 bad-1210b2:负责人拍板不要「展开全文」，.tame-loose/.why/.res/.act/.sub2/.lede/.northstar/.north 全文直接显示，不再调用 tameBlock 折叠。
+    // 12-10 bad-1210b1:行标题不再被 tameBlock 折叠，全文直接换行展示。
     linkifyBare();   // 1001:必须在收折之后(收折会按纯文字重建露出来的那一句),每次 tameAll 都跑,自己幂等
+    markPlanLinks();   // 1210 #d41d:要在 linkifyBare 之后,它新造的链接也要认
   }
 
   // ⭐ 1001 负责人(对总控线说):「你的状态板这个链接完全有问题,我没有办法点进方案板去看。」
@@ -2296,6 +2201,20 @@
   //   ⚠ 收折后露出来的那一句是按字数截的 ⇒ 网址可能被截掉一半:露出来的那半截照样可点,指向全文里以它开头的那个完整网址;
   //     全文里对不上的(截在了别处)不动 —— 半截网址点过去是 404,比点不动更糟。
   var URL_RE = /https?:\/\/[^\s<>"'，。；、）)】」』]+/g;
+  // ⭐ 1210 #d41d(负责人 19:02 验收卡上:「这个打开方案页…老是藏在这个字里,我老是看不到,我都不知道原来这里有个按键」):
+  //   「去哪看」里的方案页链接原来和正文同色同字号、只有下划线。凡是指向本机方案页(/proposals/)或文字就是「打开方案页」的链接,
+  //   一律改成按钮样子(.plan-btn,文字补「↗」);其余网址链接改成蓝色加粗,一眼看得出能点。幂等。
+  //   否过什么、为什么:⛔ 不改 board.py 写进板里的标记 —— 只改显示,已挂着的旧卡也立刻变。
+  function markPlanLinks() { try {
+    Array.prototype.forEach.call(document.querySelectorAll('a.autolink:not(.plan-btn)'), function (a) {
+      var h = a.getAttribute('href') || '', t = (a.textContent || '').trim();
+      if (t !== '打开方案页' && !/\/proposals\//.test(h)) return;
+      a.classList.add('plan-btn');
+      if (/^https?:\/\//.test(t)) a.textContent = '打开方案页';
+      if ((a.textContent || '').indexOf('↗') < 0) a.textContent = a.textContent.trim() + ' ↗';
+      a.target = '_blank'; a.rel = 'noopener';
+    });
+  } catch (e) {} }
   function linkifyBare() { try {
     var roots = document.querySelectorAll('.card, .crow, .lede, .northstar, .north');
     Array.prototype.forEach.call(roots, function (root) {
@@ -4303,7 +4222,7 @@
       if ((m = /日子 \S+ 过了 (\d+) 天没核|过了预计 (\d+) 天/.exec(String(it.chip || '')))) return ['red', '超期 ' + (m[1] || m[2]) + ' 天'];
       if (it.chase && /^等了 |没人追|没结果/.test(c0)) return ['red', c0];
       if (!c0 || /起点未核|原定|顺延|^在等 |^排在「|^观察到|^待处理$|^等(?!了)|^今天交|^上次动|^也等你|^子线在做|^已等|^已追/.test(c0)) return null;
-      return ['', c0.length > 18 ? Array.from(c0).slice(0, 17).join('') + '…' : c0];
+      return ['', c0];
     }
     function doneLike(s) { return /^(?:做完了|已做完|已完成|已结案|结案了|已经结案|已搁置|先搁着|你定了?(?:先)?(?:暂缓|搁置|不做)|按(?:你|负责人)\S{0,6}(?:决定|定的)\S{0,2}暂缓|你说(?:先)?(?:搁着|后面再谈|暂缓))/.test(s || ''); }
     function isAiWho(w, wf) { return /codex|claude|harness|子线|本线|^AI|AI平台/i.test(w || '') || /\S-\S/.test(w || '') || ((!w || w === '其它') && /codex|claude|子线|本线/i.test(wf || '')); }
@@ -4987,7 +4906,7 @@
     Array.prototype.forEach.call(c.querySelectorAll('.rtl-more, .tame-more, .tame-sum, .xref-t, .rbaton, .rafter, .rchat, .rack'), function (x) { x.remove(); });
     var t = (c.textContent || '').replace(/\s+/g, ' ').trim();
     var m = /^.{6,}?[。;；!！?？]/.exec(t); t = m ? m[0] : t;
-    return t.length > FS_CUT ? t.slice(0, FS_CUT) + '…' : t;
+    return t;
   }
   // ⭐⭐ 1207 「现在到哪」只认作者写的那一栏(负责人 12-07 15:2x 在示例-选品:「你这玩意能是你人能看的东西吗？」——
   //   首屏「最近的进展」每行下面那句是从行文字里按分数挑出来的一句,常和标题对不上:『游戏机两店所有款备货天数改 7 天』下面写『报告已入资产仓。』)。
@@ -5285,7 +5204,7 @@
       // ⭐ 1116 等外部总时长:叫过「换一条路」、次日还没处理 ⇒ 进「卡着的」、标红(见 stallOverdue);排在「没人追」前面(它更久)
       var sod = f.open ? stallOverdue(r, now) : null;
       if (sod !== null) { it.chip = '等了 ' + sod + ' 个工作日没结果'; it.hot = true; it.chase = true;
-        it.sub = '在等 ' + (r.getAttribute('data-wait-for') || '').slice(0, 30) + ' · 追过 ' + (parseInt(r.getAttribute('data-chase-n') || '0', 10) || 0) + ' 次'; waiting.push(it); return; }
+        it.sub = '在等 ' + (r.getAttribute('data-wait-for') || '') + ' · 追过 ' + (parseInt(r.getAttribute('data-chase-n') || '0', 10) || 0) + ' 次'; waiting.push(it); return; }
       // ⭐ 1113 等外部计时:叫过主人线、次日还没人追 ⇒ 不管是盯着还是卡着,都进「卡着的」、标红(见 chaseOverdue)
       var cod = f.open ? chaseOverdue(r, now, document) : null;
       if (cod !== null && his && f.you !== 'stuck') {
@@ -5295,7 +5214,7 @@
       // ⭐ 1119 过了预计、球在 AI 这边,叫过次日没处理 ⇒ 一行:卡在哪条线 · 过了预计 N 天(不贴现状、不加「N 天没核」)
       if (cod !== null && lateRow(r, now)) { it.chip = '卡在 ' + boardLineName() + ' · 过了预计 ' + cod + ' 天'; it.hot = true; it.chase = true; it.late = true; waiting.push(it); return; }
       if (cod !== null) { it.chip = '等了 ' + cod + ' 天没人追'; it.hot = true; it.chase = true;
-        it.sub = '在等 ' + (r.getAttribute('data-wait-for') || '').replace(/^\s*日子\s*[:：]\s*/, '日子:').slice(0, 30); waiting.push(it); return; }
+        it.sub = '在等 ' + (r.getAttribute('data-wait-for') || '').replace(/^\s*日子\s*[:：]\s*/, '日子:'); waiting.push(it); return; }
       // ⭐ 1116 板腐烂 7:第一句写着做完了、其实还挂着,连着 24 小时没拆 ⇒ 进「卡着的」、标红(见 doneFirstHours)
       var dfh = f.open ? doneFirstHours(r, now) : null;
       if (dfh !== null) { it.chip = '写着做完了其实还挂着 · ' + (dfh >= 48 ? Math.floor(dfh / 24) + ' 天' : dfh + ' 小时') + '没拆开'; it.hot = true; it.chase = true;
@@ -5312,7 +5231,7 @@
         it.chip = observationUntil(f) + (f.late ? ' · 已过 ' + f.late + ' 天' : '');
         if (his) it.chip += ' · 也等你';
         if (!his && /^等(?!到)/.test(f.waitFor)) {
-          it.chip += ' · ' + f.waitFor.slice(0, 24) + ' · ' + ago(mv);
+          it.chip += ' · ' + f.waitFor + ' · ' + ago(mv);
           it.ownSummary = true;
         }
         it.hot = !!f.late || !f.er; watch.push(it); return; }
@@ -5323,13 +5242,13 @@
       // ⭐ 1117 J6:观察中(等的日子没到)不进真卡着、折在块底;日子过了没核 ⇒ 真卡着、标红(见 isObserving / obsLateDays)
       if (isObserving(r, f)) { it.chip = observationUntil(f); obs.push(it); return; }
       var odl = obsLateDays(r, f);
-      if (odl) { it.chip = '日子 ' + f.er + ' 过了 ' + odl + ' 天没核'; it.hot = true; it.sub = '在等 ' + f.waitFor.replace(/^\s*日子\s*[:：]\s*/, '').slice(0, 30); waiting.push(it); return; }
-      if (f.st === 'blocked') { it.chip = f.waitFor ? '在等 ' + f.waitFor.slice(0, 24) : '卡住'; waiting.push(it); return; }
+      if (odl) { it.chip = '日子 ' + f.er + ' 过了 ' + odl + ' 天没核'; it.hot = true; it.sub = '在等 ' + f.waitFor.replace(/^\s*日子\s*[:：]\s*/, ''); waiting.push(it); return; }
+      if (f.st === 'blocked') { it.chip = f.waitFor ? '在等 ' + f.waitFor : '卡住'; waiting.push(it); return; }
       if (f.st === 'todo') {
         if (f.after) { var x = null; rows.forEach(function (o) { if (o.getAttribute('data-ack') === f.after) x = o; });
-          it.chip = '排在「' + (x ? rowTitleText(x).slice(0, 12) : '一件不在板上的事') + '…」后面'; waiting.push(it); return; }
+          it.chip = '排在「' + (x ? rowTitleText(x) : '一件不在板上的事') + '」后面'; waiting.push(it); return; }
         // 1110:`row --wait-for` 放开到没开工的行 ⇒ 写了在等谁的列进「在等的」(和卡着的行同一种写法),不再标红
-        if (f.waitFor) { it.chip = '在等 ' + f.waitFor.slice(0, 24); waiting.push(it); return; }
+        if (f.waitFor) { it.chip = '在等 ' + f.waitFor; waiting.push(it); return; }
         it.chip = '没写在等谁'; it.hot = true; idle.push(it); return;
       }
       if (f.st === 'doing') doing.push(it);
@@ -5368,11 +5287,8 @@
     });
     var chainBase = new Set(waiting.concat(idle).map(function (it) { return it.r; }));
     function chainCaption(target, reason) {
-      var title = rowTitleText(chainBy.get(target).r) || target, chars = Array.from(title);
-      if (chars.length > 16) {
-        var cut = chars.slice(0, 16).join('');
-        title = (cut.replace(/[（(][^）)]*$/, '').trimEnd() || cut) + '…';
-      }
+      // 12-10 bad-1210b2:负责人拍板去掉截断，完整显示被排在后面的行标题。
+      var title = rowTitleText(chainBy.get(target).r) || target;
       var ending = reason === '卡着' ? '还卡着' : (reason || '').replace(/^(\d)/, ' $1');
       return '排在「' + title + '」后面' + (ending ? '，那件' + ending : '');
     }
@@ -5697,7 +5613,7 @@
       return ts.length ? Math.min.apply(null, ts) : null;
     }
     var WT = { people: 'fsx-wt-amber', platform: 'fsx-wt-teal', other: 'fsx-wt-red', queue: 'fsx-wt-gray' };
-    function wShort(s) { var chars = Array.from(s); return chars.length > 16 ? chars.slice(0, 15).join('') + '…' : s; }
+    function wShort(s) { return s; }
     var wCats = categories.map(function (c) {
       var xs = bins[c[0]], lines = stuckGroupLines(xs, c[0]), old = null, hot = false, who = new Map();
       xs.forEach(function (x) {
@@ -6084,8 +6000,6 @@
           if (ok) { btn.textContent = '已复制'; setTimeout(function () { btn.textContent = '复制'; }, 2500); return; }
           var ta = b.parentNode.querySelector('textarea.otext-manual');
           if (!ta) { ta = document.createElement('textarea'); ta.classList.add('otext-manual'); ta.setAttribute('readonly', ''); b.parentNode.insertBefore(ta, b.nextSibling); }
-          var preview = b.closest('.otext-preview:not([data-expanded])');
-          if (preview) preview.nextElementSibling.click();
           ta.value = raw; ta.rows = Math.min(12, raw.split('\n').length + 1);
           btn.textContent = '没能自动复制,下面已选好,按 ⌘C';
           try { ta.focus(); ta.select(); } catch (e) {}
