@@ -4312,6 +4312,7 @@ def lint(path):
     with BP.open_board_snapshot(path) as f:
         s_raw = f.read()
     errors.extend(_card_img_blank_errors(s_raw))
+    errors.extend(_card_blank_errors(s_raw))
     errors.extend(_collected_card_errors(s_raw, os.path.basename(path)))
     errors.extend(_page_answer_lint_errors(s_raw, path))
     errors.extend(_deep_answer_lint_errors(s_raw, path))
@@ -7082,6 +7083,14 @@ def cmd_unprune(path, acks, unmerge=False):
         die("没搬:%s" % e)
     if missing:
         die("留档页里找不到这些编号,一行都没搬:%s" % ", ".join(missing))
+    owe_back = []
+    if unmerge:
+        # 1209 owe-1209:并进时转走的欠账转回原行(见 _owe_unmerge_plan);流水等两边写成再追加
+        for ack in acks:
+            mm = re.search(r'<div\b(?=[^>]*\bdata-ack="%s")(?=[^>]*\bdata-merged-into="([^"]+)")[^>]*>' % re.escape(ack), a_src)
+            if mm:
+                b_out, ev = _owe_unmerge_plan(os.path.basename(p), b_out, ack, _html_unescape_attr(mm.group(1)))
+                owe_back += ev
     if checks:
         checks.before_write("unmerge")
         if checks.retired:
@@ -7096,6 +7105,10 @@ def cmd_unprune(path, acks, unmerge=False):
             _board_replace(fh, after)
     if checks:
         checks.commit(_row_receipt(p, acks[0]))
+    _owe_append(owe_back)
+    for e in owe_back:
+        if e["ev"] == "open":
+            print("  记账:欠他的新稿从 %s 转回 %s" % (e["moved_back_from"], e["row"]))
     _print_pending_notes(b_out)
     print("↩ %s:搬回 %d 行(%s)· 留档页剩 %d 件。行插在「你交代的」开头,核一眼位置;然后 touch。"
           % (os.path.basename(p), len(acks), ", ".join(acks), total))
@@ -8189,6 +8202,50 @@ def _ask_card_html(q, rec, cost=None, opts=(), card=None, why=None, steps=None, 
             '<div class="top"><div class="chips">%s<span class="chip">%s</span></div>'
             '%s<h2 class="q">%s</h2>%s</div></div></article>\n'
             % (ack, time.strftime("%Y-%m-%dT%H:%M", now), _lk, chip_id, time.strftime("%m-%d %H:%M", now), recipient, _esc(q), "".join(bits)))
+
+
+_CARD_BLANK_CONTENT_RE = re.compile(r'class="[^"]*\bopts?\b|<(?:img|a|textarea|input|button|table|select|iframe|video)\b', re.I)
+
+
+def _card_blank(card_html):
+    """卡面除了标题(h2.q / 照抄标题的 lede / 时间号码条)什么都没有:没有正文、没有选项、没有入口按钮、没有图 ⇒ True。纯函数。
+    写卡(ask)和 lint 共用这一个判法(#5b2e:12-09 他在「要你的」里看到一张「全部空白」的卡)。
+    依据: `ask --q <标题>` 不带别的参数就能写出 `<div class="checks"></div>` 的空壳卡,kit 只画出标题,他无从下手。
+    回答卡 / 验收卡 / 只有正文没选项的卡都不算空:有一句正文、一个链接或一张图就算有内容。
+    否过什么: ⛔ 只查「有没有 --opt」—— 只讲背景、让他写补充的卡本来就合法(回答卡、--text 原文卡);
+              ⛔ 只看 --text 参数 —— 前因后果 / 我的建议 / 步骤 / 方案页入口同样是正文,得看生成出来的卡面。"""
+    x = card_html or ""
+    if _CARD_BLANK_CONTENT_RE.search(x):
+        return False
+    x = re.sub(r'<div class="stripe[^"]*"></div>', " ", x)
+    x = re.sub(r'<div class="chips">.*?</div>', " ", x, flags=re.S)
+    x = re.sub(r'<h2 class="q">.*?</h2>', " ", x, flags=re.S)
+    x = re.sub(r'<p class="lede"[^>]*>.*?</p>', " ", x, flags=re.S)
+    x = re.sub(r"<[^>]+>", " ", x)
+    return not _html_unescape_attr(x).strip()
+
+
+_CARD_BLANK_MSG = ("卡面只有标题:没有正文、没有选项 —— 他打开只看到一行字,不知道要定什么、凭什么定(#5b2e:12-09 他批「全部空白」)。\n"
+                   "   ⇒ 至少补一样:--rec \"我的建议\" / --why \"前因后果\" / --text \"背景原文\" / --opt \"选项|说明\"(要他选就给选项)。")
+
+
+def _card_blank_errors(src):
+    """lint:「要你的」里正文与选项全空的卡(同 _card_blank 判法)。投影卡由原板查,机器卡由机器现画,都不在这里报。"""
+    head, end = _yours_zone_span(src or "")
+    if not head:
+        return []
+    out = []
+    for c in _yours_cards(src[head.end():end]):
+        t = c.group(0)
+        if re.search(r'^<article\b[^>]*\bdata-proj-(?:from|page)=', t):
+            continue
+        ack = _card_attr(t, "data-ack") or "?"
+        if ack in YOURS_MACHINE_ACKS or not _card_blank(t):
+            continue
+        q = re.search(r'<h2 class="q">(.*?)</h2>', t, re.S)
+        out.append("「要你的」卡 %s「%s」%s" % (ack, re.sub(r"<[^>]+>", "", q.group(1)).strip()[:40] if q else "",
+                                          _CARD_BLANK_MSG.replace("\n   ⇒ 至少补一样", "\n   ⇒ 用 ask --replaces %s 重挂,至少补一样" % ack)))
+    return out
 
 
 def _unique_card_ack(src, card):
@@ -10131,6 +10188,7 @@ OWE_DAILY_S = 86400          # 依据: 方案页第 4 节第一步「每天出�
 _OWE_PASS = ("通过", "都通过", "看过了")
 _OWE_ACK_RE = re.compile(r"\s*(好的?|好滴|可以|行|ok|OK|收到|谢谢|辛苦了?|👍|没问题|嗯+|对|是的?)[。.!！~～]*\s*")
 _OWE_DROP_RE = re.compile(r"先不(用)?管|不用管|不用了|算了|不做了|不要了|先不做|可以先不|不用再|别管了|不需要了")
+_OWE_ASK_MARK_RE = re.compile(r"[?？]")
 
 
 def _owe_file():
@@ -10215,6 +10273,117 @@ def _owe_open_rows(board, events=None):
         return set()
 
 
+# ⭐ 1209 owe-1209:行离开板(并进 / 移交 / 标重复 / 退场)不许把开着的欠账丢在原行号上。
+#   起因:客户项目甲-总控 12-09 11:33–11:35 用 row --merge-into 并了 6 行,流水里 6 笔欠账挂在已留档的旧行号上,他在板上看不到,
+#   每日核对报「行不在板上了」。只有 prune 守了欠账(_prune_plan 的 owed)。
+#   ⇒ 并进:账转到留下的行(旧键 close「并进 X」+ 新键 open 标 moved_from,留下的行写 data-owe 取最早);撤合并反向转回。
+#     移交 / 标重复 / 退场:有开着的欠账就拒(先交稿,或让他在卡上点「不要了」)。
+#   否过什么、为什么:⛔ 移交时自动把账跨板转到接手板 —— 欠的是原线答应他的新稿,换线交要他知道,不由机器悄悄改主人;
+#     ⛔ retire --force 越过欠账 —— --force 是「没做完的行我确定不要了」,欠他的新稿只有他能说不要;
+#     ⛔ 只看流水或只看行上 data-owe 之一 —— 两边任一开着都算欠(流水读不出时照行上的挡,与收行同口径)。
+_OWE_FOLD_ONLY = ("open", "opened_at", "delivered_at", "closed_at", "n", "reopened", "last_at", "why")
+OWE_REFUSE_HINT = "先把新稿挂回这一行等他点通过,或让他在卡上点「不要了」(row --drop 挂卡)"
+
+
+def _owe_row_owed(board, src, ack, open_rows=None):
+    """行 ack 还欠他新稿:流水里开着,或行上标着 data-owe。"""
+    rows = _owe_open_rows(board) if open_rows is None else open_rows
+    if ack in rows:
+        return True
+    tag = _owe_row_tag(src, ack)
+    return bool(tag and 'data-owe="' in tag)
+
+
+def _owe_local_due(attr):
+    """行上 data-owe(本机时间 YYYY-MM-DDTHH:MM)⇒ ISO;读不出 ⇒ None。"""
+    try:
+        return datetime.datetime.strptime(str(attr or ""), "%Y-%m-%dT%H:%M").astimezone().isoformat(timespec="seconds")
+    except ValueError:
+        return None
+
+
+def _owe_attr_due(iso):
+    t = _ans_ts_epoch(iso)
+    return time.strftime("%Y-%m-%dT%H:%M", time.localtime(t)) if t is not None else None
+
+
+def _owe_merge_plan(board, src, out, acks, target, *, events=None, now=None):
+    """row --merge-into:被并的行开着的欠账转到留下的行。src = 并之前的板(读被并行的 data-owe),out = 要写的板(留下的行还在)。
+    返回 (改好的 out, 要追加的流水)。被并的行都没欠账 ⇒ 原样、[]。流水由调用方在板写成后追加。"""
+    events = _owe_events() if events is None else events
+    st = _owe_fold(events)
+    at = _owe_iso(time.time() if now is None else now)
+    tkey = _owe_key(board, target, None)
+    closes, moved = [], []
+    for ack in acks:
+        key = _owe_key(board, ack, None)
+        o = st.get(key)
+        tag = _owe_row_tag(src, ack) or ""
+        if o and o.get("open"):
+            base = {k: v for k, v in o.items() if k not in _OWE_FOLD_ONLY}
+            closes.append(dict(ev="close", key=key, board=board, row=ack, card=o.get("card"), at=at,
+                               why="并进 %s" % target, moved_to=target, src="merge"))
+        else:
+            due = _owe_local_due(_card_attr(tag, "data-owe")) if 'data-owe="' in tag else None
+            if not due:
+                continue
+            base = dict(kind=_card_attr(tag, "data-owe-kind") or "补充", due=due, said="", card=None,
+                        owner=board[:-5] if board.endswith(".html") else board)
+        moved.append(dict(base, ev="open", key=tkey, board=board, row=target, at=at, src="merge",
+                          moved_from=ack, display=True))
+    if not moved:
+        return out, []
+    moved.sort(key=lambda e: _ans_ts_epoch(e.get("due")) or float("inf"))
+    entries = closes + moved
+    cur = st.get(tkey)
+    earliest = moved[0].get("due")
+    if (cur and cur.get("open") and not cur.get("delivered_at") and earliest
+            and (_ans_ts_epoch(earliest) or 0) < (_ans_ts_epoch(cur.get("due")) or float("inf"))):
+        entries.append(dict(ev="due", key=tkey, board=board, row=target, at=at, due=earliest, src="merge",
+                            why="并进的行期限更早"))
+    final = _owe_fold(events + entries)[tkey]
+    out = _board_text_attr(out, target, owe=_owe_attr_due(final.get("due")), owe_kind=final.get("kind") or "补充", owe_sent=None)
+    return out, entries
+
+
+def _owe_unmerge_plan(board, out, ack, target, *, events=None, now=None):
+    """row --unmerge:并进时转走的欠账转回原行。out = 搬回之后的板(原行、留下的行都在)。返回 (改好的 out, 要追加的流水)。
+    认的是留下的行上标着 moved_from=原行 的那笔 open(并进时记的,带原来的期限 / 原话 / 类别)。
+    留下的行那笔已了结(他点过通过 / 不要了)⇒ 不转回,原行上抄回来的 data-owe 去掉(这件已经了了)。
+    留下的行这一轮的账全是从被撤回的行转来的 ⇒ 了结;还有它自己的或别的并进行的 ⇒ 留着,期限按剩下的最早重算。"""
+    events = _owe_events() if events is None else events
+    key, tkey = _owe_key(board, ack, None), _owe_key(board, target, None)
+    st = _owe_fold(events)
+    cur_t = st.get(tkey)
+    start = max((i for i, e in enumerate(events) if e.get("key") == tkey and e.get("ev") == "close"), default=-1)
+    mine = max((i for i, e in enumerate(events) if e.get("key") == tkey and e.get("ev") == "open"
+                and e.get("moved_from") == ack), default=None)
+    restored_tag = _owe_row_tag(out, ack) or ""
+    if mine is None or mine < start or not (cur_t and cur_t.get("open")):
+        if 'data-owe="' in restored_tag and not (st.get(key) or {}).get("open"):
+            out = _board_text_attr(out, ack, owe=None, owe_kind=None, owe_sent=None)
+        return out, []
+    at = _owe_iso(time.time() if now is None else now)
+    base = {k: v for k, v in events[mine].items() if k not in ("ev", "key", "row", "at", "src", "moved_from", "display")}
+    entries = [dict(base, ev="open", key=key, board=board, row=ack, at=at, src="unmerge", moved_back_from=target, display=True),
+               dict(ev="unmove", key=tkey, board=board, row=target, at=at, moved_back=ack, src="unmerge")]
+    out = _board_text_attr(out, ack, owe=_owe_attr_due(base.get("due")), owe_kind=base.get("kind") or "补充", owe_sent=None)
+    gone = {e.get("moved_back") for e in events[start + 1:] if e.get("key") == tkey and e.get("ev") == "unmove"} | {ack}
+    left = [e for i, e in enumerate(events) if i > start and e.get("key") == tkey and e.get("ev") == "open"
+            and not (e.get("moved_from") and e["moved_from"] in gone)]
+    if not left:
+        entries.append(dict(ev="close", key=tkey, board=board, row=target, card=cur_t.get("card"), at=at,
+                            why="撤合并,账退回 %s" % ack, src="unmerge"))
+        out = _board_text_attr(out, target, owe=None, owe_kind=None, owe_sent=None)
+        return out, entries
+    due = min((e.get("due") for e in left if e.get("due")), key=lambda d: _ans_ts_epoch(d) or float("inf"), default=None)
+    if due and due != cur_t.get("due") and not cur_t.get("delivered_at"):
+        entries.append(dict(ev="due", key=tkey, board=board, row=target, at=at, due=due, src="unmerge",
+                            why="撤合并后按剩下的最早期限"))
+        out = _board_text_attr(out, target, owe=_owe_attr_due(due))
+    return out, entries
+
+
 def _owe_classify(rec, tag=""):
     """他的一条回答 ⇒ ("open", 打回 / 补充 / 追问) | ("close", 通过 / 不要了) | (None, "")。纯函数。
     tag = 那张卡的开标签(回答卡 data-asked="1" 上的不通过 / 补充算「追问」,按简单问答的期限算)。"""
@@ -10223,7 +10392,11 @@ def _owe_classify(rec, tag=""):
     asked = bool(re.search(r'\bdata-asked="1"', tag or ""))
     if choice == "同意不做":
         return "close", "不要了"
-    if note and not exc and choice != "不通过" and len(note) <= OWE_DROP_NOTE_MAX and _OWE_DROP_RE.search(note):
+    if note and not exc and len(note) <= OWE_DROP_NOTE_MAX and _OWE_DROP_RE.search(note) and (
+            choice != "不通过" or not _OWE_ASK_MARK_RE.search(note)):
+        # 「不通过」+ 附言是不要了(「算了这单直接 pass 吧」)⇒ 也算不要了;附言里带问号 ⇒ 还夹着要答的问题,照旧打回。
+        # 依据: 12-09 回放 answers-consumed 197 条不通过,按此判改判 2 条都对、0 误(带问号那条留开)。
+        # 否过什么: ⛔ 只看 ≤60 字 + 命中叫法 —— 回放 3 条里 1 条误判(前半「算了」后半还在问「有这种事情吗?」)。
         return "close", "不要了"
     if choice in _OWE_PASS and not exc and quiet:
         return "close", "通过"
@@ -12448,7 +12621,9 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
             break
         g = groups[key]
         _sweep_progress("chase", after=key)
-        if not g["items"]:
+        # 1209 owe-1209:只有机器回填(帮手失败 / 满 4 小时没接)的组也要叫 —— 原来这里只看 items,整组跳过后处置停在 due,
+        #   对账报「到期的事催过还没人接」(12-09 21:12 r1209-ba1b)。否过什么:⛔ 只把处置改成别的不叫 —— 回填没人接本来就该叫。
+        if not (g["items"] or g["notes"]):
             continue
         retry_key = "retry:" + key
         if str(woken.get(retry_key, "")) > now_dt.isoformat():
@@ -17291,6 +17466,11 @@ def cmd_retire(path, to, force=False, dry=False):
     with _locked_board(p) as board, ExitStack() as stack:
         src = _board_read(board)
         rows, cards = _board_open_counts(src, name)
+        # 1209 owe-1209:欠他新稿的行 --force 也不越过(--force 只说没做完的行不要了;欠他的新稿只有他能说不要)
+        owed = sorted(_owe_open_rows(name) | {ack for ack, tag in _owe_board_rows(src) if 'data-owe="' in tag})
+        if owed:
+            die("这块板还欠他新稿:%s —— 退场会把这些账丢掉,--force 也不越过。\n   ⇒ 每行%s;或把行移交给接手的板前先交掉。\n   ⇒ 什么都没动。"
+                % ("、".join(owed), OWE_REFUSE_HINT))
         if not force and (rows or cards):
             die("这块板还有没做完的 %s 行、「要你的」%s 张 —— 退场会把它们从他眼前拿走。\n"
                 "   ⇒ 先搬到接手的板(`board.py rows %s` 看清单),或在原板标做完;确定不要了加 --force。\n   ⇒ 什么都没动。"
@@ -19726,7 +19906,12 @@ def _notice_recovery_sources():
                 ack = raw.get("ack")
                 if isinstance(ack, str) and ((isinstance(pending, dict) and pending.get("problem") is None)
                                               or ("problem" in raw and raw["problem"] is None and not pending)):
-                    yield dict(path=board, row=ack, recovered_at=None)
+                    # 1209 owe-1209:这个探针的状态文件不写时刻 ⇒ 原来 recovered_at=None,15 分钟宽限不生效,恢复到机器收行之间那几分钟就报
+                    #   (12-09 20:41 报、20:44 收,ntc-a07d9e36-21)。用状态文件的修改时间当恢复时刻:实测它只在状态变时写
+                    #   (12-09 22:06 查:watch-state.json 停在 20:45:00,watch.log 一直在写)。approx = 这个时刻是推的,
+                    #   不拿它去和行上 data-recovered-at 逐分钟对。否过什么:⛔ 改探针自己写时刻 —— 探针归示例-基建,不在本线改。
+                    at = datetime.datetime.fromtimestamp(os.path.getmtime(path)).astimezone()
+                    yield dict(path=board, row=ack, recovered_at=at.isoformat(timespec="minutes"), approx=True)
         except FileNotFoundError:
             continue
         except (OSError, ValueError, AttributeError, TypeError) as e:
@@ -19763,7 +19948,7 @@ def _notice_reconcile():
             linked = any(_card_attr(card, "data-small") and ack in {item[0] for item in _small_items(card)}
                          for _, card in _board_author_cards(src))
             expected = rec.get("recovered_at")
-            if not fact["open"] or (attr and linked and (not expected or attr == expected[:16])):
+            if not fact["open"] or (attr and linked and (not expected or rec.get("approx") or attr == expected[:16])):
                 continue
             # ⭐ 1208:探针 23:10 报恢复、23:13 机器收行,中间那一轮对账就报了「恢复事项等待核实」。恢复满 RECOVERY_GRACE_S 还没收才报。
             #   否过什么、为什么:⛔ 不看时间只看行开没开 —— 恢复和收行本来就分两步,中间总有几分钟是开着的。
@@ -20467,7 +20652,7 @@ def _row_linked_cards(src, rk):
     return out
 
 
-def _dup_of_apply(src, ack, target, today=None):
+def _dup_of_apply(src, ack, target, today=None, owed=()):
     """机器拉进来的重复行 ack 收成「和 target 重复」⇒ (改好的板, 要搬进留档页的那一段 (起, 止, ack, 标题, 0), [说明])。不合规 ⇒ ValueError。纯函数。"""
     import html as _hd
     ack, target = str(ack or "").strip(), str(target or "").strip()
@@ -20490,6 +20675,8 @@ def _dup_of_apply(src, ack, target, today=None):
     _lc = _row_linked_cards(src, ack)
     if _lc:
         raise ValueError("行 %s 还挂着卡 %s —— 先 `answer <板> --ack <那张卡> --res \"…\" --no-row` 收掉,再标重复" % (ack, "、".join(_lc)))
+    if ack in owed or 'data-owe="' in src[a0:b0]:     # 1209 owe-1209:标重复会把欠账丢在留档页里
+        raise ValueError("行 %s 还欠他新稿(他打回 / 补充过),标重复会把这笔账丢进留档 —— %s" % (ack, OWE_REFUSE_HINT))
     tt = _hd.unescape(_row_facts(src[ta:tb], src[tb:tz], today).get("title") or target)
     out, notes = _row_apply(src, ack, say="和「%s」(%s)是同一件,机器重复拉进来一行 —— 收进留档,进展看那一行" % (_clause(tt, 30), target),
                             status="done", summary=DUP_SUM, no_you=True, today=today)
@@ -20515,7 +20702,7 @@ def _row_dup_of(a):
     checks.stage = "duplicate-rows"
     s = checks.read_board(p)
     try:
-        out, mv, notes = _dup_of_apply(s, a.ack, a.dup_of)
+        out, mv, notes = _dup_of_apply(s, a.ack, a.dup_of, owed=_owe_open_rows(os.path.basename(p)))
     except _MissingWriteArgument as e:
         checks.holes[e.field] = e.hole
         die(str(e))
@@ -20995,6 +21182,8 @@ def _row_merge(a):
             out = out[:at] + note + out[at:]
             if pending != dest["machine_notes"]:
                 out = _note_refresh(_note_set(out, target, pending))
+        # 1209 owe-1209:被并的行开着的欠账转到留下的行(见 _owe_merge_plan);流水等板写成再追加
+        out, owe_moves = _owe_merge_plan(os.path.basename(p), src, out, [ack for ack, _t in items], target)
         moves = []
         for ack, title in items:
             ra, rb, rz = _row_span(out, ack)
@@ -21008,7 +21197,11 @@ def _row_merge(a):
     checks.restore()
     kept, ap, _ = _prune_apply(p, out, moves, read_kit(), time.strftime("%m-%d"), before=src, archive_rows=archive_rows)
     checks.commit(_row_receipt(p, target), kept)
+    _owe_append(owe_moves)
     print("✓ %d 件已并进「%s」(%s)，原行留在 %s" % (len(items), dest_title, target, os.path.basename(ap)))
+    moved_from = [e["moved_from"] for e in owe_moves if e["ev"] == "open"]
+    if moved_from:
+        print("  记账:%s 欠他的新稿转到 %s,新稿挂回 %s(row --review)" % ("、".join(moved_from), target, target))
     return _touch_after_edit(p, getattr(a, "no_touch", False))
 
 
@@ -21596,6 +21789,9 @@ def _row_handed_to(a, checks):
                 raise ValueError("原行还挂着卡 %s，请先处理卡上的答复或撤掉已不需要的卡" % "、".join(linked))
         except ValueError as exc:
             checks.add("handoff-row", exc)
+        if _owe_row_owed(board, src, a.ack):     # 1209 owe-1209:不自动跨板转账(见 _OWE_FOLD_ONLY 上方说明)
+            checks.add("handoff-owe", "原行 %s 还欠他新稿(他打回 / 补充过),移交会把这笔账丢在原板上 —— %s;不会自动转到接手板"
+                       % (a.ack, OWE_REFUSE_HINT))
         checks.finish()
         label = "已移交 → %s %s" % (target[0][:-5], target[1])
         out, _ = _row_apply(src, a.ack, say=label, status="done", summary="这件事项已交给接手板继续", no_you=True)
@@ -25065,6 +25261,21 @@ def cmd_ask(a):
         checks.add("deep-page-duplicate", "这个方案页已经挂了卡 %s。一页只挂一张卡:卡上自动列这一页全部题和进度,他在页面上一次答完(负责人 11-09 打回过一页三题开三张卡)。\n"
                    "   要换卡 ⇒ 先 `answer --ack %s --res \"重挂\" --no-row` 撤掉那张。" % (_same_card, _same_card))
     checks.add("ask-row-recent", _ask_row_recent_problem(s, _row, getattr(a, "not_row", False)))
+    # #5b2e:卡面只有标题 ⇒ 拒写(与 lint 同一个 _card_blank)。机器挂的卡(--row 行上带来源 / --source)同样拒,另记 board-hints.log 一行
+    try:
+        _blank_preview = _ask_card_html(a.q, a.rec, a.cost, a.opt, None, getattr(a, "why", None), getattr(a, "steps", None),
+                                        deep=_deep, deep_why=_deep_why, deep_label=getattr(a, "deep_label", None),
+                                        row=None, texts=_texts, deep_q=_dq, deep_page=_dpage if _dq else None,
+                                        copies=getattr(a, "copy", None), how=getattr(a, "how", None), imgs=_imgs,
+                                        table=_answer_table_rows(_table), why_not_ai=_why_not_ai, to=_to)
+    except Exception:
+        _blank_preview = None          # 预览画不出来 ⇒ 交给后面的真写路径报错,这道闸不替它下结论
+    if _blank_preview is not None and _card_blank(_blank_preview):
+        _blank_src = getattr(a, "source", None) or (_row and re.search(
+            r'data-ack="%s"[^>]*\bdata-work-source="([^"]*)"|\bdata-work-source="([^"]*)"[^>]*data-ack="%s"'
+            % (re.escape(_row), re.escape(_row)), s or ""))
+        _hint_log(p, _row or "-", ["ask-blank-machine" if _blank_src else "ask-blank"])
+        checks.add("ask-blank", _CARD_BLANK_MSG + "\n   ⇒ 什么都没写。")
     checks.finish()
     head, end = _yours_zone_span(replacement_src)
     body = replacement_src[head.end():end]
