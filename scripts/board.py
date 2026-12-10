@@ -9271,6 +9271,50 @@ def _relative_date_problem(pairs, today=None):
             % (";".join(hits), today.month, today.day))
 
 
+# ──────────────── 1210 #b1a7 能马上做完的别写往后的钟点
+#   负责人 12-10 21:08 卡 ask-a9cb4aa3 打回:「为什么要明早9点？…任何能够立刻马上做完的东西，就不要等到什么明早9点之类的事情。」
+#   AI Harness #b1a7 定闸:--answer / --next / --say / --q 里出现「明早 | 明天 | 明晚 | 今晚」+ 钟点或「前」,
+#   且这一行没有 --wait-for「日子:…」⇒ 直接拦(他打回过、正在造成破坏 ⇒ 不先只记一周)。
+#   回放 12-10:全机 658 条未完行命中 3(本板 1 条真拖期;另两条是定时任务描述,加 --wait-for 日子 即过)。
+#   ⚠ 必须在相对日期换成日期(_relative_date_fix)之前判:换完「明早 9 点」就成了「12-11 早上 9 点」,看不出是往后推。
+#   ⚠ 引号里的不拦(引他原话);「说明天」这类连成的字不算(同 _REL_DATE_RE)。
+_DEFER_CLOCK_RE = re.compile(r"(?<![说证表声注标阐写])(明早|明天|明晚|今晚)\s*(?:早上|上午|中午|下午|傍晚|晚上|凌晨|夜里)?\s*"
+                             r"(?:[\d一二三四五六七八九十两]{1,3}\s*(?:[:：]\s*\d{2}|点|时)|之?前)")
+_DAY_WAIT_RE = re.compile(r"^\s*日子\s*[:：]")
+
+
+def _defer_clock_hits(text):
+    """text 里写在引号外的「明早 / 明天 / 明晚 / 今晚 + 钟点或前」,按出现顺序、去重。纯函数。"""
+    bare = _REL_QUOTED_RE.sub(lambda m: " " * len(m.group(0)), str(text or ""))
+    out = []
+    for m in _DEFER_CLOCK_RE.finditer(bare):
+        w = re.sub(r"\s+", " ", m.group(0)).strip()
+        if w not in out:
+            out.append(w)
+    return out
+
+
+def _defer_clock_problem(pairs, wait_fors=()):
+    """pairs = [(参数名, 文字或列表)…];wait_fors = 这次给的和原行带着的 --wait-for。
+    有往后的钟点、又没有任何一个 wait_for 以「日子:」开头 ⇒ 返回要报的话;否则 None。纯函数。"""
+    if any(_DAY_WAIT_RE.match(str(w or "")) for w in wait_fors):
+        return None
+    hits = []
+    for name, val in pairs:
+        ws = []
+        for one in (val if isinstance(val, (list, tuple)) else [val]):
+            for w in _defer_clock_hits(one):
+                if w not in ws:
+                    ws.append(w)
+        if ws:
+            hits.append("%s 里的「%s」" % (name, "」「".join(ws)))
+    if not hits:
+        return None
+    return ("写了往后的钟点:%s。能马上做完就别写往后的时间,现在就做,写实际状态;"
+            "真在等日子(定时任务、到期、试跑满几天)写 --wait-for \"日子:<原因>\"。\n"
+            "  (负责人 12-10 打回「明早 9 点」:能立刻做完的不要等到明早。引号里引的原话不拦。)" % ";".join(hits))
+
+
 # ──────────────── 1006 他在板上直接点的回答:读出来、没消化就拦
 #   负责人 10-06:「点了当场记到板上,这个我觉得是 OK 的」。周检头号毛病是「他答了,板还挂着」(398 条里 13 条),
 #   0930 把改板降成一行命令(answer / row)之后比例没变 ⇒ 缺的不是门槛,是 AI 根本没回来看。
@@ -23236,6 +23280,7 @@ def cmd_row(a):
         checks.add("chat-format", "%s\n  ⇒ 什么都没写。" % _chat_arg_problem(_chat))
     if _new and (getattr(a, "chase", None) is not None or getattr(a, "push_why", None) is not None or getattr(a, "escalate", None) is not None):
         checks.add("new-row-chase", "--chase / --why 是改已有的、在等的行用的;新加的行不用")
+    _defer_raw = [("--answer", getattr(a, "answer", None)), ("--next", getattr(a, "col_next", None)), ("--say", a.say), ("--q", getattr(a, "q", None))]   # 1210 #b1a7:换日期前取原文
     _rdfix = _relative_date_fix_args(a, ("title", "say", "act", "wait_for", "sum") + tuple(k for k in ("chase", "push_why", "escalate") if hasattr(a, k)))
     _title = a.title = getattr(a, "title", None)
     checks.add("relative-date", _relative_date_problem([("--title", _title), ("--say", a.say), ("--act", a.act), ("--wait-for", a.wait_for),
@@ -23248,6 +23293,7 @@ def cmd_row(a):
             checks.edits.update(wait_for=None, you=None, no_you=True, status="doing")
     s = checks.read_board(p)
     old_fact = next((f for f in (_yours_zone_rows(s) or {}).get("facts", []) if f["ack"] == a.ack), None) if not _new else None
+    checks.add("defer-clock", _defer_clock_problem(_defer_raw, (a.wait_for, _html_unescape_attr((old_fact or {}).get("wait_for") or ""))))
     if _cols_given and old_fact and old_fact.get("why"):   # 1203 分栏:只改其中几栏 ⇒ 其余栏从原行带过来
         a.say = _row_cols_compose(_cols_given, checks.original.say, old_fact.get("why"))
     if ("col_you" in _cols_given and old_fact and old_fact.get("you") in ("decide", "do", "nudge", "stuck")
@@ -25334,6 +25380,9 @@ def cmd_ask(a):
                    "页上没有对应的题(比如只问「方案看完能开工吗」)⇒ 写 --deep-q none。"
                    % (len(_decs), ";".join("%s「%s」" % (d["id"], d["q"][:20]) for d in _decs), len(_decs)))
     # 1006:相对日期(过一夜就错)· --row 指的那一行得真在板上
+    _dc = _defer_clock_problem([("--q", a.q)], (getattr(a, "wait_for", None),))   # 1210 #b1a7
+    if _dc:
+        checks.add("defer-clock", "%s\n   ⇒ 什么都没写。" % _dc)
     _rdfix = _relative_date_fix_args(a, ("q", "rec", "cost", "why", "steps", "how", "opt"))   # 写成功后才印(1028,同 cmd_row)
     _rd = _relative_date_problem([("--q", a.q), ("--rec", a.rec), ("--cost", a.cost), ("--why", getattr(a, "why", None)),
                                   ("--steps", getattr(a, "steps", None)), ("--how", getattr(a, "how", None)),
@@ -36104,6 +36153,19 @@ console.log(JSON.stringify(out));
         p = _relative_date_problem([("--q", "他说「明天发」,行吗?"), ("--why", None), ("--opt", ['按"今晚"那句办', "10-07 发"])])
         return all(x == [] for x in g) and p is None, (g, p)
 
+    def _c7_defer_hit():
+        g = [_defer_clock_hits(x) for x in ("明早 9 点交", "明早9点", "明天前给你", "今晚 10:30 换上", "明晚八点前", "明天中午 12 点", "明天之前")]
+        p = _defer_clock_problem([("--answer", "做完了,明早 9 点前交"), ("--next", None), ("--say", "明天前交"), ("--q", None)], ("", ""))
+        return (all(g[:3]) and bool(g[3]) and g[5] == ["明天中午 12 点"] and g[6] == ["明天之前"]
+                and bool(p) and "--answer 里的「明早 9 点」" in p and "--say 里的「明天前」" in p and "日子:" in p), (g, p)
+
+    def _c7_defer_quiet():
+        g = [_defer_clock_hits(x) for x in ("他说「明早9点再看」", "12-11 09:00 交", "明天再说", "说明天前要", "", None)]
+        p1 = _defer_clock_problem([("--say", "明早 9 点删完")], ("日子:12-11 定时任务 09:00 跑", None))
+        p2 = _defer_clock_problem([("--say", "明早 9 点删完")], (None, "日子:12-11 定时"))
+        p3 = _defer_clock_problem([("--say", "明早 9 点删完")], ("等示例-选品交图", ""))
+        return all(x == [] for x in g) and p1 is None and p2 is None and bool(p3), (g, p1, p2, p3)
+
     for _grp7, _desc7, _fn7 in (
             ("answers", "⭐⭐ 他在板上答了、卡还挂在「要你的」⇒ 报:哪张卡 / 什么时候 / 选了什么 + 补充前 40 字 / 下一步 answer 命令(10-06 周检头号毛病)", _c7_lint_hit),
             ("answers", "⛔ 不该报:卡已经不在板上的记录 / 没有记录 / answer 拿掉之后 / 同编号的卡在别的区、是「你交代的」里的行 / 不是卡的 article / 记录不是字典 / 板没有「要你的」区", _c7_lint_quiet),
@@ -36121,7 +36183,9 @@ console.log(JSON.stringify(out));
             ("ask", "⭐ --row 挂的卡:机器生成的「等你的行」卡不再重复列那一行(不给 --row 照列);answer 时按它找到那一行", _c7_ask_row_dedup),
             ("ask", "⛔ --row 指向不存在的行 / 空的 / 给成了卡的编号 ⇒ 报错;行在、或没给 --row ⇒ 放行", _c7_ask_row_bad),
             ("reldate", "⭐ 相对日期(今天 / 今晚 / 明天 / 昨天 / 今早 / 明早)写在引号外 ⇒ 拦,报出是哪个参数、提示写成日期;引号没闭合不算引用", _c7_rel_hit),
-            ("reldate", "⛔ 不拦:落在「…」/ \"…\" / “…” 里的原话、「说明天数」「注明早期」这类恰好连成的字、写成日期的、空的", _c7_rel_quiet)):
+            ("reldate", "⛔ 不拦:落在「…」/ \"…\" / “…” 里的原话、「说明天数」「注明早期」这类恰好连成的字、写成日期的、空的", _c7_rel_quiet),
+            ("deferclock", "⭐ 1210 #b1a7:--answer/--next/--say/--q 写「明早 9 点」「明天前」「今晚 10:30」「明晚八点前」⇒ 拦,报出参数和那几个字", _c7_defer_hit),
+            ("deferclock", "⛔ 1210 #b1a7 不拦:带 --wait-for 日子:… / 原行带着日子 / 引号里的原话 / 写成日期的 / 只写「明天」没钟点 / 说明天", _c7_defer_quiet)):
         try:
             ok, _g7 = _fn7()
         except Exception as _e7:
