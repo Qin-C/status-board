@@ -27731,6 +27731,58 @@ def _publish_no_board_hint(cwd):
             % root)
 
 
+# ──── 12-10 以图为主(#69b5)。负责人 12-10 12:05 打回示例业务流程总览页:
+#   「你给我全是字……你能用图解决的事情，为什么要用这么多字呢？……字可以做后面的补充信息啊。」
+#   他反复说过、正在造成返工 ⇒ 直接拦,不走一周只记。判定只有一份:plan.py 的 nofig_verdict(经 html_fig_check 数成品网页),这里只调用。
+#   · 露在外面的字 > NOFIG_MAX 且零图 ⇒ publish 拒发(publish --check 同样判、退出非 0),记 board-hints.log publish-nofig;
+#   · 有图但长页首屏一张图没有 ⇒ 照发,印提示,记 publish-firstscreen-nofig;
+#   · 出口 --text-only "<为什么不该有图>"(纯原文、逐字稿、表格清单),≥ PUBLISH_TEXT_ONLY_MIN 字,记 publish-text-only。
+#   状态板自己的板、各板留档页不归这道闸(按 _is_board_file / _derived_copy / boards 目录判)。
+#   否过什么:⛔ 不走一周只记 —— 同一句话他说过多次、返工已经在发生;⛔ 不按文件名猜「是不是逐字稿」自动放行 —— 理由要作者写出来、进日志可查。
+PUBLISH_TEXT_ONLY_MIN = 8     # 依据: 任务书「--text-only 理由 ≥8 字」
+_PUBLISH_FIG_EXAMPLE = ("```flow\n选品 -> 上架 -> 投流 -> 发货\n```\n"
+                        "```bars\n一张图都没有 | 45 | 94 | 45 / 94\n正文超过 6000 字 | 19 | 94 | 19 / 94\n```")
+
+
+def _publish_is_board(src):
+    """publish 的这一份是不是状态板自己的东西(板、留档页、.queue.json、boards 目录下的页)。是 ⇒ 不查以图为主。"""
+    if _derived_copy(os.path.basename(src)):
+        return True
+    if (os.sep + os.path.join(".claude", "boards") + os.sep) in os.path.abspath(src):
+        return True
+    return _is_board_file(src)
+
+
+def _publish_fig_gate(src, text_only=None):
+    """publish 以图为主的闸。拒 ⇒ die;首屏没图 ⇒ 返回一句提示(调用方印出);其余 ⇒ None。"""
+    if _publish_is_board(src):
+        return None
+    pl = _board_plan_module()
+    verdict, st = pl.html_fig_check(_read_board_path(src, errors="ignore"))
+    log, page = BP.state("board-hints.log"), os.path.basename(src)
+    nums = dict(page=page, chars=st["chars"], figs=st["figs"], first_figs=st["first_figs"], verdict=verdict)
+    if text_only is not None:
+        why = str(text_only).strip()
+        if pl.nchars(why) < PUBLISH_TEXT_ONLY_MIN:
+            die("--text-only 要写清这一页为什么不该有图(至少 %d 个字,例:「逐字稿原文,要他逐句核对」),现在是「%s」。什么都没发。"
+                % (PUBLISH_TEXT_ONLY_MIN, why))
+        _board_write_event(src, "publish", [], log_path=log, event="publish-text-only", reason=why, **nums)
+        return None
+    if verdict == "page-nofig":
+        _board_write_event(src, "publish", ["publish-nofig"], log_path=log, event="publish-nofig", **nums)
+        die("这一页露在外面的字 %d 字(上限 %d),一张图都没有 —— 拒发,什么都没发。\n"
+            "  负责人 12-10:「你能用图解决的事情，为什么要用这么多字呢？……字可以做后面的补充信息啊。」\n"
+            "  ⇒ 先画图:流程 / 对比 / 数字用图,字放后面作补充(收进 <details>)。最省事:写 Markdown 草稿,"
+            "`python3 ~/.claude/scripts/plan.py render 草稿.md -o 页.html`,图用现成零件(范例同 plan.py EXAMPLES 的 page-nofig):\n%s\n"
+            "  ⇒ 确实不该有图(纯原文、逐字稿、表格清单):加 --text-only \"<为什么不该有图>\"(记进日志)。"
+            % (st["chars"], pl.NOFIG_MAX, _PUBLISH_FIG_EXAMPLE))
+    if verdict == "firstscreen-nofig":
+        _board_write_event(src, "publish", [], log_path=log, event="publish-firstscreen-nofig", **nums)
+        return ("⚠ 首屏没有图:这一页 %d 字、%d 张图,但开头一屏(第一节或前 %d 字)一张图都没有 —— 他打开先看到的是一屏字。"
+                "⇒ 把最能说明结论的那张图挪到开头。" % (st["chars"], st["figs"], pl.FIRST_SCREEN_MAX))
+    return None
+
+
 def _publish_images(src, web):
     from html.parser import HTMLParser
     from urllib.parse import urlsplit, unquote
@@ -28025,7 +28077,7 @@ def _publish_image_zoom(html):
     return html[:pos] + _PUBLISH_ZOOM + html[pos:]
 
 
-def cmd_publish(path, webroot=None, check_http=True, replace=False):
+def cmd_publish(path, webroot=None, check_http=True, replace=False, text_only=None, check=False):
     """把一份方案板 / 测试单 / 任何给他看的 HTML 发到 8777,回一个 URL(cc控制 0909 报)。
 
     ⛔ 为什么不能 SendUserFile 一个文件路径:In-App Browser 对 `file://` 页面**不加载子资源、不跑脚本**
@@ -28040,6 +28092,10 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
         die("⛔ 找不到 %s" % src)
     web = webroot or os.path.join(BP.web_root(), "proposals")
     is_pdf = Path(src).suffix.lower() == ".pdf"
+    _fig_hint = None if is_pdf else _publish_fig_gate(src, text_only)   # 12-10 以图为主:零图长页在这里就拒(什么都没发)
+    if check:                                         # publish --check:只判以图为主,不发
+        print(_fig_hint or "✓ 以图为主:过(%s)" % os.path.basename(src))
+        return None
     _dst0 = os.path.join(web, os.path.basename(src))
     _clash = _publish_clash(src, _dst0, web)          # 1116:目标是别人的页 ⇒ 拒写(--replace 才盖)
     if _clash and not replace:
@@ -28163,6 +28219,8 @@ def cmd_publish(path, webroot=None, check_http=True, replace=False):
     if _wall and not os.path.basename(path).endswith("-留档.html"):
         print("⚠ 这一页全是字:%d 字、一张图都没有,也不是方案板工具出的。要给他看的话,`ask --deep` 挂卡时会被拒。\n   ⇒ %s"
               % (_wall[0], _WALL_HOWTO))
+    if _fig_hint:
+        print(_fig_hint)
     print("  给他的只能是这个 URL(消息里 / 板上 .deep 里)。⛔ 别 SendUserFile 文件路径:In-App Browser 对 file:// 不加载样式。")
     if not webroot:                                   # 自检里传临时 webroot 的不提示
         _nb = _publish_no_board_hint(os.getcwd())
@@ -32333,7 +32391,9 @@ def _publish_readability_selftest():
              patch.object(module, "mirror_web"), \
              patch.object(module, "_publish_no_board_hint", return_value=None), \
              patch.object(module, "_untracked_but_on_main", return_value=None), \
+             patch.object(module, "_publish_fig_gate", return_value=None), \
              patch.object(urllib.request, "urlopen", return_value=Mock(getcode=lambda: 200)):
+            # 12-10:这里的页故意全是字(量标题区长短),以图为主的闸另有 board-tests/test_publish_fig.py 管,这里关掉免得拒发。
             for i, (name, html, longest, short, inputs, share, hit) in enumerate(cases):
                 with open(page, "w", encoding="utf-8") as fh:
                     fh.write(html)
@@ -50118,6 +50178,9 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_pub = sub.add_parser("publish", help="把方案板 / 测试单发到 8777 并回 URL(⛔ 给他看的 HTML 别用文件路径)")
     p_pub.add_argument("path", help="给他看的 HTML 或 PDF")
     p_pub.add_argument("--replace", action="store_true", help="8777 上同名的页是别人的(内容不同、不是同一份源文件)也照盖;旧的挪进 proposals/_replaced/ 留 7 天")
+    p_pub.add_argument("--text-only", dest="text_only", metavar="为什么不该有图", default=None,
+                       help="这一页确实不该有图(纯原文、逐字稿、表格清单):写明为什么(≥8 字),跳过以图为主的闸并记进日志")
+    p_pub.add_argument("--check", action="store_true", help="只判以图为主(零图长页拒、首屏没图提示),不发")
     p_touch = sub.add_parser("touch", help="把板上的生成时间更新到现在(改完内容跑一下)")
     p_touch.add_argument("paths", nargs="+", help="板文件")
     p_touch.add_argument("--wake-refresh", action="store_true", help=argparse.SUPPRESS)
@@ -50586,8 +50649,11 @@ def main():
     if a.cmd == "skill-pack":
         return cmd_skill_pack(check=a.check)
     if a.cmd == "publish":
+        if getattr(a, "check", False):
+            cmd_publish(a.path, text_only=a.text_only, check=True)
+            return 0
         mirror_web()          # ⚠ 先落镜像再发布:方案板引用的 ../tokens/product.css 必须是 origin/main 那份
-        cmd_publish(a.path, replace=getattr(a, "replace", False))
+        cmd_publish(a.path, replace=getattr(a, "replace", False), text_only=getattr(a, "text_only", None))
         return 0
     if a.cmd == "ack":
         return cmd_ack(a.path, before=a.before, all_done=a.all_done, dry=a.dry_run)

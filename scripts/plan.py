@@ -1171,6 +1171,115 @@ def has_figure(blocks, tables=False):
     return False
 
 
+# ──── 12-10 以图为主(#69b5)。负责人 12-10 12:05 打回示例业务流程总览页:
+#   「你给我全是字……你能用图解决的事情，为什么要用这么多字呢？……字可以做后面的补充信息啊。」
+#   ⇒ 判「这一页该不该先有图」只有一处:nofig_verdict。lint_doc(Markdown 草稿)和 board.py publish(成品网页,经 html_fig_check)都调它。
+#   网页那一侧怎么数字、怎么认图见 html_fig_stats;口径对齐草稿这一侧:fold(收起的 <details>)里的字和图都不算,图里的字不算字。
+#   与草稿那侧不同的一处:网页里表格的字照算 —— 手写页的大宽表正是「全是字」(1012 两页就是 Markdown 表格直转)。
+#   否过什么:⛔ 不把 svg 小图标算图(宽高都写明且都 ≤ HTML_ICON_MAX ⇒ 是图标);⛔ 不把方案板工具出的页再判一遍(出页时草稿已过 page-nofig,
+#     网页里的题和选项是字,再按网页数会把过了检查的页拦下来)。
+FIRST_SCREEN_MAX = 1500   # 依据: 任务书「首屏 = 页面开头到第一个 section 结束,或前 ~1500 字」;本文件原来没有首屏判法,这里是第一份
+HTML_ICON_MAX = 32        # 依据: 常见图标 16–24 px;宽高都不超过 32 的 svg / img 当图标,不算图
+HTML_FIG_TAGS = ("svg", "img", "canvas", "video", "picture")
+HTML_FIG_CLASSES = ("flow", "bars", "steps", "compare", "quota", "ba")   # 本工具出图的外层 class(compare 渲染成 .ba,flow 渲染成 svg)
+
+
+def nofig_verdict(chars, figs, first_figs=None):
+    """以图为主的唯一判定(草稿 lint 与 publish 共用)。
+    chars = 露在外面的字;figs = 露在外面的图(数或真假);first_figs = 首屏里的图(None = 不查首屏)。
+    → "page-nofig":超过 NOFIG_MAX 字却一张图都没有(拦);
+      "firstscreen-nofig":有图,但页面长过一屏(FIRST_SCREEN_MAX)而首屏一张图都没有(只提示);
+      None:没问题。纯函数。"""
+    if chars > NOFIG_MAX and not figs:
+        return "page-nofig"
+    if first_figs is not None and figs and not first_figs and chars > FIRST_SCREEN_MAX:
+        return "firstscreen-nofig"
+    return None
+
+
+def html_fig_stats(page):
+    """成品网页里露在外面的字和图 → dict(chars, figs, first_figs, first_chars, plan)。纯函数。
+    不算字:head / script / style / template / noscript、hidden、display:none、没展开的 <details>(summary 照算)、图里的字。
+    算图:svg / img / canvas / video / picture,和 class 含 flow / bars / steps / compare / quota / ba 的块;藏起来的、图标大小的不算。
+    首屏 = 页面开头到第一个 <section> 结束;没有 section 或那一段太长,就到露出的字满 FIRST_SCREEN_MAX 为止。
+    plan = 本工具出的页(<meta name="generator" content="plan.py">)。"""
+    from html.parser import HTMLParser
+    void = set("area base br col embed hr img input link meta param source track wbr".split())
+    invisible = {"head", "title", "script", "style", "template", "noscript"}
+    hide_style = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
+
+    def size(value):
+        m = re.match(r"\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$", value or "")
+        return float(m.group(1)) if m else None
+
+    class Page(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.stack = []          # (tag, 藏着, 没展开的 details, 在图里)
+            self.chars = self.figs = self.first_figs = self.first_chars = 0
+            self.first_open = True   # 还在首屏里
+            self.section = None      # 第一个 <section> 在栈里的深度
+            self.plan = False
+
+        def top(self):
+            return self.stack[-1] if self.stack else (None, False, False, False)
+
+        def handle_starttag(self, tag, attrs):
+            attrs = {k.lower(): (v or "") for k, v in attrs}
+            if tag == "meta" and attrs.get("name", "").lower() == "generator" and attrs.get("content") == "plan.py":
+                self.plan = True
+            ptag, phidden, pclosed, pfig = self.top()
+            hidden = (phidden or tag in invisible or "hidden" in attrs or bool(hide_style.search(attrs.get("style", "")))
+                      or (pclosed and tag != "summary"))
+            classes = set(attrs.get("class", "").split())
+            icon = tag in ("svg", "img") and all(size(attrs.get(k)) is not None and size(attrs.get(k)) <= HTML_ICON_MAX
+                                                 for k in ("width", "height"))
+            is_fig = not hidden and not pfig and not icon and (tag in HTML_FIG_TAGS or bool(classes & set(HTML_FIG_CLASSES)))
+            if is_fig:
+                self.figs += 1
+                if self.first_open:
+                    self.first_figs += 1
+            if tag == "section" and self.section is None and not hidden:
+                self.section = len(self.stack)
+            if tag not in void:
+                self.stack.append((tag, hidden, tag == "details" and "open" not in attrs, pfig or is_fig))
+
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+            if tag not in void:
+                self.handle_endtag(tag)
+
+        def handle_endtag(self, tag):
+            for i in range(len(self.stack) - 1, -1, -1):
+                if self.stack[i][0] == tag:
+                    del self.stack[i:]
+                    if self.section is not None and i <= self.section:
+                        self.first_open = False
+                    break
+
+        def handle_data(self, data):
+            _, hidden, closed, in_fig = self.top()
+            if hidden or closed or in_fig:
+                return
+            n = nchars(data)
+            self.chars += n
+            if self.first_open:
+                self.first_chars += n
+                if self.first_chars >= FIRST_SCREEN_MAX:
+                    self.first_open = False
+
+    p = Page()
+    p.feed(page)
+    p.close()
+    return dict(chars=p.chars, figs=p.figs, first_figs=p.first_figs, first_chars=p.first_chars, plan=p.plan)
+
+
+def html_fig_check(page):
+    """成品网页 → (nofig_verdict 的结论, html_fig_stats 的数)。本工具出的页不再判(出页时草稿已过 page-nofig)。纯函数。"""
+    st = html_fig_stats(page)
+    return (None if st["plan"] else nofig_verdict(st["chars"], st["figs"], st["first_figs"])), st
+
+
 # 1117 数字格:开头是个量(可带「约 / 近 / ≈ / ¥」之类前缀和 % / 万 / 次 / 天 / ms / GB 之类单位)。
 #   日期(11-17、2026-11-17)、时刻(13:30)、版本号(1.2.3)、提交号(80a39ab54)、「3C」这种名字不算。
 _QTY = re.compile(r"^(?:约|各约|大约|近|共|合计|实测|平均|最多|最少|上限|~|～|≈|<|>|≤|≥|＜|＞|\+|-|−)?\s*"
@@ -1434,7 +1543,7 @@ def lint_doc(doc):
         iss.append((first_line, "error", "opening-order",
                     "结论段后第一节要写「要做的几步」或「要你定的题」。把步骤表或题块挪到结论下面,背景和明细放进 ```fold。"
                     "题摆在开头的,每道题下写「定什么:」两句(1208)。"))
-    if total > NOFIG_MAX and not any_fig:
+    if nofig_verdict(total, any_fig) == "page-nofig":          # 12-10:与 board.py publish 同一个判定
         iss.append((doc["body_line"], "error", "page-nofig",
                     "这一页 %d 字,超过 %d 字,却一张图都没有(flow / compare / bars / steps / 图片;表格不算图)"
                     % (total, NOFIG_MAX)))
