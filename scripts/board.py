@@ -4551,9 +4551,8 @@ def lint(path):
                 warns.append("外壳缺「%s」(找不到 %s)—— sync 会补上" % (why, " / ".join(names)))
         return errors, warns   # ⚠ 下面是标记级检查,对外来方言必然假阳性,不做
 
-    if not _VIEWPORT_RE.search(re.sub(r"<!--.*?-->", "", s_raw, flags=re.S)):
-        errors.append('缺 <meta name="viewport" content="width=device-width, initial-scale=1"> —— '
-                      '手机上会按 980 宽整页缩小、字和按钮看不清。跑 `board.py sync` 补上')
+    # 否过「lint 报缺手机视口标签」(12-10 加,12-11 撤):负责人 12-11 卡 ask-de624d08 原话「手机上压根就没有Claude Code……根本不需要考虑手机的」。
+    # 状态板只在桌面 App 面板里看;sync 仍顺手补标签(无害),但不再为它拦任何一块板。
 
     for names, why in KIT_FEATURES:
         if not any(n in s for n in names):
