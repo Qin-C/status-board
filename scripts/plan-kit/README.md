@@ -4,6 +4,7 @@
 完整例子:`examples/board-proposal-redesign.md`(合格)· `examples/bad-wall-of-text.md`(被拦下)·
 `examples/good-numbers-as-bars.md`(额度页:先给框、附通过的冷读记录)· `examples/bad-numbers-only-table.md`(只有表格)·
 `examples/bad-jargon-no-frame.md`(有图,但词没解释、没说是哪种额度)。
+`examples/good-all-visual-review.md`(复盘页:每节先是一张图,负责人 12-11 点名表扬「以后都可以参考」)。
 
 ```bash
 python3 ~/.claude/scripts/plan.py lint   草稿.md [--strict]      # 只检查
