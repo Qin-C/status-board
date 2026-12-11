@@ -10344,7 +10344,7 @@ def cmd_answers(a):
         exact, closed = _answer_settlements(None)
         for route in report.get("routes", []):
             pg, key, ts = route["page"], route["id"], route["ts"]
-            if (pg, key) in seen or (route.get("board") or route.get("line", "") + ".html") != name:
+            if (pg, key) in seen or (route.get("board") or (route.get("line") or "") + ".html") != name:   # 12-11 #c71d:对账把「缺归属线」写成 line=None,读这里不兜住会崩
                 continue
             rec = _answers_load(pg).get(key)
             if (_production_answer(key, rec) and str(rec.get("ts")) == ts
