@@ -9426,11 +9426,299 @@ def _answers_drop(page, key, adir=None, *, work_source=None, expected=None):
         if current is not None and current.get(key) == rec:
             current.pop(key)
             _answers_save(page, current, adir)
-        return rec if isinstance(rec, dict) else {"choice": str(rec)}
+        out_rec = rec if isinstance(rec, dict) else {"choice": str(rec)}
+        _feedback_route_on_consume(page, key, out_rec, adir=adir)
+        return out_rec
     except (OSError, ValueError) as e:
         print("  ⚠ 他在板上答的那条记录没清掉(%s: %s)—— 卡已经拿掉了,不影响结果;那条记录留在 %s 里。"
               % (type(e).__name__, e, _answers_file(page, adir)))
         return None
+
+
+# 依据: 回放 12-04~12-11 全机已消费回答(answers-consumed.jsonl)里负责人点名转线时实际出现过的叫法(简称 -> 目标信箱线名)。
+_FEEDBACK_LINE_ALIASES = (
+    ("AI Harness", "AI Harness"),
+    ("harness", "AI Harness"),
+    ("状态板", "状态板"),
+    ("示例-运维", "示例-运维"),
+    ("运维", "示例-运维"),
+    ("示例-基建", "示例-基建"),
+    ("基建", "示例-基建"),
+    ("示例-选品", "示例-选品"),
+    ("选品", "示例-选品"),
+    ("示例业务-财务", "示例业务-财务"),
+    ("财务", "示例业务-财务"),
+    ("示例-投流达人", "示例-投流达人"),
+    ("投流达人", "示例-投流达人"),
+    ("投流", "示例-投流达人"),
+    ("达人", "示例-投流达人"),
+    ("客户项目甲-总控", "客户项目甲-总控"),
+    ("客户项目甲", "客户项目甲-总控"),
+)
+_FEEDBACK_ALIAS_MAP = {alias.casefold(): line for alias, line in _FEEDBACK_LINE_ALIASES}
+_FEEDBACK_ALIAS_PAT = "|".join(
+    (re.escape(alias) + r"(?=(?:session|section)?(?![A-Za-z0-9_]))") if alias.isascii() else re.escape(alias)
+    for alias, _ in sorted(_FEEDBACK_LINE_ALIASES, key=lambda kv: (-len(kv[0]), kv[0]))
+)
+_FEEDBACK_QUOTE_RE = re.compile(
+    r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|(?<![A-Za-z])\'[^\']*\'(?![A-Za-z])'
+)
+_FEEDBACK_VERB_RE = re.compile(
+    r"(?P<neg>不要|不用|不必|不是|别|无需|没必要|没有|没|未|谁)?(?P<verb>反馈给|反馈到|转发给|转给|告诉)"
+)
+_FEEDBACK_FILLER = r"(?:\s*(?:那个|这个|一下|下))*"
+_FEEDBACK_SUFFIX = r"(?:\s*(?:session|section|筛选|三审|再审|线|那边|那|组))?"
+_FEEDBACK_FIRST_RE = re.compile(
+    r"^%s\s*(?P<name>%s)%s" % (_FEEDBACK_FILLER, _FEEDBACK_ALIAS_PAT, _FEEDBACK_SUFFIX),
+    re.I,
+)
+_FEEDBACK_MORE_RE = re.compile(
+    r"^\s*(?:和|与|及|、|或者|或|跟)\s*(?:(?:反馈给|反馈到|转发给|转给|告诉)\s*)?%s\s*(?P<name>%s)%s"
+    % (_FEEDBACK_FILLER, _FEEDBACK_ALIAS_PAT, _FEEDBACK_SUFFIX),
+    re.I,
+)
+_FEEDBACK_UNK_CONJ_RE = re.compile(
+    r"^%s\s*(?P<unk>[^\s，,。！？!?；;和与及、或跟]{1,12}?)\s*(?:session|section|筛选|线)\s*(?P<rest>(?:和|与|及|、|或者|或|跟).+)$"
+    % _FEEDBACK_FILLER,
+    re.I,
+)
+_FEEDBACK_TELL_LINE_RE = re.compile(
+    r"^%s\s*(?P<unk>[^\s，,。！？!?；;]{1,12}?)\s*(?:session|section|筛选|线)" % _FEEDBACK_FILLER,
+    re.I,
+)
+
+
+def _feedback_route_file(adir=None):
+    """跨线反馈转交的去重与日志账本路径(与 answers-consumed.jsonl 同目录)。"""
+    override = os.environ.get("BOARD_FEEDBACK_ROUTE_FILE")
+    if override:
+        return override
+    return os.path.join(os.path.dirname(_answers_consumed_file(adir)), "feedback-route.jsonl")
+
+
+def _feedback_inbox_script():
+    """信箱发送脚本路径;测试可用 BOARD_FEEDBACK_INBOX_SCRIPT 换成假脚本。"""
+    override = os.environ.get("BOARD_FEEDBACK_INBOX_SCRIPT")
+    if override:
+        return override
+    return os.path.expanduser("~/.claude/scripts/inbox.js")
+
+
+def _feedback_parse_targets(note):
+    """解析补充文本里「反馈给/反馈到/转发给/转给/告诉 + 线名或简称」,返回 (已识别目标线列表, 未识别片段列表)。"""
+    cleaned = _FEEDBACK_QUOTE_RE.sub(" ", str(note or ""))
+    targets = []
+    unrecognized = []
+    for match in _FEEDBACK_VERB_RE.finditer(cleaned):
+        if match.group("neg"):
+            continue
+        verb = match.group("verb")
+        head = re.split(r"[。！？!?；;\n，,]", cleaned[match.end():], maxsplit=1)[0]
+        first = _FEEDBACK_FIRST_RE.match(head)
+        if first:
+            canon = _FEEDBACK_ALIAS_MAP[first.group("name").casefold()]
+            if canon not in targets:
+                targets.append(canon)
+            pos = first.end()
+            while True:
+                nxt = _FEEDBACK_MORE_RE.match(head[pos:])
+                if not nxt:
+                    break
+                canon2 = _FEEDBACK_ALIAS_MAP[nxt.group("name").casefold()]
+                if canon2 not in targets:
+                    targets.append(canon2)
+                pos += nxt.end()
+            continue
+        unk_conj = _FEEDBACK_UNK_CONJ_RE.match(head)
+        if unk_conj:
+            unk_name = unk_conj.group("unk").strip()
+            if unk_name:
+                unrecognized.append((verb, unk_name[:30]))
+            rest = unk_conj.group("rest")
+            pos = 0
+            while True:
+                nxt = _FEEDBACK_MORE_RE.match(rest[pos:])
+                if not nxt:
+                    break
+                canon2 = _FEEDBACK_ALIAS_MAP[nxt.group("name").casefold()]
+                if canon2 not in targets:
+                    targets.append(canon2)
+                pos += nxt.end()
+            continue
+        if verb == "告诉":
+            tell_unk = _FEEDBACK_TELL_LINE_RE.match(head)
+            if tell_unk:
+                unrecognized.append((verb, tell_unk.group("unk").strip()[:30]))
+        else:
+            cand = re.sub(r"^(?:那个|这个|一下|下|\s)+", "", head).strip()
+            cand = re.sub(r"(?:吧|啊|呀|哦|呢|一下)+$", "", cand).strip()
+            if cand:
+                unrecognized.append((verb, cand[:30]))
+    return targets, unrecognized
+
+
+def _feedback_source_lines(page):
+    """来源板文件名对应的本线名集合(用于判定「目标 = 来源板本线」不投)。"""
+    fn = os.path.basename(str(page or "").strip())
+    stem = re.sub(r"\.html?$", "", fn, flags=re.I)
+    lines = set()
+    if stem:
+        lines.add(stem)
+        low = stem.casefold()
+        if low in _FEEDBACK_ALIAS_MAP:
+            lines.add(_FEEDBACK_ALIAS_MAP[low])
+        if stem == "状态板" or stem.endswith("-状态板"):
+            lines.add(_FEEDBACK_ALIAS_MAP["状态板"])
+        if "harness" in low:
+            lines.add(_FEEDBACK_ALIAS_MAP["harness"])
+        if stem.endswith("-运维"):
+            lines.add(_FEEDBACK_ALIAS_MAP["运维"])
+        if stem == "示例-投流":
+            lines.add(_FEEDBACK_ALIAS_MAP["投流"])
+        if low == "fde":
+            lines.add(_FEEDBACK_ALIAS_MAP["fde"])
+    try:
+        for title, mapped in _launch_json_load(_launch_titles_path()).items():
+            if mapped == fn:
+                line = _rot_line_of(title)
+                if line:
+                    lines.add(line)
+    except Exception:          # noqa: BLE001 —— 读不到标题映射不影响本线判定
+        pass
+    return lines
+
+
+def _feedback_plan(page, rec):
+    """只读计算一条已消费回答要投的目标线、跳过的本线、以及未识别目标。"""
+    note = str(rec.get("note") or "") if isinstance(rec, dict) else ""
+    if not note.strip():
+        return {"targets": [], "skipped_self": [], "unrecognized": []}
+    raw_targets, unrecognized = _feedback_parse_targets(note)
+    own = _feedback_source_lines(page)
+    targets = []
+    skipped_self = []
+    for target in raw_targets:
+        if target in own:
+            skipped_self.append(target)
+        else:
+            targets.append(target)
+    return {"targets": targets, "skipped_self": skipped_self, "unrecognized": unrecognized}
+
+
+def _feedback_format_message(target, page, key, rec):
+    """按契约拼【知会】正文;卡问题、选择、补充全文逐字附带,绝不摘要或改写。"""
+    q_raw = str(rec.get("q") or "")
+    choice_raw = str(rec.get("choice") or "")
+    choice_label = choice_raw.strip() or "未选"
+    note_raw = str(rec.get("note") or "")
+    ts_raw = str(rec.get("ts") or "")
+    return "\n".join([
+        "【知会】发给 %s:负责人在 %s 卡上点「%s」并要转给你(机器转,原话未改写)" % (target, page, choice_label),
+        "卡的问题：%s" % q_raw,
+        "他的选择：%s" % (choice_raw or "未选"),
+        "补充全文：%s" % note_raw,
+        "时间：%s" % ts_raw,
+        "来源板：%s" % page,
+        "卡号：%s" % key,
+    ])
+
+
+def _feedback_route_sent_keys(ledger_path):
+    """读取已成功投递的 (page, id, ts, target) 集合;读不到返回空集。"""
+    sent = set()
+    try:
+        with open(ledger_path, encoding="utf-8") as fh:
+            for ln in fh:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    entry = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("status", "sent") == "sent":
+                    sent.add((
+                        str(entry.get("page") or ""),
+                        str(entry.get("id") or ""),
+                        str(entry.get("ts") or ""),
+                        str(entry.get("target") or ""),
+                    ))
+    except OSError:
+        pass
+    return sent
+
+
+def _feedback_route_append(ledger_path, entry):
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(ledger_path)), exist_ok=True)
+        with open(ledger_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as e:
+        _wake_log("✗ 跨线反馈记账失败(%s: %s)" % (type(e).__name__, e))
+
+
+def _feedback_deliver(target, text):
+    """调 inbox.js send --tag 知会 --fyi 投递;成功返回空串,失败返回错误描述。"""
+    import subprocess
+    script = _feedback_inbox_script()
+    try:
+        res = subprocess.run(
+            [_node_bin(), script, "send", "--to", target, "--tag", "知会", "--fyi",
+             "--from", "状态板(机器:转交负责人反馈)", "--text", text],
+            capture_output=True, text=True, timeout=ACCEPT_NOTIFY_TIMEOUT,
+        )
+        return "" if res.returncode == 0 else (res.stderr.strip() or res.stdout.strip() or "退出码 %s" % res.returncode)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "%s: %s" % (type(e).__name__, e)
+
+
+def _feedback_route_on_consume(page, key, rec, adir=None):
+    """回答消费后,若补充点名要反馈/转给别的线,机器把原话投【知会】到目标线信箱。失败只记日志,不影响消费。"""
+    try:
+        if not isinstance(rec, dict) or not str(rec.get("note") or "").strip():
+            return
+        plan = _feedback_plan(page, rec)
+        targets = plan["targets"]
+        unrecognized = plan["unrecognized"]
+        if not targets and not unrecognized:
+            return
+        ledger = _feedback_route_file(adir)
+        ts_raw = str(rec.get("ts") or "")
+        now_iso = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        page_str = str(page)
+        key_str = str(key)
+        for verb, frag in unrecognized:
+            detail = "%s %s" % (verb, frag)
+            _feedback_route_append(ledger, {
+                "status": "unrecognized", "page": page_str, "id": key_str,
+                "ts": ts_raw, "detail": detail, "at": now_iso,
+            })
+            _wake_log("· 跨线反馈未识别目标线 board=%s 卡=%s: %s" % (page_str, key_str, detail))
+        if not targets:
+            return
+        sent_keys = _feedback_route_sent_keys(ledger)
+        for target in targets:
+            dedup = (page_str, key_str, ts_raw, target)
+            if dedup in sent_keys:
+                continue
+            body = _feedback_format_message(target, page_str, key_str, rec)
+            err = _feedback_deliver(target, body)
+            if err:
+                _feedback_route_append(ledger, {
+                    "status": "error", "page": page_str, "id": key_str,
+                    "ts": ts_raw, "target": target, "detail": str(err)[:300], "at": now_iso,
+                })
+                _wake_log("✗ 跨线反馈投递失败 board=%s 卡=%s 目标=%s: %s"
+                          % (page_str, key_str, target, str(err)[:300]))
+            else:
+                sent_keys.add(dedup)
+                _feedback_route_append(ledger, {
+                    "status": "sent", "page": page_str, "id": key_str,
+                    "ts": ts_raw, "target": target, "at": now_iso,
+                })
+                _wake_log("✓ 跨线反馈已投【知会】 board=%s 卡=%s 目标=%s" % (page_str, key_str, target))
+    except Exception as e:          # noqa: BLE001 —— 绝不能因为跨线转交影响回答消费
+        _wake_log("✗ 跨线反馈异常(%s: %s) board=%s 卡=%s" % (type(e).__name__, e, page, key))
 
 
 def _ans_when(ts):
