@@ -9786,6 +9786,34 @@ def _past_proposal_answer_refs(src):
     return dict.fromkeys(_urlparse.unquote(page) for m in _PAGE_ANSWER_REFS.finditer(src) for page in m[1].split())
 
 
+def _proposal_index_children(pages, *, cache=None, root=None):
+    """板直接链到的方案页若本身是索引页（正文链到 proposals/ 下其他页），往下认一层。
+
+    只展开一层，子页再链的第三层不算；文件缺失或不可读时按无子页处理。
+    传入 cache 字典可在单次对账跨多板复用，每个索引页文件最多读一次。
+    """
+    base = os.path.join(root or BP.web_root(), "proposals")
+    seen = set(pages)
+    children = {}
+    for pg in pages:
+        if not BP.answers_file_name(pg) or os.path.basename(pg) != pg:
+            continue
+        if cache is not None and pg in cache:
+            linked = cache[pg]
+        else:
+            try:
+                with open(os.path.join(base, pg), encoding="utf-8") as fh:
+                    linked = tuple(_proposal_answer_refs(fh.read()))
+            except (OSError, UnicodeError):
+                linked = ()
+            if cache is not None:
+                cache[pg] = linked
+        for child in linked:
+            if child not in seen:
+                children[child] = None
+    return children
+
+
 def _keep_proposal_answer_refs(before, out):
     refs = dict.fromkeys([*_past_proposal_answer_refs(before), *_past_proposal_answer_refs(out),
                           *_proposal_answer_refs(before)])
@@ -9931,7 +9959,7 @@ def _deep_card_answers(src, ans_map, now=None):
     return out
 
 
-def _answers_pending(src, board_page, ans_map, now=None):
+def _answers_pending(src, board_page, ans_map, now=None, *, index_cache=None):
     """这块板上【还没消化】的回答 —— 纯函数:吃板文本 + {页面文件名: 答案字典},吐列表(先板上的卡、按板上顺序;再各方案页)。
     每条 = dict(kind="card"|"page", page, id, title, choice, note, ts, machine, draft)。draft = 他还在写(见 _ans_submitted)。
       · card:答案里有记录、同 data-ack 的卡此刻还在「要你的」区里。卡已经不在板上的记录不算。
@@ -9965,7 +9993,11 @@ def _answers_pending(src, board_page, ans_map, now=None):
     out.extend(attached)
     attached_keys = {(it["page"], it["id"]) for it in attached}
     deep_pages = _answers_proposal_pages(src)
-    page_refs = {**_proposal_answer_refs(src), **_past_proposal_answer_refs(src)}
+    direct_refs = {**_proposal_answer_refs(src), **_past_proposal_answer_refs(src)}
+    # 经索引页往下认一层的审稿页按 page_refs 规则收（只收 page_wide 总评与 quote 批注，不进 deep_pages）：
+    # 索引页只是链接汇总，不是板上 <a class="deep"> 方案卡入口；放进 deep_pages 会把未挂卡的逐题误算成待收。
+    index_refs = _proposal_index_children(dict.fromkeys([*deep_pages, *direct_refs]), cache=index_cache)
+    page_refs = {**direct_refs, **index_refs}
     for pg in dict.fromkeys([*deep_pages, *page_refs]):
         out.extend(it for it in _proposal_answer_items(pg, ans_map.get(pg), now)
                    if (pg, it["id"]) not in attached_keys
@@ -9997,8 +10029,9 @@ def _proposal_answer_items(pg, records, now=None, *, card_ack=None):
 
 def _answers_map(path, src, adir=None):
     """从磁盘读出这块板用得到的答案:{板文件名: …, 各方案页文件名: …}(读不到的都是 {})。"""
-    pages = dict.fromkeys([os.path.basename(path), *_answers_proposal_pages(src),
-                           *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)])
+    direct = dict.fromkeys([*_answers_proposal_pages(src),
+                            *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)])
+    pages = dict.fromkeys([os.path.basename(path), *direct, *_proposal_index_children(direct)])
     for _, card in _board_author_cards(src):
         pg = _card_attr(card, "data-deep-page")
         if pg and BP.answers_file_name(pg):
@@ -13520,25 +13553,31 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
     for _, page, key, ts in waiting:
         pending.setdefault(page, {})[key] = submitted[page, key, ts][1]
     web = BP.web_root()
-    boards, entrances = {}, {}
+    boards, direct_entrances, index_entrances, index_cache = {}, {}, {}, {}
     for path in glob.glob(os.path.join(web, "*.html")):
         name = os.path.basename(path)
         try:
             src = _read_board_path(path)
         except (OSError, UnicodeError):
             continue
-        pages = {name, *_answers_proposal_pages(src), *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)}
+        direct_proposals = dict.fromkeys([*_answers_proposal_pages(src),
+                                          *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)])
+        direct_pages = {name, *direct_proposals}
+        index_pages = _proposal_index_children(direct_proposals, cache=index_cache, root=web)
+        pages = direct_pages | index_pages.keys()
         if not pages.intersection(pending):
             continue
         boards[name] = src
-        for item in _answers_pending(src, name, pending, now=now):
-            entrances.setdefault((item["page"], item["id"]), set()).add(name)
+        for item in _answers_pending(src, name, pending, now=now, index_cache=index_cache):
+            target = index_entrances if item["page"] in index_pages else direct_entrances
+            target.setdefault((item["page"], item["id"]), set()).add(name)
     routes = []
     for at, page, key, ts in sorted(waiting):
         rec = pending[page][key]
         last = observed.get(_answer_route_key(page, key), {})
         settlement = closed.get((page, key)) or old_cards.get((page, key)) or {}
-        entries = entrances.get((page, key), set())
+        # 直接链优先于经索引认到；同层级有多块板认领仍走既有 len(entries) != 1 多入口分支。
+        entries = direct_entrances.get((page, key)) or index_entrances.get((page, key)) or set()
         owner_board = next(iter(entries)) if len(entries) == 1 else None
         board = owner_board or settlement.get("board") or last.get("board") or rec.get("board")
         if not board and (page in boards or (page, key) in old_cards):
