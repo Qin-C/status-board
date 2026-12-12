@@ -1287,7 +1287,7 @@ _SOFT_WRITE_CLASS = {
     "answer-breaks": ("auto", "回答分段格式提示照写只记日志"),
     "answer-reference": ("auto", "回答引用格式提示照写只记日志"),
     "answer-why-url": ("auto", "回答理由含链接提示照写只记日志"),
-    "ask-row-open-card": ("auto", "同航已有未收卡照写只记日志"),
+    "ask-row-open-card": ("hard", "同行已有未收卡，先换卡或收卡"),
     "ask-recipient": ("auto", "发人稿缺 --to 照写只记日志"),
     "ask-deep-how": ("auto", "方案页卡 --how 提示照写只记日志"),
     "ask-how-count": ("auto", "--how 条数超标照写只记日志"),
@@ -9188,6 +9188,7 @@ BOARD_PROSE_ARGS_OK = {   # 放过的参数 ⇒ 为什么
     "row": {"path": "板文件", "--check-only": "只校验的开关", "--review": "开关", "--small": "开关", "--asked": "开关", "--origin": "谁提的:you / line:线名 / machine(_origin_arg 校验)", "--new": "开关", "--no-after": "开关", "--no-you": "开关",
             "--no-touch": "开关", "--no-chat": "开关", "--handed-to": "经接手板的行号核对", "--url": "验收入口网址", "--img": "本来就是本地图片路径", "--ack": "行号", "--after": "行号",
             "--dup-of": "行号", "--merge-into": "行号", "--unmerge": "行号", "--merge-evidence": "逐行合并对应证据，仅用于核对，不上板", "--covered-by": "卡号 / 行号", "--src": "四选一", "--status": "枚举", "--you": "枚举", "--state": "三选一", "--eta": "日子",
+            "--replaces": "旧卡号，仅用于定位旧卡",
             "--live": "现场读回的证据，允许版本号、提交和线上地址",
             "--other-half": "由验收逻辑拆开检查:done 查卡面文字、row 查编号、none 不上板",
             "--not-waiting": "确认已有行的等待更新，内容不上板", "--mistaken-split": "never-card 或误挂卡号",
@@ -24458,6 +24459,13 @@ def cmd_row(a):
         if _wsp and not _review and a.you in (None, "wait"):
             checks.edits.update(wait_for=None, you=None, no_you=True, status="doing")
     s = checks.read_board(p)
+    replaces = getattr(a, "replaces", None)
+    row_src, replacement = s, None
+    if replaces is not None and (not getattr(a, "review", False) or _new or not a.ack or _batch):
+        checks.add("ask-replaces-target", "--replaces 只用于单行 row --ack <行> --review。")
+        checks.finish()
+    if _review and not _new and a.ack:
+        row_src, replacement = _ask_replacement_plan(s, checks, a.ack, replaces, review_rows=_batch or [a.ack])
     old_fact = next((f for f in (_yours_zone_rows(s) or {}).get("facts", []) if f["ack"] == a.ack), None) if not _new else None
     checks.add("defer-clock", _defer_clock_problem(_defer_raw, (a.wait_for, _html_unescape_attr((old_fact or {}).get("wait_for") or ""))))
     if _cols_given and old_fact and old_fact.get("why"):   # 1203 分栏:只改其中几栏 ⇒ 其余栏从原行带过来
@@ -24718,7 +24726,7 @@ def cmd_row(a):
             clock_only = (getattr(a, "_eta_at", None) and old_fact and a.eta == old_fact.get("eta_raw")
                           or getattr(a, "on_time", None) is not None)
             _row_dv = _cov_via if _cov else ("ntc_done" if _ntc_direct_done else ("status_done" if a.status == "done" else None))
-            out, notes = _row_apply(s, a.ack, strict_you=True, summary=getattr(a, "sum", None), need_sum=True, say=row_say, status=a.status, eta=a.eta, you=a.you, act=a.act,
+            out, notes = _row_apply(row_src, a.ack, strict_you=True, summary=getattr(a, "sum", None), need_sum=True, say=row_say, status=a.status, eta=a.eta, you=a.you, act=a.act,
                                     wait_for=a.wait_for, no_you=a.no_you, after=_after, no_after=_no_after,
                                     need_wait=True, path_hint=p, chase=getattr(a, "chase", None), push_why=None if clock_only else push_why,
                                     chase_after=getattr(a, "chase_after", None), escalate=getattr(a, "escalate", None),
@@ -24982,12 +24990,14 @@ def cmd_row(a):
     if _new:
         out = _write_work_item(p, s, out, a.ack, _title, "row", source=getattr(a, "source", None), row=a.ack, cards=cards)
     else:
-        _write_back(p, s, out, pending=False, cards=cards)
+        _write_back(p, s, out, pending=False, cards=cards,
+                    validate=_replacement_validator(p, replaces, replacement))
     if wait_note and wait_note != "none":
         print("--not-waiting 只更新原行。要单独追另一件事，可用 row --new。")
     elif wait_note and not wait_confirmation:
         print("这次不需要 --not-waiting,已忽略")
     checks.commit(None if cards and not a.no_touch else receipt, out)
+    history_rc = _finish_replacement(p, s, replaces, replacement, next(iter(cards)), a.ack) if replacement else 0
     if asked_write_hint and not checks.preview:
         _asked_print_hint(p, a.ack)
     _answer_settle(os.path.basename(p), settlement,
@@ -25080,7 +25090,7 @@ def cmd_row(a):
         for _ln in _accept_line_close(p, next(iter(cards)), a.ack, *_line_route):
             print("  " + _ln)
         cards = ()
-    _rc = _touch_after_edit(p, a.no_touch)
+    _rc = max(history_rc, _touch_after_edit(p, a.no_touch))
     if cards and not a.no_touch:
         _verify_written_cards(p, cards)
         print(receipt, flush=True)
@@ -26370,10 +26380,10 @@ def _ask_collect_command(path, cid):
                        "--res", "<他怎么答的或收卡原因>", "--no-row"])
 
 
-def _ask_replacement_plan(src, checks, row, replaces):
+def _ask_replacement_plan(src, checks, row, replaces, *, review_rows=()):
     """校验同行卡数与替换目标，返回去掉旧卡的板和原始答复快照。"""
     import shlex
-    if not (row or replaces is not None):
+    if not (row or review_rows or replaces is not None):
         return src, None
     if replaces is not None and not replaces.strip():
         checks.add("ask-replaces-target", "--replaces 要写仍挂在板上的旧卡号。")
@@ -26382,14 +26392,25 @@ def _ask_replacement_plan(src, checks, row, replaces):
     indexed = _row_card_index(src, cards)
     attached = next((items for f, items in indexed if f["ack"] == row), [])
     if not replaces:
-        if attached:
+        targets = set(review_rows or [row])
+        for fact, items in indexed:
+            if fact["ack"] not in targets:
+                continue
+            # 同行验收卡交给原来的卡位检查，保留原地更新、批量和小修的规则。
+            attached = [(cid, card) for cid, card in items
+                        if not (review_rows and _card_attr(card, "data-accept") == "1"
+                                and cid in _row_linked_cards(src, fact["ack"]))]
+            if not attached:
+                continue
             cid = attached[0][0]
             argv = checks.command_argv(vars(checks.original) | {"replaces": cid})
             cmd = shlex.join(["python3", os.path.abspath(__file__), *argv])
-            checks.add("ask-row-open-card", "这一行已有 %d 张没收的卡（%s）。\n"
-                       "  ① 换掉旧卡并保留补充或其他选项（已点通过或不通过的卡先收）：\n"
-                       "  %s\n  ② 先收旧卡，再重跑挂卡命令：\n  %s"
-                       % (len(attached), "、".join(c for c, _ in attached), cmd, _ask_collect_command(checks.path, cid)))
+            checks.add("ask-row-open-card", "行 %s 已有没收的卡（%s）。\n"
+                       "  ① 换卡用 --replaces %s（已点通过或不通过的卡先收）：\n  %s\n"
+                       "  ② 若是另一件事，先用 row --new … 开新行，把新卡挂过去；"
+                       "旧卡不再需要时用 answer --ack %s --withdraw <原因>。已答的卡先收：\n  %s"
+                       % (fact["ack"], "、".join(c for c, _ in attached), cid, cmd, cid,
+                          _ask_collect_command(checks.path, cid)))
         return src, None
     linked_ids = {cid for _, items in indexed for cid, _ in items}
     eligible = attached if row else [(cid, card) for cid, card in cards if cid not in linked_ids]
@@ -26415,6 +26436,38 @@ def _ask_replacement_plan(src, checks, row, replaces):
         checks.add("ask-replaces-read", "旧卡没法替换：%s" % e)
         return src, None
     return out, (old_card, records)
+
+
+def _replacement_validator(p, replaces, replacement):
+    if not replacement:
+        return None
+
+    def validate_replacement():
+        try:
+            current = _card_answer_records(os.path.basename(p), replaces, replacement[0], _answers_raw)
+        except (OSError, ValueError) as e:
+            die("没法确认旧卡的回答：%s" % e)
+        if current != replacement[1]:
+            die("旧卡的回答刚有变化，确认原文后重跑。")
+
+    return validate_replacement
+
+
+def _finish_replacement(p, s, replaces, replacement, card_id, row):
+    history_rc = 0
+    if replacement:
+        if previous_text := _replacement_text(replacement[1]):
+            print("  " + previous_text)
+        try:
+            _page = os.path.basename(p)
+            source = _work_items(_page, s).get((_page, replaces), {}).get("source")
+            _record_card_replacement(_page, replaces, card_id, replacement[1],
+                                     work_source=_work_label(source) if source else None)
+            _owe_replaced(_page, replaces, card_id, replacement[1], row)
+        except (OSError, ValueError) as e:
+            print("  ⛔ 换卡已写进板，但旧卡记录没处理完（退出码 3）：%s" % e)
+            history_rc = 3
+    return history_rc
 
 
 def _replacement_text(records):
@@ -26893,17 +26946,9 @@ def cmd_ask(a):
                 die("%s\n   ⇒ 什么都没写。" % problem)
         checks.restore()
 
-    def validate_replacement():
-        try:
-            current = _card_answer_records(os.path.basename(p), replaces, replacement[0], _answers_raw)
-        except (OSError, ValueError) as e:
-            die("没法确认旧卡的回答：%s" % e)
-        if current != replacement[1]:
-            die("旧卡的回答刚有变化，确认原文后重跑。")
-
     checks.stage = "write-conflict"
     out = _write_work_item(p, s, out, card_id, a.q, "card", source=getattr(a, "source", None), row=_row,
-                           replaces=replaces, validate=validate_replacement if replacement else None,
+                           replaces=replaces, validate=_replacement_validator(p, replaces, replacement),
                            prepare=prepare_ask, not_same=getattr(a, "not_same", ()) or (), cards=(card_id,))
     replaced_label = "，已替换旧卡 %s" % replaces if replacement else ""
     receipt = "✓ 卡已挂上:%s%s%s" % (card_id, row_label, replaced_label)
@@ -26914,19 +26959,7 @@ def cmd_ask(a):
                            ack=card_id, reason=_one_decision)
     _log_ask_long_why(p, getattr(a, "why", None), getattr(a, "do", False))
     # 否过什么、为什么(12-05 ask-1d1751b0):card-vague-count 一周抽查 0/10 真,撤掉;别再加回同判法
-    history_rc = 0
-    if replacement:
-        if previous_text:
-            print("  " + previous_text)
-        try:
-            _page = os.path.basename(p)
-            source = _work_items(_page, s).get((_page, replaces), {}).get("source")
-            _record_card_replacement(_page, replaces, card_id, replacement[1],
-                                     work_source=_work_label(source) if source else None)
-            _owe_replaced(_page, replaces, card_id, replacement[1], _row)
-        except (OSError, ValueError) as e:
-            print("  ⛔ 换卡已写进板，但旧卡记录没处理完（退出码 3）：%s" % e)
-            history_rc = 3
+    history_rc = _finish_replacement(p, s, replaces, replacement, card_id, _row)
     if local_deep:
         _deep_record_checked(local_deep, _file_sig(local_deep))
     if _auto_send_opts:
@@ -49895,7 +49928,8 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
             # 1023 选品:确认「没变」时原文整段印出来;主句有进度词 ⇒ 点名报(只报不拦);小字里的进度不报
             _wd5 = _sub9(["dir", _wb, "--set", "同事乙 10-21 那批已收口,另在做 某店甲 申诉|小字里写已上线不报"])
             _wd6 = _sub9(["dir", _wb, "--same"])
-            _wd7 = _sub9(["head", _wb, "--baton", "v1.5", "--dir-same", "--src-same"] + (["--main-same"] if _main_task_no(_wd6[2]) is not None else []))
+            # 这里只验确认原文和进度提示，避免样板上的过期行使顺带的 touch 返回 3。
+            _wd7 = _sub9(["head", _wb, "--baton", "v1.5", "--dir-same", "--src-same", "--no-touch"] + (["--main-same"] if _main_task_no(_wd6[2]) is not None else []))
             _wd8 = _sub9(["dir", _wb, "--set", "zz 方向|现在:已上线"])
             _wd9 = _sub9(["dir", _wb, "--same"])
             _hz["dir_progress"] = bool("大方向已换" in _wd5[1] and _wd6[0] == 0 and "你确认的原文:" in _wd6[1] and "同事乙 10-21 那批已收口" in _wd6[1]
@@ -51958,6 +51992,7 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_rowc.add_argument("--other-half", help=(
         "交验收时交代另一部分的去处。row:<行号或卡号>；done:<上卡的证据，和 --got 同样检查，最多 %d 字>；"
         "none:<不上卡的理由>。还有后台活时写 row: 或等它跑完。%s" % (REVIEW_GOT_MAX, _OTHER_HALF_SCHEDULES)))
+    p_rowc.add_argument("--replaces", metavar="旧卡号", help="单行 --review 时换掉本行未收的决策卡；原验收卡直接重挂即可")
     p_rowc.add_argument("--review", action="store_true", help="挂验收卡;例:--review --q \"语音输入时往上拖不再被拽回输入框，请验收\" --got \"现在的结果\" --see \"去哪看到什么变化\";有专门页面再给 --url + --check;卡顶牌子默认「做完了」,没做完加 --left")
     p_rowc.add_argument("--url", help="验收入口网址(可省;别指板首页)。--url 或 --see 指向的页面有待消化的回答时，先用 answers --page <页> --mark <题号>")
     p_rowc.add_argument("--q", default=None, help="验收卡标题写结论：一句话写清这件做成了什么(≤%d 字)，可在结论后写「请验收」" % CARD_Q_MAX)
@@ -52593,13 +52628,9 @@ def main():
             _gen_stamp_write(p, t, keep=() if _q_ok else ("排队中的活", "主线任务", "做完的", "去催卡", "卡在你身上的"))
             fp = _content_fingerprint(t)
             prev = re.search(r'data-genhash="([0-9a-f]+)"', t)
-            if prev and prev.group(1) == fp and not a.force:
-                facts = (_yours_zone_rows(t) or {}).get("facts", [])
-                unchanged_lint_error = ((_wait_none_rows(facts) and not _board_paused(facts, src=t))
-                                        or _page_answer_lint_errors(t, p))
-            else:
-                unchanged_lint_error = False
-            if prev and prev.group(1) == fp and not a.force and not unchanged_lint_error:
+            unchanged = prev and prev.group(1) == fp and not a.force
+            # 上次盖戳后 lint 仍可能失败；有错时沿用下方完整的报错和退出码处理。
+            if unchanged and not lint(p)[0]:
                 # 0916:▶ 按钮的登记跟「内容有没有变」**本来就无关**,而这个 die 挡在它前面 ——
                 #      规则正本要求「动板后连跑两次 touch」⇒ 越守规矩,登记越只剩第一遍的机会。
                 if _record_write(p, no_claim=a.no_claim, check_only=True):
