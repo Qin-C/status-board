@@ -305,6 +305,7 @@
     if(!online){restoreLocal();return;}
     getAnswers().then(checkResponse).then(function(r){return r.json();}).then(function(j){
       if(!j||!answerMap(j.answers))throw new Error('invalid answers');
+      if(!mtimeReady){baseMtime=typeof j.mtime==='number'?j.mtime:null;mtimeReady=true;}
       var pending=Object.create(null);
       Object.keys(localAnswers).forEach(function(id){
         var a=localAnswers[id],remote=j.answers[id];
@@ -636,6 +637,120 @@
       getAnswers().then(checkResponse).then(function(r){return r.json();})
         .then(function(data){if(!changed)restore(data.answers);}).catch(function(){if(!changed)loadCached();});
     }else{loadCached();}
+  }
+
+  var SCROLL_KEY='plan-scroll:'+page;
+  var COOLDOWN_MS=60000,POLL_MS=15000,UPD_IDLE=4000,AWAY_MS=60000;
+  var loadedAt=Date.now(),lastAct=Date.now();
+  var baseMtime=null,mtimeReady=false,updPending=false;
+
+  function layoutUsable(){
+    var d=document.documentElement;
+    return !!(d&&d.clientWidth>0&&d.clientHeight>0);
+  }
+  function saveScroll(){
+    if(!layoutUsable())return;
+    try{sessionStorage.setItem(SCROLL_KEY,String(Math.round(window.scrollY||0)));}catch(e){}
+  }
+  (function restoreScroll(){
+    var raw=null;
+    try{
+      raw=sessionStorage.getItem(SCROLL_KEY);
+      if(raw!==null)sessionStorage.removeItem(SCROLL_KEY);
+    }catch(e){return;}
+    if(raw===null)return;
+    var y=Number(raw);
+    if(!isFinite(y)||y<0)return;
+    try{history.scrollRestoration='manual';}catch(e){}
+    function applyY(){if(layoutUsable())window.scrollTo(0,y);}
+    applyY();
+    requestAnimationFrame(function(){applyY();requestAnimationFrame(applyY);});
+    window.addEventListener('load',applyY,{once:true});
+  })();
+
+  ['mousemove','scroll','keydown','click','touchstart'].forEach(function(ev){
+    window.addEventListener(ev,function(){lastAct=Date.now();},{passive:true});
+  });
+  function awayNow(){
+    return !document.hidden&&!document.hasFocus()&&Date.now()-lastAct>=AWAY_MS;
+  }
+  function editingNow(){
+    var a=document.activeElement;
+    return !!(a&&(a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&!/^(button|checkbox|radio|submit)$/i.test(a.type||''))||a.isContentEditable));
+  }
+  function answeringNow(){
+    if(Object.keys(timers).length||pendingWrites.length)return true;
+    if(main&&main.inert)return true;
+    var annoEditor=document.getElementById('anno-editor');
+    if(annoEditor&&annoEditor.open)return true;
+    return decs.some(function(d){return d.delivery==='pending'||d.delivery==='failed'||d.delivery==='local';});
+  }
+  function showUpdateHint(){
+    updPending=true;
+    var el=document.getElementById('plan-update-hint');
+    if(!el){
+      el=document.createElement('div');
+      el.id='plan-update-hint';
+      el.setAttribute('role','status');
+      el.setAttribute('style','position:fixed;top:14px;right:14px;z-index:50;padding:8px 12px;border-radius:999px;background:#fff;color:#1c1b18;border:1px solid #d8d5ce;box-shadow:0 4px 16px rgba(0,0,0,.10);font-size:13px;line-height:1.3;pointer-events:none;');
+      document.body.appendChild(el);
+    }
+    el.textContent='这一页有新版,停手就换上';
+    el.hidden=false;
+  }
+  function doReload(){
+    updPending=false;
+    saveScroll();
+    location.reload();
+  }
+  function checkUpdate(ms,mode){
+    if(!online)return;
+    if(Date.now()-loadedAt<ms)return;
+    if(!document.hidden&&Date.now()-lastAct<1500)return;
+    getAnswers().then(checkResponse).then(function(r){return r.json();}).then(function(j){
+      if(!j||!answerMap(j.answers))return;
+      var nextMtime=typeof j.mtime==='number'?j.mtime:null;
+      if(!mtimeReady){baseMtime=nextMtime;mtimeReady=true;return;}
+      if(nextMtime===null||nextMtime===baseMtime)return;
+      if(!document.hidden&&Date.now()-lastAct<1500){showUpdateHint();return;}
+      var layout=layoutUsable();
+      if(mode==='background'&&document.hidden){
+        if(answeringNow()||!layout){showUpdateHint();return;}
+        doReload();return;
+      }
+      if(answeringNow()||editingNow()||!layout||(!awayNow()&&(mode==='hint-only'||window.scrollY>120||Date.now()-lastAct<UPD_IDLE))){
+        showUpdateHint();return;
+      }
+      doReload();
+    }).catch(function(){});
+  }
+  function afterReflow(fn){
+    requestAnimationFrame(function(){requestAnimationFrame(function(){
+      if(layoutUsable())fn();
+    });});
+  }
+  if(online){
+    document.addEventListener('visibilitychange',function(){
+      if(!document.hidden)afterReflow(function(){checkUpdate(POLL_MS,'hint-only');});
+    });
+    setInterval(function(){
+      if(document.hidden){
+        checkUpdate(COOLDOWN_MS,'background');
+        return;
+      }
+      if(Date.now()-lastAct>=UPD_IDLE)checkUpdate(COOLDOWN_MS,'auto');
+    },POLL_MS);
+    setInterval(function(){
+      if(!updPending)return;
+      if(document.hidden){
+        if(Date.now()-loadedAt>=COOLDOWN_MS&&!answeringNow()&&layoutUsable())doReload();
+        return;
+      }
+      showUpdateHint();
+      if(answeringNow()||editingNow()||!layoutUsable())return;
+      if(!awayNow()&&(window.scrollY>120||Date.now()-lastAct<UPD_IDLE))return;
+      doReload();
+    },1000);
   }
 
   var pick=document.getElementById('anno-pick');
