@@ -1125,6 +1125,8 @@ _SOFT_WRITE_CLASS = {
     "review-batch-limit": ("hard", "批量验收超上限"),
     "review-batch-rows": ("hard", "批量验收行参数无效"),
     "row-batch-review": ("hard", "批量行仅限验收"),
+    "row-merge-evidence": ("hard", "合并行或批量写同句现状须逐行给 --merge-evidence 证据"),
+    "row-done-gate": ("hard", "他交代的动手类事项须验收通过或 --covered-by，现状含等验收一律不许 done"),
     "drop-fields": ("hard", "撤行参数互斥"),
     "drop-merge": ("hard", "撤行与合并互斥"),
     "drop-review": ("hard", "撤行与验收互斥"),
@@ -9176,7 +9178,7 @@ BOARD_PROSE_ARGS_OK = {   # 放过的参数 ⇒ 为什么
             "--one-decision": "合写理由，仅记写卡日志"},
     "row": {"path": "板文件", "--check-only": "只校验的开关", "--review": "开关", "--small": "开关", "--asked": "开关", "--origin": "谁提的:you / line:线名 / machine(_origin_arg 校验)", "--new": "开关", "--no-after": "开关", "--no-you": "开关",
             "--no-touch": "开关", "--no-chat": "开关", "--handed-to": "经接手板的行号核对", "--url": "验收入口网址", "--img": "本来就是本地图片路径", "--ack": "行号", "--after": "行号",
-            "--dup-of": "行号", "--merge-into": "行号", "--unmerge": "行号", "--covered-by": "卡号 / 行号", "--src": "四选一", "--status": "枚举", "--you": "枚举", "--state": "三选一", "--eta": "日子",
+            "--dup-of": "行号", "--merge-into": "行号", "--unmerge": "行号", "--merge-evidence": "逐行合并对应证据，仅用于核对，不上板", "--covered-by": "卡号 / 行号", "--src": "四选一", "--status": "枚举", "--you": "枚举", "--state": "三选一", "--eta": "日子",
             "--live": "现场读回的证据，允许版本号、提交和线上地址",
             "--other-half": "由验收逻辑拆开检查:done 查卡面文字、row 查编号、none 不上板",
             "--not-waiting": "确认已有行的等待更新，内容不上板", "--mistaken-split": "never-card 或误挂卡号",
@@ -10314,13 +10316,16 @@ def _ans_on_old_page(page, ts, root=None):
 
 
 def _proposal_answer_candidates(boards):
-    """按页索引作者卡；题号、入口和普通链接分别标记匹配范围。"""
+    """按页索引作者卡；题号、入口和普通链接分别标记匹配范围。含挂了 data-accept-url 指向方案页的验收卡。"""
     by_page = {}
     for path, src in boards.items():
         for ack, card in _board_author_cards(src):
             source = _mask_noncontent(card)
             tag = source.split(">", 1)[0]
             if _card_attr(tag, "data-accept"):
+                accept_pg = _proposal_answer_page(_html_unescape_attr(_card_attr(tag, "data-accept-url") or ""))
+                if accept_pg:
+                    by_page.setdefault(accept_pg, []).append((path, ack, card, None, True))
                 continue
             refs = _proposal_answer_refs(source)
             page, qid = (_html_unescape_attr(_card_attr(tag, key))
@@ -10391,8 +10396,16 @@ def _deep_card_answers(src, ans_map, now=None):
         except OSError:
             mtime = None
         matches, _, _ = _proposal_match_answers(candidates, records, now, mtime)
-        for index, (_, ack, _, _, _) in enumerate(candidates):
-            out.extend(_proposal_answer_items(pg, matches.get(index), now, card_ack=ack))
+        for index, (_, ack, card, _, _) in enumerate(candidates):
+            is_accept = _card_attr(card.split(">", 1)[0], "data-accept") == "1"
+            matched = matches.get(index)
+            if is_accept and matched:
+                matched = {k: v for k, v in matched.items() if not v.get("copied")}
+            items = _proposal_answer_items(pg, matched, now, card_ack=ack)
+            if is_accept:
+                for it in items:
+                    it["accept_card"] = True
+            out.extend(items)
     return out
 
 
@@ -10473,6 +10486,9 @@ def _answers_map(path, src, adir=None):
         pg = _card_attr(card, "data-deep-page")
         if pg and BP.answers_file_name(pg):
             pages[pg] = None
+        accept_pg = _proposal_answer_page(_html_unescape_attr(_card_attr(card, "data-accept-url") or ""))
+        if accept_pg:
+            pages[accept_pg] = None
     return {pg: _answers_load(pg, adir) for pg in pages}
 
 
@@ -10510,7 +10526,7 @@ def _page_answer_lint_errors(src, path):
 
 
 def _deep_answer_lint_errors(src, path):
-    if "proposals/" not in src and "data-deep-page" not in src:
+    if "proposals/" not in src and "data-deep-page" not in src and "data-accept-url" not in src:
         return []
     items = _deep_card_answers(src, _answers_map(path, src))
     return ["**他答了,板还挂着**: 卡 %s · 方案页 %s [%s] · %s · %s。"
@@ -10860,6 +10876,9 @@ def cmd_answers(a):
         print("✓ --mark:%d 条标成已消化(方案页的题 / 机器卡),每条核一眼你照办了没有:" % n)
         for x in done_l:
             print("  · " + _mark_said(x))
+        accept_cards = list(dict.fromkeys(x["card_ack"] for x in done_l if x.get("accept_card") and x.get("card_ack")))
+        if accept_cards:
+            print("  验收卡 %s 关联的方案页答复已消费，可按实际结论收卡（`board.py answer %s --ack <卡> --res \"…\"`）。" % ("、".join(accept_cards), p))
         rest = [x for x in can if x not in done_l]
         if rest:
             print("  还没标的 %d 条(办完再 `answers <板> --mark <题号>`):" % len(rest))
@@ -12385,6 +12404,11 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
         result = ('你 %s 看过了回答' if _asked else '你 %s 验收通过') % _ans_when(rec.get('ts'))
     if note:
         result += '；' + str(note).strip()
+    _done_via = 'drop_pass' if _drop else ('asked_pass' if _asked else 'accept_pass')
+    _gate_err = _row_done_gate_problem(src[a:b], src[b:z], new_say=result, done_via=_done_via, path=board_path, ack=row)
+    if _gate_err:
+        _accept_log('✗ 未验收不自动结案 board=%s 卡=%s 行=%s: %s' % (os.path.basename(board_path), card_ack, row, _gate_err.splitlines()[0]))
+        return False
     args = argparse.Namespace(path=board_path, ack=card_ack, res=result, row=row, done=True, why=None,
                               no_row=False, no_touch=True, sum=summary, force=True, _answer_page=os.path.basename(board_path),
                               _auto_accept=True, _pass_receipt=not (_drop or _asked), _wake_no_wait=deadline is not None)
@@ -14916,9 +14940,246 @@ class _RowWhyAsSay(ValueError):
     """当前行没有在往后挪预计日，现状文字可改用 --say。"""
 
 
+
+# 依据: 12-12 08:4x 复盘断点 3(同一会话 2 分钟内 ≥3 行写完全相同 --say 视为循环批量合并)
+MERGE_SAME_SAY_WINDOW_S = 120
+# 依据: 12-12 08:4x 复盘断点 3(≥3 行写完全相同的 --say 触发逐行证据闸)
+MERGE_SAME_SAY_MIN_ROWS = 3
+# 依据: 短窗口仅保留最近 200 条记录防状态文件膨胀
+MERGE_SAME_SAY_MAX_RECS = 200
+_MERGE_SAY_WORDS_RE = re.compile(r"并进|合进|并入|一起交")
+_DONE_HIS_ORIGIN_RE = re.compile(r"你(?:说|问|交代|提|要)|他(?:说|问|交代)|老板(?:说|问|交代)")
+_DONE_ACTION_VERB_RE = re.compile(r"改|装|修|重设|补|做")
+_DONE_WAIT_ACCEPT_RE = re.compile(r"等你验收|验收卡等你点|等[^。！？；;\n]{0,20}验收")
+
+
+def _row_say_session_key():
+    for env_key in ("BOARD_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return "%s:%s" % (env_key, val)
+    return "ppid:%d" % os.getppid()
+
+
+def _recent_say_state_path():
+    # 12-12 自检里多处把 BP.state 整个指到一份临时日志(return_value 固定),这里若照写会把 JSON 数组盖进日志、
+    # 日志读回时报 Extra data ⇒ 所有换上演练卡在自检。⇒ 取到的不是本文件名就落在同目录的本文件名下,永不与别的文件共用。
+    path = BP.state("board-server", "row-say-recent.json")
+    if os.path.basename(str(path)) != "row-say-recent.json":
+        path = os.path.join(os.path.dirname(str(path)), "row-say-recent.json")
+    return path
+
+
+def _recent_say_norm(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _recent_say_load(now=None):
+    now = time.time() if now is None else float(now)
+    path = _recent_say_state_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, list):
+            return []
+        return [r for r in data if isinstance(r, dict) and now - float(r.get("ts") or 0) <= MERGE_SAME_SAY_WINDOW_S]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _recent_say_check(board_path, target_acks, say_text, now=None):
+    norm = _recent_say_norm(say_text)
+    if not norm:
+        return False, []
+    now = time.time() if now is None else float(now)
+    sid = _row_say_session_key()
+    bkey = os.path.realpath(str(board_path))
+    recent = _recent_say_load(now)
+    seen = []
+    for rec in recent:
+        if rec.get("sid") == sid and rec.get("board") == bkey and rec.get("say") == norm:
+            ak = str(rec.get("ack") or "").strip()
+            if ak and ak not in seen:
+                seen.append(ak)
+    for ak in target_acks:
+        ak = str(ak or "").strip()
+        if ak and ak not in seen:
+            seen.append(ak)
+    return len(seen) >= MERGE_SAME_SAY_MIN_ROWS, seen
+
+
+def _recent_say_record(board_path, acks, say_text, now=None):
+    norm = _recent_say_norm(say_text)
+    if not norm:
+        return
+    now = time.time() if now is None else float(now)
+    sid = _row_say_session_key()
+    bkey = os.path.realpath(str(board_path))
+    recent = _recent_say_load(now)
+    for ak in acks:
+        ak = str(ak or "").strip()
+        if ak:
+            recent.append({"ts": now, "sid": sid, "board": bkey, "ack": ak, "say": norm})
+    recent = recent[-MERGE_SAME_SAY_MAX_RECS:]
+    path = _recent_say_state_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(recent, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _merge_evidence_parse(items):
+    ev_map = {}
+    bad = []
+    for raw in items or []:
+        s = str(raw or "").strip()
+        m = re.match(r"^([^:：\s]+)\s*[:：]\s*(.+)$", s, re.S)
+        if not m or not m.group(2).strip():
+            bad.append(s)
+        else:
+            ev_map[m.group(1).strip()] = m.group(2).strip()
+    return ev_map, bad
+
+
+def _row_title_lookup(src, ack):
+    import html as _h
+    try:
+        a, b, z = _row_span(src, ack)
+        return _h.unescape(_row_facts(src[a:b], src[b:z]).get("title") or ack).strip()
+    except ValueError:
+        return ack
+
+
+def _merge_evidence_problem(src, board_path, target_acks, say_text, evidence_items):
+    norm = _recent_say_norm(say_text)
+    acks = [x for x in dict.fromkeys(str(k or "").strip() for k in (target_acks or [])) if x]
+    if not norm or not acks:
+        return None
+    trig_multi = len(acks) > 1
+    m_word = _MERGE_SAY_WORDS_RE.search(norm)
+    trig_words = bool(m_word)
+    trig_loop, loop_acks = _recent_say_check(board_path, acks, norm)
+    if not (trig_multi or trig_words or trig_loop):
+        return None
+    ev_map, bad = _merge_evidence_parse(evidence_items)
+    missing = [ak for ak in acks if not ev_map.get(ak)]
+    if not missing and not bad:
+        return None
+    reasons = []
+    if trig_multi:
+        reasons.append("一次对多行(%s)写同一句现状" % "、".join(acks))
+    if trig_words:
+        reasons.append("现状含「%s」合并字样" % m_word.group(0))
+    if trig_loop:
+        reasons.append("同一会话 2 分钟内已对 %d 行(%s)写完全相同的现状" % (len(loop_acks), "、".join(loop_acks)))
+    display_acks = list(dict.fromkeys((loop_acks if trig_loop else []) + acks))
+    lines = ["合并或批量写同句现状须逐行核对原要求并附对应证据（触发：%s）。" % "；".join(reasons)]
+    if bad:
+        lines.append("  --merge-evidence 格式有误（须写成 <行号>:<本行原要求在目标卡上的对应证据>）：%s" % " / ".join(bad))
+    if missing:
+        lines.append("  缺少证据的行：%s" % "、".join(missing))
+    lines.append("  请逐行对照各行原标题：")
+    for ak in display_acks:
+        lines.append("    - %s：%s" % (ak, _row_title_lookup(src, ak)))
+    example = " ".join('--merge-evidence "%s:<本行原要求在目标卡上的对应证据>"' % ak for ak in (missing or acks))
+    lines.append("  ⇒ 补齐参数再写：%s" % example)
+    lines.append("  ⇒ 什么都没写。")
+    return "\n".join(lines)
+
+
+def _row_is_his_action(tag, title, ack=""):
+    origin = _card_attr(tag, "data-origin")
+    if origin == ORIGIN_YOU:
+        is_his = True
+    elif origin and (origin == ORIGIN_MACHINE or origin.startswith(ORIGIN_LINE)):
+        is_his = False
+    else:
+        inferred = _origin_infer(title, ack)[0]
+        is_his = (inferred == ORIGIN_YOU) or bool(_DONE_HIS_ORIGIN_RE.search(title or ""))
+    if not is_his:
+        return False, ""
+    m = _DONE_ACTION_VERB_RE.search(title or "")
+    return bool(m), (m.group(0) if m else "")
+
+
+def _accept_card_pass_via(card, rec):
+    """核对验收卡是否确有负责人亲点的通过/同意不做答复，返回对应的 done_via；未答或未通过返回 None。"""
+    if not card or not isinstance(rec, dict):
+        return None
+    tag = card.split(">", 1)[0]
+    if _card_attr(tag, "data-accept") != "1":
+        return None
+    choice = re.sub(r"\s+", " ", str(rec.get("choice") or "")).strip()
+    if not choice:
+        return None
+    _drop = _card_attr(tag, "data-drop") == "1"
+    _asked = _card_attr(tag, "data-asked") == "1"
+    _small = bool(_card_attr(tag, "data-small"))
+    if _drop:
+        return "drop_pass" if choice == "同意不做" else None
+    if _asked:
+        return "asked_pass" if choice in ("通过", "看过了") else None
+    if _small:
+        return "accept_pass" if choice == "都通过" else None
+    return "accept_pass" if choice in ("通过", "都通过") else None
+
+
+def _row_is_accepted_done(tag, body):
+    """已标 done 的行是否已有明确的验收通过/同意不做/不用再验记录。"""
+    f = _row_facts(tag, body)
+    if f.get("open"):
+        return False
+    import html as _h
+    s = _h.unescape(str(_card_attr(tag, "data-sum") or "")).strip()
+    res = _h.unescape(str(f.get("res") or "")).strip()
+    if s.startswith(("验收通过", "都通过", "不做了")):
+        return True
+    return any(w in res for w in ("验收通过", "同意不做", "不用再验"))
+
+
+def _row_done_gate_problem(tag, body, *, new_say=None, done_via=None, path=None, ack=None):
+    if done_via == "line_accept":
+        return None
+    # 12-12 AI Harness #171a:他已点验收通过的 done 行(r1211-884e)再补 --say / --checked / 回写结果,不是重新标 done ⇒ 不过这道闸。
+    if not _row_facts(tag, body).get("open") and _row_is_accepted_done(tag, body):
+        return None
+    import html as _h
+    import shlex as _shx
+    facts = _row_facts(tag, body)
+    ack = ack or facts.get("ack") or "<行号>"
+    title = _h.unescape(facts.get("title") or "").strip()
+    old_why = _h.unescape(facts.get("why") or "").strip()
+    new_say_s = str(new_say or "").strip()
+    review_cmd = ("python3 ~/.claude/scripts/board.py row %s --ack %s --review "
+                  '--q "做了什么，请验收" --got "现在的结果" --left "无" --see "在哪看到什么变化"'
+                  % (_shx.quote(str(path or "<板>")), _shx.quote(str(ack))))
+    m_new = _DONE_WAIT_ACCEPT_RE.search(new_say_s)
+    m_old = _DONE_WAIT_ACCEPT_RE.search(old_why)
+    if m_new:
+        return ("现状里仍写着「%s」，未完成验收一律不许标 done（行 %s「%s」）。\n"
+                "  ⇒ 请改用 --review 挂验收卡：%s\n  ⇒ 什么都没写。" % (m_new.group(0), ack, title or ack, review_cmd))
+    is_his_act, verb = _row_is_his_action(tag, title, ack)
+    # 12-12：纯提问行挂回答卡时现状会带默认「等你验收」，负责人点「看过了」(asked_pass)或「同意不做」(drop_pass)应正常收卡；
+    # 负责人交代的动手类行(is_his_act)仍禁 asked_pass 绕过验收。
+    if m_old and not (done_via in ("accept_pass", "drop_pass") or (done_via == "asked_pass" and not is_his_act)):
+        return ("行 %s「%s」当前现状仍写着「%s」，未完成验收一律不许标 done。\n"
+                "  ⇒ 请改用 --review 挂验收卡（若已挂卡请等他点验收通过）：%s\n  ⇒ 什么都没写。"
+                % (ack, title or ack, m_old.group(0), review_cmd))
+    if is_his_act and done_via not in ("accept_pass", "covered_by", "drop_pass"):
+        why_note = "「看过了回答」不等于验收通过" if done_via == "asked_pass" else "未经过他点验收通过或 --covered-by 他点过的卡"
+        return ("行 %s「%s」是他交代的动手类事项（含「%s」），%s，不许直接标 done。\n"
+                "  ⇒ 请改用 --review 挂验收卡：%s\n"
+                "  ⇒ 若他已在别的验收卡点过通过，改用 --covered-by <卡号> --sum \"…\"。\n  ⇒ 什么都没写。"
+                % (ack, title or ack, verb, why_note, review_cmd))
+    return None
+
 def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wait_for=None, no_you=False,
                after=None, no_after=False, today=None, strict_you=False, summary=None, need_sum=False,
-               need_wait=False, chase=None, push_why=None, chase_after=None, now_dt=None, path_hint=None, is_new=False, escalate=None, eta_what=None, wait_progress=False, report=None):
+               need_wait=False, chase=None, push_why=None, chase_after=None, now_dt=None, path_hint=None, is_new=False, escalate=None, eta_what=None, wait_progress=False, report=None, done_via=None):
     """原地改「你交代的」里一行 —— 纯函数:吃板文本,吐 (新文本, [改了什么])。别的行一个字不动。
     规则与 lint 同一套(_row_facts):没做完的行要 .why + data-eta;blocked 要 data-you;do / nudge / stuck 要 .act;
     blocked + wait 要 data-wait-for;做完的行要 .res。⛔ 做不到就 ValueError、什么都不改。
@@ -15016,6 +15277,12 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
     if wait_progress and new_st == "done":
         raise ValueError("这一行已做完，不用记等待进展")
     if new_st == "done":
+        _auto_ntc_rec = (done_via is None and str(ack or "").startswith("ntc-") and bool(attr("data-recovered-at"))
+                         and not _DONE_WAIT_ACCEPT_RE.search(str(say or "")))
+        if done_via not in ("dup_of", "handed_to", "notice_recovered", "line_accept") and not _auto_ntc_rec:
+            _dg = _row_done_gate_problem(tag, body, new_say=say, done_via=done_via, path=path_hint, ack=ack)
+            if _dg:
+                raise ValueError(_dg)
         if need_sum and summary is None and not attr("data-sum") and (old_st != "done" or say):
             raise _MissingWriteArgument("sum", "<填一句这件事做成了什么>",
                                         "缺 --sum。标成做完 / 改做完的结论,要带一句给他看的总结。%s" % SUM_HELP)
@@ -15590,7 +15857,7 @@ _PASS_RECEIPT_TITLE_LEN = 20  # 依据: 11-28 留痕任务的 20 字上限，12-
 
 def _answer_apply(src, ack, res, row=None, done=False, why=None, no_row=False, today=None, confirm_done=False, summary=None, need_sum=False,
                   why_mode=None, why_rows=None, report=None, withdraw_page=None, replacing=False, pass_receipt=False,
-                  answer_clicked=False):
+                  answer_clicked=False, line_accept_handoff=False, done_via=None):
     """他答了「要你的」里一张卡 ⇒ 拿掉卡(R3「拍完当轮拿掉」),对应的那一行一起改成不再等他 —— 纯函数,吐 (新文本, [说明])。
     对应的行:--row 指定 › 卡里链到的 #row-<ack> › 标着 data-you-card 的行 › 卡号与行的 data-ref 相同的行。
     撤卡模式会另外读取这张卡的回答记录，确认没人答过。
@@ -15717,7 +15984,16 @@ def _answer_apply(src, ack, res, row=None, done=False, why=None, no_row=False, t
                                  "     · 只是这张卡不用答了、和那一行无关:把 --done 换成 --no-row(只拿卡)"
                                  % (_dl, _clause(_df.get("why") or _df.get("res") or "(空)", 60), ack, rk, ack),
                                         row=rk)
-            out, ch = _row_apply(out, rk, say=res, status="done", summary=summary, need_sum=need_sum)
+            _ctag = card.split(">", 1)[0]
+            if done_via is not None:
+                _ans_dv = done_via
+            elif line_accept_handoff:
+                _ans_dv = "line_accept"
+            elif _card_attr(_ctag, "data-accept") == "1":
+                _ans_dv = "drop_pass" if _card_attr(_ctag, "data-drop") == "1" else ("asked_pass" if _card_attr(_ctag, "data-asked") == "1" else "accept_pass")
+            else:
+                _ans_dv = "answer_done"
+            out, ch = _row_apply(out, rk, say=res, status="done", summary=summary, need_sum=need_sum, done_via=_ans_dv)
         else:
             changes = {rk: why} if why or not why_rows else {}
             changes.update(why_rows)
@@ -17087,7 +17363,13 @@ def _answer_other_chase_problem(src, a, path):
 
 def _answer_plan(a, p, s, why_rows, checks):
     _answer_page = getattr(a, '_answer_page', None) or os.path.basename(p)
+    try:
+        _ar = _answers_raw(_answer_page) or {}
+    except (OSError, ValueError):              # 答案文件坏了 / 读不了 ⇒ 只按 --res / --why 判(坏文件由后面 _answers_drop 照旧出声)
+        _ar = {}
     affirm = False
+    _plan_dv = None
+    _plan_rk = None
     if a.done:
         _head, _end = _yours_zone_span(s)
         _cards = _yours_cards(s[_head.end():_end]) if _head else []
@@ -17116,12 +17398,40 @@ def _answer_plan(a, p, s, why_rows, checks):
                 else:
                     suggestion += _REVIEW_EXIT.replace("<板>", shlex.quote(p)).replace("<行>", shlex.quote(row))
             checks.add("answer-done-card", "普通卡不能直接标做完。" + suggestion + "\n  ⇒ 什么都没写。")
+        _ctag_p = _card.split(">", 1)[0] if _card else ""
+        if getattr(a, "_line_accept_handoff", False):
+            _plan_dv = "line_accept"
+        elif _card_attr(_ctag_p, "data-accept") == "1":
+            if getattr(a, "_selftest_done", False):
+                _plan_dv = "drop_pass" if _card_attr(_ctag_p, "data-drop") == "1" else ("asked_pass" if _card_attr(_ctag_p, "data-asked") == "1" else "accept_pass")
+            else:
+                _acc_rec = _ar.get(a.ack) or _his_click(_answer_page, a.ack)
+                _pass_via = _accept_card_pass_via(_card, _acc_rec)
+                if _pass_via is None:
+                    _plan_dv = "answer_done"
+                    _ch_s = str((_acc_rec or {}).get("choice") or "").strip()
+                    _said = ("选的是「%s」" % _ch_s) if _ch_s else "还没有通过答复记录"
+                    checks.add("row-done-gate",
+                               "验收卡 %s %s，未经过负责人点通过，不许用 --done 标做完。\n"
+                               "  ⇒ 若已打回请改用 --why 更新现状，待重新送验并点通过后再收。\n  ⇒ 什么都没写。"
+                               % (a.ack, _said))
+                else:
+                    _plan_dv = _pass_via
+        else:
+            _plan_dv = "answer_done"
+        try:
+            _plan_rk = a.row or (_answer_card_row(s, _card, a.ack, None) if _card and not a.no_row else None)
+            _plan_rows = list(dict.fromkeys(([ _plan_rk ] if _plan_rk else []) + (_accept_batch_rows(s, a.ack) if not a.no_row else [])))
+            for _pr in _plan_rows:
+                _pa, _pb, _pz = _row_span(s, _pr)
+                _pg = _row_done_gate_problem(s[_pa:_pb], s[_pb:_pz], new_say=a.res, done_via=_plan_dv, path=p, ack=_pr)
+                if _pg:
+                    checks.add("row-done-gate", _pg)
+                    break
+        except ValueError:
+            pass
     # 1020 晚(Harness 扫 + AI平台 19:49 实撞):他一分钟前刚在这张卡上答了、你还没看过,就把卡收了 ⇒ 他的回答没人照办。
     #   ⇒ 先看过再收:`board.py answers <板>`(他每次发话时钩子也会贴进来)印过这一条才放行;确定不用看加 --force。
-    try:
-        _ar = _answers_raw(_answer_page) or {}
-    except (OSError, ValueError):              # 答案文件坏了 / 读不了 ⇒ 只按 --res / --why 判(坏文件由后面 _answers_drop 照旧出声)
-        _ar = {}
     _uv = None if getattr(a, "force", False) else _answer_unseen(_answer_page, a.ack, _ar.get(a.ack))
     if _uv is not None and not (_ans_submitted(_uv) or _ans_kept(_uv)):
         checks.add("answer-in-progress", "✗ 他在这张卡上还在写、没交(上次改于 %s)—— 半截的回答别照办,也别收卡。\n"
@@ -17162,20 +17472,21 @@ def _answer_plan(a, p, s, why_rows, checks):
         out, notes = _answer_apply(s, a.ack, a.res, row=a.row, done=a.done, why=a.why, no_row=a.no_row, confirm_done=True,
                                    summary=getattr(a, "sum", None), need_sum=True, why_rows=why_rows,
                                    why_mode="add" if getattr(a, "why_add", False) else "replace" if getattr(a, "why_replace", False) else None,
-                                   report=checks.add, pass_receipt=getattr(a, "_pass_receipt", False),
-                                   answer_clicked=answer_clicked)
+                                   report=checks.add, pass_receipt=getattr(a, "_pass_receipt", False), line_accept_handoff=getattr(a, "_line_accept_handoff", False),
+                                   answer_clicked=answer_clicked, done_via=_plan_dv)
         if a.done and not a.no_row:
             import html as _hb
             _bdrop = _accept_is_drop(s, a.ack)
+            _closed_rk = a.row or _plan_rk
             for _bx in _accept_batch_rows(s, a.ack):
-                if _bx == a.row:
+                if _bx == _closed_rk:
                     continue
                 _ra, _rb, _rz = _row_span(out, _bx)
                 _bt = _hb.unescape(_row_facts(out[_ra:_rb], out[_rb:_rz]).get('title') or '')
                 _bs = (('不做了: ' if _bdrop else '验收通过: ') + re.sub(r'[^\u4e00-\u9fff\w ]', ' ', _bt)).strip()[:60]
                 if _sum_problem(_bs):
                     _bs = '交代的这件事项商定不做了' if _bdrop else '验收通过: 你交代的这件事'
-                out, _ = _row_apply(out, _bx, status='done', say=a.res, summary=_bs, need_sum=True, no_you=True)
+                out, _ = _row_apply(out, _bx, status='done', say=a.res, summary=_bs, need_sum=True, no_you=True, done_via=_plan_dv)
                 notes.append('同一张验收卡上的行 %s 一起收了' % _bx)
             if getattr(a, "_auto_accept", False):
                 rows = dict.fromkeys([a.row, *_accept_batch_rows(s, a.ack)])
@@ -20750,7 +21061,7 @@ def _small_add(src, ack, name, got, see, day, now=None, answered=(), other_half=
     now = now or time.localtime()
     a, b, z = _row_span(src, ack)
     fk = _row_facts(src[a:b], src[b:z])
-    if not fk.get("open"):
+    if not fk.get("open") and _row_is_accepted_done(src[a:b], src[b:z]):
         raise ValueError("只有没做完的行能送验收(%s 已经做完)" % ack)
     head, end = _yours_zone_span(src)
     if not head:
@@ -20832,7 +21143,7 @@ def _notice_recovered_plan(src, key, recovered, now, answers, *, impact=None, no
         say = "%s 已恢复,没影响任何人,机器报错已收" % recovered.strftime("%m-%d %H:%M")
         out, _ = _row_apply(src, key, say=say, status="done", no_you=True,
                             summary=_clause("误报已恢复 " + title, 60),
-                            now_dt=datetime.datetime(*now[:6]))
+                            now_dt=datetime.datetime(*now[:6]), done_via="notice_recovered")
         return _board_text_attr(out, key, recovered_at=recovered.strftime("%Y-%m-%dT%H:%M"), eta_what=None)
     result = impact or "%s:%s 起已恢复正常" % (title, recovered.strftime("%H:%M"))
     src, _ = _row_apply(src, key, status="waiting-you", you="decide",
@@ -21011,7 +21322,7 @@ def _small_split(board_path, card_ack, src, card, rec, backs, owner, *, deadline
             bs = ("验收通过: " + re.sub(r"[^一-鿿\w ]", " ", t)).strip()[:60]
             if _sum_problem(bs):
                 bs = "交代的这件事项已经验收通过"
-            out, _bn = _row_apply(out, k, status="done", say="你 %s 验收通过(今天的小修卡上点了「都通过」)" % when, summary=bs, need_sum=True, no_you=True)
+            out, _bn = _row_apply(out, k, status="done", say="你 %s 验收通过(今天的小修卡上点了「都通过」)" % when, summary=bs, need_sum=True, no_you=True, done_via="accept_pass")
         if passed:
             out = _split_running_codex_rows(src, out, board_path, [it[0] for it in passed])
             new = _small_card_html(card_ack, sm.group(1) if sm else "", dm.group(1) if dm else "", keep, int(nm.group(1)) if nm else 1)
@@ -21200,7 +21511,7 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
     for k in acks:
         a, b, z = _row_span(src, k)
         fk = _row_facts(src[a:b], src[b:z])
-        if not fk.get('open'):
+        if not fk.get('open') and _row_is_accepted_done(src[a:b], src[b:z]):
             raise ValueError('只有没做完的行能送验收(%s 已经做完)' % k)
         facts.append((k, fk))
     f = facts[0][1]
@@ -21640,7 +21951,7 @@ def _dup_of_apply(src, ack, target, today=None, owed=()):
         raise ValueError("行 %s 还欠他新稿(他打回 / 补充过),标重复会把这笔账丢进留档 —— %s" % (ack, OWE_REFUSE_HINT))
     tt = _hd.unescape(_row_facts(src[ta:tb], src[tb:tz], today).get("title") or target)
     out, notes = _row_apply(src, ack, say="和「%s」(%s)是同一件,机器重复拉进来一行 —— 收进留档,进展看那一行" % (_clause(tt, 30), target),
-                            status="done", summary=DUP_SUM, no_you=True, today=today)
+                            status="done", summary=DUP_SUM, no_you=True, today=today, done_via="dup_of")
     a1, b1, _z1 = _row_span(out, ack)
     out = out[:a1] + _attr_set(out[a1:b1], "data-dup", target) + out[b1:]
     a1, b1, z1 = _row_span(out, ack)
@@ -22049,7 +22360,7 @@ def _row_merge(a):
     unmerge = getattr(a, "unmerge", None)
     new = getattr(a, "new", False)
     mistake = getattr(a, "mistaken_split", None)
-    allowed = {"command", "cmd", "path", "ack", "merge_into", "no_touch", "mistaken_split"} if unmerge is None else {"command", "cmd", "path", "unmerge", "no_touch"}
+    allowed = {"command", "cmd", "path", "ack", "merge_into", "no_touch", "mistaken_split", "merge_evidence"} if unmerge is None else {"command", "cmd", "path", "unmerge", "no_touch"}
     if new and unmerge is None:
         allowed.update(("new", "title", "say", "status", "eta", "eta_what", "live", "you", "act", "wait_for", "after", "chase_after"))
     allowed.add("check_only")
@@ -22327,7 +22638,7 @@ def _accept_line_close(p, card, row, by, kind, title, got):
         summary = "线验收: 这件内部事项已收"
     args = argparse.Namespace(path=p, ack=card, res=res, row=row, done=True, why=None, no_row=False, no_touch=True,
                               sum=summary, force=True, _answer_page=bname, _auto_accept=True, _pass_receipt=False,
-                              _wake_no_wait=True)
+                              _wake_no_wait=True, _line_accept_handoff=True)
     import contextlib
     out = []
     buf = io.StringIO()
@@ -22755,7 +23066,7 @@ def _row_handed_to(a, checks):
                        % (a.ack, OWE_REFUSE_HINT))
         checks.finish()
         label = "已移交 → %s %s" % (target[0][:-5], target[1])
-        out, _ = _row_apply(src, a.ack, say=label, status="done", summary="这件事项已交给接手板继续", no_you=True)
+        out, _ = _row_apply(src, a.ack, say=label, status="done", summary="这件事项已交给接手板继续", no_you=True, done_via="handed_to")
         start, _, end = _row_span(out, a.ack)
         checks.before_write()
         checks.restore()
@@ -24080,6 +24391,25 @@ def cmd_row(a):
     checks.add("defer-clock", _defer_clock_problem(_defer_raw, (a.wait_for, _html_unescape_attr((old_fact or {}).get("wait_for") or ""))))
     if _cols_given and old_fact and old_fact.get("why"):   # 1203 分栏:只改其中几栏 ⇒ 其余栏从原行带过来
         a.say = _row_cols_compose(_cols_given, checks.original.say, old_fact.get("why"))
+    _raw_say_given = bool(getattr(checks.original, "say", None) or _cols_given)
+    if not _new and _raw_say_given and str(a.say or "").strip():
+        _me_targets = _batch_acks if _batch_acks else ([a.ack] if a.ack else [])
+        _me_prob = _merge_evidence_problem(s, p, _me_targets, a.say, getattr(a, "merge_evidence", None))
+        if _me_prob:
+            checks.add("row-merge-evidence", _me_prob)
+    if a.status == "done" and not _cov and not getattr(a, "_selftest_done", False):
+        if not _new and a.ack:
+            try:
+                _da0, _db0, _dz0 = _row_span(s, a.ack)
+                _dg0 = _row_done_gate_problem(s[_da0:_db0], s[_db0:_dz0], new_say=a.say, done_via="status_done", path=p, ack=a.ack)
+                if _dg0:
+                    checks.add("row-done-gate", _dg0)
+            except ValueError:
+                pass
+        elif _new:
+            _m_new_wait = _DONE_WAIT_ACCEPT_RE.search(str(a.say or ""))
+            if _m_new_wait:
+                checks.add("row-done-gate", "现状里仍写着「%s」，未完成验收一律不许标 done。请改用 --review 挂验收卡。\n  ⇒ 什么都没写。" % _m_new_wait.group(0))
     if ("col_you" in _cols_given and old_fact and old_fact.get("you") in ("decide", "do", "nudge", "stuck")
             and a.you is None and a.act is None and not a.no_you):
         # 1203 分栏:--need-you 就是在答「还要不要他」—— 写「不用」= --no-you;写了要他做的事 = 原标记不变、那句换成它
@@ -24144,6 +24474,7 @@ def cmd_row(a):
         checks.add("row-not-waiting", "--not-waiting 用于已有行，--new 时请去掉。")
         checks.edits["not_waiting"] = None
     cited_answers = {}
+    _cov_via = "covered_by"
     if _cov:
         try:
             _ca, _cb, _cz = _row_span(s, a.ack)
@@ -24170,6 +24501,15 @@ def cmd_row(a):
         except ValueError as e:
             checks.add("covered-by-proof", e)
         else:
+            _cov_accept = (
+                bool(_cites)
+                and all(str(r.get("choice") or "").strip() in _ACCEPT_YES for r in cited_answers.values())
+                and all(_c.startswith("你已验收通过") or any(("点了「%s」" % _y) in _c for _y in _ACCEPT_YES) for _c in _cites)
+            )
+            _cov_via = "asked_pass" if (_cites and all("看过" in _c for _c in _cites)) else ("accept_pass" if _cov_accept else "covered_by")
+            _dg_cov = _row_done_gate_problem(s[_ca:_cb], s[_cb:_cz], new_say=a.say, done_via=_cov_via, path=p, ack=a.ack)
+            if _dg_cov:
+                checks.add("row-done-gate", _dg_cov)
             a.status, a._selftest_done = 'done', True
             summary = getattr(a, "sum", None)
             if summary and any(cite.startswith("不做了:") and "（依据 ask-" in cite for cite in _cites):
@@ -24190,7 +24530,13 @@ def cmd_row(a):
             fact = _row_facts(s[_ra:_rb], s[_rb:_rz])
             _half_texts.append(fact.get("title"))
             if not fact.get('open'):
-                checks.add("review-open-row", "只有没做完的行能送验收(%s 已经做完)" % _target)
+                if _row_is_accepted_done(s[_ra:_rb], s[_rb:_rz]):
+                    checks.add("review-open-row", "只有没做完的行能送验收(%s 已经做完)" % _target)
+                elif _target == a.ack:
+                    if a.eta is None and not fact.get("eta_raw") and not _after:
+                        a.eta = datetime.date.today().strftime("%m-%d")
+                    if _drop is not None and a.say is None:
+                        a.say = "想不做,等你点:" + str(_drop).strip()[:60]
             if _drop is not None and _target == a.ack:
                 a.act = '想不做,等你点:' + _drop_card_title(fact.get('title') or _target, len(_batch) or 1)
         if not _yours_zone_span(s)[0]:
@@ -24298,11 +24644,12 @@ def cmd_row(a):
             push_why = getattr(a, "push_why", None)
             clock_only = (getattr(a, "_eta_at", None) and old_fact and a.eta == old_fact.get("eta_raw")
                           or getattr(a, "on_time", None) is not None)
+            _row_dv = _cov_via if _cov else ("status_done" if a.status == "done" else None)
             out, notes = _row_apply(s, a.ack, strict_you=True, summary=getattr(a, "sum", None), need_sum=True, say=row_say, status=a.status, eta=a.eta, you=a.you, act=a.act,
                                     wait_for=a.wait_for, no_you=a.no_you, after=_after, no_after=_no_after,
                                     need_wait=True, path_hint=p, chase=getattr(a, "chase", None), push_why=None if clock_only else push_why,
                                     chase_after=getattr(a, "chase_after", None), escalate=getattr(a, "escalate", None),
-                                    eta_what=eta_what, wait_progress=_wait_progress, report=checks.add)
+                                    eta_what=eta_what, wait_progress=_wait_progress, report=checks.add, done_via=_row_dv)
         if a.say or a.act or a.wait_for:                       # 1023 选品:没做完的行里写网址 ⇒ 不写(见 _open_row_url_problem)
             _yu = _yours_zone_rows(out)
             _fu = next((f for f in (_yu["facts"] if _yu else []) if f["ack"] == a.ack), None)
@@ -24647,6 +24994,8 @@ def cmd_row(a):
     except ValueError:
         pass
     _hint_log(p, a.ack, _hint_keys(_hl) + _hk, checked=_checked is not None, st=_hst)
+    if not checks.preview and not _new and _raw_say_given and str(a.say or "").strip():
+        _recent_say_record(p, _batch or [a.ack], a.say)
     if a.status == "done" and _once_per_session("row-done-hint"):      # 1028:教怎么分「要他验收 / 只是告诉他」,一个会话印一次
         # ⭐ 1020 负责人:「有些要我看结果的事项呢,就放在要你的里面,这个很重要,就必须得拉上来…还有些…只是说要通知我一声,那么就放在做完了里面挂24小时」
         print("  ↳ 做完了:要他看结果、验收或审核才算完的 ⇒ 挂卡 `board.py ask %s --row %s --q \"…\" …`(进「要你的」);"
@@ -31697,7 +32046,7 @@ python3 ~/.claude/scripts/board.py row <板> --ack <行> --now "一句结论" --
 ### 做完要验收
 验收卡标题写结论。用 `--q` 写这件做成了什么，句末可以加「请验收」。
 回答卡标题写结论。用 `--answer` 第一句直接答原问题，三格回答卡用 `--fixed`。原问题会放进卡面小字。
-做完要他验收:`row <板> --ack <行> --review --q "语音输入时往上拖不再被拽回输入框，请验收" --got "现在的结果" --left "无" --see "去哪看到什么变化"`(单行最多 4 条 --got;他点通过以外还得亲手做的 `--todo "…"`(可多条,卡上「还要你做」);`--q` / `--got` 写「见对话 / 见上文 / 在回复里」、`--q` 写「这样处理 / 这么做 / 这样改」拒写;一批行 `--ack r1,r2` 按顺序各给一个 --got;有专门页面再加 `--url … --check "去哪看、看到什么算对"`,⛔ 别指板首页)。卡面原样用你写的,机器不拼。必须验收通过才能做完。先解决有无,颗粒度以后按周复查的数再定。
+做完要他验收:`row <板> --ack <行> --review --q "语音输入时往上拖不再被拽回输入框，请验收" --got "现在的结果" --left "无" --see "去哪看到什么变化"`(单行最多 4 条 --got;他点通过以外还得亲手做的 `--todo "…"`(可多条,卡上「还要你做」);`--q` / `--got` 写「见对话 / 见上文 / 在回复里」、`--q` 写「这样处理 / 这么做 / 这样改」拒写;一批行 `--ack r1,r2` 按顺序各给一个 --got;有专门页面再加 `--url … --check "去哪看、看到什么算对"`,⛔ 别指板首页)。卡面原样用你写的,机器不拼。必须验收通过才能做完。合并行或 2 分钟内对 ≥3 行写同句现状须逐行带 `--merge-evidence "<行号>:<目标卡对应证据>"`；他交代的动手类行及现状含「等你验收 / 验收卡等你点 / 等…验收」的一律不许直接标 done 或仅靠看过回答结案。历史已标 done 但未验收的旧行，可直接用 `row <板> --ack <行> --review …` 补挂验收卡（退回待验收）或 `--drop "理由"` 挂不做卡收口。先解决有无,颗粒度以后按周复查的数再定。
 
 ### 不打算做了(1115 负责人 sw-drop)
 `row <板> --ack <行>[,r2] --drop "为什么不做"` 挂「不做了,同意吗」卡(卡标题机器写,理由原样上卡)。他点同意不做 ⇒ 与验收通过同一条路机器收成「不做了」,结论引用他那次点击;点接着做(或只写了字)⇒ 叫醒本线接着做。⛔ 自己把行标掉。
@@ -32761,8 +33110,14 @@ def _reject_selftest():
         yield (matches(dropped, "、".join(codes.split())) and kept[0] == 0 and not kept[2],
                "复拒二轮：带数字的记号漏掉仍拒，原样保留后写入", (dropped, kept))
 
-        done = call("answer", answer + ["--done", "--sum", "核对完成，两笔退款已确认"], linked)
-        rerun = retry(done, linked)
+        # 12-12 row-done-gate：验收卡 answer --done 须有负责人点「通过」答复记录，夹具补齐答复桩以继续验证缺 --row 复拒
+        from unittest.mock import patch
+        with patch.dict(globals(),
+                        _answers_raw=lambda *a_, **k_: {card_id: {"choice": "通过", "note": "", "ts": "2026-11-20T12:00:00"}},
+                        _answer_unseen=lambda *a_, **k_: None,
+                        _answers_drop=lambda *a_, **k_: None):
+            done = call("answer", answer + ["--done", "--sum", "核对完成，两笔退款已确认"], linked)
+            rerun = retry(done, linked)
         yield (matches(done, "--done 的意思") and rerun[0] == 0 and not rerun[2],
                "复拒：answer --done 仍拒缺 --row，按输出点名后写成", (done, rerun))
         absent = call("answer", answer + ["--no-row"])
@@ -40617,7 +40972,8 @@ console.log(JSON.stringify([run({'data-ack':'nudge-generated'}),run({'data-ack':
         r4, _, a4, _ = _w10_cmd(bd, ack='k,k2', say='x')
         r5, o5, a5, _ = _w10_cmd(res, ack='k2,k3', review=True, url='http://127.0.0.1:8777/x', check='首屏三件都看得到结论', q='乙丙两件做完了,通过吗?', got=['乙', '丙'])
         cid = re.search(r'data-ack="(ask-[0-9a-f]+)"', c.group(0)).group(1) if c else 'ask-none'
-        r6, o6, a6, _ = _l10_ans_cmd(res, None, ack=cid, done=True, row='k', res='你验收通过', sum='三件事都已经验收通过')
+        # 12-12 row-done-gate：批量验收卡 answer --done 须有负责人点「通过」答复记录，夹具补齐答复记录
+        r6, o6, a6, _ = _l10_ans_cmd(res, {'choice': '通过', 'note': '', 'ts': '2026-11-13T12:00:00'}, ack=cid, done=True, row='k', res='你验收通过', sum='三件事都已经验收通过')
         r7, o7, a7, _ = _l10_ans_cmd(res, None, ack=cid, why='差一点,回去改', row='k')
         st = lambda o, k: _w10f(o, k)['st']
         g = [rc != 'exit', bool(c), res.count('data-accept="1"') == 1, all(st(res, k) == 'doing' and 'data-you="decide"' in _w10tag(res, k) for k in ('k', 'k2', 'k3')),
@@ -45600,7 +45956,8 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
         args = dict(done=True, row='k', res='做好了', sum='测试事项已经做好')
         r1, o1, a1, _ = _l10_ans_cmd(bd, None, **args)
         ac = bd.replace('<article class="card" data-ack="ask-aaaa1111"', '<article class="card" data-accept="1" data-ack="ask-aaaa1111"')
-        r3, o3, a3, _ = _l10_ans_cmd(ac, None, **args)
+        # 12-12 row-done-gate：验收卡 answer --done 须有负责人点「通过」答复记录，夹具补齐答复记录
+        r3, o3, a3, _ = _l10_ans_cmd(ac, {'choice': '通过', 'note': '', 'ts': '2026-11-13T12:00:00'}, **args)
         r4, o4, a4, _ = _l10_ans_cmd(bd, None, why='继续做下一步', row='k')
         g = [r1 == 'exit' and '--review' in o1 and _L10CARD in a1,
              r3 != 'exit' and 'data-status="done"' in a3 and 'data-accept="1"' not in a3,
@@ -46400,7 +46757,8 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
         review = dict(review=True, ack="k,k2", q=q, got=["商品图已换", "商品名已改"])
         rc, output, after, _ = _w10_cmd(bd, **review)
         explicit = "商品图和名称均已核对"
-        erc, eoutput, eafter, _ = _w10_cmd(bd, say=explicit, **review)
+        # 12-12 row-merge-evidence：一次对多行显式写同句 --say 须逐行附 --merge-evidence，夹具补齐证据
+        erc, eoutput, eafter, _ = _w10_cmd(bd, say=explicit, merge_evidence=["k:商品图已换", "k2:商品名已改"], **review)
         expected = "做完了,等你验收:" + q
         raw = '<span class="why">%s</span>' % _esc(expected)
         ok = (rc == erc == 0 and all(raw in _rw5(after, row) for row in ("k", "k2"))
@@ -51407,6 +51765,8 @@ def _board_parser(parser_class=argparse.ArgumentParser):
                         help="机器拉进来的行(编号 ntc- 开头)和另一行是同一件 ⇒ 这一行收成「和 <行> 重复」直接进留档页、不进要你的;"
                              "他交代的行(r 开头)不许,用 --drop 让他点")
     p_rowc.add_argument("--merge-into", help="把 --ack 的行并进该行接着追并留档；可加 --new --title --say --eta 当场开留下的行")
+    p_rowc.add_argument("--merge-evidence", dest="merge_evidence", action="append", default=None,
+                        help="合并行或批量写同句现状时必填（每行一条）：<行号>:<本行原要求在目标卡上的对应证据>")
     p_rowc.add_argument("--mistaken-split", metavar="never-card|已收误挂卡号",
                         help="与 --merge-into 同用，只收 AI 误拆的一行。确认从未挂卡也从未答过用 never-card；曾误挂卡须先收卡，填卡号核对无答复记录。")
     p_rowc.add_argument("--unmerge", help="撤回一行合并，搬回它的原状态和原现状")

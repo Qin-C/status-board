@@ -51,6 +51,8 @@ const ALERT_DIR = path.join(DIR, '.integrity');
 const ALERT_STATE = path.join(DIR, '.alerts.json');
 // 依据: 持续故障的详情有变化时，普通报警仍至少间隔 24 小时。
 const ALERT_UPDATE_MS = 24 * 3600e3;
+// 依据: 2026-12-11 任务书定持续故障满 12 小时未恢复必叫醒一次，之后每 12 小时最多再叫一次。
+const ALERT_ESCALATE_MS = 12 * 3600e3;
 // 依据: 退出码约定,3 = --strict 下同键被合并没投成(与 1 出错、2 用法错区分)
 const ALERT_MERGED_EXIT = 3;
 const ALERT_MERGED_24H = '同键 24 小时内已投过,被合并';
@@ -90,6 +92,11 @@ const ROLL_MS = 183 * 86400e3;
 const HOOK_CAP = 1500;
 // 依据:300 字仅为预览长度,正文截断时不标已读。
 const ITEM_CAP = 300;
+// 依据: 2026-12-11 任务书定【知会】【回执】首句截断默认 90 字(可用 INBOX_FYI_MAX_CHARS 覆盖)，减少 UserPromptSubmit 注入体积
+const DEFAULT_FYI_MAX_CHARS = 90;
+// 依据: 同一轮多条机器回执合并为一行时，总摘要上限 90 字(与单条默认上限对齐)、单条取前 28 字，兼顾可读性与省字节
+const MERGED_RECEIPT_CAP = 90;
+const MERGED_ITEM_CAP = 28; // 依据: 合并行里单条取前 28 字,3 条约占满 MERGED_RECEIPT_CAP 90 字
 // 依据: 12-02 wakebudget 实测知会通常不到 2 秒，模拟慢读时涨到 18 秒。
 const SEND_SLOW_MS = 2000;
 const RECEIPT_TAG = /^回执(?:[ \t]*#[0-9a-f]{4})*$/i;
@@ -135,6 +142,29 @@ const ordered = (list) => [...list.filter(isAsk).sort((a, b) => a.by - b.by), ..
 //   peer-ask-receipt.js 用同一个判法不计未回执。
 const MACHINE_FROM = /[（(]机器/;
 const isMachineFrom = (from) => MACHINE_FROM.test(String(from || ''));
+const isUrgent = (m) => /^急/.test(String(m.tag || ''));
+const isMachineNotice = (m) => !isAsk(m) && !isUrgent(m) && String(m.from || '').includes('机器');
+function fyiMaxChars() {
+  const raw = process.env.INBOX_FYI_MAX_CHARS;
+  if (raw != null && /^\d+$/.test(String(raw).trim())) {
+    const n = Number(String(raw).trim());
+    if (n > 0) return n;
+  }
+  return DEFAULT_FYI_MAX_CHARS;
+}
+function firstSentence(text, maxChars) {
+  const raw = String(text || '').trim();
+  if (!raw) return { summary: '', truncated: false };
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const firstLine = lines[0] || '';
+  // 依据: 线名长度通常不超过 30 字，去掉与行头标签/收件线重复的前缀(如「【知会】发给 XX:」)，把预算留给实际结论
+  const stripped = firstLine.replace(/^(?:【(?:知会|回执[^】]*)】\s*)?(?:发给\s*[^:：\n]{1,30}[:：]\s*)?/, '').trim() || firstLine;
+  const m = stripped.match(/^[\s\S]*?(?:[。！？；;]|[.!?](?=\s|$))/);
+  const sent = (m ? m[0] : stripped).trim();
+  const hadMore = lines.length > 1 || sent.length < stripped.length;
+  if (sent.length > maxChars) return { summary: sent.slice(0, maxChars) + '…', truncated: true };
+  return { summary: sent + (hadMore ? '…' : ''), truncated: hadMore };
+}
 const rowOf = (m, body) => isAsk(m)
   ? `- [要你做#${m.ask}] ${stamp(m.at)} 来自 ${m.from}(最晚 ${stamp(m.by)} 前要${isMachineFrom(m.from) ? '' : `;做完回执带 #${m.ask}`}):${body}`
   : `- [${m.tag}] ${stamp(m.at)} 来自 ${m.from}:${body}`;
@@ -232,13 +262,30 @@ function previousAlertBody(line, id) {
 
 // 同收件线、同故障键的一段故障内，同一正文只投一次；恢复清掉本段记录。
 // 否过在 send 按正文去重：普通信箱投递没有故障起止，恢复后的同文告警也会被吞。
-function skipAlert(incident, body, recovered, dailyFyi, t) {
+function skipSendAlert(incident, body, recovered, dailyFyi, t) {
   if (recovered) return incident ? undefined : '无进行中的故障';
   if (incident?.pending || incident?.reportedAt == null) return;
   if (dailyFyi && alertDay(incident.reportedAt) === alertDay(t)) return ALERT_MERGED_24H;
   if (t - incident.reportedAt < ALERT_UPDATE_MS &&
       (!dailyFyi || incident.bodies?.includes(body))) return ALERT_MERGED_24H;
   if (incident.bodies?.includes(body)) return ALERT_MERGED_SAME_BODY;
+}
+
+function wakeEscalationReason(incident, dailyFyi, t) {
+  if (dailyFyi || !incident || incident.pending || incident.reportedAt == null) return null;
+  const day = alertDay(t);
+  if (incident.wakeCappedDay) {
+    return incident.wakeCappedDay !== day ? 'next-day-retry' : null;
+  }
+  const baseAt = incident.lastWakeAt ?? incident.firstAt ?? incident.reportedAt;
+  return t - baseAt >= ALERT_ESCALATE_MS ? 'escalate-12h' : null;
+}
+
+function skipAlert(incident, body, recovered, dailyFyi, t) {
+  const sendSkip = skipSendAlert(incident, body, recovered, dailyFyi, t);
+  if (recovered || !sendSkip) return sendSkip;
+  if (wakeEscalationReason(incident, dailyFyi, t)) return undefined;
+  return sendSkip;
 }
 
 function applyAlert(line, key, text, recovered, dry, dailyFyi, noImpact = false) {
@@ -255,8 +302,9 @@ function applyAlert(line, key, text, recovered, dry, dailyFyi, noImpact = false)
     incident.bodies = previousBody ? [previousBody] : [];
     if (!dry) saveAlerts(state);
   }
-  const skip = skipAlert(incident, body, recovered, dailyFyi, t);
-  if (skip) return skip;
+  const sendSkip = skipSendAlert(incident, body, recovered, dailyFyi, t);
+  const wakeReason = recovered ? null : wakeEscalationReason(incident, dailyFyi, t);
+  if (sendSkip && !wakeReason) return sendSkip;
   if (recovered) {
     if (!dry) {
       // 12-08 状态板线:探针自查类恢复、期间没影响到人或别的线 ⇒ --no-impact,正文标「没有影响」,板那边据此不进小修卡。
@@ -268,31 +316,86 @@ function applyAlert(line, key, text, recovered, dry, dailyFyi, noImpact = false)
     return '投恢复知会';
   }
   const wakes = new Map(Object.entries(state.day === day ? state.wakes : {}));
+  // 依据: 当日叫醒次数缺省为 0
   const count = wakes.get(line) || 0;
   const capped = count >= ALERT_DAILY_WAKES;
   const capNote = ALERT_CAP_NOTE.trimStart();
-  if (dry && dailyFyi) return '投知会';
+
+  // 仅需持续故障满 12 小时升级叫醒或次日补叫（不重复投同正文知会）
+  if (sendSkip && wakeReason) {
+    if (dry) {
+      if (capped) return `${capNote}（待次日补叫）`;
+      return wakeReason === 'next-day-retry' ? '次日补叫醒' : '持续故障满 12 小时升级叫醒';
+    }
+    if (sendSkip === ALERT_MERGED_SAME_BODY) process.stderr.write(sendSkip + '\n');
+    const firstAt = incident.firstAt ?? incident.reportedAt;
+    forgetLegacy();
+    if (capped) {
+      state.incidents.set(scopedKey, { ...incident, line, firstAt, wakeCappedAt: t, wakeCappedDay: day });
+      state.day = day;
+      state.wakes = Object.fromEntries(wakes);
+      saveAlerts(state);
+      log('alert-wake-capped', {}, line, { key, count, limit: ALERT_DAILY_WAKES, day, reason: wakeReason });
+      return `${capNote}（待次日补叫）`;
+    }
+    wakes.set(line, count + 1);
+    const updated = { ...incident, line, firstAt, lastWakeAt: t };
+    delete updated.wakeCappedAt;
+    delete updated.wakeCappedDay;
+    state.incidents.set(scopedKey, updated);
+    state.day = day;
+    state.wakes = Object.fromEntries(wakes);
+    saveAlerts(state);
+    wakeForAlert(line, key, incident.id);
+    log('alert-wake-escalated', {}, line, { key, reason: wakeReason, elapsedHours: Math.round((t - firstAt) / 3600e3) });
+    return wakeReason === 'next-day-retry' ? '次日补叫已尝试叫醒' : '持续故障满 12 小时已尝试叫醒';
+  }
+
+  const shouldWake = !dailyFyi && (!incident || incident.lastWakeAt == null || Boolean(wakeReason));
+  if (dry && (!shouldWake || dailyFyi)) return '投知会';
   if (dry) return capped ? `投知会，${capNote}` : '投知会并叫醒';
 
   // 入箱凭证重用同一个 ID,以便进程中断后重试时不会重复入箱。
   const id = incident?.pending || randomUUID();
   const pendingText = incident?.pendingText ?? text;
+  const firstAt = incident?.firstAt ?? incident?.reportedAt ?? t;
   forgetLegacy();
-  state.incidents.set(scopedKey, { ...incident, line, id, pending: id, pendingText });
+  state.incidents.set(scopedKey, { ...incident, line, id, firstAt, pending: id, pendingText });
   saveAlerts(state);
-  deliverAlert(line, !dailyFyi && capped ? pendingText + ALERT_CAP_NOTE : pendingText, id);
-  state.incidents.set(scopedKey, { line, id, reportedAt: t, bodies: [...(incident?.bodies || []), digest(pendingText)] });
-  if (dailyFyi) {
+  deliverAlert(line, shouldWake && capped ? pendingText + ALERT_CAP_NOTE : pendingText, id);
+  const nextIncident = {
+    line, id, firstAt, reportedAt: t,
+    ...(incident?.lastWakeAt != null ? { lastWakeAt: incident.lastWakeAt } : {}),
+    bodies: [...(incident?.bodies || []), digest(pendingText)],
+  };
+  if (!shouldWake) {
+    if (incident?.wakeCappedDay) {
+      nextIncident.wakeCappedAt = incident.wakeCappedAt;
+      nextIncident.wakeCappedDay = incident.wakeCappedDay;
+    }
+    state.incidents.set(scopedKey, nextIncident);
     saveAlerts(state);
     return '已投知会';
   }
   // 在叫醒前记账。即使进程中断或叫醒结果不明,同一次也不再叫。
-  if (!capped) wakes.set(line, count + 1);
+  if (capped) {
+    nextIncident.wakeCappedAt = t;
+    nextIncident.wakeCappedDay = day;
+  } else {
+    wakes.set(line, count + 1);
+    nextIncident.lastWakeAt = t;
+  }
+  state.incidents.set(scopedKey, nextIncident);
   state.day = day;
   state.wakes = Object.fromEntries(wakes);
   saveAlerts(state);
-  if (!capped) wakeForAlert(line, key, id);
-  return capped ? `已投知会，${capNote}` : '已投知会并尝试叫醒';
+  if (capped) {
+    log('alert-wake-capped', {}, line, { key, count, limit: ALERT_DAILY_WAKES, day, reason: incident ? (wakeReason || 'update') : 'initial' });
+    return `已投知会，${capNote}`;
+  }
+  wakeForAlert(line, key, id);
+  if (wakeReason) log('alert-wake-escalated', {}, line, { key, reason: wakeReason, elapsedHours: Math.round((t - firstAt) / 3600e3) });
+  return '已投知会并尝试叫醒';
 }
 
 // flock 随进程退出自动释放。持锁进程 exec 到 Node,让读、去重、投递和记账串行。
@@ -1248,6 +1351,53 @@ function pilotInbox(input, line, unread, t) {
   return { out: context.join('\n'), actionable };
 }
 
+function formatHookOutput(line, unread) {
+  const maxChars = fyiMaxChars();
+  const list = ordered(unread);
+  const hasAsk = list.some(isAsk);
+  let out = hasAsk
+    ? `📬 信箱 ${unread.length} 条(【知会】【回执】读到即可;【要你做】要做,做完回执带编号):`
+    : `📬 信箱 ${unread.length} 条(读到即可):`;
+  const machineNotices = list.filter(isMachineNotice);
+  const mergeMachine = machineNotices.length >= 2;  // 依据: 同一轮至少 2 条机器回执/知会才合并为一行计数
+  let mergedInserted = false;
+  let anyTruncated = false;
+  let shown = 0;  // 依据: 已展示条数初值为 0
+  const seen = [];
+  for (const m of list) {
+    if (mergeMachine && isMachineNotice(m)) {
+      if (mergedInserted) continue;
+      const snippets = machineNotices.map((r) => firstSentence(r.text, MERGED_ITEM_CAP).summary.replace(/…$/, ''));
+      let joined = snippets.join('；');
+      if (joined.length > MERGED_RECEIPT_CAP) joined = joined.slice(0, MERGED_RECEIPT_CAP) + '…';
+      const row = `\n- ${machineNotices.length} 条机器回执:${joined}`;
+      if (shown > 0 && out.length + row.length > HOOK_CAP) break;
+      out += row;
+      shown += machineNotices.length;
+      seen.push(...machineNotices);
+      mergedInserted = true;
+      anyTruncated = true;
+      continue;
+    }
+    let body;
+    if (isAsk(m) || isUrgent(m)) {
+      body = m.text.length > ITEM_CAP ? m.text.slice(0, ITEM_CAP) + '…' : m.text;
+      if (m.text.length > ITEM_CAP) anyTruncated = true;
+    } else {
+      const res = firstSentence(m.text, maxChars);
+      body = res.summary;
+      if (res.truncated) anyTruncated = true;
+    }
+    const row = '\n' + rowOf(m, body);
+    if (shown > 0 && out.length + row.length > HOOK_CAP) break;
+    out += row;
+    shown++;
+    seen.push(m);   // 11-02 复盘:原来截断的信永远不标已读、read 也不标 ⇒ 一封信每条消息重贴(最多 190 次,一周约 428K 字节);贴过一次就算读了
+  }
+  if (shown < unread.length || anyTruncated) out += `\n(没贴全:node ~/.claude/scripts/inbox.js read "${line}")`;
+  return { out, seen };
+}
+
 function hook(input) {
   const files = boxFiles();
   if (!files.length) return;                         // 绝大多数时候到这里就结束:零 token
@@ -1269,17 +1419,7 @@ function hook(input) {
       process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: out } }));
       return;
     }
-    let out = `📬 信箱 ${unread.length} 条(别的线发来的,不为它单独叫醒你。【知会】【回执】读到即可,⛔ 不用回「收到」,改变了你手上的事才动;【要你做】要做,做完回执带编号):`;
-    let shown = 0;
-    const seen = [];
-    for (const m of ordered(unread)) {
-      const body = m.text.length > ITEM_CAP ? m.text.slice(0, ITEM_CAP) + '…' : m.text;
-      const row = '\n' + rowOf(m, body);
-      if (out.length + row.length > HOOK_CAP) break;
-      out += row; shown++;
-      seen.push(m);   // 11-02 复盘:原来截断的信永远不标已读、read 也不标 ⇒ 一封信每条消息重贴(最多 190 次,一周约 428K 字节);贴过一次就算读了
-    }
-    if (shown < unread.length || unread.some((m) => m.text.length > ITEM_CAP)) out += `\n(没贴全:node ~/.claude/scripts/inbox.js read "${line}")`;
+    const { out, seen } = formatHookOutput(line, unread);
     markRead(line, seen, t, 'hook');
     writeBox(line, box);
     process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: out } }));
@@ -1351,4 +1491,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isReceiptTag, receiptIds, RECEIPT_HEAD };
+module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isReceiptTag, receiptIds, RECEIPT_HEAD, firstSentence, formatHookOutput };
