@@ -1679,6 +1679,22 @@ test('刷新闸跨卡保护没存上或还在自动交时间内的答复，到�
   assert.equal(ctx.answeringNow(), true);
 });
 
+test('面板收起但页面仍报可见时，没焦点且一分钟没动就当没人在看，照样换新', () => {
+  // 12-12 21:4x 真面板实测:面板收起时 visibilityState 仍是 visible,滚过 120px 的板因此一直冻着。
+  const now = Date.now();
+  const doc = { hidden: false, focus: false, hasFocus() { return this.focus; } };
+  const ctx = load({ document: doc, AWAY_MS: 60000, lastAct: now - 61000 }, ['awayNow']);
+  assert.equal(ctx.awayNow(), true, '没焦点、61 秒没动 ⇒ 没人在看');
+  ctx.lastAct = now - 30000;
+  assert.equal(ctx.awayNow(), false, '30 秒前还滚过 / 动过鼠标 ⇒ 可能正读着,不换');
+  ctx.lastAct = now - 61000; doc.focus = true;
+  assert.equal(ctx.awayNow(), false, '有焦点 ⇒ 他在这页上,按原规则');
+  doc.focus = false; doc.hidden = true;
+  assert.equal(ctx.awayNow(), false, '真隐藏走原来的后台那条,不在这里算');
+  assert.match(kit, /var background = \(mode === 'background' && document\.hidden\) \|\| \(mode !== 'hint-only' && awayNow\(\)\);/);
+  assert.match(kit, /\(!awayNow\(\) && \(window\.scrollY > 120 \|\| editingNow\(\) \|\| Date\.now\(\) - lastAct < UPD_IDLE\)\)/);
+});
+
 test('答卡输入停手和持续敲字都在一秒内发送', () => {
   // 否过每次敲字都往后推：连续输入期间也要更新服务端草稿。
   const constants = kit.match(/\n  var ANS_SAVE_IDLE_MS = [^\n]*/)[0];

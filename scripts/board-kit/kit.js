@@ -1274,6 +1274,15 @@
   //   ⚠ 8/28 那块「白色区域拉下来挡住内容」是 reload 撞上他正在滚 —— 停手 4 秒这道闸就是为它留的,比原来的 1.5 秒宽。
   // 依据: 0c6ad940e 将闲置判定改为4秒，停手且未编辑输入框时自动换上更新。
   var updPending = false, UPD_IDLE = 4000;
+  // ⭐ 1212 负责人原话「这个状态板老是不刷新…你那个自动刷新到底在干什么」:
+  //   原设计靠「面板收起 ⇒ document.hidden」走后台换新;12-12 21:4x 在真面板上量到:面板收起时 visibilityState 仍是 visible、
+  //   宽 674 照常 ⇒ 后台那条不走;他滚过 120px 后收起面板 ⇒ 前台那条只出提示 ⇒ 板一直冻着。
+  //   页面没焦点(他在聊天框 / 别的程序)且一分钟没有任何鼠标、键盘、滚动 ⇒ 没人在看,当后台换新(换前照存位置、换后对回那张卡)。
+  // 否过什么、为什么:只放宽 scrollY 阈值 —— 他正滚着读时照样会被打断;只看 hasFocus —— 滚轮读板不拿焦点,会在他读时换页。
+  var AWAY_MS = 60000;
+  function awayNow() {
+    return !document.hidden && !document.hasFocus() && Date.now() - lastAct > AWAY_MS;
+  }
   function editingNow() {
     var a = document.activeElement;
     return !!(a && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && !/^(button|checkbox|radio|submit)$/i.test(a.type || '')) || a.isContentEditable));
@@ -1296,7 +1305,7 @@
   setInterval(function () {
     if (!updPending || document.hidden) return;
     showUpdateHint();
-    if (answeringNow() || !layoutUsable() || window.scrollY > 120 || editingNow() || Date.now() - lastAct < UPD_IDLE) return;
+    if (answeringNow() || !layoutUsable() || (!awayNow() && (window.scrollY > 120 || editingNow() || Date.now() - lastAct < UPD_IDLE))) return;
     updPending = false; probe('reload', { m: 'pending' }); save(); location.reload();
   }, 1000);
   function showUpdateHint(){
@@ -1386,7 +1395,7 @@
         //      但它【不是】「白屏已修」。** 白块的真根因仍未知。
         // 否过什么、为什么：只在 pending 检查草稿会漏掉顶部的直接换页和面板收起后的后台换页。
         var layout = layoutUsable();
-        var background = mode === 'background' && document.hidden;
+        var background = (mode === 'background' && document.hidden) || (mode !== 'hint-only' && awayNow());
         if (answeringNow() || !layout || (!background && (mode === 'hint-only' || editingNow() || window.scrollY > 120))) {
           probe('hint', { m: mode, lu: layout ? 1 : 0 }); showUpdateHint(); return;
         }
