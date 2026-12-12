@@ -1286,7 +1286,9 @@
       if (rec.saving || rec.clearDraft || rec.submitting || rec.submitError || rec.linkDraft) return true;
       var choice = rec.pick || '', note = rec.note.value.trim();
       if (ansSig(choice, note) === rec.skip) return false;
-      var ef = ansEff(rec), a = ef && ef.a, pending = a && !ansSubbed(a) && !a.copied;
+      // ⭐ 1212 负责人原话「这个状态板老是不刷新…你那个自动刷新到底在干什么」:原来判 !ansSubbed —— 只点选项、靠停手到点自动交的卡
+      //   (近 7 天 37.7% 的回答这样交)永远算「还在答」,整块板前后台都不再自动刷新,直到那条线读走或他手动刷。到点就算交了(ansCounted),不再挡刷新。
+      var ef = ansEff(rec), a = ef && ef.a, pending = a && !ansCounted(a) && !a.copied;
       if (!choice && !note) return !!(rec.localEdit && pending);
       return !a || pending || choice !== (a.choice || '') || note !== String(a.note || '').trim();
     });

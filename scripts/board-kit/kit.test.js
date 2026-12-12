@@ -1653,24 +1653,28 @@ test('deepans1205 深链卡只在方案页全答后显示整体结论', { timeou
   assert.equal(await badge.textContent(), '方案页答了 4/4 题:全部通过');
 });
 
-test('刷新闸跨卡保护失焦的选项和文字，直到明确交付或清空', () => {
-  // 否过以焦点和服务端到时计数判定：12-05 的 pending 刷新发生在两张卡之间。
-  const at = '2026-12-05T22:00:00+08:00';
+test('刷新闸跨卡保护没存上或还在自动交时间内的答复，到点算交后不再挡刷新', () => {
+  // 12-05 起:失焦的选项和文字不许被整页换新冲掉(当时否过只看焦点)。
+  // 12-12 负责人原话「这个状态板老是不刷新…你那个自动刷新到底在干什么」:只点选项、靠停手到点自动交的卡曾永远挡刷新。
+  //   改成:本地和服务器不一致(没存上)照挡;选项 1 分钟 / 文字 10 分钟内照挡;到点算交且已存上 ⇒ 换新也丢不了,放行。
+  const now = Date.now(), recent = new Date(now - 10e3).toISOString(), old = new Date(now - 11 * 60e3).toISOString();
   const a = { id: 'ask-a', pick: '继续', note: { value: '' } };
   const b = { id: 'ask-b', note: { value: 'draftkeep1205' } };
-  const ctx = load({ ANS_PAGE: 'draftkeep1205.html', ANS_CARDS: [a, b], ANS_LINK: {}, ANS: {
-    [a.id]: { choice: a.pick, ts: at },
-    [b.id]: { note: b.note.value, ts: at }
-  } }, ['answeringNow', 'ansSig', 'ansEff', 'ansSubbed']);
-  assert.equal(ctx.answeringNow(), true);
-  ctx.ANS[a.id].sub = at;
-  assert.equal(ctx.answeringNow(), true);
-  ctx.ANS[b.id].sub = at;
-  assert.equal(ctx.answeringNow(), false);
+  const ctx = load({ ANS_PAGE: 'draftkeep1205.html', ANS_CARDS: [a, b], ANS_LINK: {}, ANS_SUB_CHOICE_MS: 60e3, ANS_SUB_NOTE_MS: 600e3, ANS: {
+    [a.id]: { choice: a.pick, ts: recent },
+    [b.id]: { note: b.note.value, ts: recent }
+  } }, ['answeringNow', 'ansSig', 'ansEff', 'ansSubbed', 'ansCounted']);
+  assert.equal(ctx.answeringNow(), true, '刚答 10 秒,两张都还在自动交时间内');
+  ctx.ANS[a.id].sub = recent;
+  assert.equal(ctx.answeringNow(), true, 'b 的文字还在 10 分钟内');
+  ctx.ANS[b.id].ts = old;
+  assert.equal(ctx.answeringNow(), false, 'a 已交、b 到点算交且已存上 ⇒ 放行刷新');
+  ctx.ANS[a.id] = { choice: a.pick, ts: old };
+  assert.equal(ctx.answeringNow(), false, '只点选项没点交、过了 1 分钟 ⇒ 放行刷新(12-12 的毛病)');
   b.note.value = 'draftkeep1205 又补了一段';
-  assert.equal(ctx.answeringNow(), true);
+  assert.equal(ctx.answeringNow(), true, '本地多写的字还没存上 ⇒ 照挡');
   b.note.value = '';
-  assert.equal(ctx.answeringNow(), false);
+  assert.equal(ctx.answeringNow(), false, '卡上清空(没在本地改过) ⇒ 不挡,同 12-05');
   b.clearDraft = Promise.resolve();
   assert.equal(ctx.answeringNow(), true);
 });
@@ -2176,7 +2180,8 @@ test('客户项目甲1209 动手卡编号各占一行，原文放在图和按钮
   assert.equal(await steps.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), 1);
 });
 
-test('客户项目甲1209 原文卡在 375×812 首屏显示建议和选项，全文可展开', { timeout: 60000 }, async t => {
+test('客户项目甲1209 原文卡在桌面首屏显示建议和选项，全文可展开', { timeout: 60000 }, async t => {
+  // 12-11 负责人卡 ask-de624d08「根本不需要考虑手机的」⇒ 原 375×812 改成桌面视口。
   const setup = hf1205Setup();
   if (!setup) return t.skip('安装 Playwright 后运行浏览器用例');
   const now = Date.now();
@@ -2192,17 +2197,17 @@ test('客户项目甲1209 原文卡在 375×812 首屏显示建议和选项，�
     </div>
     <div class="otext"><div class="otext-h">背景</div><div class="otext-b">${lines.join('<br>')}</div></div>
     </div></div></article>`;
-  const page = await fde1209OpenCard(t, setup, card, now, { width: 375, height: 812 });
+  const page = await fde1209OpenCard(t, setup, card, now, { width: 1280, height: 800 });
   const displayed = page.locator('[data-ack="ask-fde12091"]');
   const firstOption = displayed.locator('.vz-action .opt').first();
   await firstOption.waitFor();
   // 从打开的卡顶量首屏，避免总览区或其他卡的高度替代卡面断言。
   await displayed.evaluate(el => el.scrollIntoView({ block: 'start', behavior: 'instant' }));
   const optionTop = await firstOption.evaluate(el => el.getBoundingClientRect().top);
-  assert.ok(optionTop >= 0 && optionTop < 812, `选项顶边 ${optionTop}px`);
+  assert.ok(optionTop >= 0 && optionTop < 800, `选项顶边 ${optionTop}px`);
   for (const label of ['要你选一个', '我的建议']) {
     const bounds = await displayed.getByText(label, { exact: label === '我的建议' }).boundingBox();
-    assert.ok(bounds && bounds.y >= 0 && bounds.y + bounds.height <= 812, `${label} ${JSON.stringify(bounds)}`);
+    assert.ok(bounds && bounds.y >= 0 && bounds.y + bounds.height <= 800, `${label} ${JSON.stringify(bounds)}`);
   }
   const toggle = displayed.getByRole('button', { name: '展开全文' });
   await toggle.waitFor();
