@@ -2747,13 +2747,15 @@ def _card_moved_warn(facts):
 #   ⚠ 与 kit.js `isObserving` / `obsLateDays` 同一规则(改一边必须改另一边);首屏、目录条、旧卡着条、`rows`、`recheck` 都只认这一个口径。
 #   否过什么:⛔ 盯着(watch)写「日子:」的不搬进来 —— 它们本来就在「在推进的」块底「定了日子、到时再看的」那一折里,不标红,搬过来反而多一处;
 #     ⛔ 不新加提醒:观察中的行到日子由「到点该追」照旧叫醒(_chase_due 的 date 那支),这里只改怎么数、标不标红。
-def _obs_row(f, today=None):
+def _obs_row(f, today=None, now=None):
     """这一行是不是「观察中」(见上)。纯函数。"""
     if not f or not f.get("open") or f.get("you") in _BALL_HIS or f.get("st") not in ("blocked", "todo"):
         return False
     if not _WAIT_DATE_PREFIX.match(str(f.get("wait_for") or "")) or f.get("chat_new"):
         return False
-    today = today or datetime.date.today()
+    today = today or (now.date() if now is not None else datetime.date.today())
+    if _wait_date_clock_dt(f, today) is not None and not _wait_date_due(f, today, now)[0]:
+        return True
     return bool(f.get("eta")) and f["eta"] >= today
 
 
@@ -3432,9 +3434,10 @@ def _first_screen_waits(src, today=None, now=None, page=None, *, facts=None):
         last_action = max((t.date() for t in (moved, since) if t is not None), default=datetime.date.min)
         late = bool(eta and eta < today and last_action <= eta)
         if _WAIT_DATE_PREFIX.match(wait):
-            if eta and eta < today:
+            _wd_clock = _wait_date_clock_dt(f, today)
+            if eta and eta < today and (_wd_clock is None or _wait_date_due(f, today, now)[0]):
                 result[ack] = ("stuck", "日子 %s 过了 %d 天没核" % (f["eta_raw"], (today - eta).days), "")
-            elif _obs_row(f, today):
+            elif _obs_row(f, today, now=now):
                 result[ack] = ("observe", "", "")
             continue
 
@@ -14530,6 +14533,49 @@ def _wait_kind(st, you, wait_for):
 #   否过什么、为什么:⛔ 只改显示 —— 两个日子留在板上,rows / 留档 / 换棒核对读到的仍对不上;
 #     ⛔ 全都自动改 —— 作者这次亲手写的日子可能就是对的、错的是 --eta,机器替他挑一个等于替他定交付日。
 _WAIT_DAY_RE = re.compile(r"^(\s*日子\s*[:：]\s*)(\d{1,2})-(\d{1,2})")
+# 12-12: 带钟点的 --wait-for(「日子:MM-DD HH:MM …」或当天「日子:HH:MM …」)到那个钟点再加 30 分钟宽限才算到点;
+#   宽限 30 分钟理由: 给定时任务 / 外部回调留出首跑与读结果的窗口,避免 00:02 或刚到点就误报叫醒/标过期;
+#   没认出钟点(如「日子:12-12 攒满一周」)保持原来按日期到点行为。
+WAIT_CLOCK_GRACE_MIN = 30
+_WAIT_DATE_CLOCK_RE = re.compile(
+    r"^\s*日子\s*[:：]\s*(?:(?P<m>\d{1,2})-(?P<d>\d{1,2})\s+)?(?P<H>\d{1,2})[:：](?P<M>\d{2})(?!\d)"
+)
+
+
+def _wait_date_clock_dt(f, today=None):
+    """从「日子:MM-DD HH:MM …」或「日子:HH:MM …」提取目标时刻(naive datetime);认不出钟点 ⇒ None。纯函数。"""
+    wf = _html_unescape_attr((f or {}).get("wait_for") or "").strip()
+    m = _WAIT_DATE_CLOCK_RE.match(wf)
+    if not m:
+        return None
+    hour, minute = int(m.group("H")), int(m.group("M"))
+    if hour > 23 or minute > 59:
+        return None
+    ref_day = today or (f or {}).get("eta") or datetime.date.today()
+    if m.group("m") and m.group("d"):
+        day = _md_to_date(m.group("m"), m.group("d"), ref_day, "near")
+        if day is None:
+            return None
+    else:
+        day = (f or {}).get("eta") or ref_day
+    return datetime.datetime(day.year, day.month, day.day, hour, minute)
+
+
+def _wait_date_due(f, today, now=None):
+    """等日子的行此刻到点了吗 ⇒ (到没到, 显示标签)。唤醒、追催与首屏过期共用同一口径。纯函数。"""
+    clock_dt = _wait_date_clock_dt(f, today)
+    if clock_dt is not None:
+        if now is None:
+            now_dt = datetime.datetime.now() if today == datetime.date.today() else datetime.datetime.combine(today, datetime.time())
+        else:
+            now_dt = now.replace(tzinfo=None) if now.tzinfo else now
+        if now_dt >= clock_dt + datetime.timedelta(minutes=WAIT_CLOCK_GRACE_MIN):
+            return True, clock_dt.strftime("%m-%d %H:%M")
+        return False, None
+    eta = (f or {}).get("eta")
+    if eta and eta <= today:
+        return True, eta.strftime("%m-%d")
+    return False, None
 
 
 def _wait_day_stale(f, today=None):
@@ -14675,8 +14721,10 @@ def _chase_due(f, today, now=None):
         return None
     kind = _wait_kind(f.get("st"), f.get("you"), f.get("wait_for"))
     if kind == "date" or (f.get("st") in ("doing", "todo") and _WAIT_DATE_PREFIX.match(f.get("wait_for") or "")):
-        if not f.get("eta_at") and f.get("eta") and f["eta"] <= today:
-            return "date", "等的日子 %s 到了" % f["eta"].strftime("%m-%d")
+        if not f.get("eta_at"):
+            _wd_due, _wd_lbl = _wait_date_due(f, today, now)
+            if _wd_due:
+                return "date", "等的日子 %s 到了" % _wd_lbl
         return None
     if kind == "ext" and _WAIT_DATEISH.search(str(f.get("wait_for") or "")):
         return None                                  # 像在等日子却没写「日子:」⇒ 不叫醒,lint 让主人补前缀(见 _WAIT_DATEISH)
@@ -14695,7 +14743,7 @@ def _chase_due(f, today, now=None):
     return None
 
 
-def _chase_overdue(f, today):
+def _chase_overdue(f, today, now=None):
     """叫过之后没人处理:行上 data-chase-due 早于今天、还在等、开始等的时间没被重置(早于叫醒那天)⇒ 等了几天(按日历日);否则 None。
     1119 过了预计、球在 AI 这边(_late_row)也算:叫过之后现状没改字(data-txt-at 早于叫醒那天)、预计日没挪过叫醒那天、没交验收 ⇒ 过了预计几天。
     机器汇总卡:无手写卡链接、标上要他及最近改行或收卡均早于叫醒日 ⇒ 从标记日起算日历天数。
@@ -14726,6 +14774,8 @@ def _chase_overdue(f, today):
         return max(1, (today - eta).days)
     if _wait_kind(f.get("st"), f.get("you"), f.get("wait_for")) == "date":
         # 1113 AI Harness 报:等日子的只按预计日判,不看 wait-since —— 叫醒之后预计日挪到叫醒那天之后(带 --why)= 有人处理了
+        if _wait_date_clock_dt(f, today) is not None and not _wait_date_due(f, today, now)[0]:
+            return None
         eta = f.get("eta")
         if not eta or eta > due:
             return None
@@ -15279,7 +15329,8 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
     if new_st == "done":
         _auto_ntc_rec = (done_via is None and str(ack or "").startswith("ntc-") and bool(attr("data-recovered-at"))
                          and not _DONE_WAIT_ACCEPT_RE.search(str(say or "")))
-        if done_via not in ("dup_of", "handed_to", "notice_recovered", "line_accept") and not _auto_ntc_rec:
+        _ntc_done_ok = (done_via == "ntc_done" and str(ack or "").startswith("ntc-"))
+        if done_via not in ("dup_of", "handed_to", "notice_recovered", "line_accept") and not _auto_ntc_rec and not _ntc_done_ok:
             _dg = _row_done_gate_problem(tag, body, new_say=say, done_via=done_via, path=path_hint, ack=ack)
             if _dg:
                 raise ValueError(_dg)
@@ -22540,8 +22591,11 @@ _HIS_SAY_TITLE = re.compile(r"^你(?:问|说)\s*[:：]")
 ORIGIN_YOU, ORIGIN_MACHINE, ORIGIN_LINE = "you", "machine", "line:"
 _ORIGIN_HIS_RE = re.compile(r"你\s*(?:\d{1,2}-\d{1,2}\s*)?(?:\d{1,2}:[\dx]{2}\s*)?(?:亲口|当面|在群里|截图|板上|在卡上)?\s*"
                             r"(?:说|问|定|拍|判|交代|要|提|报|打回|追问|点名|选|批)|负责人")
-_ORIGIN_LINE_RE = re.compile(r"经\s*([^\s:：,，;；()（）「」]{1,20}?)(?:\s+v\d+(?:\.\d+)*)?\s*线?\s*转?\s*[:：]"
-                             r"|^\s*([^\s:：,，;；()（）「」]{1,20}?)(?:\s+v\d+(?:\.\d+)*)?\s*线?转来")
+# 12-12: 支持带空格的线名(如 AI Harness)、版本号(v3.5)与事项号(#b9e3),如「经 AI Harness v3.5 线#b9e3:…」
+_ORIGIN_LINE_RE = re.compile(
+    r"经\s*([^\s:：,，;；()（）「」#](?:[^:：,，;；()（）「」#\n]{0,22}?))(?:\s+v\d+(?:\.\d+)*)?\s*线?(?:\s*#[0-9a-zA-Z_-]+)?\s*转?\s*[:：]"
+    r"|^\s*([^\s:：,，;；()（）「」#](?:[^:：,，;；()（）「」#\n]{0,22}?))(?:\s+v\d+(?:\.\d+)*)?\s*线?(?:\s*#[0-9a-zA-Z_-]+)?\s*转来"
+)
 _ORIGIN_ASK_RE = re.compile(r"要你做#([0-9a-f]{4})")
 _ORIGIN_MACHINE_RE = re.compile(r"巡查|巡检|报警|告警|定时(?:任务|程序)|出故障|守护|自查|夜导|scheduled-failure")
 ACCEPT_FRONT_RE = re.compile(r"界面|页面|首屏|板上|看板|状态板|卡面|消息|群里|发给|店铺|在售|上架|下架|链接|商品|价格|定价|佣金|钱|账|订单|"
@@ -22578,7 +22632,9 @@ def _origin_infer(title, ack="", inbox_dir=None):
         return ORIGIN_YOU, "标题里是他的话"
     m = _ORIGIN_LINE_RE.search(t)
     if m:
-        name = re.sub(r"线$", "", (m.group(1) or m.group(2) or "").strip())
+        name = re.sub(_TITLE_VER_RE, "", (m.group(1) or m.group(2) or "").strip()).strip()
+        name = re.sub(r"线$", "", name).strip()
+        name = re.sub(_TITLE_VER_RE, "", name).strip()
         if name and not _ORIGIN_HIS_RE.search(name):
             return ORIGIN_LINE + name, "标题写了经哪条线"
     m = _ORIGIN_ASK_RE.search(t)
@@ -24306,15 +24362,24 @@ def cmd_row(a):
         if not str(getattr(a, 'sum', None) or '').strip():
             checks.add("covered-by-summary", '缺 --sum。--covered-by 要带 --sum「一句人话:这件做成了什么」\n  ⇒ 什么都没写。')
             checks.holes["sum"] = "<填一句这件事做成了什么>"
+    _ntc_direct_done = (a.status == 'done' and not getattr(a, 'new', False) and not _cov and not _review
+                        and str(a.ack or '').startswith('ntc-') and not (a.ack and ',' in str(a.ack)))
     if a.status == 'done' and not getattr(a, '_selftest_done', False):
-        if _single_row and not _review and not _cov and not _asked:
-            checks.edits.update(status=None, review=True, sum=None, left="无")
-            if not a.say:
-                checks.holes["say"] = _ROW_SAY_HOLE
-            checks.holes.update(q=_REVIEW_TITLE_HOLE,
-                                see="<填在哪看到什么变化；后台小修说明为什么看不出变化>",
-                                got=[_GOT_REWRITE_HOLE])
-        checks.add("row-done", '做完须经他验收。' + _REVIEW_EXIT + '\n  ⇒ 已经在别的卡 / 别的行点过通过的,用 --covered-by <卡号|行号> --sum "…" 引用那次点击收\n  ⇒ 什么都没写。')
+        if _ntc_direct_done:
+            # 12-12: ntc- 机器报警行核过可直接标 done 关掉(必须带 --sum 写明核了什么);
+            # 非 ntc- 普通行仍走原 row-done 与 row-done-gate,不放松。
+            if not str(getattr(a, 'sum', None) or '').strip():
+                checks.add("ntc-done-sum", '缺 --sum。机器报警行(ntc-)直接关掉时须带 --sum 写明核了什么\n  ⇒ 什么都没写。')
+                checks.holes["sum"] = "<填核过什么、已确认正常>"
+        else:
+            if _single_row and not _review and not _cov and not _asked:
+                checks.edits.update(status=None, review=True, sum=None, left="无")
+                if not a.say:
+                    checks.holes["say"] = _ROW_SAY_HOLE
+                checks.holes.update(q=_REVIEW_TITLE_HOLE,
+                                    see="<填在哪看到什么变化；后台小修说明为什么看不出变化>",
+                                    got=[_GOT_REWRITE_HOLE])
+            checks.add("row-done", '做完须经他验收。' + _REVIEW_EXIT + '\n  ⇒ 已经在别的卡 / 别的行点过通过的,用 --covered-by <卡号|行号> --sum "…" 引用那次点击收\n  ⇒ 什么都没写。')
     if _review:
         a.status, a.you, a.act, a.no_you = 'doing', 'decide', '验收:' + (str(_check or '').strip() if str(_url or '').strip() else re.sub(r'\s+', ' ', str(getattr(a, 'q', None))).strip()), False
         if _small and _gots:
@@ -24397,7 +24462,7 @@ def cmd_row(a):
         _me_prob = _merge_evidence_problem(s, p, _me_targets, a.say, getattr(a, "merge_evidence", None))
         if _me_prob:
             checks.add("row-merge-evidence", _me_prob)
-    if a.status == "done" and not _cov and not getattr(a, "_selftest_done", False):
+    if a.status == "done" and not _cov and not _ntc_direct_done and not getattr(a, "_selftest_done", False):
         if not _new and a.ack:
             try:
                 _da0, _db0, _dz0 = _row_span(s, a.ack)
@@ -24616,6 +24681,8 @@ def cmd_row(a):
         if review_title:
             review_say = "做完了,等你验收:" + review_title
     row_say = a.say if review_say is None else review_say
+    if _ntc_direct_done and not str(row_say or "").strip() and str(getattr(a, "sum", None) or "").strip():
+        row_say = str(a.sum).strip()
     # 生成行是纯函数。卡面有问题也继续核能独立判定的行参数。
     before_edit_checks = len(checks.items)
     _row_edit_input_problems(getattr(a, "chase", None), getattr(a, "push_why", None),
@@ -24644,7 +24711,7 @@ def cmd_row(a):
             push_why = getattr(a, "push_why", None)
             clock_only = (getattr(a, "_eta_at", None) and old_fact and a.eta == old_fact.get("eta_raw")
                           or getattr(a, "on_time", None) is not None)
-            _row_dv = _cov_via if _cov else ("status_done" if a.status == "done" else None)
+            _row_dv = _cov_via if _cov else ("ntc_done" if _ntc_direct_done else ("status_done" if a.status == "done" else None))
             out, notes = _row_apply(s, a.ack, strict_you=True, summary=getattr(a, "sum", None), need_sum=True, say=row_say, status=a.status, eta=a.eta, you=a.you, act=a.act,
                                     wait_for=a.wait_for, no_you=a.no_you, after=_after, no_after=_no_after,
                                     need_wait=True, path_hint=p, chase=getattr(a, "chase", None), push_why=None if clock_only else push_why,
@@ -26384,6 +26451,144 @@ def _record_card_replacement(page, old_id, new_id, records, *, work_source=None)
     _answers_save(page, data)
 
 
+# 12-12 #d7a3: 他已拍板「要做」的行遇障碍再挂卡,若选项含「不做 / 先不报 / 撤出 / 先不做 / 放弃」类反悔项,
+#   stdout 印提醒并写 event=ask-reverse-option 到 board-hints.log,仍正常挂卡(只记不拦)。
+# 否过什么、为什么: ⛔ 不一上来就硬拦 —— 真实场景里偶有前提彻底变化确实需要重审「做不做」;
+#   先只记不拦跑一周(12-19 看 board-hints.log 命中与误报率再定要不要拦)。
+_ASK_REVERSE_OPT_RE = re.compile(r"不做|先不报|撤出|先不做|放弃|不报了?|先不[做上发推跑进]|撤回|取消|不搞了?")
+_ASK_PRIOR_GO_CHOICE_RE = re.compile(
+    r"通过|要做|要进|先进|批准|同意(?!不做)|照做|照这版|照建议|开工|继续|推进|可以|行|好|确认|就这么|就这样|就用|ok|yes|做",
+    re.I,
+)
+_ASK_PRIOR_NO_CHOICE_RE = re.compile(r"不做|不通过|先不|别|搁置|暂缓|再说|再看|打回|否|放弃|撤出|取消|同意不做")
+_ASK_PRIOR_ROW_GO_RE = re.compile(
+    r"(?:你|负责人)\s*(?:(?P<d1>\d{1,2}-\d{1,2})\s*)?(?:\d{1,2}:\d{2}\s*)?"
+    r"(?:已)?(?:拍板|定了?|批了?|答[：:]?|选[了：:]?|通过|同意|说)[^。\n;；]{0,20}?"
+    r"(?:要做|要进|先进|通过|批准|照做|照这版|开工|继续做|可以做|做)"
+    r"|(?P<d2>\d{1,2}-\d{1,2})\s*(?:\d{1,2}:\d{2}\s*)?(?:你|负责人)?\s*(?:已)?(?:拍板|定了?|批了?)[^。\n;；]{0,20}?"
+    r"(?:要做|要进|先进|通过|批准|照做|照这版|开工|做)"
+)
+
+
+def _ask_reverse_options(opts):
+    """从 --opt 列表里挑出「不做 / 先不报 / 撤出 / 放弃」类反悔选项。纯函数。"""
+    hits = []
+    for raw in opts or ():
+        text = re.sub(r"\s+", " ", str(raw or "")).strip()
+        if text and _ASK_REVERSE_OPT_RE.search(text):
+            hits.append(text.partition("|")[0].strip() or text)
+    return hits
+
+
+def _rec_is_prior_go(rec):
+    """一条真实回答记录是不是负责人答了「做 / 要进 / 通过」类肯定决定。纯函数。"""
+    if not isinstance(rec, dict):
+        return False
+    ch = re.sub(r"\s+", " ", str(rec.get("choice") or "")).strip()
+    if not ch or _ASK_PRIOR_NO_CHOICE_RE.search(ch):
+        return False
+    return bool(_ASK_PRIOR_GO_CHOICE_RE.search(ch))
+
+
+def _rec_md_date(rec, fallback_ts=""):
+    """从回答记录的 ts / sub / dropped / closed_at 摘 MM-DD;没有 ⇒ '此前'。纯函数。"""
+    for val in ((rec or {}).get("ts"), (rec or {}).get("sub"), fallback_ts):
+        s = str(val or "").strip()
+        m = re.search(r"\b\d{4}-(\d{2}-\d{2})", s) or re.search(r"(?<!\d)(\d{1,2}-\d{1,2})(?!\d)", s)
+        if m:
+            return m.group(1)
+    return "此前"
+
+
+def _row_prior_go_decision(path, src, row_ack, adir=None):
+    """查行 row_ack 是否已有负责人答过「做 / 要进 / 通过」的真实记录或行结论 ⇒ (MM-DD或'此前', 来源ID);无 ⇒ None。"""
+    if not row_ack:
+        return None
+    bpage = os.path.basename(str(path))
+    linked_cids = set()
+    row_text = ""
+    if src:
+        try:
+            ra, rb, rz = _row_span(src, row_ack)
+            rtag, rbody = src[ra:rb], src[rb:rz]
+            rf = _row_facts(rtag, rbody)
+            row_text = " ".join(filter(None, (
+                _html_unescape_attr(rf.get("why") or ""),
+                _html_unescape_attr(rf.get("res") or ""),
+            )))
+            linked_cids.update(re.findall(r"\bask-[0-9a-f]{8}\b", rtag + " " + rbody))
+        except ValueError:
+            pass
+        for cm in _yours_cards(src):
+            ch = cm.group(0)
+            cid = _card_attr(ch.split(">", 1)[0], "data-ack")
+            if not cid:
+                continue
+            car = re.search(r'\bdata-accept-rows="([^"]*)"', ch.split(">", 1)[0])
+            if ("href=\"#row-%s\"" % row_ack) in ch or (car and row_ack in car.group(1).split()):
+                linked_cids.add(cid)
+    # 1. answer-settlements.jsonl(收卡时落盘的真实回答与行号关联)
+    settle_path = Path(_answers_consumed_file(adir)).with_name("answer-settlements.jsonl")
+    found = None
+    try:
+        with settle_path.open(encoding="utf-8") as fh:
+            for ln in fh:
+                if row_ack not in ln:
+                    continue
+                try:
+                    entry = json.loads(ln)
+                except ValueError:
+                    continue
+                if os.path.basename(str(entry.get("page") or entry.get("board") or "")) != bpage:
+                    continue
+                ev = entry.get("evidence") if isinstance(entry.get("evidence"), dict) else {}
+                if ev.get("row") == row_ack or entry.get("row") == row_ack:
+                    rec = entry.get("rec")
+                    if _rec_is_prior_go(rec):
+                        found = (_rec_md_date(rec, entry.get("closed_at")), entry.get("id") or row_ack)
+    except OSError:
+        pass
+    if found:
+        return found
+    # 2. answers/<page>.json(尚未收卡的真实回答)
+    raw_ans = _answers_load(bpage, adir) or {}
+    for cid, rec in raw_ans.items():
+        if not isinstance(rec, dict):
+            continue
+        if cid in linked_cids or rec.get("row") == row_ack:
+            if _rec_is_prior_go(rec):
+                return _rec_md_date(rec), cid
+    # 3. answers-consumed.jsonl(已收卡的真实回答)
+    try:
+        with open(_answers_consumed_file(adir), encoding="utf-8") as fh:
+            for ln in fh:
+                if row_ack not in ln and not any(c in ln for c in linked_cids):
+                    continue
+                try:
+                    entry = json.loads(ln)
+                except ValueError:
+                    continue
+                if os.path.basename(str(entry.get("page") or "")) != bpage:
+                    continue
+                rec = entry.get("rec")
+                rec_row = rec.get("row") if isinstance(rec, dict) else None
+                if (entry.get("row") == row_ack or rec_row == row_ack
+                        or entry.get("work_source") == row_ack or entry.get("id") in linked_cids):
+                    if _rec_is_prior_go(rec):
+                        found = (_rec_md_date(rec, entry.get("dropped")), entry.get("id") or row_ack)
+    except OSError:
+        pass
+    if found:
+        return found
+    # 4. 行上已有的结论/现状文字
+    if row_text:
+        for m in _ASK_PRIOR_ROW_GO_RE.finditer(row_text):
+            if not _ASK_PRIOR_NO_CHOICE_RE.search(m.group(0)):
+                day = m.group("d1") or m.group("d2") or _rec_md_date(None, row_text)
+                return day, row_ack
+    return None
+
+
 @_board_write_command("ask")
 def cmd_ask(a):
     """⭐ 0916:把「往『要你的』加一张卡」降到一行命令。
@@ -26745,6 +26950,16 @@ def cmd_ask(a):
         print(_sl)
     if _soft:
         _hint_log(p, re.search(r'data-ack="([^"]+)"', card).group(1), [k for k, _ in _soft])
+    if _row:
+        _rev_opts = _ask_reverse_options(a.opt)
+        if _rev_opts:
+            _prior_go = _row_prior_go_decision(p, s, _row)
+            if _prior_go:
+                _go_day, _go_src = _prior_go
+                print("  ⚠ 他 %s 已拍板要做,这张卡只问怎么过障碍,别再给不做选项" % _go_day)
+                _board_write_event(p, "ask", [], event="ask-reverse-option",
+                                   row=_row, ack=card_id, decided_at=_go_day,
+                                   decided_src=_go_src, options=_rev_opts)
     if _deep and not local_deep and _deep_is_external(str(_deep).strip()):
         print("  ⚠ 入口指向本机之外(%s)⇒ 不盖戳。确认他**不登录**也打得开(GitHub 的 PR / 卡 / 私有仓文件不行)。" % str(_deep)[:80])
     if a.no_touch:
