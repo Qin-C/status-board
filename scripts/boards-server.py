@@ -248,8 +248,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except (OSError, ValueError) as exc:
             return self._ans_error(f, exc)
         out = {"answers": fresh}
+        if pm is not None:
+            out["mtime"] = int(pm * 1000)
         if prev:
-            out["prev"], out["mtime"] = prev, int(pm * 1000)
+            out["prev"] = prev
         return self._send_bytes(200, json.dumps(out, ensure_ascii=False).encode("utf-8"))
 
     def _pane_handoff_get(self):
@@ -579,6 +581,113 @@ if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSi
 }).catch(function(){});
 })();"""
 
+    # ⭐ 1212 负责人开着旧方案页(内联的旧 plan.js 无自动换新)时,那条线重出页后也要自动换新:
+    #   只在 /proposals/ 下且页面字节不含 plan-update-hint 时注入;无 .decision/.float/#resp 什么都不做。
+    #   只能看 DOM(读不到 plan.js 内部状态 ⇒ 更保守):60s 冷却后每 15s 拉 /_answers 比 mtime;
+    #   变化时 document.hidden 直接换,否则须同时「焦点不在输入框」且「页面没焦点且 60s 无交互」才换,
+    #   换前把 scrollY 存 sessionStorage、换后还原;不满足则右上角提示「这一页有新版,停手就换上」并每秒复检。
+    PLAN_REFRESH_JS = r"""(function(){if(window.__qprf)return;window.__qprf=1;
+if(location.pathname.indexOf('/proposals/')<0||!window.fetch)return;
+if(!document.querySelector('.decision,.float,#resp'))return;
+var page;try{page=decodeURIComponent(location.pathname.split('/').pop()||'')||'index.html';}catch(e){page='index.html';}
+var SCROLL_KEY='plan-scroll:'+page;
+var COOLDOWN_MS=60000,POLL_MS=15000,AWAY_MS=60000;
+var loadedAt=Date.now(),lastAct=Date.now();
+var baseMtime=null,mtimeReady=false,updPending=false,inflight=false;
+function layoutUsable(){
+  var d=document.documentElement;
+  return !!(d&&d.clientWidth>0&&d.clientHeight>0);
+}
+function saveScroll(){
+  if(!layoutUsable())return;
+  try{sessionStorage.setItem(SCROLL_KEY,String(Math.round(window.scrollY||0)));}catch(e){}
+}
+(function restoreScroll(){
+  var raw=null;
+  try{
+    raw=sessionStorage.getItem(SCROLL_KEY);
+    if(raw!==null)sessionStorage.removeItem(SCROLL_KEY);
+  }catch(e){return;}
+  if(raw===null)return;
+  var y=Number(raw);
+  if(!isFinite(y)||y<0)return;
+  try{history.scrollRestoration='manual';}catch(e){}
+  function applyY(){if(layoutUsable())window.scrollTo(0,y);}
+  applyY();
+  requestAnimationFrame(function(){applyY();requestAnimationFrame(applyY);});
+  window.addEventListener('load',applyY,{once:true});
+})();
+['mousemove','scroll','keydown','click','touchstart'].forEach(function(ev){
+  window.addEventListener(ev,function(){lastAct=Date.now();},{passive:true});
+});
+function awayNow(){
+  return !document.hidden&&!document.hasFocus()&&Date.now()-lastAct>=AWAY_MS;
+}
+function editingNow(){
+  var a=document.activeElement;
+  return !!(a&&(a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&!/^(button|checkbox|radio|submit)$/i.test(a.type||''))||a.isContentEditable));
+}
+function showUpdateHint(){
+  updPending=true;
+  var el=document.getElementById('plan-update-hint');
+  if(!el){
+    el=document.createElement('div');
+    el.id='plan-update-hint';
+    el.setAttribute('role','status');
+    el.setAttribute('style','position:fixed;top:14px;right:14px;z-index:50;padding:8px 12px;border-radius:999px;background:#fff;color:#1c1b18;border:1px solid #d8d5ce;box-shadow:0 4px 16px rgba(0,0,0,.10);font-size:13px;line-height:1.3;pointer-events:none;');
+    document.body.appendChild(el);
+  }
+  el.textContent='这一页有新版,停手就换上';
+  el.hidden=false;
+}
+function doReload(){
+  updPending=false;
+  saveScroll();
+  location.reload();
+}
+function fetchAnswers(){
+  return fetch('/_answers?page='+encodeURIComponent(page),{cache:'no-store'}).then(function(r){
+    return r.ok?r.json():null;
+  });
+}
+function checkUpdate(){
+  if(Date.now()-loadedAt<COOLDOWN_MS||inflight)return;
+  inflight=true;
+  fetchAnswers().then(function(j){
+    inflight=false;
+    if(!j||typeof j.mtime!=='number')return;
+    var nextMtime=j.mtime;
+    if(!mtimeReady){baseMtime=nextMtime;mtimeReady=true;return;}
+    if(nextMtime===baseMtime)return;
+    updPending=true;
+    if(document.hidden){doReload();return;}
+    if(!editingNow()&&awayNow()&&layoutUsable()){doReload();return;}
+    showUpdateHint();
+  }).catch(function(){inflight=false;});
+}
+fetchAnswers().then(function(j){
+  if(j&&typeof j.mtime==='number'&&!mtimeReady){baseMtime=j.mtime;mtimeReady=true;}
+}).catch(function(){});
+document.addEventListener('visibilitychange',function(){
+  if(document.hidden){
+    if(updPending&&Date.now()-loadedAt>=COOLDOWN_MS)doReload();
+    return;
+  }
+  if(Date.now()-loadedAt>=COOLDOWN_MS)checkUpdate();
+});
+setInterval(function(){checkUpdate();},POLL_MS);
+setInterval(function(){
+  if(!updPending)return;
+  if(document.hidden){
+    if(Date.now()-loadedAt>=COOLDOWN_MS)doReload();
+    return;
+  }
+  showUpdateHint();
+  if(editingNow()||!awayNow()||!layoutUsable())return;
+  doReload();
+},1000);
+})();"""
+
     # ⭐ 1210 #d41c(负责人 18:39 在审稿页点图:「我点开只能是这个小的，然后再按加号也放大不了」):
     #   原先只有一档「max-width:96vw」⇒ 小图点开还是小图,也没有任何放大手段。
     #   改成:点开默认按屏幕铺满(小图也放大到铺满);点图 / 滚轮 / 触控板捏合 / 双指 / + 键放大(至少到原图 1:1,
@@ -764,6 +873,8 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
                b'<script src="/_img-zoom.js" defer></script>'
                b'<script src="/_page-reply.js" defer></script>'
                b'<script src="/_page-prev.js" defer></script>')
+        if urllib.parse.urlparse(self.path).path.startswith("/proposals/") and b"plan-update-hint" not in body:
+            tag += b'<script src="/_plan-refresh.js" defer></script>'
         i = body.lower().rfind(b"</body>")
         body = body[:i] + tag + body[i:] if i >= 0 else body + tag
         self._send_bytes(200, body, "text/html; charset=utf-8")
@@ -831,6 +942,8 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
             return self._send_bytes(200, self.PLAN_NOTE_JS.encode("utf-8"), "application/javascript; charset=utf-8")
         if self.path.split("?", 1)[0] == "/_page-prev.js":
             return self._send_bytes(200, self.PAGE_PREV_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+        if self.path.split("?", 1)[0] == "/_plan-refresh.js":
+            return self._send_bytes(200, self.PLAN_REFRESH_JS.encode("utf-8"), "application/javascript; charset=utf-8")
         if self.path.split("?", 1)[0] == "/_page-reply.js":
             return self._send_bytes(200, self.PAGE_REPLY_JS.encode("utf-8"), "application/javascript; charset=utf-8")
         if self.path.split("?", 1)[0] == "/_img-zoom.js":

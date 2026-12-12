@@ -37080,7 +37080,7 @@ console.log(JSON.stringify(out));
         _fr, _pv = _sm._ans_split(_a, _sm._page_mtime("v.html"))
         g += [sorted(_pv) == ["q1"], sorted(_fr) == ["q2", "q3", "q4"], _sm._page_mtime("板.html") is None,
               _sm._ans_split(_a, None) == (_a, {}),
-              'out["prev"], out["mtime"] = prev, int(pm * 1000)' in srv, "fresh, prev = _ans_split(self._ans_load(f, json), pm)" in srv,
+              'out["mtime"] = int(pm * 1000)' in srv and 'out["prev"] = prev' in srv,   # 1212 方案页始终回 mtime(老页自动换新靠它判换没换) "fresh, prev = _ans_split(self._ans_load(f, json), pm)" in srv,
               'out = {"answers": _ans_split(cur, _page_mtime(data.get("page")))[0]}' in srv,
               srv.count('and not _ans_is_prev(old, _page_mtime(data.get("page")))') == 2,
               "b'<script src=\"/_page-prev.js\" defer></script>'" in srv, '"/_page-prev.js":' in srv,
