@@ -2196,7 +2196,7 @@ test('客户项目甲1209 动手卡编号各占一行，原文放在图和按钮
   assert.equal(await steps.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), 1);
 });
 
-test('客户项目甲1209 原文卡在桌面首屏显示建议和选项，全文可展开', { timeout: 60000 }, async t => {
+test('客户项目甲1209 原文卡在桌面首屏显示建议和选项，全文照显不折叠', { timeout: 60000 }, async t => {
   // 12-11 负责人卡 ask-de624d08「根本不需要考虑手机的」⇒ 原 375×812 改成桌面视口。
   const setup = hf1205Setup();
   if (!setup) return t.skip('安装 Playwright 后运行浏览器用例');
@@ -2225,17 +2225,14 @@ test('客户项目甲1209 原文卡在桌面首屏显示建议和选项，全文
     const bounds = await displayed.getByText(label, { exact: label === '我的建议' }).boundingBox();
     assert.ok(bounds && bounds.y >= 0 && bounds.y + bounds.height <= 800, `${label} ${JSON.stringify(bounds)}`);
   }
-  const toggle = displayed.getByRole('button', { name: '展开全文' });
-  await toggle.waitFor();
+  assert.equal(await displayed.getByText(/展开全文|收起全文/).count(), 0);
   const text = displayed.locator('.otext-b');
-  const preview = await text.evaluate(el => el.parentElement.clientHeight);
-  assert.ok(preview < await text.evaluate(el => el.clientHeight));
-  await toggle.click();
-  assert.equal(await displayed.getByRole('button', { name: '收起全文' }).getAttribute('aria-expanded'), 'true');
-  assert.ok(await text.evaluate(el => el.parentElement.clientHeight) > preview);
+  assert.ok(await text.isVisible());
   assert.ok((await text.textContent()).includes(lines.at(-1)));
-  await displayed.getByRole('button', { name: '收起全文' }).click();
-  assert.equal(await text.evaluate(el => el.parentElement.clientHeight), preview);
+  const bounds = await text.boundingBox();
+  const action = await displayed.locator('.vz-action').boundingBox();
+  assert.ok(bounds.y >= action.y + action.height, '长原文应在建议和选项之后');
+  assert.ok(await text.evaluate(el => el.clientHeight === el.scrollHeight), '原文应完整显示');
 });
 
 test('accept-note1212 验收卡可选补充框与旧会话面板接班提示', { timeout: 60000 }, async t => {

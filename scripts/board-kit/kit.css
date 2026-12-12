@@ -835,7 +835,7 @@ details.passed-sum>p{margin:2px 0 0 1.2em;font-size:13px;color:var(--ink-3)}
 .vz-do-steps .vz-step:first-child,.vz-step-how{grid-column:1/-1}
 .vz-step-how>div{margin:4px 0 0 24px;white-space:pre-line}
 @media(max-width:767px){.vz-do-steps{grid-template-columns:minmax(0,1fr)}}
-/* 12-10 bad-1210b2:负责人拍板不要「展开全文」，大卡背景不再收折（原 vz-big/vz-q/vz-rest-h/vz-line/vz-lines/vz-no/vz-full 已撤） */
+/* 12-10 bad-1210b2:负责人要求全文直显，大卡背景不再收折（原 vz-big/vz-q/vz-rest-h/vz-line/vz-lines/vz-no/vz-full 已撤） */
 /* 1001(负责人:「没有办法点进方案板去看」):写成文字的网址由 kit 变成可点(linkifyBare);长网址(一串百分号编码)允许在任意处折行,别撑出卡外 */
 a.autolink{color:var(--signal);font-weight:600;text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere;word-break:break-all}
 /* 1210 #d41d:方案页链接做成按钮(负责人:「藏在这个字里,我老是看不到」) */
@@ -940,13 +940,7 @@ a.rafter:hover{border-color:var(--signal);color:var(--signal)}
 .otext{margin-top:10px;min-width:0}
 .otext-h{font-size:12px;font-weight:600;color:var(--ink-3);letter-spacing:.04em;margin-bottom:5px}
 .otext-b{font-size:14.5px;line-height:1.65;border-left:3px solid var(--ink-3);background:var(--line-soft);border-radius:0 8px 8px 0;padding:9px 13px;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
-.otext-b + .otext-b,.otext-clip + .otext-clip,.otext-clip + .otext-b,.otext-b + .otext-clip,.otext-more + .otext-clip,.otext-more + .otext-b{margin-top:8px}
-/* 12-12:卡上长原文默认折叠至约 6 行预览，配「展开全文 / 收起全文」按钮，保证建议与选项留在桌面首屏 */
-.otext-clip{position:relative;min-width:0}
-.otext-clip.otext-folded{max-height:162px;overflow:hidden;border-radius:0 8px 8px 0}
-.otext-clip.otext-folded::after{content:"";position:absolute;left:0;right:0;bottom:0;height:28px;background:linear-gradient(transparent,var(--line-soft));pointer-events:none}
-.otext-more{display:inline-block;margin-top:6px;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--signal);font:inherit;font-size:12.5px;font-weight:600;line-height:1.4;cursor:pointer}
-.otext-more:hover{border-color:var(--signal);background:var(--signal-soft)}
+.otext-b + .otext-b{margin-top:8px}
 /* 1020:原文块的「复制」(wireOtextCopy) */
 .otext-b{position:relative}
 .otext-copy{float:right;margin:-2px -4px 4px 10px;font-size:12px;padding:3px 10px;border:1px solid var(--ink-3);border-radius:6px;background:var(--card);color:var(--ink-2);cursor:pointer}

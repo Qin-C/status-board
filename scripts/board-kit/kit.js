@@ -335,7 +335,7 @@
     var checks = card.querySelector('.checks');
     if (!checks) return;
     // ⛔⛔ 0914 Harness 报(kit 回归):已读身份(rowKey)必须在**任何改 DOM 的动作之前**取 ——
-    //   没 data-ack 的行按标题 / 行文字算身份;下面的「结论分行」会删掉「;」、「标题只露第一句」会往 <b> 里加「展开全文」、
+    //   没 data-ack 的行按标题 / 行文字算身份;下面的「结论分行」会删掉「;」、
     //   「提上来」会追加标签 ⇒ 身份一变,伺服端的已读 / 首次看见记录全对不上,做完的行重新冒出来(0907「已读又蹦回来」同一个形状)。
     //   ⇒ 进卡第一件事给每一行钉 data-rkey,之后一律读它。
     var cid0 = card.getAttribute('data-ack') || ('card' + ci);
@@ -525,7 +525,7 @@
       Array.prototype.forEach.call(txtEl.childNodes, function (nd) {
         if (nd.nodeType === 3 && nd.nextSibling && nd.nextSibling.classList && nd.nextSibling.classList.contains('res')) nd.nodeValue = nd.nodeValue.replace(/\s*[—–]+\s*$/, ' ');
       });
-      // 12-10 bad-1210b1:负责人拍板行标题全文直接显示，不再按首句折叠或出「展开全文」。
+      // 12-10 bad-1210b1:负责人拍板行标题全文直接显示，不再按首句折叠。
       // 原需求:露在外面的结论也分行 —— 结论里有「;」或 ①② 且较长 ⇒ 每段一行(只改显示,只在标签深度 0 处切)
       var resEl = txtEl.querySelector('.res');
       if (resEl && !resEl.querySelector('.rline')) {
@@ -857,42 +857,22 @@
   //   原行只是藏起来(display:none),搜索照样搜得到;lint 读的是源文件,不受影响。
   var VZ_STEP = /^(起始界面|起点|怎么做|等多久|结果怎么给我|结果)/;
   // 12-09 #b7e3：保留旧卡原文和复制按钮，移动现有节点；重新生成文字会丢段落和复制内容。
-  // 12-12：桌面首屏超过约 6 行的卡上原文默认折叠并附「展开全文 / 收起全文」，保证建议和选项留在首屏；短原文不折叠。
-  function foldOtext(text) {
-    Array.prototype.forEach.call(text.querySelectorAll(':scope > .otext-b'), function (b) {
-      if (b.parentElement.classList.contains('otext-clip')) return;
-      var clip = document.createElement('div');
-      clip.classList.add('otext-clip');
-      clip.classList.add('otext-folded');
-      text.insertBefore(clip, b);
-      clip.appendChild(b);
-      if (b.clientHeight <= clip.clientHeight + 2) {
-        text.insertBefore(b, clip);
-        clip.remove();
-        return;
-      }
-      var btn = document.createElement('button');
-      btn.type = 'button';
-      btn.classList.add('otext-more');
-      btn.setAttribute('aria-expanded', 'false');
-      btn.textContent = '展开全文';
-      btn.addEventListener('click', function () {
-        var folded = clip.classList.toggle('otext-folded');
-        btn.setAttribute('aria-expanded', folded ? 'false' : 'true');
-        btn.textContent = folded ? '展开全文' : '收起全文';
-      });
-      text.insertBefore(btn, clip.nextSibling);
-    });
-  }
   function vzAskText(checks) {
     var top = checks.parentElement;
     var texts = top.querySelectorAll(':scope > .otext:not(.ocopy)');
     if (!texts.length) return;
     var images = top.querySelector(':scope > .cimgs');
     if (images) top.insertBefore(images, checks);
+    // 选项和建议都在 checks 里。正文超过约六行时整块后移，保留多块原文的顺序。
+    var last = checks;
     Array.prototype.forEach.call(texts, function (text) {
       top.insertBefore(text, checks);
-      foldOtext(text);
+      var height = 0;
+      text.querySelectorAll('.otext-b').forEach(function (body) { height += body.offsetHeight; });
+      if (height > 162) {
+        top.insertBefore(text, last.nextSibling);
+        last = text;
+      }
     });
   }
   function vzAskStep(text, i) {
@@ -999,7 +979,7 @@
   //   问题只从卡上已有的句子里挑(以 ?/? 结尾的那句),作者不用多写;没挑出来就只做压行,不硬造问题。
   var VZ_CIRC = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳';
   function vzBig(card, checks, rows, lab) {
-    // 12-10 bad-1210b2:负责人拍板不要「展开全文」，六段以上大卡背景不再收折，全文直接显示。
+    // 12-10 bad-1210b2:负责人要求全文直显，六段以上大卡背景不再收折，全文直接显示。
     return;
   }
   // ⭐⭐ 1006 负责人两句抱怨(状态板 v1.5):① 行很多,看不出今天哪几行动过;② 新一任接手后旧行原样挂着,分不清哪些是新一任确认过的。
@@ -1013,7 +993,7 @@
   var BATON_RE = /第\s*(v\d+(?:\.\d+)*)\s*棒/, TODAY_SHOW = 10, TODAY_CUT = 14;
   function boardBaton() { var eb = document.querySelector('.eyebrow'), m = eb && BATON_RE.exec(eb.textContent || ''); return m ? m[1] : null; }
   function localYMD() { var d = new Date(); return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
-  function rowTitleText(row) {   // 那一行的标题原文:被收成「第一句 + 展开」的取全文,kit 自己加的「展开全文」之类不算
+  function rowTitleText(row) {   // 那一行的标题原文:被收成「第一句 + 展开」的取全文,不计 kit 添加的按钮文字
     var b = row.querySelector('.txt > b') || row.querySelector('.txt') || row;
     var c = (b.querySelector('.tame-full') || b).cloneNode(true);
     Array.prototype.forEach.call(c.querySelectorAll('.rtl-more, .tame-more, .tame-sum, .xref-t, .rbaton, .rafter, .rchat, .rack'), function (x) { x.remove(); });
@@ -2230,7 +2210,7 @@
       if (t.closest('details:not([open])')) return;
       wrapLoose(t);
     });
-    // 12-10 bad-1210b2:负责人拍板不要「展开全文」，.tame-loose/.why/.res/.act/.sub2/.lede/.northstar/.north 全文直接显示，不再调用 tameBlock 折叠。
+    // 12-10 bad-1210b2:负责人要求全文直显，.tame-loose/.why/.res/.act/.sub2/.lede/.northstar/.north 全文直接显示，不再调用 tameBlock 折叠。
     // 12-10 bad-1210b1:行标题不再被 tameBlock 折叠，全文直接换行展示。
     linkifyBare();   // 1001:必须在收折之后(收折会按纯文字重建露出来的那一句),每次 tameAll 都跑,自己幂等
     markPlanLinks();   // 1210 #d41d:要在 linkifyBare 之后,它新造的链接也要认
