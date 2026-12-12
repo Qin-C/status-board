@@ -139,6 +139,12 @@ def _page_mtime(page):
     pg = os.path.basename(urllib.parse.unquote(str(page or ""))).strip()
     if not pg or pg.startswith("."):
         return None
+    # ⭐ 1212 负责人原话「回复全部刷掉了…这些session又是能看到」:4 块状态板被 publish 硬链进了 proposals/,
+    #   这里只认文件名 ⇒ 板一改(touch / 写板)mtime 跟着变,之前的回答全被挪进 prev,面板上空了,线读磁盘照样看得到。
+    #   板(根目录有同名文件)一律不按方案页拆旧回答;只有纯方案页才拆。
+    # 否过什么、为什么:按 Referer / 路径区分 —— /_answers 的请求不带页路径,kit 与 plan 都只传 page=文件名,区分不了。
+    if os.path.isfile(os.path.join(ROOT, pg)):
+        return None
     try:
         return os.path.getmtime(os.path.join(ROOT, "proposals", pg))
     except OSError:
