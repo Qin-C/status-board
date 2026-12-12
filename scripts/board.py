@@ -3535,7 +3535,13 @@ def _unanswered_questions(src, now, facts=None):
             candidates.append(fact["ack"])
     if not candidates:
         return []
-    covered = _asked_answer_cards(src, facts)
+    covered = set(_asked_answer_cards(src, facts))
+    # 1212 示例业务-财务知会(#953f):提问行已挂着别的卡(要他点头发私信的卡、决定卡),答案写在现状里 ——
+    #   到点追还要求再挂回答卡,照做 lint 报「一行多卡」只能撤,第二天又追。行上已有他看得到、没收的本线卡 ⇒ 算已答到他面前。
+    # 否过什么、为什么:允许回答卡与那张卡并存 —— 一行一卡是他定的首屏规矩,两张卡讲同一件事。
+    others = [(cid, card) for cid, card in _board_author_cards(src) if not _card_attr(card, "data-proj-from")]
+    if others:
+        covered |= {f["ack"] for f, linked in _row_card_index(src, others, facts=facts) if linked}
     return [ack for ack in candidates if ack not in covered]
 
 
