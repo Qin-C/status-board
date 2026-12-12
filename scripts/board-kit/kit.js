@@ -857,7 +857,33 @@
   //   原行只是藏起来(display:none),搜索照样搜得到;lint 读的是源文件,不受影响。
   var VZ_STEP = /^(起始界面|起点|怎么做|等多久|结果怎么给我|结果)/;
   // 12-09 #b7e3：保留旧卡原文和复制按钮，移动现有节点；重新生成文字会丢段落和复制内容。
-  // 12-10 bad-1210b1：负责人拍板去掉裁剪与「展开全文」，卡上原文整段直接显示。
+  // 12-12：桌面首屏超过约 6 行的卡上原文默认折叠并附「展开全文 / 收起全文」，保证建议和选项留在首屏；短原文不折叠。
+  function foldOtext(text) {
+    Array.prototype.forEach.call(text.querySelectorAll(':scope > .otext-b'), function (b) {
+      if (b.parentElement.classList.contains('otext-clip')) return;
+      var clip = document.createElement('div');
+      clip.classList.add('otext-clip');
+      clip.classList.add('otext-folded');
+      text.insertBefore(clip, b);
+      clip.appendChild(b);
+      if (b.clientHeight <= clip.clientHeight + 2) {
+        text.insertBefore(b, clip);
+        clip.remove();
+        return;
+      }
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.classList.add('otext-more');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.textContent = '展开全文';
+      btn.addEventListener('click', function () {
+        var folded = clip.classList.toggle('otext-folded');
+        btn.setAttribute('aria-expanded', folded ? 'false' : 'true');
+        btn.textContent = folded ? '展开全文' : '收起全文';
+      });
+      text.insertBefore(btn, clip.nextSibling);
+    });
+  }
   function vzAskText(checks) {
     var top = checks.parentElement;
     var texts = top.querySelectorAll(':scope > .otext:not(.ocopy)');
@@ -866,6 +892,7 @@
     if (images) top.insertBefore(images, checks);
     Array.prototype.forEach.call(texts, function (text) {
       top.insertBefore(text, checks);
+      foldOtext(text);
     });
   }
   function vzAskStep(text, i) {
