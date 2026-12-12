@@ -20,6 +20,39 @@
   /* 1113 按组批量定(```batch,负责人:「我不可能点105次」):点一个选项定整组;清单里勾「例外」的条目名随回答一起记下 */
   function isBatch(d){return d.hasAttribute('data-batch');}
   function isRow(d){return d.hasAttribute('data-row-of');}
+  /* ⭐ 1212 #5e19(方案页验收附一段话):识别通过 / 不通过验收题(含显式 data-accept=1),确保旁边有可选补充框,
+     不填照旧能交,填了随答复一起存。
+     否过什么、为什么:⛔ 否过增加「部分通过」第三档选项 —— 保持通过 / 不通过二选一,
+       不扰乱现有答案语义与汇总口径;介于两者之间的意见统一写在可选补充框里。 */
+  function isAccept(d){
+    if(d.getAttribute('data-accept')==='1')return true;
+    var vals=[].slice.call(d.querySelectorAll('input[type=radio]')).map(function(r){return r.value;});
+    return vals.indexOf('通过')>=0&&vals.indexOf('不通过')>=0;
+  }
+  function ensureAcceptNote(d){
+    var n=note(d);
+    if(!n){
+      n=document.createElement('textarea');
+      n.className='note';n.rows=2;
+      var ans=d.querySelector('.ans');
+      if(ans&&ans.parentNode)ans.parentNode.insertBefore(n,ans);
+      else d.appendChild(n);
+    }
+    if(isAccept(d)){
+      d.classList.add('decision-accept');
+      if(!d.querySelector('.accept-note-lab')){
+        var lab=document.createElement('label');
+        lab.className='accept-note-lab';
+        lab.textContent='附一段补充（可选）：不填照旧能交；填了会随「通过 / 不通过」一起送给这条线';
+        n.parentNode.insertBefore(lab,n);
+      }
+      if(!n.placeholder||n.placeholder.indexOf('想补一段')>=0){
+        n.placeholder='可选：写一句补充说明（比如先通过但下次注意、或不通过差在哪），不填照旧能交';
+      }
+    }
+    return n;
+  }
+  decs.forEach(ensureAcceptNote);
   function excs(d){return [].slice.call(d.querySelectorAll('input.batch-exc-c:checked')).map(function(x){return x.value;});}
   function cur(d){
     var c=d.querySelector('input[type=radio]:checked');

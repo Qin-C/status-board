@@ -2216,3 +2216,88 @@ test('客户项目甲1209 原文卡在 375×812 首屏显示建议和选项，�
   await displayed.getByRole('button', { name: '收起全文' }).click();
   assert.equal(await text.evaluate(el => el.parentElement.clientHeight), preview);
 });
+
+test('accept-note1212 验收卡可选补充框与旧会话面板接班提示', { timeout: 60000 }, async t => {
+  const s = hf1205Setup();
+  if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, shell } = s;
+  const now = Date.now();
+  const card = `<article class="card" data-ack="ask-an121201" data-since="${stamp(now)}" data-accept="1" data-accept-fmt="2" data-done-state="done">
+    <div class="body"><div class="top"><h2 class="q">accept-note-5e19 验收测试做好了,验收通过吗?</h2>
+    <div class="checks"><div class="crow"><span class="txt"><div class="opts">
+    <div class="opt pick" data-val="通过"><b>通过</b></div><div class="opt" data-val="不通过"><b>不通过</b></div>
+    </div></span></div></div></div></div></article>`;
+  const html = shell(card, [], now);
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+
+  async function runCase(sMark, handoffPayload) {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    const page = await ctx.newPage();
+    const posts = [];
+    const answers = {};
+    await page.route('**/*', async route => {
+      const u = new URL(route.request().url());
+      if (u.pathname === '/board.html') return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+      if (u.pathname === '/kit.css') return route.fulfill({ status: 200, contentType: 'text/css; charset=utf-8', body: css });
+      if (u.pathname === '/kit.js') return route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: kit });
+      if (u.pathname === '/_pane-handoff') return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(handoffPayload) });
+      if (u.pathname === '/_answers') return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ answers }) });
+      if (u.pathname === '/_answer') {
+        const body = route.request().postDataJSON();
+        posts.push(body);
+        answers[body.id] = { choice: body.choice, note: body.note, ts: body.ts, sub: body.sub };
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ answers }) });
+      }
+      return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+    });
+    await page.goto('http://board.test/board.html' + (sMark ? '?s=' + sMark : ''), { waitUntil: 'networkidle' });
+    return { ctx, page, posts, answers };
+  }
+
+  // 1) 未换棒会话：不显示接班横幅；填补充后点「不通过」带出补充
+  const c1 = await runCase('aaaaaaaaaa', { handed_off: false });
+  assert.equal(await c1.page.locator('.pane-handoff-banner').count(), 0);
+  const accCard = c1.page.locator('article[data-ack="ask-an121201"]');
+  await accCard.locator('.ans-accept-lab').waitFor();
+  await accCard.locator('.ans-note').fill('介于通过和不通过之间：样式可以，文案再改短');
+  if (process.env.KIT_TEST_SHOTS) await accCard.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-1.png') });
+  await accCard.locator('.opt.ans-opt', { hasText: '不通过' }).click();
+  await c1.page.waitForFunction(() => document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent?.includes('已交'));
+  assert.equal(c1.posts.at(-1).choice, '不通过');
+  assert.equal(c1.posts.at(-1).note, '介于通过和不通过之间：样式可以，文案再改短');
+  assert.equal((await accCard.locator('.ans-hint').textContent()).includes('由 客户项目甲-总控 v1.6 处理'), false);
+  await c1.ctx.close();
+
+  // 2) 不填补充点「不通过」：与旧行为一致
+  const c2 = await runCase('aaaaaaaaaa', { handed_off: false });
+  const accCard2 = c2.page.locator('article[data-ack="ask-an121201"]');
+  await accCard2.locator('.opt.ans-opt', { hasText: '不通过' }).click();
+  await c2.page.waitForFunction(() => document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent?.includes('已交'));
+  assert.equal(c2.posts.at(-1).choice, '不通过');
+  assert.equal(c2.posts.at(-1).note, '');
+  await c2.ctx.close();
+
+  // 2b) 先写补充再点「通过」(他 12-12:介于通过和不通过之间):记成通过,补充原样随答复送出
+  const c2b = await runCase('aaaaaaaaaa', { handed_off: false });
+  const accCard2b = c2b.page.locator('article[data-ack="ask-an121201"]');
+  await accCard2b.locator('.ans-note').fill('先通过,下次文案再短一点');
+  assert.ok((await accCard2b.locator('.ans-hint').textContent()).includes('这段补充照样一起送'));
+  await accCard2b.locator('.opt.ans-opt', { hasText: /^\s*通过/ }).click();
+  await c2b.page.waitForFunction(() => document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent?.includes('已交'));
+  assert.equal(c2b.posts.at(-1).choice, '通过');
+  assert.equal(c2b.posts.at(-1).note, '先通过,下次文案再短一点');
+  if (process.env.KIT_TEST_SHOTS) await accCard2b.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-pass.png') });
+  await c2b.ctx.close();
+
+  // 3) 旧会话面板：顶部显示接班横幅，提交答复时当场提示由接班会话处理
+  const c3 = await runCase('bbbbbbbbbb', { handed_off: true, to_title: '客户项目甲-总控 v1.6', to_baton: 'v1.6', to_mark: 'aaaaaaaaaa' });
+  const banner = c3.page.locator('.pane-handoff-banner');
+  await banner.waitFor();
+  assert.equal((await banner.textContent()).trim(), '已交给 客户项目甲-总控 v1.6,在那边的对话右侧看');
+  const accCard3 = c3.page.locator('article[data-ack="ask-an121201"]');
+  await accCard3.locator('.opt.ans-opt', { hasText: /^\s*通过/ }).click();
+  await c3.page.waitForFunction(() => document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent?.includes('答复已送到这块板,由 客户项目甲-总控 v1.6 处理'));
+  if (process.env.KIT_TEST_SHOTS) await c3.page.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-2.png') });
+  await c3.ctx.close();
+});

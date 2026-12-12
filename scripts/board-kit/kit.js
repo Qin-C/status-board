@@ -2965,10 +2965,11 @@
         });
       }
       ansPaintCard(rec, typing);                                   // 他还在框里打字 ⇒ 不动框里的字;rec.sent 已是刚记上的那份,再失焦时有改动才会再发
-      ansHint(rec, submit ? '已交给这条线 ' + ansWhen(ts, true) + ' · 开着的话约 1 分钟自己接手,不用再说一句'
+      var handoffTail = (typeof PANE_HANDOFF !== 'undefined' && PANE_HANDOFF && PANE_HANDOFF.to_title) ? ' · 答复已送到这块板,由 ' + PANE_HANDOFF.to_title + ' 处理' : '';
+      ansHint(rec, (submit ? '已交给这条线 ' + ansWhen(ts, true) + ' · 开着的话约 1 分钟自己接手,不用再说一句'
         : keep ? '已记下 ' + ansWhen(ts, true) + ' · 那条线干活时就能看到;都答完点右下角「交给这条线」叫它一起办'
-        : '已存 ' + ansWhen(ts, true) + ' · 写完点「记下」,都答完点右下角「交给这条线」' + (note ? '(不点的话,停手 10 分钟也算交)' : '(不点的话,1 分钟没再动也算交)'));
-      if (acc) ansHint(rec, ansAcceptHint(choice, note, ts, rec.cd.getAttribute('data-asked') === '1'));
+        : '已存 ' + ansWhen(ts, true) + ' · 写完点「记下」,都答完点右下角「交给这条线」' + (note ? '(不点的话,停手 10 分钟也算交)' : '(不点的话,1 分钟没再动也算交)')) + handoffTail);
+      if (acc) ansHint(rec, ansAcceptHint(choice, note, ts, rec.cd.getAttribute('data-asked') === '1') + handoffTail);
       // 1023(示例-基建转,负责人:「我前面就已经点过这个状态板…为什么没有处理？」):要发给真人的稿（卡头有 data-ask-to 收件人）
       //   他在补充里写「没问题,直接发吧」、没点「发出去」⇒ 发消息闸不认(补充里常夹着要改稿)⇒ 只在他写的话像「同意发」时当场说一句。
       //   ⚠ 1023 午负责人:「如果不选任何选项,我直接打内容,它会选其他,结果它下面还是报了这样一个提醒」—— 他写「这个我自己去找吧」
@@ -3244,10 +3245,23 @@
       } catch (e) {}
     }
     // 补充框 +「记下」(1026 19:5x 起一度叫「交给这条线」,1026 晚改回:交挪到右下角,一次交整块板)
+    // ⭐ 1212 #5e19(验收卡附一段话):验收卡(data-accept=1 且非小修卡)在通过 / 不通过旁明确挂可选补充输入框,
+    //   不填照旧提交,填了随通过 / 不通过一起存给这条线。
+    //   否过什么、为什么:⛔ 否过新增「部分通过 / 有条件通过」第三档按钮 —— 保留通过 / 不通过二选一,
+    //     不破坏自动收卡与叫醒路由语义;介于通过与不通过之间的说明统一走可选补充框。
     var box = ansEl('div'); box.classList.add('ans-box');
+    var isAcceptNote = cd.getAttribute('data-accept') === '1' && !cd.getAttribute('data-small');
+    if (isAcceptNote) {
+      box.classList.add('ans-box-accept');
+      var accLab = ansEl('label', '附一段补充（可选）：不填照旧能点通过 / 不通过；填了会随答复一起送给这条线');
+      accLab.classList.add('ans-accept-lab');
+      box.appendChild(accLab);
+    }
     rec.note = ansEl('textarea'); rec.note.classList.add('ans-note');
     rec.note.rows = 2; rec.note.maxLength = 8000; rec.note.name = 'ans-note';
-    rec.note.placeholder = cd.getAttribute('data-do-card') === '1' ? '没做成、卡住了，写一句原因' : opts ? '想补一段、或者都不选自己说一个，就写在这里' : '直接写你的答复';
+    rec.note.placeholder = cd.getAttribute('data-do-card') === '1' ? '没做成、卡住了，写一句原因'
+      : isAcceptNote ? '可选：写一句补充说明（比如先通过但下次注意、或不通过差在哪）'
+      : opts ? '想补一段、或者都不选自己说一个，就写在这里' : '直接写你的答复';
     rec.note.setAttribute('aria-label', rec.note.placeholder);
     box.appendChild(rec.note);
     var foot = ansEl('div'); foot.classList.add('ans-foot');
@@ -3288,8 +3302,8 @@
       // 1113 负责人在验收卡上只写了反对意见、没点通过也没点不通过 ⇒ 写了差什么就记成「不通过」(要通过就点通过)
       if (!rec.pick && rec.note.value.trim() && rec.cd && rec.cd.getAttribute('data-accept') === '1') {
         if (rec.cd.getAttribute('data-drop') === '1') { rec.pick = '接着做'; ansPaintOpts(rec); ansHint(rec, '写了字 ⇒ 记成「接着做」,写完停手就自己交,那条线一分半后接着做;同意不做就点「同意不做」'); }   // 1115 sw-drop
-        else if (rec.lab && rec.lab['不通过']) { rec.pick = '不通过'; ansPaintOpts(rec); ansHint(rec, '写了还想知道什么 ⇒ 记成「' + rec.lab['不通过'] + '」,写完停手就自己交,那条线一分半后回来补答;看过了就点「' + (rec.lab['通过'] || '通过') + '」'); }   // 1117 回答卡
-        else { rec.pick = '不通过'; ansPaintOpts(rec); ansHint(rec, '写了差什么 ⇒ 记成「不通过」,写完停手就自己交,那条线一分半后回去改;要通过就点「通过」'); }
+        else if (rec.lab && rec.lab['不通过']) { rec.pick = '不通过'; ansPaintOpts(rec); ansHint(rec, '写了还想知道什么 ⇒ 记成「' + rec.lab['不通过'] + '」,写完停手就自己交,那条线一分半后回来补答;看过了就点「' + (rec.lab['通过'] || '通过') + '」,这段补充照样一起送'); }   // 1117 回答卡
+        else { rec.pick = '不通过'; ansPaintOpts(rec); ansHint(rec, '写了差什么 ⇒ 记成「不通过」,写完停手就自己交,那条线一分半后回去改;要通过就点「通过」,这段补充照样一起送'); }
       }
       draftSet(rec);                                               // 验收卡推导出的选项也一同备份
       ansTypeTick(rec, Date.now(), ansSave);
@@ -6022,6 +6036,43 @@
       .catch(function () { /* 取不到 ⇒ 留着「最近 24 小时」那一版,块头照实写着 */ });
   })();
 
+  // ⭐ 1212 #a3f0(旧会话面板提示接班):有 ?s= 面板标记时向伺服核对本板最近一次 head 归属;
+  //   仅当明确属于别的接班会话时在板顶展示「已交给 <接班会话标题>,在那边的对话右侧看」,提交答复时附送达提示。
+  //   否过什么、为什么:⛔ 否过编造未验证的桌面端跳转协议链接(点不动会更困惑),改为突出显示接班会话标题;
+  //     ⛔ 否过无 ?s= 时按板顶棒次猜旧会话,避免在正常面板或未 head 过的板上误报。
+  var PANE_HANDOFF = null;
+  function paintPaneHandoff(info) {
+    PANE_HANDOFF = (info && info.handed_off && info.to_title) ? info : null;
+    var old = document.querySelector('.pane-handoff-banner');
+    if (!PANE_HANDOFF) {
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      return;
+    }
+    var bn = old || document.createElement('div');
+    bn.className = 'pane-handoff-banner';
+    bn.setAttribute('data-pane-handoff', '1');
+    bn.setAttribute('role', 'status');
+    bn.textContent = '';
+    bn.appendChild(document.createTextNode('已交给 '));
+    var st = document.createElement('strong');
+    st.textContent = PANE_HANDOFF.to_title;
+    bn.appendChild(st);
+    bn.appendChild(document.createTextNode(',在那边的对话右侧看'));
+    if (!bn.parentNode) {
+      var host = document.querySelector('.wrap') || document.body;
+      if (host) host.insertBefore(bn, host.firstChild);
+    }
+  }
+  function paneHandoffCheck() {
+    if (!HTTP || !PANE_S || !ANS_PAGE) return;
+    fetch('/_pane-handoff?board=' + encodeURIComponent(ANS_PAGE) + '&s=' + encodeURIComponent(PANE_S), { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) { paintPaneHandoff(j); })
+      .catch(function () {});
+  }
+  paintPaneHandoff(null);
+  paneHandoffCheck();
+  setInterval(paneHandoffCheck, 60000);
   paintPeers(); setInterval(paintPeers, 60000);
   paintRecentPasses();
   if (HTTP) {
@@ -6031,7 +6082,7 @@
   }
   // ⚠ 同上:回流之前重建同侪条 = 在一个假布局上排版,他展开面板时会看到它再跳一次。
   document.addEventListener('visibilitychange', function(){
-    if (!document.hidden) afterReflow(paintPeers);
+    if (!document.hidden) { afterReflow(paintPeers); afterReflow(paneHandoffCheck); }
   });
 
   var b = document.getElementById('refresh-text');

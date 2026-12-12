@@ -862,6 +862,10 @@ a.autolink.plan-btn:hover{filter:brightness(1.1)}
 .opt.ans-opt.ans-on b::after{content:"✓ 已选";display:inline-block;margin-left:8px;padding:0 8px;border:1px solid var(--good);border-radius:999px;
   font-size:11px;line-height:17px;font-weight:600;color:var(--card);background:var(--good);vertical-align:2px;white-space:nowrap}
 .ans-box{display:flex;flex-direction:column;gap:7px;margin-top:10px;min-width:0}
+.ans-box-accept{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--sunk)}
+.ans-accept-lab{display:block;font-size:12.5px;font-weight:600;line-height:1.45;color:var(--ink-2)}
+.pane-handoff-banner{margin:0 0 12px;padding:10px 14px;border-radius:10px;border:1.5px solid var(--warn);background:var(--warn-soft);color:var(--ink);font-size:14px;line-height:1.55}
+.pane-handoff-banner strong{font-weight:700;color:var(--warn)}
 .card > .ans-box{flex:1 1 0;padding:14px 18px}
 .ans-note{display:block;width:100%;box-sizing:border-box;min-height:56px;resize:vertical;border:1.5px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font:inherit;font-size:14px;font-weight:400;line-height:1.5;padding:8px 11px}
 .ans-note:focus{outline:none;border-color:var(--signal)}

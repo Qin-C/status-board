@@ -246,6 +246,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             out["prev"], out["mtime"] = prev, int(pm * 1000)
         return self._send_bytes(200, json.dumps(out, ensure_ascii=False).encode("utf-8"))
 
+    def _pane_handoff_get(self):
+        import json, urllib.parse
+        q = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(q.query)
+        board = (qs.get("board") or qs.get("page") or [""])[0]
+        mark = (qs.get("s") or [""])[0]
+        if not _head_board_ok(board):
+            return self._send_bytes(400, b'{"error":"bad board"}')
+        info = _pane_handoff_info(BP.state("board-server", HEAD_SESSIONS_FILE), board, mark)
+        return self._send_bytes(200, json.dumps(info, ensure_ascii=False).encode("utf-8"))
+
+
     def _ans_post(self, data, json):
         f = self._ans_file(data.get("page"))
         if f is None:
@@ -792,6 +804,8 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
             return self._send_bytes(200, json.dumps(_wake_health_load()).encode("utf-8"))
         if self.path.split("?", 1)[0] == "/_answers":
             return self._ans_get()
+        if self.path.split("?", 1)[0] == "/_pane-handoff":
+            return self._pane_handoff_get()
         ap = self._ack_path()
         if ap is not None:
             if ap == "":
@@ -1142,6 +1156,84 @@ def _note_pane(f, mark, board, now):
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False)
     os.replace(tmp, f)
+
+
+# ⭐ 1212 #a3f0(旧会话面板提示接班):board.py head 认领这块板时把接班会话标记与标题记到 head-sessions.json。
+#   伺服 /_pane-handoff 只在「该板有明确的 head 记录且 head 标记 ≠ 当前面板 ?s= 标记」时返回 handed_off=True。
+#   否过什么、为什么:⛔ 否过靠 HTML 的 data-head-ok 或 pane-fetch.json 猜测接班会话 —— data-head-ok 不含会话标记,
+#     pane-fetch.json 里新旧两个面板都会同时出现,猜测会在接班面板或未换棒面板上误报;没记过 head 或缺 ?s= 一律不提示。
+HEAD_SESSIONS_FILE = "head-sessions.json"
+
+
+def _head_board_ok(board):
+    import re
+    if not isinstance(board, str):
+        return False
+    if not board or len(board) > 200 or board.startswith(".") or "/" in board or "\\" in board or ".." in board:
+        return False
+    return bool(re.search(r"\.html?$", board))
+
+
+def _pane_mark_ok(mark):
+    import re
+    s = str(mark or "")
+    return s if re.fullmatch(r"[0-9a-f]{%d}" % PANE_MARK_LEN, s) else ""
+
+
+def _record_board_head(f, board, mark, title, baton="", now=None):
+    """把「板 board 最近一次由标记 mark(标题 title) 的会话 head 认领」原子写入 head-sessions.json。"""
+    import json, time
+    mk = _pane_mark_ok(mark)
+    ttl = str(title or "").strip()
+    if not _head_board_ok(board) or not mk or not ttl:
+        return False
+    try:
+        data = json.load(open(f, encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    data[board] = {
+        "mark": mk,
+        "title": ttl,
+        "baton": str(baton or "").strip(),
+        "ts": int(time.time() if now is None else now),
+    }
+    os.makedirs(os.path.dirname(f), exist_ok=True)
+    tmp = "%s.%d.%d.tmp" % (f, os.getpid(), threading.get_ident())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp, f)
+    return True
+
+
+def _pane_handoff_info(f, board, mark):
+    """纯函数:判断面板 mark 打开 board 时是否已交给别的接班会话。判不出或未 head 过一律返回 handed_off=False。"""
+    import json
+    mk = _pane_mark_ok(mark)
+    if not _head_board_ok(board) or not mk:
+        return {"handed_off": False}
+    try:
+        data = json.load(open(f, encoding="utf-8"))
+    except Exception:
+        return {"handed_off": False}
+    if not isinstance(data, dict):
+        return {"handed_off": False}
+    rec = data.get(board)
+    if not isinstance(rec, dict):
+        return {"handed_off": False}
+    head_mark = _pane_mark_ok(rec.get("mark"))
+    title = str(rec.get("title") or "").strip()
+    if not head_mark or not title or head_mark == mk:
+        return {"handed_off": False}
+    return {
+        "handed_off": True,
+        "to_title": title,
+        "to_baton": str(rec.get("baton") or "").strip(),
+        "to_mark": head_mark,
+        "board": board,
+        "ts": rec.get("ts"),
+    }
 
 
 def _server_log(message):

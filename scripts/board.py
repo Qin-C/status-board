@@ -27510,6 +27510,7 @@ def cmd_head(a):
         notes.append("④ 主线那句:没动(--main-same = 你看过了,它现在仍然成立)")
     out = _dir_stamp(out, force=True)[0]                    # 1021:--dir / --dir-same 都算这一刻核过大方向(见 _dir_stale)
     _write_back(p, s, out)
+    _head_session_record(p, _ss, a.baton)                  # 12-12 #a3f0:记下这块板现在归哪个会话,旧会话面板据此提示「已交给 …」
     print("✓ %s · 板顶三样已是第 %s 棒的:" % (os.path.basename(p), str(a.baton).strip()))
     for x in notes:
         print("  " + x)
@@ -27524,6 +27525,38 @@ def cmd_head(a):
             _dir_log(os.path.basename(p), "progress")
             print(_pw)
     return rc
+
+
+def _head_session_record(path, sess, baton, now=None):
+    """12-12 #a3f0(负责人 12-11:在旧一棒面板上答了很多,不知道已换棒):head 时把「这块板最近由哪个会话认领」写进
+    state/board-server/head-sessions.json,格式与 boards-server.py _record_board_head 一致(mark / title / baton / ts)。
+    拿不到面板标记或会话标题 ⇒ 不写(面板端判不出就不显示,宁缺不误报)。状态文件不是板,原子换文件没有硬链接问题。
+    否过:按板顶棒次推断旧面板 —— 面板只知道自己的标记,不知道自己是第几棒,对不上。"""
+    mk = _pane_mark()
+    ttl = str((sess or {}).get("title") or "").strip()
+    if not mk or not ttl:
+        return False
+    f = BP.state("board-server", "head-sessions.json")
+    if os.path.basename(str(f)) != "head-sessions.json":      # 自检常把 BP.state 整体指到一个文件:落同目录本文件名,别盖掉它
+        f = os.path.join(os.path.dirname(str(f)), "head-sessions.json")
+    try:
+        with open(f, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data[os.path.basename(path)] = {"mark": mk, "title": ttl, "baton": str(baton or "").strip(),
+                                    "ts": int(time.time() if now is None else now)}
+    try:
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        tmp = "%s.%d.tmp" % (f, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, f)
+    except OSError:
+        return False
+    return True
 
 
 def cmd_adopt(copy, discard=False, force=False):
@@ -39732,7 +39765,7 @@ console.log(JSON.stringify(out));
         j = fn.find("选的是「其他」")
         no = re.search(r"var ANS_SEND_NO = /([^/]+)/;", hp)
         return (j > 0 and "!choice && rec.opts.length && rec.cd.getAttribute('data-ask-to') && ansSaysSend(note)" in fn
-                and 0 < fn.find("ansHint(rec, submit ? '已交给这条线 '") < j and ", true);" in fn[j:j + 200] and "已记下补充,但没点选项" not in fn
+                and 0 < max(fn.find("ansHint(rec, submit ? '已交给这条线 '"), fn.find("ansHint(rec, (submit ? '已交给这条线 '")) < j and ", true);" in fn[j:j + 200] and "已记下补充,但没点选项" not in fn
                 and bool(no) and all(w in no.group(1).split("|") for w in ("自己", "再改", "别发", "不过", "换成"))
                 and "ANS_SEND_YES.test(t) && !ANS_SEND_NO.test(t)" in hp), (fn[j - 200:j + 200], hp[:300])
 
@@ -44721,7 +44754,7 @@ console.log(JSON.stringify({o:o,h:[ansAcceptHint('通过','','x',true),ansAccept
         g["kit 按钮按值记、卡头显示按钮字、写字记成没答到点上"] = all(x in kj for x in (
             "var val = el.getAttribute ? (el.getAttribute('data-val') || '') : '';", "if (val) { (rec.lab = rec.lab || {})[val] = title; title = val; }",
             "var said = choice ? ((rec.lab && rec.lab[choice]) || choice) +", "else if (rec.lab && rec.lab['不通过']) { rec.pick = '不通过';",
-            "if (acc) ansHint(rec, ansAcceptHint(choice, note, ts, rec.cd.getAttribute('data-asked') === '1'));"))
+            "if (acc) ansHint(rec, ansAcceptHint(choice, note, ts, rec.cd.getAttribute('data-asked') === '1')"))   # 1212 #a3f0 后面可接旧面板接班提示
         g["kit 卡上标签写你问的"] = ("if (cd.getAttribute('data-asked') === '1' && cd.getAttribute('data-drop') !== '1') { badge.textContent = '你问的'; badge.classList.add('accept-badge-asked');" in kj
                                 and ".accept-badge-asked{" in _kit.get("kit.css", ""))
         g["css 回答小标题"] = ".accept-got-h{" in _kit.get("kit.css", "")
