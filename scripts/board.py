@@ -18469,7 +18469,7 @@ def _pane_parent_msg(parent, last, now):
     return "  👉 主线的板没开着,他暂时看不到这张卡。"
 
 
-def _ask_link_line(path):
+def _ask_link_line(path, *, brief=False):
     """挂完卡印一句:回复里贴这个能点的链接。1110 子线投影:带父板声明的子板 ⇒ 链接指向父板上投影的那张卡(他只看父板)。"""
     import urllib.parse as _up
     par = _child_parent_of(path)
@@ -18480,9 +18480,9 @@ def _ask_link_line(path):
             src = ""
         ids = [c["id"] for c in _yours_report(src, os.path.basename(path))["cards"]
                if not c["machine"] and not re.match(r"(yours-empty|queue-generated)", c["id"])]
-        return ("  👉 这张卡投影在派你的那条线的板上(他只看那块板),回复里贴这个链接,他点了就开:%s/%s%s"
+        return (("  👉 父板:%s/%s%s" if brief else "  👉 这张卡投影在派你的那条线的板上(他只看那块板),回复里贴这个链接,他点了就开:%s/%s%s")
                 % (BP.origin(), _up.quote(par), ("#proj-" + _up.quote(ids[0], safe="")) if ids else ""))
-    return "  👉 回复里别只说「板上那张」,把链接贴给他,他点了就开:%s/%s" % (BP.origin(), _up.quote(os.path.basename(path)))
+    return ("  👉 %s/%s" if brief else "  👉 回复里别只说「板上那张」,把链接贴给他,他点了就开:%s/%s") % (BP.origin(), _up.quote(os.path.basename(path)))
 
 
 def _oneoff_sessions(name, sessions):
@@ -26979,7 +26979,7 @@ def cmd_ask(a):
     rc = max(history_rc, _touch_child(p, "卡"))                                   # 1021 晚:失败原因摘进同一句(见 _touch_child)
     _verify_written_cards(p, (card_id,))
     print(zone_receipt)
-    print(_ask_link_line(p))
+    print(_ask_link_line(p, brief=not rc and not _once_per_session("ask-link-hint")))
     if _op_hint:                                             # 1021 ①:只给一个 --opt ⇒ 排在最后提示
         print(_op_hint)
     print(receipt, flush=True)                               # #d4a1:成功回执固定放最后一行,避免 touch/lint 长输出截断后调用方误判重挂
@@ -32495,68 +32495,50 @@ def _warn_dedup(board_path, warns, today=None):
     return out, rep_n
 
 
-def _once_per_session(key):
-    """这段教学话本会话第一次 ⇒ True(并记下);之后 ⇒ False。
-    ⭐ 1028(负责人拍「token 效率重要,执行质量更重要」):row / answer 每次都附同样几句「这是什么意思、下一步怎么办」,
-      一个会话里读一次就够。按 CLAUDE_CODE_SESSION_ID 记;拿不到会话号、或记录读写不了 ⇒ 照印(宁可多印)。
-      ⚠ 只给「教怎么用」的话用;这一轮的状态、报错、警告一律照印。"""
-    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
-    if not sid:
-        return True
-    sf = os.path.join(os.path.dirname(os.environ.get("BOARD_BRIEF_STATE") or BP.state("board-brief", "seen.json")), "once.json")
+def _once_per_session(key, *, by_session=True):
+    """固定教学按目录或会话每天只印一次。状态不可用时照印，不影响写板。"""
+    sf = os.environ.get("BOARD_BRIEF_STATE") or BP.state("board-brief", "seen.json")
+    today = time.strftime("%Y-%m-%d")
     try:
-        seen = json.load(open(sf, encoding="utf-8"))
-        if not isinstance(seen, dict):
-            seen = {}
-    except (OSError, ValueError):
-        seen = {}
-    k = "%s|%s" % (sid, key)
-    if k in seen:
-        return False
-    now = time.time()
-    seen = {a: b for a, b in seen.items() if isinstance(b, (int, float)) and now - b < 3 * 86400}   # 只留三天,文件不会越长越大
-    seen[k] = now
-    try:
-        os.makedirs(os.path.dirname(sf), exist_ok=True)
-        tmp = sf + ".tmp%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(seen, fh, ensure_ascii=False)
-        os.replace(tmp, sf)
+        keys = ["%s|%s" % (key, os.getcwd())]
+        if by_session:
+            sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or _row_say_session_key()
+            # 子进程的父进程号每次都可能变，不能当作会话号。
+            if not sid.startswith("ppid:"):
+                keys.append("%s|session:%s" % (key, sid))
+        os.makedirs(os.path.dirname(sf) or ".", exist_ok=True)
+        # 多线共用，锁住读改写全程，避免同时改不同板时覆盖彼此的记录。
+        with open(sf + ".lock", "a+b") as lock:
+            BP.lock_fd(lock.fileno())
+            try:
+                with open(sf, encoding="utf-8") as f:
+                    seen = json.load(f)
+                if not isinstance(seen, dict):
+                    seen = {}
+            except (FileNotFoundError, ValueError):
+                seen = {}
+            if all(seen.get(k) == today for k in keys):
+                return False
+            first = not any(seen.get(k) == today for k in keys)
+            seen = {k: v for k, v in seen.items() if v == today}
+            seen.update(dict.fromkeys(keys, today))
+            tmp = sf + ".tmp%d" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(seen, f, ensure_ascii=False)
+            os.replace(tmp, sf)
+            return first
     except OSError:
         return True
-    return True
 
 
 def _brief(scenario):
-    """把这一场景的摘要打出来。⛔ 一律在**判定行之前**调用。
-    ⭐ 1020(Harness v2.5 全机审计,负责人拍「该改就改,本机效率优先」):row / answer / ask 各起一个子进程跑 touch,
-      同一条命令把这段十几行的摘要打两遍;同一个目录一天里每次碰板也都打全文 ⇒ 一律:
-      ① 子进程(父进程设了 BOARD_NO_BRIEF=1)不打;② 同一目录、同一场景,一天只打一次全文,之后只打第一行 + 一句「全文今天已打过」。"""
+    """判定前印摘要。touch 由父命令印，子进程跳过，其他场景仍只按目录去重。"""
     lines = BRIEFS.get(scenario, [])
     if not lines or os.environ.get("BOARD_NO_BRIEF"):
         return
-    sf = os.environ.get("BOARD_BRIEF_STATE") or BP.state("board-brief", "seen.json")
-    key, today = "%s|%s" % (scenario, os.getcwd()), time.strftime("%Y-%m-%d")
-    try:
-        seen = json.load(open(sf, encoding="utf-8"))
-        if not isinstance(seen, dict):
-            seen = {}
-    except (OSError, ValueError):
-        seen = {}
-    if seen.get(key) == today:
-        # 1026(复查量:这一句本身 6 天被印了 610 次、约 7 万字,全是「不再重复」的重复)⇒ 当天第二次起一个字都不印
-        return
-    for line in lines:
-        print(_port_text(line))
-    seen = {k: v for k, v in seen.items() if v == today}      # 只留当天的,文件不会越长越大
-    seen[key] = today
-    try:
-        os.makedirs(os.path.dirname(sf), exist_ok=True)
-        with open(sf + ".tmp%d" % os.getpid(), "w", encoding="utf-8") as f:
-            json.dump(seen, f, ensure_ascii=False)
-        os.replace(sf + ".tmp%d" % os.getpid(), sf)
-    except OSError:
-        pass                     # 记不下来就下次再打全文,不影响主流程
+    if _once_per_session(scenario, by_session=scenario == "touch"):
+        for line in lines:
+            print(_port_text(line))
 
 
 def _lint_rule_hints(errors):
@@ -37026,7 +37008,7 @@ console.log(JSON.stringify(out));
         return all(g), g
 
     def _c_once1028():
-        # ⭐ 1028 负责人拍 token 效率:教学话一个会话只印一次;没有会话号 ⇒ 照印;换会话 ⇒ 再印
+        # ⭐ 1028 负责人拍 token 效率:教学话一个会话只印一次;没有会话号按目录去重，同目录换会话也不重印
         import tempfile as _tfo
         d = _tfo.mkdtemp(prefix="once-")
         keep = (os.environ.get("BOARD_BRIEF_STATE"), os.environ.get("CLAUDE_CODE_SESSION_ID"))
@@ -37044,7 +37026,7 @@ console.log(JSON.stringify(out));
                 else: os.environ[n] = v
             shutil.rmtree(d, ignore_errors=True)
         _rs = inspect.getsource(cmd_row)
-        g = [g0 == [True, True], g1 == [True, False, True], g2 == [True],
+        g = [g0 == [True, False], g1 == [False, False, True], g2 == [False],
              'a.status == "done" and _once_per_session("row-done-hint")' in _rs]
         return all(g), g
 
@@ -37244,7 +37226,7 @@ console.log(JSON.stringify(out));
             ("row", "⭐ 1027 基建板腐烂:写行那一刻提醒「等回话却没登记群」「标在做却写着在等」(只提醒,不进 lint)", _c_hint1027),
             ("row", "⭐ 1029 示例-选品转负责人三处:方案页没题的右下角能直接回复 · 从卡进方案页回来回到那张卡 · 答过的卡不挪到最后", _c_review1029),
             ("row", "⭐ 1028 规则验收:新板模板不带示例行 · ask 连方案页没说哪道题 ⇒ 写之前拒(--deep-q none 放行)", _c_drill1028),
-            ("row", "⭐ 1028 负责人拍 token 效率:row 的教学话(做完了要不要挂卡 / 记成刚动过)一个会话只印一次;没会话号照印", _c_once1028),
+            ("row", "⭐ 1028 负责人拍 token 效率:row 的教学话(做完了要不要挂卡 / 记成刚动过)同会话或同目录每天只印一次", _c_once1028),
             ("touch", "⭐ 1208 收卡后板顶残字:「要你的」没有作者卡 ⇒ touch 把板顶「等你定 / 拍…」那句收起(不删字、日子不漂);又有卡 ⇒ 拆回原样;否定 / 别的板的不收;lint ✗ 照扫另出 ⚠", _c_staleyou1208),
             ("row", "⭐ 1028 示例-基建 v2.2 + AI Harness:等的话里日期只是预计照报 · 在做只等日子写行提醒 · 「要你的」0 件时板顶说「等你审 / 要你的只剩」算矛盾", _c_rot1028e),
             ("row", "⭐ 1028 示例-投流达人:主线一句一天没变提醒 · 交给别线的在做行 / 盯着却在等的行写行提醒 · 排队区没刷新判定行说出来", _c_rot1028d),
@@ -52695,7 +52677,8 @@ def main():
             if _skipped:
                 print("    ⚠⚠ 本轮有 **%d 道闸没有运行**(不是通过了):%s"
                       % (len(_skipped), " · ".join(re.sub(r"[*`]", "", w).split(" —— ")[0][:28] for w in _skipped)))
-                print("       结构性的(板自己能修)已经算 FAIL;这几条是环境性的(gh 拉不到 / 读不到记录)⇒ 这一轮它们的结论一律不算数。")
+                if _errs or _once_per_session("touch-skipped-hint"):
+                    print("       结构性的(板自己能修)已经算 FAIL;这几条是环境性的(gh 拉不到 / 读不到记录)⇒ 这一轮它们的结论一律不算数。")
             if _errs:
                 _touch_rc = max(_touch_rc, 3 if any(_WAIT_NONE_ERROR_TEXT in e or e.startswith(_ROW_MULTI_CARD_ERROR) for e in _errs) else 1)
                 _touch_errs.extend(_errs)
