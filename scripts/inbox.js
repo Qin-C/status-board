@@ -1347,7 +1347,8 @@ function pilotInbox(input, line, unread, t) {
   }
   const context = [];
   if (full.length) context.push('📬 信箱新到／待办（知会、回执读到即可；要你做完成后带编号回执）', ...full);
-  if (repeated.length) context.push(`📬 信箱还有 ${repeated.length} 条未读，编号 ${repeated.map((id) => '#' + id).join('、')}`);
+  // 只报条数不列编号:这些已全文贴过,逐轮列全部编号会越滚越长(12-12 实测单行 117 个编号、占信箱注入 16%)。
+  if (repeated.length) context.push(`📬 信箱另有 ${repeated.length} 条已贴过的知会/回执未标已读(要看:inbox.js read)`);
   return { out: context.join('\n'), actionable };
 }
 

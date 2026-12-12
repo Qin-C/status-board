@@ -852,6 +852,128 @@ class _WriteChecks:
             out.append("%s:「%s」→「%s」" % (option, _clause(shown(before), 60) if before else "(没写)", _clause(shown(value), 80)))
         return out
 
+    def _populate_hard_fix(self):
+        """为仍硬拒的守门校验补齐改好命令的参数替换，原参数原样保留，仅把需改处换成占位。"""
+        keys = {k for k, _ in self.items}
+        msgs = "\n".join(str(m) for _, m in self.items)
+        if "row-merge-evidence" in keys:
+            self.holes.setdefault("merge_evidence", "<逐行写出原要求与当前对应证据>")
+        if "row-done-gate" in keys or (self.command == "row" and ("是他交代的动手类" in msgs or "当前现状仍写着" in msgs)):
+            if self.command == "row":
+                self.edits.setdefault("status", None)
+                self.edits.setdefault("review", True)
+                if not getattr(self.original, "q", None):
+                    self.holes.setdefault("q", "<填这件做成了什么，请验收>")
+                if not getattr(self.original, "got", None) and not getattr(self.original, "answer", None):
+                    self.holes.setdefault("got", ["<填现在的结果>"])
+            elif self.command == "answer":
+                self.edits.setdefault("done", False)
+                if not getattr(self.original, "why", None):
+                    self.holes.setdefault("why", "<填他答完后这行现在到哪了>")
+        if "answer-done-card" in keys and self.command == "answer":
+            self.edits.setdefault("done", False)
+            if not getattr(self.original, "why", None):
+                self.holes.setdefault("why", "<填他答完后这行现在到哪了>")
+        if "row-you" in keys or "--you 只能是" in msgs:
+            self.holes.setdefault("you", "<decide|do|nudge|wait|stuck>")
+        if "row-status" in keys or "--status 只能是" in msgs:
+            self.holes.setdefault("status", "<todo|doing|watch|blocked|done>")
+        if "row-eta-format" in keys:
+            self.holes.setdefault("eta", "<填预计日 MM-DD>")
+        if "row-you-conflict" in keys:
+            self.edits.setdefault("no_you", False)
+        if "row-after-conflict" in keys:
+            self.edits.setdefault("no_after", False)
+        if "covered-by-conflict" in keys:
+            self.edits.setdefault("status", None)
+            self.edits.setdefault("review", False)
+            self.edits.setdefault("new", False)
+            if not getattr(self.original, "sum", None):
+                self.holes.setdefault("sum", "<填一句这件事做成了什么>")
+        if keys & {"answer-unseen", "answer-in-progress"}:
+            self.holes.setdefault("res", "<先跑 board.py answers 看过他的答复后再填>")
+        if "defer-clock" in keys:
+            for field in ("say", "q", "why"):
+                if getattr(self.original, field, None):
+                    self.holes.setdefault(field, "<去掉往后钟点，改为当前实际状态>")
+                    break
+        if "placeholder" in keys:
+            for field in ("why", "q", "say", "got", "answer", "res", "sum"):
+                if getattr(self.original, field, None):
+                    self.holes.setdefault(field, "<填写真实内容，不要用占位词>")
+                    break
+        if "board-reference" in keys:
+            for field in ("see", "q", "say", "answer", "why"):
+                if getattr(self.original, field, None):
+                    self.holes.setdefault(field, "<把卡号或行号换成页面上看得见的名字>")
+                    break
+        if "ask-row" in keys:
+            self.holes.setdefault("row", "<填存在的行号 rMMDD-xxxx>")
+        if "row-ack" in keys:
+            self.holes.setdefault("ack", "<填目标行号 rMMDD-xxxx>")
+        if "row-new-title" in keys or "title-missing" in keys:
+            if self.command == "row" and getattr(self.original, "new", False):
+                self.holes.setdefault("title", "<填新行标题>")
+            else:
+                self.holes.setdefault("q", "<填结论式标题>")
+        if "ask-replaces-target" in keys:
+            self.holes.setdefault("replaces", "<填该行当前挂着的旧卡号 ask-xxxx>")
+        if "deep-question-missing" in keys:
+            self.holes.setdefault("deep_q", "<填方案页题号>")
+        if "answer-missing" in keys and "answer" not in self.edits:
+            self.holes.setdefault("answer", "<填回答内容>")
+        if "缺 --sum" in msgs:
+            self.holes.setdefault("sum", "<填一句这件事做成了什么>")
+        if "缺 --say" in msgs:
+            self.holes.setdefault("say", "<填这件事的结果>")
+        if "缺 --row" in msgs:
+            self.holes.setdefault("row", "<填关联行号 rMMDD-xxxx>")
+        if "缺 --why" in msgs and self.command == "answer":
+            self.holes.setdefault("why", "<填这一行现在到哪了>")
+        if "没有 data-ack=" in msgs:
+            if self.command == "answer":
+                self.holes.setdefault("ack", "<填存在的卡号 ask-xxxx>")
+            else:
+                self.holes.setdefault("ack", "<填存在的行号 rMMDD-xxxx>")
+        if "review-card-slot" in keys:
+            self.holes.setdefault("ack", "<先收旧卡或换未挂验收卡的行号>")
+        if "ask-row-open-card" in keys:
+            self.holes.setdefault("replaces", "<填该行现有旧卡号 ask-xxxx 以换卡>")
+        if "row-no-edit" in keys:
+            self.holes.setdefault("say", "<填本次更新的现状>")
+        if "live-proof" in keys:
+            self.holes.setdefault("live", "<填线上版本或现值 + 对应提交>")
+        if "tried-missing" in keys or "tried-hollow" in keys:
+            self.holes.setdefault("tried", "<真入口:怎么用了一遍 → 看到什么>")
+        if not _board_strict():
+            if "回答卡标题写结论" in msgs:
+                if getattr(self.original, "answer", None):
+                    _, _rest = _answer_split(_answer_norm(self.original.answer))
+                    _sep = "。" if _rest and not _rest.startswith("\n") else ""
+                    self.holes.setdefault("answer", _ANSWER_TITLE_HOLE + _sep + _rest)
+                elif getattr(self.original, "fixed", None):
+                    self.holes.setdefault("fixed", _ANSWER_TITLE_HOLE)
+                else:
+                    self.holes.setdefault("q", _REVIEW_TITLE_HOLE)
+            if "--q 标题写结论" in msgs or "--q「" in msgs or "缺 --q" in msgs:
+                self.holes.setdefault("q", "<填结论式标题>")
+            if "里有他看不懂的内部词" in msgs:
+                _mp = re.search(r"(?:第\s*(\d+)\s*条\s*)?(--[a-z-]+)\s+里有他看不懂的内部词", msgs)
+                if _mp:
+                    _idx_s, _opt = _mp.group(1), _mp.group(2)
+                    _field = BOARD_PROSE_ARGS.get(self.command, {}).get(_opt) or _opt.lstrip("-").replace("-", "_")
+                    _orig = getattr(self.original, _field, None)
+                    if isinstance(_orig, list):
+                        _idx = int(_idx_s) - 1 if _idx_s else 0
+                        _rep = list(_orig)
+                        if 0 <= _idx < len(_rep):
+                            _rep[_idx] = "<把内部词换成人话>"
+                        else:
+                            _rep = ["<把内部词换成人话>"]
+                        self.holes.setdefault(_field, _rep)
+                    else:
+                        self.holes.setdefault(_field, "<把内部词换成人话>")
+
     def finish(self, *, fatal=False):
         if not self.items:
             return
@@ -877,14 +999,19 @@ class _WriteChecks:
                     if soft_edits:
                         raise _SoftFixed(self, soft_edits)
                 self.items = []
+                self.holes.clear()
+                self.edits.clear()
                 return
         if not self.silent:
             command = self.fixed_command()
             if self.autofix_ready(command) and not _AUTOFIX_DONE.get():
                 raise _AutoFixed(self)
-            if not command and self.holes and any(message.startswith("缺 --") for _, message in self.items):
-                # 有些占位依赖真实的行号、卡号、页面或截图，预检无法代填。
-                command = _write_cli(*self.command_argv(vars(self.original) | self.edits | self.holes | {"check_only": False}))
+            if not command and not self.table_rewrite:
+                self._populate_hard_fix()
+                command = self.fixed_command()
+                if not command and (self.edits or self.holes):
+                    # 有些占位依赖真实的行号、卡号、页面或截图，预检无法代填，直接给出原参数+占位命令。
+                    command = _write_cli(*self.command_argv(vars(self.original) | self.edits | self.holes | {"check_only": False}))
             self.show_path_messages()
             detail = {}
             for key, message in self.items:
@@ -897,16 +1024,26 @@ class _WriteChecks:
                 lines.append(mark + " " + message)
             if self.deferred:
                 lines.append("改完上面再查:" + "；".join(self.deferred))
-            if command:
-                if self.holes:
-                    lines.append("先把命令里的占位内容换成实情，再运行。")
-                lines.extend(["改好的整条命令:", command])
-            elif self.table_rewrite:
-                lines.extend(["已把表移到 --table 的整条命令(先按上面的提示改完再跑):", self.table_rewrite])
-            lines.append("  ⇒ 什么都没写。")
-            # 12-08 第四件:运维线拿 x / y / z 试真命令,真挂上了他的板 ⇒ 每次拒写都指一条不落板的查法。
-            #   否过:⛔ 只在真命令里印 —— 预演和真跑的拒写文字要逐字一致(test_reject_preview 守着),两边都印同一句。
-            lines.append("  · 查为什么被拒用 --check-only(只校验、什么都不写),别拿占位内容试真命令。")
+            if _board_strict():
+                if command:
+                    if self.holes:
+                        lines.append("先把命令里的占位内容换成实情，再运行。")
+                    lines.extend(["改好的整条命令:", command])
+                elif self.table_rewrite:
+                    lines.extend(["已把表移到 --table 的整条命令(先按上面的提示改完再跑):", self.table_rewrite])
+                lines.append("  ⇒ 什么都没写。")
+                lines.append("  · 查为什么被拒用 --check-only(只校验、什么都不写),别拿占位内容试真命令。")
+            else:
+                lines.append("  ⇒ 什么都没写。")
+                # 12-08 第四件:运维线拿 x / y / z 试真命令,真挂上了他的板 ⇒ 每次拒写都指一条不落板的查法。
+                #   否过:⛔ 只在真命令里印 —— 预演和真跑的拒写文字要逐字一致(test_reject_preview 守着),两边都印同一句。
+                lines.append("  · 查为什么被拒用 --check-only(只校验、什么都不写),别拿占位内容试真命令。")
+                if command:
+                    if self.holes:
+                        lines.append("先把命令里的占位内容换成实情，再运行。")
+                    lines.extend(["改好的整条命令:", command])
+                elif self.table_rewrite:
+                    lines.extend(["已把表移到 --table 的整条命令(先按上面的提示改完再跑):", self.table_rewrite])
             self._err().write("\n".join(lines) + "\n")
         raise SystemExit(2)
 
@@ -1104,7 +1241,7 @@ _SOFT_WRITE_CLASS = {
     "chat-conflict": ("hard", "--chat 参数互斥"),
     "covered-by-conflict": ("hard", "--covered-by 与其他模式互斥"),
     "review-part-conflict": ("hard", "验收分栏参数互斥"),
-    "state-left-conflict": ("hard", "--state 与 --left 矛盾"),
+    "state-left-conflict": ("remind", "带了 --left，已自动按 --state partial 写入"),
     "tried-conflict": ("hard", "--tried 与 --untried 互斥"),
     "why-add-conflict": ("hard", "--why-add 与 --why 互斥"),
     "merge-fields": ("hard", "合并行参数互斥"),
@@ -1158,7 +1295,7 @@ _SOFT_WRITE_CLASS = {
     "duplicate-rows": ("hard", "重复行参数无效"),
     "withdraw": ("hard", "卡片已有答复无法撤卡"),
     "answer-rows": ("hard", "收卡关联行参数无效"),
-    "answer-extra-fields": ("hard", "回答卡含多余参数"),
+    "answer-extra-fields": ("remind", "回答卡含多余参数"),
     "answer-why-missing": ("hard", "缺 --why 参数"),
     "answer-drop-why": ("hard", "撤卡不能带 --why"),
     "review-fields": ("hard", "验收参数组合无效"),
@@ -1188,7 +1325,7 @@ _SOFT_WRITE_CLASS = {
     "review-page-missing": ("hard", "验收关联页不存在"),
     "work-source-unknown": ("hard", "工作项来源未知"),
     "work-source-change": ("hard", "已有工作项来源不可篡改"),
-    "board-reference": ("hard", "文字引用了页面不可见的卡号或行号"),
+    "board-reference": ("remind", "文字引用了页面不可见的卡号或行号"),
     # ── hard: 并发冲突 ──
     "write-conflict": ("hard", "板文件并发修改冲突"),
     # ── hard: 缺文件 ──
@@ -1234,8 +1371,12 @@ _SOFT_WRITE_CLASS = {
     "row-needs-card": ("remind", "标了要负责人但无关联卡，下次用 ask --row 挂卡"),
     "say-you": ("remind", "现状提到负责人，下次明确是否要他动作"),
     "say-you-blocked": ("remind", "卡在负责人，下次明确 --you 与动作"),
+    "row-not-waiting": ("remind", "缺 --not-waiting，已按无立即动作放行，下次补 --not-waiting"),
+    "answer-why-replace": ("remind", "原现状含多件事，已自动改为追加保留原现状（如需整段换掉加 --why-replace）"),
+    "answer-why-default": ("remind", "收卡缺 --why，已暂按答复内容追加到该行现状，下次请补 --why"),
+    "done-say-default": ("remind", "标做完缺 --say，已暂用 --sum 作为结论，下次请补 --say"),
+    "covered-by-status-redundant": ("remind", "--covered-by 会自动标做完，已忽略多余的做完状态参数"),
     # ── auto: 自动修或静默软写（照写不提示） ──
-    "row-not-waiting": ("auto", "缺 --not-waiting 按 none 放行"),
     "internal-words": ("auto", "内部词按人话表自动替换后写入"),
     "row-now-jargon": ("auto", "现状行话按人话表自动替换后写入"),
     "why-misplaced": ("auto", "--why 用错位置自动并进 --say"),
@@ -1324,7 +1465,9 @@ _SOFT_WRITE_CLASS = {
     "covered-by-summary": ("auto", "--covered-by 缺总结照写只记日志"),
     "row-done": ("auto", "未验收直标做完提示照写只记日志"),
     "row-now-missing": ("auto", "首屏现状提取为空照写只记日志"),
-    "row-you": ("auto", "行 --you 用法提示照写只记日志"),
+    "row-you": ("hard", "--you 参数取值非法"),
+    "row-status": ("hard", "--status 参数取值非法"),
+    "row-eta-format": ("hard", "--eta 日期格式非法"),
     "row-url": ("auto", "未完成行含网址提示照写只记日志"),
     "row-copy-missing": ("auto", "行缺复制原话提示照写只记日志"),
     "row-wait-for-self": ("auto", "等自己提示照写只记日志"),
@@ -1386,7 +1529,7 @@ def _board_strict():
     if val is not None:
         return val.strip().lower() in ("1", "true", "yes")
     pct = os.environ.get("PYTEST_CURRENT_TEST", "")
-    if pct and "test_soft_write" not in pct:
+    if pct and "test_soft_write" not in pct and "test_reject_tier_1213" not in pct:
         return True
     home = os.environ.get("HOME", "")
     if "/pytest-of-" in home or "/autofix1208-" in home or "/ph1208-" in home:
@@ -15236,7 +15379,7 @@ def _row_done_gate_problem(tag, body, *, new_say=None, done_via=None, path=None,
 
 def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wait_for=None, no_you=False,
                after=None, no_after=False, today=None, strict_you=False, summary=None, need_sum=False,
-               need_wait=False, chase=None, push_why=None, chase_after=None, now_dt=None, path_hint=None, is_new=False, escalate=None, eta_what=None, wait_progress=False, report=None, done_via=None):
+               need_wait=False, chase=None, push_why=None, chase_after=None, now_dt=None, path_hint=None, is_new=False, escalate=None, eta_what=None, wait_progress=False, report=None, done_via=None, soft=False):
     """原地改「你交代的」里一行 —— 纯函数:吃板文本,吐 (新文本, [改了什么])。别的行一个字不动。
     规则与 lint 同一套(_row_facts):没做完的行要 .why + data-eta;blocked 要 data-you;do / nudge / stuck 要 .act;
     blocked + wait 要 data-wait-for;做完的行要 .res。⛔ 做不到就 ValueError、什么都不改。
@@ -15280,7 +15423,11 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
         _yz = _yours_zone_rows(src, today=today)
         _ap = _after_problem(_yz["facts"] if _yz else [], ack, after)
         if _ap:
-            raise ValueError(_ap)
+            if soft and "已经做完了" in _ap:
+                after = None
+                notes.append("--after 指向的行已做完，已自动去掉依赖")
+            else:
+                raise ValueError(_ap)
     txt = _span_block(body, "txt")
     if not txt:
         raise ValueError("data-ack=\"%s\" 那一行没有 <span class=\"txt\">,不是标准行 —— 手改吧" % ack)
@@ -15352,6 +15499,10 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
             notes.append("结论:%s" % _clause(say, 40))
         elif res_old:
             spans = res_old
+        elif soft and str(summary or "").strip():
+            spans = '<span class="res">%s</span>' % _esc(str(summary).strip())
+            notes.append("结论(沿用总结):%s" % _clause(summary, 40))
+            add("done-say-default", "标做完缺 --say，已暂用 --sum 作为结论，下次请补 --say")
         else:
             raise _MissingWriteArgument("say", "<填写这件事的结果>",
                                         "缺 --say。做完的行要一句结论(--say「结果是什么」)—— 只剩他的原话 = 不合格的汇报(0907)")
@@ -15438,7 +15589,11 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
             if new_you not in ("decide", "do", "nudge", "stuck"):
                 add("row-wait-required", _wait_need_msg(ack, path_hint, new=is_new))
         if chase is not None and not _nk:
-            raise ValueError("--chase 只给在等外部 / 等日子的行(盯着或卡着、写了 --wait-for);这一行此刻不在等 —— 改现状用 --say")
+            if soft:
+                chase = None
+                notes.append("当前不在等外部/日子，已忽略 --chase")
+            else:
+                raise ValueError("--chase 只给在等外部 / 等日子的行(盯着或卡着、写了 --wait-for);这一行此刻不在等 —— 改现状用 --say")
         _since0 = attr("data-wait-since")
         if not _nk:
             _since = None
@@ -15494,9 +15649,13 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
         if push_why is not None and not _eta_pushed(attr("data-eta"), new_eta):
             raise _RowWhyAsSay("--why 只和「把预计日往后挪」一起用(等日子的行,或没做完、不在等的行 + 更晚的 --eta);别的现状写 --say")
         if _pushed and _pn0 >= 1 and push_why is None and not eta_what:
-            raise ValueError("这一行等的是日子(「%s」),预计日已经往后挪过 %d 次 —— 再挪(%s → %s)要写新出现了什么:加 --why \"新出现了什么\"。\n"
-                             "   写不出 ⇒ 这件现在就该做(--status doing),或日子到了就交验收(--review)/ 挂卡问他(ask --row)。"
-                             % (_clause(new_wait or "", 24), _pn0, attr("data-eta"), new_eta))
+            _push_msg = ("这一行等的是日子(「%s」),预计日已经往后挪过 %d 次 —— 再挪(%s → %s)要写新出现了什么:加 --why \"新出现了什么\"。\n"
+                         "   写不出 ⇒ 这件现在就该做(--status doing),或日子到了就交验收(--review)/ 挂卡问他(ask --row)。"
+                         % (_clause(new_wait or "", 24), _pn0, attr("data-eta"), new_eta))
+            if soft:
+                add("eta-push-reason", _push_msg)
+            else:
+                raise ValueError(_push_msg)
         _pn1 = (_pn0 + 1 if _pushed else _pn0) if _nk == "date" else 0
         tag2 = _attr_set(tag2, "data-eta-pushed", str(_pn1) if _pn1 else None)
         if _pushed:
@@ -17550,26 +17709,53 @@ def _answer_plan(a, p, s, why_rows, checks):
                 rows = dict.fromkeys([a.row, *_accept_batch_rows(s, a.ack)])
                 out = _split_running_codex_rows(s, out, p, rows)
     except ValueError as e:
-        message = str(e).replace("<板>", __import__("shlex").quote(p))
-        if isinstance(e, _MissingWriteArgument):
-            checks.holes[e.field] = e.hole
-        if isinstance(e, _AnswerEditRepair):
-            checks.edits.update(e.options)
-            checks.holes.update(e.holes)
-            values = vars(checks.original) | e.options | e.holes
-            values["check_only"] = False
-            if "why_add" in e.options:
-                message += "\n  保留原现状和这次的新进展，其他参数照原样：\n"
-            else:
-                message += "\n  确认整行做完后，点名关联行：\n"
-                if not str(values.get("sum") or "").strip():
-                    values["sum"] = checks.holes["sum"] = "<填一句这件事做成了什么>"
-                    message += "  先把 --sum 的占位内容换成实际结果。\n"
-            if not e.holes:
-                message += _write_cli(*checks.command_argv(values))
-            else:
-                message = str(e)
-        checks.add("answer-edit", message)
+        if (isinstance(e, _AnswerEditRepair) and "why_add" in e.options
+                and str(a.why or "").strip() and not _board_strict() and not _IN_TRIAL.get()):
+            try:
+                out, notes = _answer_apply(s, a.ack, a.res, row=a.row, done=a.done, why=a.why, no_row=a.no_row, confirm_done=True,
+                                           summary=getattr(a, "sum", None), need_sum=True, why_rows=why_rows,
+                                           why_mode="add", report=checks.add,
+                                           pass_receipt=getattr(a, "_pass_receipt", False),
+                                           line_accept_handoff=getattr(a, "_line_accept_handoff", False),
+                                           answer_clicked=answer_clicked, done_via=_plan_dv)
+                checks.soft_items.append(("answer-why-replace", "原现状含多件事，已自动改为追加保留原现状（如需整段换掉加 --why-replace）"))
+                e = None
+            except ValueError as e2:
+                e = e2
+        elif ("缺 --why。这张卡对应着" in str(e) and str(a.res or "").strip()
+              and not a.done and not a.no_row and not _board_strict() and not _IN_TRIAL.get()):
+            try:
+                out, notes = _answer_apply(s, a.ack, a.res, row=a.row, done=a.done, why=str(a.res).strip(), no_row=a.no_row, confirm_done=True,
+                                           summary=getattr(a, "sum", None), need_sum=True, why_rows=why_rows,
+                                           why_mode="add", report=checks.add,
+                                           pass_receipt=getattr(a, "_pass_receipt", False),
+                                           line_accept_handoff=getattr(a, "_line_accept_handoff", False),
+                                           answer_clicked=answer_clicked, done_via=_plan_dv)
+                checks.soft_items.append(("answer-why-default", "收卡缺 --why，已暂按答复内容追加到该行现状，下次请补 --why"))
+                e = None
+            except ValueError as e2:
+                e = e2
+        if e is not None:
+            message = str(e).replace("<板>", __import__("shlex").quote(p))
+            if isinstance(e, _MissingWriteArgument):
+                checks.holes[e.field] = e.hole
+            if isinstance(e, _AnswerEditRepair):
+                checks.edits.update(e.options)
+                checks.holes.update(e.holes)
+                values = vars(checks.original) | e.options | e.holes
+                values["check_only"] = False
+                if "why_add" in e.options:
+                    message += "\n  保留原现状和这次的新进展，其他参数照原样：\n"
+                else:
+                    message += "\n  确认整行做完后，点名关联行：\n"
+                    if not str(values.get("sum") or "").strip():
+                        values["sum"] = checks.holes["sum"] = "<填一句这件事做成了什么>"
+                        message += "  先把 --sum 的占位内容换成实际结果。\n"
+                if not e.holes:
+                    message += _write_cli(*checks.command_argv(values))
+                else:
+                    message = str(e)
+            checks.add("answer-edit", message)
     evidence = str(getattr(a, "live", None) or "").strip()
     if evidence and not a.no_row and out != s and not checks.items:
         head, end = _yours_zone_span(s)
@@ -19629,7 +19815,7 @@ DROP_TITLE_ITEM_MAX = 24   # 依据: 11-22 负责人反馈标题和按钮对不�
 _ACCEPT_YES = ("通过", "同意不做", "都通过")   # 1116 小修卡:底部只有一个「都通过」
 
 
-def _card_q_problem(q, missing=None, report=None):
+def _card_q_problem(q, missing=None, report=None, *, check_length=True):
     """所有卡(ask / row --review)的标题 --q 共用一个判断:空 ⇒ missing(给了才报);只写件数 / 指代开头 / 超 CARD_Q_MAX 字 ⇒ 一句说明;合规 ⇒ None。纯函数。"""
     t = re.sub(r"\s+", " ", str(q or "")).strip()
     if not t:
@@ -19643,7 +19829,7 @@ def _card_q_problem(q, missing=None, report=None):
         if report is None:
             return problem
         report('title-vague', problem)
-    if len(t) > CARD_Q_MAX:
+    if check_length and len(t) > CARD_Q_MAX:
         problem = '--q 有 %d 字,超过 %d 字 —— 验收卡标题写结论，决策卡标题写待拍板的问题，细节放下面(验收卡 --got / 普通卡 --why、--how)' % (len(t), CARD_Q_MAX)
         if report is None:
             return problem
@@ -19695,7 +19881,7 @@ def _review_title_is_question(title, *, answer=False):
     return bool(_REVIEW_TITLE_END.search(text) or _REVIEW_TITLE_MODAL.search(text))
 
 
-def _review_q_problem(q, report=None):
+def _review_q_problem(q, report=None, *, check_length=True):
     """验收卡的 --q 要写具体结论，可在结论后请他验收。纯函数。"""
     if _review_title_is_question(q):
         problem = '--q 标题写结论：直接说这件做成了什么。例：--q "周额度用完时会自动用每月赠送的额度重置"'
@@ -19703,7 +19889,7 @@ def _review_q_problem(q, report=None):
             return problem
         report("title-question", problem)
     return _card_q_problem(q, missing=(
-        '缺 --q。标题写结论，说清这件做成了什么。例：--q "语音输入时往上拖不再被拽回输入框，请验收"'), report=report)
+        '缺 --q。标题写结论，说清这件做成了什么。例：--q "语音输入时往上拖不再被拽回输入框，请验收"'), report=report, check_length=check_length)
 
 
 # 依据: 11-14 实测 ~/.claude/boards-web/*.html(含 proposals/*-留档.html,按卡号去重)现挂的 30 张卡「前因后果」去空白字数:
@@ -21562,7 +21748,7 @@ def _review_card_slot(src, acks, imgs, page):
 
 
 def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, gots=None, todo=None, drop=None, see=None, asked=False, how=None, answer=None, table=None,
-                state=None, left=None, page=None, other_half=None, review_parts=None, live=None, because=None):
+                state=None, left=None, page=None, other_half=None, review_parts=None, live=None, because=None, soft=False):
     """挂或更新验收卡(1114 新格式)。1117 晚 E / F:answer = 提问行回答卡的一段话,table = 回答下面的表(第一行表头),卡面见 _answer_block_html。1115:todo = 「还要你做」几条;drop = 理由 ⇒ 挂「不做了,同意吗」卡(data-drop="1",选项 DROP_OPTS,--got 可省)。"""
     acks = [ack] + list(more or [])
     facts = []
@@ -21579,13 +21765,13 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
     if table:
         if drop is not None:
             raise ValueError('--table 用在普通验收卡或回答卡')
-        if problem := _answer_table_problem(table):
+        if not soft and (problem := _answer_table_problem(table)):
             raise ValueError(problem)
     _tcells = [c for r in _answer_table_rows(table) for c in r]
     if review_parts:
         if more or drop is not None or answer is not None or gots:
             raise ValueError("三格一次写一行，和 --answer / --got / --drop 二选一。")
-        if problem := _review_parts_problem(review_parts):
+        if not soft and (problem := _review_parts_problem(review_parts)):
             raise ValueError(problem)
         gots = ['']
         if asked:
@@ -21594,9 +21780,12 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
     if answer is not None:                                # 1117 晚 E:回答卡写一段话(见 ANSWER_MAX 上方)
         if not asked or drop is not None or more:
             raise ValueError('--answer 只用于一行提问行的回答卡')
-        _anp = _answer_problem(answer)
-        if _anp:
-            raise ValueError(_anp)
+        if not str(answer or '').strip():
+            raise ValueError('缺 --answer。回答卡正文不能为空')
+        if not soft:
+            _anp = _answer_problem(answer)
+            if _anp:
+                raise ValueError(_anp)
         _ans_title = _h.unescape(f.get('title') or '')
         q = _answer_title(answer)
         gots = ['']
@@ -21605,7 +21794,8 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
             if _review_title_is_question(q, answer=True):
                 raise ValueError("回答卡标题写结论：第一句直接回答原问题。")
         else:
-            problem = _card_q_problem(q) if asked else _review_q_problem(q)
+            problem = (_card_q_problem(q, check_length=not soft) if asked
+                       else _review_q_problem(q, check_length=not soft))
             if problem:
                 raise ValueError(problem)
     q = re.sub(r'\s+', ' ', str(q or '')).strip()
@@ -21623,25 +21813,36 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
         drop = re.sub(r'\s+', ' ', str(drop)).strip()
         gots = gots or ([''] * len(acks) if more else ['打算不做'])
     title_only = drop is not None and bool(more)
-    _gp = _review_todo_problem(todo)
-    if answer is None and not (title_only or review_parts):
-        _gp = _review_got_problem(gots, len(acks)) or _gp
-        if drop is None:
-            _gp = _gp or _card_dup_q_problem(q, gots=gots)
-    if _gp:
-        raise ValueError(_gp)
+    if not soft:
+        _gp = _review_todo_problem(todo)
+        if answer is None and not (title_only or review_parts):
+            _gp = _review_got_problem(gots, len(acks)) or _gp
+            if drop is None:
+                _gp = _gp or _card_dup_q_problem(q, gots=gots)
+        if _gp:
+            raise ValueError(_gp)
+    elif answer is None and not (title_only or review_parts) and len(acks) > 1 and len(list(gots or [])) < len(acks):
+        _gp = _review_got_problem(gots, len(acks))
+        if _gp:
+            raise ValueError(_gp)
     # 1116 讲人话:卡面不许有内部词;--see 给了就按同一套查(必填在命令行那一层 cmd_row,见 _review_see_problem)
     q_for_check = q if drop is None else drop_question
-    _pp = (_plain_problem(([("--q", q_for_check), ("--got", list(gots or []))] if answer is None else [("--answer", answer)]) + [("--todo", list(todo or [])), ("--see", see)]
-                          + ([("--freq", how.get("freq")), ("--proved", how.get("proved")), ("--why-not-direct", how.get("why"))] if how else []), exempt=_ans_title)   # 1117「怎么来的」同一套词表;1117 晚 I:回答卡上行标题(他的原话)里的词不拦
-           or _table_content_problem(_tcells, exempt=_ans_title)
-           or (_review_see_problem(see) if see is not None else None))
+    _plain_fields = (([("--q", q_for_check), ("--got", list(gots or []))] if answer is None else [("--answer", answer)])
+                     + [("--todo", list(todo or [])), ("--see", see)]
+                     + ([("--" + _k, _v) for _k, _v in review_parts.items()] if review_parts else [])
+                     + ([("--freq", how.get("freq")), ("--proved", how.get("proved")), ("--why-not-direct", how.get("why"))] if how else [])
+                     + ([("--table", _tcells)] if _tcells else []))
+    _pp = _plain_problem(_plain_fields, exempt=_ans_title)   # 1117「怎么来的」同一套词表;1117 晚 I:回答卡上行标题(他的原话)里的词不拦
+    if not _pp and not soft:
+        _pp = (_table_content_problem(_tcells, exempt=_ans_title)
+               or (_review_see_problem(see) if see is not None else None))
     if _pp:
         raise ValueError(_pp)
-    _brp = _board_ref_problem([("--q", q_for_check), ("--got", list(gots or [])), ("--todo", list(todo or [])), ("--see", see), ("--check", check), ("--answer", answer)])
-    if _brp:                                              # 1117 晚 B
-        raise ValueError(_brp)
-    if how is not None:                                   # 1117「怎么来的」:给了就查(必填在命令行那一层 cmd_row,见 _review_how_needed)
+    if not soft:
+        _brp = _board_ref_problem([("--q", q_for_check), ("--got", list(gots or [])), ("--todo", list(todo or [])), ("--see", see), ("--check", check), ("--answer", answer)])
+        if _brp:                                          # 1117 晚 B
+            raise ValueError(_brp)
+    if how is not None and not soft:                      # 1117「怎么来的」:给了就查(必填在命令行那一层 cmd_row,见 _review_how_needed)
         _hwp = _review_how_problem(how, answer_card=asked and answer is not None)
         if _hwp:
             raise ValueError(_hwp)
@@ -24231,7 +24432,12 @@ def cmd_row(a):
     if _review and _asked and _answer is None and not _parts:
         checks.add("answer-missing", '缺 --answer。回答卡用 --answer 写一段完整的话;对比类的加 --table\n  ⇒ 例:%s\n  ⇒ 对比类:%s\n  ⇒ 什么都没写。' % (ANSWER_EXAMPLE, ANSWER_TABLE_EXAMPLE))
     if _review and _asked and (_answer is not None or _parts) and (_gots or getattr(a, 'q', None) is not None):
-        checks.add("answer-extra-fields", '回答卡用 --answer 或三格(可加 --table / --see):标题写结论，取 --answer 或 --fixed 第一句，不用 --q / --got\n  ⇒ 什么都没写。')
+        if not _board_strict() and not _IN_TRIAL.get():
+            a.q = None
+            _gots = []
+            checks.soft_items.append(("answer-extra-fields", "回答卡已忽略多余的 --q / --got，直接按回答正文写入"))
+        else:
+            checks.add("answer-extra-fields", '回答卡用 --answer 或三格(可加 --table / --see):标题写结论，取 --answer 或 --fixed 第一句，不用 --q / --got\n  ⇒ 什么都没写。')
     if _answer is not None:
         def report_answer(key, problem):
             if key == "answer-length" and _asked:
@@ -24265,9 +24471,13 @@ def cmd_row(a):
     if _state == "partial" and not _left_s:
         checks.add("state-left-missing", '缺 --left。--state partial 要带 --left "还差什么"(≤%d 字),卡顶牌子写成「没做完 · 还差 <它>」。例:--left "某店乙 店"\n  ⇒ 什么都没写。' % DONE_LEFT_MAX)
     if _left_s and _state in ("done", "na"):
-        checks.add("state-left-conflict", '--state %s 不带 --left:还差东西就写 --state partial\n  ⇒ 什么都没写。' % _state)
-    if _left_s and _state in ("done", "na"):
-        checks.edits["state"] = "partial"  # 保留作者明确写出的未完成事项。
+        if not _board_strict() and not _IN_TRIAL.get():
+            _state = "partial"
+            a.state = "partial"
+            checks.soft_items.append(("state-left-conflict", "带了 --left，已自动按 --state partial 写入"))
+        else:
+            checks.add("state-left-conflict", '--state %s 不带 --left:还差东西就写 --state partial\n  ⇒ 什么都没写。' % _state)
+            checks.edits["state"] = "partial"  # 保留作者明确写出的未完成事项。
     if len(_left_s) > DONE_LEFT_MAX:
         checks.holes["left"] = DONE_LEFT_HOLE
         checks.add("left-long", '--left 超过 %d 字(现 %d 字):牌子一行放得下才一眼看得到;细节写进回答或 --got\n  ⇒ 什么都没写。' % (DONE_LEFT_MAX, len(_left_s)))
@@ -24364,6 +24574,10 @@ def cmd_row(a):
         # 1114 凌晨(示例-选品 #d4b8):他已经在别的卡 / 别的行点过通过的事,再挂一张卡让他点一遍 = 白花他的注意力(ask-8d3f00ad:「要我验收通过什么东西啊?」)
         if not _cov:
             checks.add("covered-by-empty", '--covered-by 要写他点过通过的卡号或行号(ask-xxxxxxxx / rMMDD-xxxx / 别的板上的卡或行加 <板文件名>: 前缀,逗号分隔)\n  ⇒ 什么都没写。')
+        if (a.status == 'done' and not _review and not getattr(a, 'new', False)
+                and not (a.ack and ',' in str(a.ack)) and not _board_strict() and not _IN_TRIAL.get()):
+            a.status = None
+            checks.soft_items.append(("covered-by-status-redundant", "--covered-by 会自动标做完，已忽略多余的做完状态参数"))
         if _review or getattr(a, 'new', False) or a.status or (a.ack and ',' in str(a.ack)):
             checks.add("covered-by-conflict", '--covered-by 只用于一行已有的没做完的行,不和 --review / --new / --status / 多行 --ack 同用\n  ⇒ 什么都没写。')
         if not str(getattr(a, 'sum', None) or '').strip():
@@ -24430,6 +24644,9 @@ def cmd_row(a):
                     getattr(a, "chat", None) is not None, getattr(a, "no_chat", False), getattr(a, "checked", None), getattr(a, "chat_kw", None) is not None, _asked_arg,
                     _name is not None, getattr(a, "on_time", None) is not None,
                     getattr(a, "tried", None) is not None, getattr(a, "untried", None) is not None]):
+            if not _board_strict() and not _IN_TRIAL.get() and a.ack and not checks.items:
+                print("· 没有改动,板没写", flush=True)
+                return 0
             checks.add("row-no-edit", "什么都没给要改的 —— 至少给一个:--say / --status / --eta / --you / --act / --wait-for / --chase / --why / --chase-after / --no-you / --after / --no-after / --sum / --chat / --no-chat / --checked / --asked")
     _wait_progress = getattr(a, "wait_progress", False)
     if _wait_progress and (_new or _review or _drop is not None):
@@ -24730,7 +24947,8 @@ def cmd_row(a):
                                     wait_for=a.wait_for, no_you=a.no_you, after=_after, no_after=_no_after,
                                     need_wait=True, path_hint=p, chase=getattr(a, "chase", None), push_why=None if clock_only else push_why,
                                     chase_after=getattr(a, "chase_after", None), escalate=getattr(a, "escalate", None),
-                                    eta_what=eta_what, wait_progress=_wait_progress, report=checks.add, done_via=_row_dv)
+                                    eta_what=eta_what, wait_progress=_wait_progress, report=checks.add, done_via=_row_dv,
+                                    soft=(not _board_strict() and not _IN_TRIAL.get()))
         if a.say or a.act or a.wait_for:                       # 1023 选品:没做完的行里写网址 ⇒ 不写(见 _open_row_url_problem)
             _yu = _yours_zone_rows(out)
             _fu = next((f for f in (_yu["facts"] if _yu else []) if f["ack"] == a.ack), None)
@@ -24904,7 +25122,8 @@ def cmd_row(a):
             notes.append("验收归%s(%s)" % ("他" if _tier[0] == "you" else _tier[1] + " 线", _tier[2]))
             out, _existing = _review_add(out, a.ack, str(_url or '').strip(), str(_check or '').strip(), imgs=_imgs, more=_batch[1:],
                                          q=getattr(a, 'q', None), gots=_gots, todo=_todos, drop=_drop, see=_see, asked=_asked, how=_how, answer=_answer, table=_table or None,
-                                         state=_state, left=_left_s, page=os.path.basename(p), other_half=_other_half, review_parts=_parts, live=evidence, because=_because)
+                                         state=_state, left=_left_s, page=os.path.basename(p), other_half=_other_half, review_parts=_parts, live=evidence, because=_because,
+                                         soft=(not _board_strict() and not _IN_TRIAL.get()))
             if _existing:
                 _updated_cards.append(_existing)
             _dsl = '' if (_existing or _drop is not None) else _done_state_label(_state if _asked else ('partial' if _left_s else 'done'), _left_s)
@@ -24928,6 +25147,9 @@ def cmd_row(a):
         out, _cn = _row_chat_set(out, a.ack, chat=_chat, no_chat=_no_chat, kw=getattr(a, "chat_kw", None))   # 1023 晚:盯对方群(见 cmd_chat_watch 那一节)
         notes += _cn
         if not _new and not _review and _checked is None and _row_mark_baton(s, a.ack) == out:
+            if not _board_strict() and not _IN_TRIAL.get():
+                print("· 没有改动,板没写", flush=True)
+                return 0
             # 1028 示例-选品:换棒时 10 行跑 `row --eta <原日期>` 盖了「这一棒核过」,至少 3 行内容早就旧了 ⇒ 什么都没改的 row 不再算核过
             raise ValueError("这条命令什么都没改 —— 不算这一棒核过(1028 示例-选品:`--eta <原日期>` 盖章、正文没读,3 行写着「过检查中 / 开跑」其实早合了)。\n"
                              "  先看这一行:`board.py rows <板> --ack %s`;\n"
