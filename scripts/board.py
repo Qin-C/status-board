@@ -28553,9 +28553,14 @@ def _write_launch(path, cwd=None, hosts=None, quiet=False, record=True, sid=None
     cwd = cwd or _launch_cwd_for(path)
     if cwd is None:
         _h, _why = _session_home()
+        # 1212 示例-选品知会:定时程序(launchd)里跑 touch 本就没有桌面会话,▶ 按钮对它没意义 ⇒ 不出声;
+        #   原来这句第二行以 ⛔ 开头,touch 失败时被 _touch_child 当成「失败原因」摘出来,真原因被盖住。
+        # 否过什么、为什么:不写 launch.json 时让 touch 报错 —— 定时程序会因此丢回执(示例-选品 12-12 21:18)。
+        if not os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "") and not sid:
+            return None
         sys.stderr.write(
             "⚠ launch.json 没写:**推不出你这条线住哪儿** —— %s。\n"
-            "   ⛔ 不会按 shell 此刻所在目录去猜(0916 这样猜了三次,三次都写进了主仓 = CI 的家)。\n"
+            "   · 不会按 shell 此刻所在目录去猜(0916 这样猜了三次,三次都写进了主仓 = CI 的家)。\n"
             % _why)
         return None
     lj = os.path.join(cwd, ".claude", "launch.json")
