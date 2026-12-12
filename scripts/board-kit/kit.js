@@ -4983,10 +4983,11 @@
     return s || null;
   }
   // ⭐⭐ 1205 一批验收卡合成一张(负责人 12-04 23:5x 在 客户项目甲-总控:「过很长一段时间以后……你突然给我蹦出一大堆这个验收卡……需要很体系化的优化一下」)。
-  //   同一条线(投影卡按 data-proj-from,本板的卡按本板线名)、挂出时间(data-since)前后不超过 ACC_GRP_MS 2 小时的待验收卡 ≥ ACC_GRP_MIN 3 张
+  //   同一条线(投影卡按 data-proj-from,本板的卡按本板线名)所有可合的待验收卡 ≥ ACC_GRP_MIN 3 张
   //   ⇒ 页面上合成一张组卡:标题「<线名> 这批 N 件改动等你验收」,里面一件一段(那张卡的标题 = 一句结论,原来的选项 / 补充框照旧逐张点),
   //   底部「都通过」= 对还没答的每一张,照他亲手点那张卡的「通过」走同一条路(ansPick → ansSave → POST /_answer,带 sub,与单张点通过逐字节同形),不新造接口。
   //   <3 张照旧单张。首屏「要你做的」里这一批只占一行,点了跳到组卡(11-13 定的「一行点进去看卡」不变)。
+  //   12-12 新增板级「全部通过」:本板可合待验收卡(含组卡里的和单张的)合计 ≥ ACC_ALL_MIN 4 张 ⇒ 在「要你的」区最上面插一条横条一键全过。
   //   只改显示:卡还是原来那几张卡(data-ack / 答案 / 收卡都不变),只是页面上挪进一个外壳、默认收起验收证据;源文件不动。
   //   参与合并的只限「改动等验收」那种卡:data-accept=1、不是回答卡(data-asked)、不是「想不做」(data-drop)、不是小修卡(data-small,它自己已是一张合卡)、
   //   不是「没做完」(data-done-state=partial)、卡上有「通过」这一项。
@@ -4995,9 +4996,8 @@
   //     ⛔ 「都通过」把已答「不通过」的那张也改成通过 —— 他点过的就是他的意思,只替还没答的点。
   //     ⛔ 回答卡(你问的)也并进来 —— 那是答案不是改动,「都通过」= 「看过了」会把没细看的回答也收掉;另算。
   //     ⛔ 合组后只露标题 —— 12-06 负责人在示例项目板指出，每张都得点「看细节」才能知道做了什么。
-  //     ⛔ 按日历日合(「今天的验收」)—— 早上挂一张、晚上挂两张不是「一批」;按挂出时间相邻 2 小时算才是他说的「突然蹦出一大堆」。
-  //   ⏳ 未验证:2 小时 / 3 张是派活方给的数(状态板线 12-05),12-12 看各板组卡出现次数和他点「都通过」的次数再调。
-  var ACC_GRP_MS = 2 * 36e5, ACC_GRP_MIN = 3, ACC_GRP_SIG = '';
+  //     ⛔ 按挂出时间相邻 2 小时合卡 —— 12-12 负责人原话推翻了「按挂出时间相邻 2 小时」——他隔几天回来一次,分散几天挂的卡同样是一大堆。
+  var ACC_GRP_MIN = 3, ACC_ALL_MIN = 4, ACC_GRP_SIG = '';
   function accOwnLine() { return String(document.title || '').replace(/\s*状态板\s*$/, '').trim() || '本线'; }
   function accPassable(cd) {
     if (cd.getAttribute('data-accept') !== '1' || cd.getAttribute('data-asked') === '1' || cd.getAttribute('data-drop') === '1' || cd.getAttribute('data-small')) return false;
@@ -5005,34 +5005,29 @@
     return Array.prototype.some.call(cd.querySelectorAll('.opts > .opt'), function (o) { var b = o.querySelector('b'); return (o.getAttribute('data-val') || (b ? b.textContent : '')).trim() === '通过'; });
   }
   function accGroups(cards, now) {
-    var byLine = new Map(), out = { byCard: new Map(), list: [] };
+    var byLine = new Map(), out = { byCard: new Map(), list: [], passable: [] };
     cards.forEach(function (cd) {
       if (!accPassable(cd)) return;
-      var t = stampMs(cd.getAttribute('data-since')); if (t === null) return;
+      out.passable.push(cd);
+      var t = stampMs(cd.getAttribute('data-since'));
       var ln = cd.getAttribute('data-proj-from') || accOwnLine();
       if (!byLine.has(ln)) byLine.set(ln, []);
-      byLine.get(ln).push({ cd: cd, t: t });
+      byLine.get(ln).push({ cd: cd, t: t === null ? (now || Date.now()) : t });
     });
     byLine.forEach(function (xs, ln) {
       xs.sort(function (a, b) { return a.t - b.t; });
-      var cur = [];
-      var flush = function () {
-        if (cur.length >= ACC_GRP_MIN) {
-          var g = { line: ln, cards: cur.map(function (x) { return x.cd; }), first: cur[0].t, key: ln + '|' + cur.map(function (x) { return x.cd.getAttribute('data-ack'); }).join(',') };
-          g.title = ln + ' 这批 ' + g.cards.length + ' 件改动等你验收';
-          out.list.push(g); g.cards.forEach(function (cd) { out.byCard.set(cd, g); });
-        }
-        cur = [];
-      };
-      xs.forEach(function (x) { if (cur.length && x.t - cur[0].t > ACC_GRP_MS) flush(); cur.push(x); });
-      flush();
+      if (xs.length >= ACC_GRP_MIN) {
+        var g = { line: ln, cards: xs.map(function (x) { return x.cd; }), first: xs[0].t, key: ln + '|' + xs.map(function (x) { return x.cd.getAttribute('data-ack'); }).join(',') };
+        g.title = ln + ' 这批 ' + g.cards.length + ' 件改动等你验收';
+        out.list.push(g); g.cards.forEach(function (cd) { out.byCard.set(cd, g); });
+      }
     });
     return out;
   }
   function accRecOf(cd) { for (var i = 0; i < ANS_CARDS.length; i++) if (ANS_CARDS[i].cd === cd) return ANS_CARDS[i]; return null; }
   function accAllPass(g, hint) {
     var skip = 0, miss = 0, saves = [];
-    hint.textContent = '正在交验收意见…';
+    if (hint) hint.textContent = '正在交验收意见…';
     g.cards.forEach(function (cd) {
       var rec = accRecOf(cd); if (!rec) { miss++; return; }
       var a = ANS[rec.id];
@@ -5049,8 +5044,67 @@
       if (skip) messages.push('你答过的 ' + skip + ' 件照你答的');
       if (failed) messages.push(failed + ' 件没交上,在那张卡上再点一次');
       if (miss) messages.push(miss + ' 件没点上,在那张卡上自己点');
-      hint.textContent = messages.join(';');
+      if (hint) hint.textContent = messages.join(';');
+      return { ok: n, skip: skip, fail: failed + miss };
     });
+  }
+  function accBoardAllPass(groups, hint) {
+    var tasks = [];
+    if (hint) hint.textContent = '正在交验收意见…';
+    (groups.list || []).forEach(function (g) {
+      var gh = g.host ? g.host.querySelector('.acc-grp-hint') : null;
+      tasks.push(accAllPass(g, gh));
+    });
+    var singles = (groups.passable || []).filter(function (cd) { return !groups.byCard.has(cd); });
+    if (singles.length) {
+      var skip = 0, miss = 0, saves = [];
+      singles.forEach(function (cd) {
+        var rec = accRecOf(cd); if (!rec) { miss++; return; }
+        var a = ANS[rec.id];
+        if ((a && (a.choice || a.note)) || (rec.localEdit && rec.pick && rec.pick !== '通过')) { skip++; return; }
+        var o = rec.opts.find(function (x) { return x.title === '通过'; });
+        if (!o) { miss++; return; }
+        saves.push(ansPick(rec, o.title));
+      });
+      tasks.push(Promise.all(saves).then(function (results) {
+        var n = results.filter(function (ok) { return ok === true; }).length;
+        return { ok: n, skip: skip, fail: (results.length - n) + miss };
+      }));
+    }
+    return Promise.all(tasks).then(function (parts) {
+      var ok = 0, skip = 0, fail = 0;
+      parts.forEach(function (p) { if (!p) return; ok += p.ok || 0; skip += p.skip || 0; fail += p.fail || 0; });
+      var msgs = [];
+      if (ok) msgs.push('已替你逐张点了 ' + ok + ' 件通过');
+      if (skip) msgs.push('你答过的 ' + skip + ' 件照你答的');
+      if (fail) msgs.push(fail + ' 件没交上,在那张卡上再点');
+      if (!msgs.length) msgs.push('没有需要替你点的验收卡');
+      if (hint) hint.textContent = msgs.join(';');
+    });
+  }
+  function accBoardBar(groups) {
+    var old = document.querySelector('.acc-board-bar');
+    var total = (groups && groups.passable) ? groups.passable.length : 0;
+    if (total < ACC_ALL_MIN) { if (old) old.remove(); return; }
+    var zy = document.getElementById(['zone-', '要你的'].join(''));
+    if (!zy || !zy.parentNode) return;
+    var bar = old;
+    if (!bar) {
+      bar = document.createElement('div'); bar.classList.add('acc-board-bar');
+      var title = document.createElement('span'); title.classList.add('acc-board-t');
+      var btn = document.createElement('button'); btn.type = 'button'; btn.classList.add('acc-board-all'); btn.textContent = '全部通过';
+      var hint = document.createElement('span'); hint.classList.add('acc-board-hint'); hint.setAttribute('aria-live', 'polite');
+      btn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        btn.disabled = true;
+        accBoardAllPass(bar._groups, hint).finally(function () { btn.disabled = false; });
+      });
+      bar.appendChild(title); bar.appendChild(btn); bar.appendChild(hint);
+      zy.parentNode.insertBefore(bar, zy.nextSibling);
+    }
+    bar._groups = groups;
+    var tEl = bar.querySelector('.acc-board-t');
+    if (tEl) tEl.textContent = '这块板 ' + total + ' 件改动等你验收';
   }
   function accGroupDetails(cd) {
     var q = cd.querySelector('h2.q');
@@ -5531,12 +5585,12 @@
       var ln = line({ r: cd, title: q ? (q.textContent || '').replace(/\s+/g, ' ').trim() : '(这张卡没写问题)' }, '去回答 ↓', 'red', null, goCard); return projTag(ln, cd);
     }
     // ⭐ 1114 第 3 步:一块装两种行 —— 验收件 = acceptLine(事名 + 等了多久,行首「待验收」),普通件 = yoursLine;块头的数由 block 按清单现算
-    //   1205:同一条线 2 小时内挂出 ≥3 张的验收卡合成一张组卡(见 accGroups),首屏只出一行「<线名> 这批 N 件改动等你验收」,点了跳到组卡。
-    var accG = { byCard: new Map(), list: [] };
+    //   1205/1212:同一条线所有可合待验收卡 ≥3 张合成一张组卡(见 accGroups),首屏只出一行「<线名> 这批 N 件改动等你验收」,点了跳到组卡;全板 ≥4 张时加板级横条。
+    var accG = { byCard: new Map(), list: [], passable: [] };
     // 按含已答的卡分组:他答了一张,组卡不能散(散了正在点的那张会跳走)
     // typeof:board.py 自检只切出 paintFirstScreen 这一段放进 node 假 DOM 画,上面的 acc* 助手不在那段里 ⇒ 没有就照旧单张(组卡由 kit.test.js 浏览器用例管)。
     //   否过:把助手挪进 paintFirstScreen —— ACC_GRP_SIG 要跨重画留着,挪进去每次重画都清零、每次都重排卡,他打字的补充框会丢焦点。
-    if (typeof accGroups === 'function') try { accG = accGroups(YOURS_ORDER.filter(function (cd) { return !isYoursPlaceholder(cd); }), now); accGroupDom(accG); } catch (e) { try { console.warn('accGroups', e); } catch (_) {} }
+    if (typeof accGroups === 'function') try { accG = accGroups(YOURS_ORDER.filter(function (cd) { return !isYoursPlaceholder(cd); }), now); accGroupDom(accG); accBoardBar(accG); } catch (e) { try { console.warn('accGroups', e); } catch (_) {} }
     // 先照旧一张卡一行(按卡数,不按行数 —— 1116 定的),再把同一批的几行换成一行组卡行;没有组 ⇒ 与改前逐行相同。
     var perCard = yoursLive.map(function (cd) { return cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd); });
     var b1Lines = [];
@@ -5545,7 +5599,12 @@
       if (g) { if (!g.lined) { g.lined = true; b1Lines.push(accGroupLine(g, g.cards.filter(function (c) { return yoursLive.indexOf(c) >= 0; }).length)); } return; }
       b1Lines.push(perCard[i]);
     });
-    var b1 = block('you', b1Lines.length, '要你做的', '拍板、动手或验收;点一件跳到那张卡',
+    var accPassLive = (accG.passable || []).filter(function (cd) { return yoursLive.indexOf(cd) >= 0; }).length;
+    var accAllMin = typeof ACC_ALL_MIN === 'number' ? ACC_ALL_MIN : 4;
+    var b1Note = ((accG.passable || []).length >= accAllMin && accPassLive > 0)
+      ? '拍板、动手或验收;' + accPassLive + ' 件验收可一键全过'
+      : '拍板、动手或验收;点一件跳到那张卡';
+    var b1 = block('you', b1Lines.length, '要你做的', b1Note,
       b1Lines, '此刻没有要你做的。', 'red', nYours > 0, nYours);
     if (!nYours) b1.hidden = true;
     function accGroupLine(g, live) {   // live = 这批里还没答的张数;答了一部分 ⇒ 标题后写「还剩 N 件」

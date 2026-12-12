@@ -2322,3 +2322,121 @@ test('accept-note1212 验收卡可选补充框与旧会话面板接班提示', {
   if (process.env.KIT_TEST_SHOTS) await c3.page.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-2.png') });
   await c3.ctx.close();
 });
+
+test('acc-batch1212 去掉 2 小时窗口合组与板级全部通过横条', { timeout: 60000 }, async t => {
+  const s = hf1205Setup();
+  if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, shell } = s;
+  const now = Date.now(), D = 864e5, H = 36e5;
+  const accCard = (id, since, title, extra = '') => `<article class="card" data-ack="${id}" data-since="${stamp(since)}" data-accept="1" data-accept-fmt="2" data-done-state="done"${extra}>
+    <div class="body"><div class="top"><h2 class="q">${title}</h2>
+    <div class="checks"><div class="crow"><span class="txt"><div class="opts">
+    <div class="opt pick" data-val="通过"><b>通过</b></div><div class="opt" data-val="不通过"><b>不通过</b></div>
+    </div></span></div></div></div></div></article>`;
+  const askedCard = (id, since) => `<article class="card" data-ack="${id}" data-since="${stamp(since)}" data-accept="1" data-asked="1" data-accept-fmt="2">
+    <div class="body"><div class="top"><h2 class="q">你问的问题已有答复</h2>
+    <div class="checks"><div class="crow"><span class="txt"><div class="opts">
+    <div class="opt" data-val="通过"><b>看过了</b></div><div class="opt" data-val="不通过"><b>没答到点上</b></div>
+    </div></span></div></div></div></div></article>`;
+  const dropCard = (id, since) => `<article class="card" data-ack="${id}" data-since="${stamp(since)}" data-accept="1" data-drop="1" data-accept-fmt="2">
+    <div class="body"><div class="top"><h2 class="q">这件建议不做了</h2>
+    <div class="checks"><div class="crow"><span class="txt"><div class="opts">
+    <div class="opt" data-val="同意不做"><b>同意不做</b></div><div class="opt" data-val="接着做"><b>接着做</b></div>
+    </div></span></div></div></div></div></article>`;
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+
+  async function openBoard(cardsHtml) {
+    const html = shell(cardsHtml, [], now);
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 960 } });
+    const page = await ctx.newPage();
+    const errors = [];
+    const posts = [];
+    const answers = {};
+    page.on('pageerror', err => errors.push(err.message));
+    await page.route('**/*', async route => {
+      const u = new URL(route.request().url());
+      if (u.pathname === '/board.html') return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+      if (u.pathname === '/kit.css') return route.fulfill({ status: 200, contentType: 'text/css; charset=utf-8', body: css });
+      if (u.pathname === '/kit.js') return route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: kit });
+      if (u.pathname === '/_answers') return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ answers }) });
+      if (u.pathname === '/_answer') {
+        const body = route.request().postDataJSON();
+        posts.push(body);
+        if (body.clear) delete answers[body.id];
+        else answers[body.id] = { choice: body.choice, note: body.note, ts: body.ts, sub: body.sub };
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ answers }) });
+      }
+      return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+    });
+    await page.goto('http://acc-batch-1212.test/board.html', { waitUntil: 'networkidle' });
+    return { ctx, page, posts, answers, errors };
+  }
+
+  // 1) 同一条线 5 张验收卡，挂出时间分散在 3 天 ⇒ 合成 1 张组卡
+  const c1 = await openBoard([
+    accCard('ask-ab-1', now - 3 * D, 'acc-batch-1212 改动 1'),
+    accCard('ask-ab-2', now - 2 * D - 5 * H, 'acc-batch-1212 改动 2'),
+    accCard('ask-ab-3', now - 2 * D, 'acc-batch-1212 改动 3'),
+    accCard('ask-ab-4', now - 1 * D, 'acc-batch-1212 改动 4'),
+    accCard('ask-ab-5', now - 2 * H, 'acc-batch-1212 改动 5'),
+  ].join('\n'));
+  assert.equal(await c1.page.locator('section.acc-grp').count(), 1);
+  assert.equal(await c1.page.locator('section.acc-grp .acc-grp-t').textContent(), '测试 这批 5 件改动等你验收');
+  assert.equal(await c1.page.locator('section.acc-grp article.card').count(), 5);
+  assert.match(await c1.page.locator('#fsx-host-you .fsx-ht small').textContent(), /5 件验收可一键全过/);
+  assert.deepEqual(c1.errors, []);
+  await c1.ctx.close();
+
+  // 2 & 3) 两条线各 3 张 + 1 张单张 + 1 张回答卡 + 1 张想不做卡 ⇒ 横条显示 7 件；
+  //        先在其中 1 张写补充点「不通过」，再点「全部通过」⇒ POST 共 6 次 choice=通过 带 sub、
+  //        那 1 张保持不通过、回答卡与想不做卡无 POST、横条提示含「你答过的 1 件照你答的」
+  const c2 = await openBoard([
+    accCard('ask-ab-a1', now - 3 * D, '线甲改动 1', ' data-proj-from="线甲"'),
+    accCard('ask-ab-a2', now - 2 * D, '线甲改动 2', ' data-proj-from="线甲"'),
+    accCard('ask-ab-a3', now - 1 * D, '线甲改动 3', ' data-proj-from="线甲"'),
+    accCard('ask-ab-b1', now - 3 * D, '线乙改动 1', ' data-proj-from="线乙"'),
+    accCard('ask-ab-b2', now - 1 * D, '线乙改动 2', ' data-proj-from="线乙"'),
+    accCard('ask-ab-b3', now - 3 * H, '线乙改动 3', ' data-proj-from="线乙"'),
+    accCard('ask-ab-s1', now - 2 * H, '本线单张改动'),
+    askedCard('ask-ab-asked', now - 1 * H),
+    dropCard('ask-ab-drop', now - 1 * H),
+  ].join('\n'));
+  const bar = c2.page.locator('.acc-board-bar');
+  await bar.waitFor({ state: 'visible' });
+  assert.equal(await bar.locator('.acc-board-t').textContent(), '这块板 7 件改动等你验收');
+  assert.match(await c2.page.locator('#fsx-host-you .fsx-ht small').textContent(), /7 件验收可一键全过/);
+  const rejectCard = c2.page.locator('article[data-ack="ask-ab-a2"]');
+  await rejectCard.locator('.ans-note').fill('这一件文案还要再改');
+  await rejectCard.locator('.opt.ans-opt', { hasText: '不通过' }).click();
+  await c2.page.waitForFunction(() => document.querySelector('article[data-ack="ask-ab-a2"] .ans-hint')?.textContent?.includes('已交'));
+  const postsBeforeBatch = c2.posts.length;
+  await bar.locator('.acc-board-all').click();
+  await c2.page.waitForFunction(() => /你答过的 1 件照你答的/.test(document.querySelector('.acc-board-hint')?.textContent || ''));
+  const batchPosts = c2.posts.slice(postsBeforeBatch);
+  assert.equal(batchPosts.length, 6);
+  assert.deepEqual(batchPosts.map(p => p.id).sort(), ['ask-ab-a1', 'ask-ab-a3', 'ask-ab-b1', 'ask-ab-b2', 'ask-ab-b3', 'ask-ab-s1']);
+  for (const p of batchPosts) {
+    assert.equal(p.choice, '通过');
+    assert.ok(p.sub, '批量通过应带 sub');
+  }
+  assert.equal(c2.answers['ask-ab-a2'].choice, '不通过');
+  assert.equal(c2.answers['ask-ab-a2'].note, '这一件文案还要再改');
+  assert.equal(c2.posts.some(p => p.id === 'ask-ab-asked' || p.id === 'ask-ab-drop'), false);
+  assert.match(await bar.locator('.acc-board-hint').textContent(), /已替你逐张点了 6 件通过;你答过的 1 件照你答的/);
+  assert.deepEqual(c2.errors, []);
+  await c2.ctx.close();
+
+  // 4) 只有 3 张可合卡 ⇒ 没有横条（组卡照旧）
+  const c3 = await openBoard([
+    accCard('ask-ab-t1', now - 2 * D, '三张改动 1'),
+    accCard('ask-ab-t2', now - 1 * D, '三张改动 2'),
+    accCard('ask-ab-t3', now - 1 * H, '三张改动 3'),
+  ].join('\n'));
+  assert.equal(await c3.page.locator('section.acc-grp').count(), 1);
+  assert.equal(await c3.page.locator('.acc-board-bar').count(), 0);
+  assert.deepEqual(c3.errors, []);
+  await c3.ctx.close();
+});
+

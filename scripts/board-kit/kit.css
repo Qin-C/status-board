@@ -1254,6 +1254,13 @@ a.accept-ans-v b{font-weight:700}
 .acc-grp-all:hover{filter:brightness(.97)}
 .acc-grp-all:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
 .acc-grp-hint{font-size:12.5px;color:var(--ink-2)}
+/* ⭐ 1212 板级「全部通过」横条(kit.js accBoardBar):与组卡同风格 */
+.acc-board-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:12px 16px;margin:14px 0}
+.acc-board-t{font-size:15px;font-weight:600;color:var(--ink)}
+.acc-board-all{font:inherit;font-size:14px;font-weight:600;color:var(--good);background:var(--good-soft);border:1px solid var(--good);border-radius:10px;padding:7px 18px;cursor:pointer}
+.acc-board-all:hover{filter:brightness(.97)}
+.acc-board-all:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+.acc-board-hint{font-size:12.5px;color:var(--ink-2)}
 
 /* 12-07 板顶机器信息不给他看(负责人 12-07 截图示例-基建板顶:「这个东西是什么意思啊？……感觉和这个板的格格不入」)。
    [data-row-alerts]「待接手 N 件:已 N 小时未更新」是给 AI 线的停滞提醒,wake-lines 照旧读它的 data-why 去叫主人线;
