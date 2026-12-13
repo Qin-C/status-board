@@ -180,6 +180,7 @@ python3 ~/.claude/scripts/board.py selftest            # 全绿才算升好
 | 他提了一件新的事 | `board.py row <板> --new --title "…" --say "…" --eta MM-DD` —— 不用手改 HTML |
 | 某一行有进展 / 要标成等他 | `board.py row <板> --ack <行的 data-ack> --say "最新一句"`（可加 `--status doing\|todo\|blocked\|watch`、`--eta MM-DD`、`--you decide\|do --act "他要做的一句"`） |
 | 一件小修做完了 | `board.py row <板> --ack <行> --review --small --got "现在的结果" --left "无" --see "…"`,并进今天那张小修卡。什么算小修、什么不许标 `--small`,见 `rules/status-board.md`「R2.7」 |
+| 看不出变化的后台改动做完了 | 本线跑过全部测试后自收:`board.py row <板> --ack <行> --self-close --tested "12/12 passed" --sum "修正钩子内部计数偏差"`,不挂验收卡,当天汇总在「你交代的」顶部(每条可点「重开」退回在做并通知本线)。须同时满足:可核测试数字(`N/N`/`N passed`/`自检 N/N`/`全过`+数字)、非他问的问题行、无界面/页面/截图类线索(无 `--img`/`--url` 及可见词)、现状不含「等你验收」;否则硬拒改用 `--review`。例:能自收——钩子内部计数修正;不能自收——方案页刷新行为(须挂验收卡) |
 | 一件做完了 | 交他验收:`board.py row <板> --ack <行> --review --q "导出记录现在包含筛选条件，请验收" --got "导出文件首行显示本次筛选条件" --left "无" --see "下载导出文件，打开后看首行"`(可加 `--todo` / `--url … --check …` / `--img`;几行一起 `--ack r1,r2`)。他已在别处点过通过 ⇒ `--covered-by <卡号\|行号> --sum "一句人话"`。尚有剩余就用 `--left` 如实写,标题标「部分完成」。验收卡 `--q` 写成果结论，回答卡标题取 `--answer` 第一句的结论（三格回答卡用 `--fixed`），决策卡 `ask --q` 写待拍板的问题。卡面怎么写、哪些写法拒写,见 `rules/status-board.md`「R2.7」。已通过验收时可用 `answer --done --row <行> --sum …` 收行 |
 | 一件不打算做了 | `board.py row <板> --ack <行>[,r2] --drop "为什么不做"`:挂卡让他点,卡标题机器写成「X 不做了,同意吗?」(⛔ 别自己把行标掉) |
 | 机器拉进来的重复行 | `board.py row <板> --ack <ntc- 开头的行> --dup-of <同一件的行>`(他交代的 r 开头行用 `--drop`) |

@@ -1077,6 +1077,81 @@
       (r.querySelector('.txt') || r).appendChild(tg);
     });
   }
+  // 12-13 看不出变化的后台改动自收汇总:「你交代的」区顶部当天一行「今天线自己收了 N 件后台改动」,
+  // 点开逐条列 事名 · 一句做了什么 · 测试证据 · 时间;每条旁「重开」复用 POST /_answer(selfclose-<行号>)投知会。
+  // 只算当天;没有就不显示。这里折叠的是汇总清单,不是卡,卡和验收卡的样子一点不动。
+  function paintSelfClose(rows) {
+    Array.prototype.forEach.call(document.querySelectorAll('.rselfclose'), function (x) { x.remove(); });
+    var zc = document.getElementById(['zone-', '你交代的'].join('')), ymd = localYMD();
+    if (!zc || !zc.parentNode) return;
+    var hit = rows.filter(function (r) {
+      return r.getAttribute('data-status') === 'done' && (r.getAttribute('data-selfclosed') || '').slice(0, 10) === ymd;
+    });
+    if (!hit.length) return;
+    hit = hit.map(function (r, i) { return { r: r, i: i, t: r.getAttribute('data-selfclosed') || '' }; })
+      .sort(function (a, b) { return a.t < b.t ? 1 : a.t > b.t ? -1 : a.i - b.i; });
+    var det = document.createElement('details'); det.classList.add('rselfclose');
+    var sum = document.createElement('summary'); sum.classList.add('rselfclose-sum');
+    sum.textContent = '今天线自己收了 ' + hit.length + ' 件后台改动';
+    det.appendChild(sum);
+    var list = document.createElement('div'); list.classList.add('rselfclose-list');
+    hit.forEach(function (x) {
+      var r = x.r, ack = r.getAttribute('data-ack') || '';
+      var name = (r.getAttribute('data-name') || rowTitleText(r) || ack || '(未命名)').trim();
+      var resEl = r.querySelector('.res');
+      var what = (r.getAttribute('data-sum') || (resEl ? resEl.textContent : '') || '').replace(/\s+/g, ' ').trim();
+      var tested = (r.getAttribute('data-selfclose-tested') || '').replace(/\s+/g, ' ').trim();
+      var hhmm = String(x.t).slice(11, 16);
+      var item = document.createElement('div'); item.classList.add('rselfclose-item');
+      var meta = document.createElement('span'); meta.classList.add('rselfclose-meta');
+      var sName = document.createElement('strong'); sName.classList.add('rselfclose-name'); sName.textContent = name;
+      meta.appendChild(sName);
+      if (what) {
+        var sWhat = document.createElement('span'); sWhat.classList.add('rselfclose-what'); sWhat.textContent = ' · ' + what;
+        meta.appendChild(sWhat);
+      }
+      if (tested) {
+        var sTest = document.createElement('span'); sTest.classList.add('rselfclose-tested'); sTest.textContent = ' · ' + tested;
+        meta.appendChild(sTest);
+      }
+      if (hhmm) {
+        var sTime = document.createElement('span'); sTime.classList.add('rselfclose-time'); sTime.textContent = ' · ' + hhmm;
+        meta.appendChild(sTime);
+      }
+      item.appendChild(meta);
+      var btn = document.createElement('button'); btn.type = 'button'; btn.classList.add('rselfclose-reopen');
+      var ansKey = 'selfclose-' + ack;
+      var existing = ANS && ANS[ansKey];
+      if (existing && !existing.copied && existing.choice === '重开') {
+        btn.textContent = '已重开 · 已通知这条线'; btn.disabled = true; btn.classList.add('rselfclose-reopened');
+      } else {
+        btn.textContent = '重开';
+        btn.title = '点了把这一行退回在做，并通知这条线';
+      }
+      (function (b, k, qTitle) {
+        b.addEventListener('click', function (ev) {
+          ev.preventDefault(); ev.stopPropagation();
+          if (!ack) return;
+          b.disabled = true;
+          var ts = ansNow();
+          ansPost({ id: k, q: qTitle, choice: '重开', note: '', ts: ts, sub: ts }).then(function (map) {
+            if (map && map[k]) {
+              if (ANS) ANS[k] = map[k];
+              b.textContent = '已重开 · 已通知这条线';
+              b.classList.add('rselfclose-reopened');
+            } else {
+              b.disabled = false;
+              b.title = ANS_FAIL;
+            }
+          });
+        });
+      })(btn, ansKey, name);
+      item.appendChild(btn);
+      list.appendChild(item);
+    });
+    det.appendChild(list);
+    zc.parentNode.insertBefore(det, zc.nextSibling);
+  }
   function paintRowTrack() { try {
     var rows = [];
     Array.prototype.forEach.call(document.querySelectorAll('.crow[data-status]'), function (r) {
@@ -1092,6 +1167,7 @@
     });
     paintRowAfter(rows);
     paintRowChat(rows);
+    paintSelfClose(rows);
     Array.prototype.forEach.call(document.querySelectorAll('.rtoday'), function (x) { x.remove(); });
     var zc = document.getElementById(['zone-', '你交代的'].join('')), ymd = localYMD();
     var hit = rows.filter(function (r) { return (r.getAttribute('data-upd') || '').slice(0, 10) === ymd; });

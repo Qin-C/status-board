@@ -1247,6 +1247,14 @@ _SOFT_WRITE_CLASS = {
     "row-after-conflict": ("hard", "--after 与 --no-after 互斥"),
     "chat-conflict": ("hard", "--chat 参数互斥"),
     "covered-by-conflict": ("hard", "--covered-by 与其他模式互斥"),
+    "self-close-conflict": ("hard", "--self-close 与其他模式互斥"),
+    "self-close-summary": ("hard", "--self-close 必须带 --sum 一句做了什么"),
+    "self-close-tested": ("hard", "--self-close 必须带可核的测试结果 --tested"),
+    "self-close-asked": ("hard", "负责人亲自问的问题行不能自收，须挂回答卡"),
+    "self-close-visible": ("hard", "带界面/页面/截图类线索的行不能自收，须挂验收卡"),
+    "self-close-waiting": ("hard", "现状含「等你验收」的行不能自收，须挂验收卡"),
+    "self-close-row": ("hard", "--self-close 目标行须存在、未做完且未挂验收卡"),
+    "self-close-tested-only": ("hard", "--tested 仅和 --self-close 同用"),
     "review-part-conflict": ("hard", "验收分栏参数互斥"),
     "state-left-conflict": ("remind", "带了 --left，已自动按 --state partial 写入"),
     "tried-conflict": ("hard", "--tried 与 --untried 互斥"),
@@ -9361,7 +9369,7 @@ BOARD_PROSE_ARGS_OK = {   # 放过的参数 ⇒ 为什么
             "--one-decision": "合写理由，仅记写卡日志"},
     "row": {"path": "板文件", "--check-only": "只校验的开关", "--review": "开关", "--small": "开关", "--asked": "开关", "--origin": "谁提的:you / line:线名 / machine(_origin_arg 校验)", "--new": "开关", "--no-after": "开关", "--no-you": "开关",
             "--no-touch": "开关", "--no-chat": "开关", "--handed-to": "经接手板的行号核对", "--url": "验收入口网址", "--img": "本来就是本地图片路径", "--ack": "行号", "--after": "行号",
-            "--dup-of": "行号", "--merge-into": "行号", "--unmerge": "行号", "--merge-evidence": "逐行合并对应证据，仅用于核对，不上板", "--covered-by": "卡号 / 行号", "--src": "四选一", "--status": "枚举", "--you": "枚举", "--state": "三选一", "--eta": "日子",
+            "--dup-of": "行号", "--merge-into": "行号", "--unmerge": "行号", "--merge-evidence": "逐行合并对应证据，仅用于核对，不上板", "--covered-by": "卡号 / 行号", "--self-close": "开关", "--tested": "可核的测试结果，仅用于自收核验", "--src": "四选一", "--status": "枚举", "--you": "枚举", "--state": "三选一", "--eta": "日子",
             "--replaces": "旧卡号，仅用于定位旧卡",
             "--live": "现场读回的证据，允许版本号、提交和线上地址",
             "--other-half": "由验收逻辑拆开检查:done 查卡面文字、row 查编号、none 不上板",
@@ -13959,7 +13967,8 @@ def cmd_wake_lines(dry=False, sess_dir=None, now=None):
     stages = [
         ("answers", lambda: _wake_lines_answers(dry=dry, sess_dir=sess_dir, now=now, deadline=deadline)),
         ("accept-retry", lambda: (_accept_pending_retry(now=now, sess_dir=sess_dir, dry=dry, deadline=deadline),
-                                  _accept_line_rejects(_wake_board_map(), now=now, dry=dry, deadline=deadline))),
+                                  _accept_line_rejects(_wake_board_map(), now=now, dry=dry, deadline=deadline),
+                                  _selfclose_reopens(_wake_board_map(), now=now, dry=dry, deadline=deadline))),
         ("chase", chase),
         ("ontime", lambda: _wake_ontime(dry=dry, sess_dir=sess_dir, now=now, deadline=deadline)),   # 1208 答应的钟点(见 _wake_ontime)
         ("maintenance", lambda: None if dry else _wake_maintenance(now, deadline)),
@@ -15422,6 +15431,8 @@ def _row_is_accepted_done(tag, body):
     f = _row_facts(tag, body)
     if f.get("open"):
         return False
+    if _card_attr(tag, "data-selfclosed"):
+        return True
     import html as _h
     s = _h.unescape(str(_card_attr(tag, "data-sum") or "")).strip()
     res = _h.unescape(str(f.get("res") or "")).strip()
@@ -15430,8 +15441,61 @@ def _row_is_accepted_done(tag, body):
     return any(w in res for w in ("验收通过", "同意不做", "不用再验"))
 
 
+# 12-13 看不出变化的后台改动自收（负责人 12-13 14:17 授权状态板线结合改造定）
+# 否过什么、为什么：
+#   - 否过「不设可见词表、全凭作者自觉」：作者容易把改首屏/改按钮/改显示逻辑的小改动也当成后台改动自收，负责人看不到变化就没法把关；
+#   - 否过「用大模型语义判断是否可见」：写板门控必须确定、离线、零耗时、可单测复现；
+#   - 否过「把『通过』『跑过』当测试证据」：空话不可核，必须带具体数字的通过结果（N/N、N passed、自检 N/N、全过+数字），且不能含失败项。
+_SELFCLOSE_VISIBLE_WORDS = ("界面", "页面", "按钮", "卡面", "显示", "样式", "首屏", "截图", "点开")
+_SELFCLOSE_FAIL_RE = re.compile(r"(?:[1-9]\d*\s*(?:failed|fail|error|errors)|(?:失败|未过|没过|报错)\s*[1-9]\d*)", re.I)
+_SELFCLOSE_RATIO_RE = re.compile(r"(?:自检\s*)?(\d+)\s*/\s*(\d+)")
+_SELFCLOSE_PASSED_RE = re.compile(r"\b([1-9]\d*)\s*passed\b", re.I)
+_SELFCLOSE_ALLPASS_RE = re.compile(r"(?:全过[^\d\n]{0,6}([1-9]\d*)|([1-9]\d*)[^\d\n]{0,6}全过)")
+_SELFCLOSE_MARKUP_CLUE_RE = re.compile(r'(?:<img\b|\bclass="[^"]*\bdeep\b|\bdata-url\s*=|\bdata-img\s*=)', re.I)
+
+
+def _selfclose_tested_ok(tested):
+    """检查 --tested 是否包含可核的测试通过结果（N/N 且分子==分母>0、N passed、自检 N/N、全过+数字），且无失败项。"""
+    s = str(tested or "").strip()
+    if not s or _SELFCLOSE_FAIL_RE.search(s):
+        return False
+    for m in _SELFCLOSE_RATIO_RE.finditer(s):
+        num, den = int(m.group(1)), int(m.group(2))
+        if den > 0 and num == den:
+            return True
+    if _SELFCLOSE_PASSED_RE.search(s):
+        return True
+    if _SELFCLOSE_ALLPASS_RE.search(s):
+        return True
+    return False
+
+
+def _selfclose_visible_clue(tag, body, *, say=None, summary=None, name=None, url=None, imgs=None):
+    """检查该行或本次命令是否含界面/页面/截图类线索；命中返回具体说明，否则返回 None。"""
+    if imgs:
+        return "带了 --img 截图"
+    if str(url or "").strip():
+        return "带了 --url 页面入口"
+    if _SELFCLOSE_MARKUP_CLUE_RE.search(tag + body):
+        return "行内带有图片或页面入口标记"
+    import html as _h
+    facts = _row_facts(tag, body)
+    fields = [
+        ("标题", _h.unescape(facts.get("title") or "")),
+        ("事名", _h.unescape(str(name if name is not None else (_card_attr(tag, "data-name") or "")))),
+        ("现状", _h.unescape(facts.get("why") or "")),
+        ("新现状", str(say or "")),
+        ("总结", str(summary or "")),
+    ]
+    for label, text in fields:
+        for w in _SELFCLOSE_VISIBLE_WORDS:
+            if w in text:
+                return "%s含可见线索词「%s」" % (label, w)
+    return None
+
+
 def _row_done_gate_problem(tag, body, *, new_say=None, done_via=None, path=None, ack=None):
-    if done_via == "line_accept":
+    if done_via in ("line_accept", "self_close"):
         return None
     # 12-12 AI Harness #171a:他已点验收通过的 done 行(r1211-884e)再补 --say / --checked / 回写结果,不是重新标 done ⇒ 不过这道闸。
     if not _row_facts(tag, body).get("open") and _row_is_accepted_done(tag, body):
@@ -15573,7 +15637,7 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
         _auto_ntc_rec = (done_via is None and str(ack or "").startswith("ntc-") and bool(attr("data-recovered-at"))
                          and not _DONE_WAIT_ACCEPT_RE.search(str(say or "")))
         _ntc_done_ok = (done_via == "ntc_done" and str(ack or "").startswith("ntc-"))
-        if done_via not in ("dup_of", "handed_to", "notice_recovered", "line_accept") and not _auto_ntc_rec and not _ntc_done_ok:
+        if done_via not in ("dup_of", "handed_to", "notice_recovered", "line_accept", "self_close") and not _auto_ntc_rec and not _ntc_done_ok:
             _dg = _row_done_gate_problem(tag, body, new_say=say, done_via=done_via, path=path_hint, ack=ack)
             if _dg:
                 raise ValueError(_dg)
@@ -15608,6 +15672,9 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
         if old_st == "done" and attr("data-sum"):
             tag2 = _attr_set(tag2, "data-sum", None)
             notes.append("拿掉了做完时的总结「%s」(它说的是做完)" % _clause(attr("data-sum"), 30))
+        for _sc_attr in ("data-selfclosed", "data-selfclose-tested"):
+            if attr(_sc_attr):
+                tag2 = _attr_set(tag2, _sc_attr, None)
         if say:
             why_html = '<span class="why">%s</span>' % _esc(say)
             notes.append("现状:%s" % _clause(re.sub(r"^现状\s*[:：]\s*", "", say), 40))     # 1203 分栏写的现状自带「现状:」,回执别印两遍
@@ -23133,7 +23200,7 @@ def _wake_board_map(adir=None):
             raw = open(_answers_file(page, adir), encoding="utf-8").read()
         except OSError:
             continue
-        if '"acc-' in raw:
+        if '"acc-' in raw or '"selfclose-' in raw:
             out[page] = f
     return out
 
@@ -23182,6 +23249,52 @@ def _accept_line_rejects(boards, now=None, dry=False, *, deadline=None):
                          % (code, owner, _clause(title, 40), (":「%s」" % _clause(note, 80)) if note else ""),
                          frm="状态板(机器:他打回了线验收)")
             _board_write_event(bpath, "accept-reject", [], event="accept-line-reject", row=row, by=by)
+            n += 1
+    return n
+
+
+def _selfclose_reopens(boards, now=None, dry=False, *, deadline=None):
+    """他在「今天线自己收了 N 件后台改动」里点了「重开」(页面记成回答 selfclose-<行号>)⇒ 行退回在做、清自收属性并投知会给那条线。
+    返回处理了几条。⛔ 不抛(叫醒循环里跑)。"""
+    n = 0
+    for bname, bpath in boards.items():
+        if _wake_time_left(deadline) <= 0:
+            break
+        try:
+            recs = _answers_raw(bname) or {}
+        except (OSError, ValueError):
+            continue
+        todo = [(k, r) for k, r in recs.items() if k.startswith("selfclose-") and isinstance(r, dict) and not r.get("copied")
+                and str(r.get("choice") or "") in ("重开", "不通过", "打回")]
+        for key, rec in todo:
+            row = key[len("selfclose-"):]
+            if dry:
+                n += 1
+                continue
+            try:
+                with _locked_machine_board(bpath, "selfclose-reopen") as fh:
+                    src = _board_read(fh)
+                    ra, rb, rz = _row_span(src, row)
+                    tag = src[ra:rb]
+                    if not _card_attr(tag, "data-selfclosed"):
+                        continue
+                    facts = _row_facts(tag, src[rb:rz])
+                    title = _html_unescape_attr(_card_attr(tag, "data-name") or facts.get("title") or row)
+                    note = str(rec.get("note") or "").strip()
+                    say = "你 %s 撤回了后台自收并重开%s，已退回在做，改完请走 --review 挂验收卡" % (_ans_when(rec.get("ts")), (":" + note) if note else "")
+                    out, _ch = _row_apply(src, row, say=say, status="doing", eta=datetime.date.today().strftime("%m-%d"))
+                    _board_replace(fh, _maintenance_genhash(src, out, mtime=os.fstat(fh.fileno()).st_mtime))
+            except (OSError, ValueError, BlockingIOError, SystemExit):
+                continue
+            _answers_mark([dict(kind="page", page=bname, id=key, ts=str(rec.get("ts") or ""), machine=True)],
+                          datetime.datetime.now(datetime.timezone.utc).isoformat())
+            owner = Path(bname).stem
+            code = hashlib.sha1(("%s|%s|%s" % (bname, key, rec.get("ts"))).encode()).hexdigest()[:4]
+            _chase_inbox(owner, "要你做#" + code,
+                         "【要你做#%s】发给 %s:负责人撤回了「%s」的后台自收并点重开%s。这一行已退回在做，改完请走 row --review 挂验收卡。"
+                         % (code, owner, _clause(title, 40), (":「%s」" % _clause(note, 80)) if note else ""),
+                         frm="状态板(机器:撤回后台自收)")
+            _board_write_event(bpath, "selfclose-reopen", [], event="selfclose-reopen", row=row)
             n += 1
     return n
 
@@ -23286,7 +23399,7 @@ def _row_machine_delivery(a):
     """只识别报警入板、固定定时回填和两个发出故障行的入口。"""
     say = str(getattr(a, "say", None) or "")
     if not say or any(getattr(a, k, None) for k in
-                      ("review", "drop", "covered_by", "merge_into", "unmerge", "dup_of")):
+                      ("review", "drop", "covered_by", "self_close", "merge_into", "unmerge", "dup_of")):
         return None
     ack = str(getattr(a, "ack", None) or "")
     status, new = getattr(a, "status", None), getattr(a, "new", False)
@@ -23320,7 +23433,7 @@ def _row_halfdone(a, fact, *, machine_delivery=None):
     eta = getattr(a, "eta", None)
     status = getattr(a, "status", None) or f.get("st") or "todo"
     reviewing = bool(getattr(a, "review", False) or getattr(a, "drop", None))
-    finished = status == "done" or bool(getattr(a, "covered_by", None)) or (
+    finished = status == "done" or bool(getattr(a, "covered_by", None)) or bool(getattr(a, "self_close", False)) or (
         reviewing and getattr(a, "state", None) != "partial"
         and str(getattr(a, "left", None) or "").strip() in ("", "无"))
     wait_for = getattr(a, "wait_for", None) or f.get("wait_for") or ""
@@ -24830,9 +24943,9 @@ def cmd_row(a):
     if _review and (getattr(a, 'new', False) or a.status == 'done'):
         checks.add("review-open-row", '--review 只用于已有未完成行,不能与 --new / --status done 同用\n  ⇒ 什么都没写。')
     _imgs_arg = [x for x in (getattr(a, 'img', None) or []) if str(x or '').strip()]
-    if _imgs_arg and not _review:
+    if _imgs_arg and not _review and not getattr(a, "self_close", False):
         checks.add("image-review", '--img 只和 --review 一起用(验收卡上放图);普通卡放图用 `board.py ask … --img <图>`\n  ⇒ 什么都没写。')
-    _img_err, _imgs = _card_imgs_prepare(_imgs_arg, report=checks.add)
+    _img_err, _imgs = (None, []) if (getattr(a, "self_close", False) and _imgs_arg) else _card_imgs_prepare(_imgs_arg, report=checks.add)
     if _review and not _imgs_arg and _review_pdf_url(_url):
         _img_err, _imgs = _review_pdf_preview(_url)
         if _img_err:
@@ -24847,6 +24960,27 @@ def cmd_row(a):
     if _review and _review_entry(_url)[0] == 'deep' and _deep_local(str(_url).strip()) is None:
         checks.add("review-page-missing", '--url 指的方案页在本机找不到对应文件(%s)—— 先 `board.py publish <源文件>` 拿到地址再挂,否则他点开是 404。\n  ⇒ 什么都没写。' % str(_url)[:100])
     _cov = [x.strip() for x in str(supplied_cover or '').split(',') if x.strip()]
+    _self_close = bool(getattr(a, "self_close", False))
+    _tested = getattr(a, "tested", None)
+    _sc_sum, _sc_tested = "", ""
+    if _tested is not None and not _self_close:
+        checks.add("self-close-tested-only", "--tested 仅和 --self-close 同用。\n  ⇒ 什么都没写。")
+    if _self_close:
+        import shlex as _shx_sc
+        _sc_review_cmd = (
+            "python3 ~/.claude/scripts/board.py row %s --ack %s --review "
+            '--q "做了什么，请验收" --got "现在的结果" --left "无" --see "在哪看到什么变化"'
+            % (_shx_sc.quote(str(a.path or "<板>")), _shx_sc.quote(str(a.ack or "<行>")))
+        )
+        if _review or getattr(a, 'new', False) or a.status or supplied_cover is not None or _drop is not None or (a.ack and ',' in str(a.ack)):
+            checks.add("self-close-conflict", "--self-close 只用于一行已有的没做完的行，不和 --review / --new / --status / --covered-by / --drop / 多行 --ack 同用。\n  ⇒ 什么都没写。")
+        if not str(getattr(a, 'sum', None) or '').strip():
+            checks.add("self-close-summary", '缺 --sum。--self-close 必须带 --sum「一句做了什么」。\n  ⇒ 什么都没写。')
+            checks.holes["sum"] = "<填一句做了什么>"
+        if not _selfclose_tested_ok(_tested):
+            checks.add("self-close-tested",
+                       "条件 a 不满足：--tested 须含可核的测试通过结果（形如 N/N、N passed、自检 N/N、全过+数字，且无失败项），空话不放行。"
+                       "请补实测结果或改用 --review 挂验收卡：%s\n  ⇒ 什么都没写。" % _sc_review_cmd)
     if supplied_cover is not None:
         # 1114 凌晨(示例-选品 #d4b8):他已经在别的卡 / 别的行点过通过的事,再挂一张卡让他点一遍 = 白花他的注意力(ask-8d3f00ad:「要我验收通过什么东西啊?」)
         if not _cov:
@@ -25089,6 +25223,55 @@ def cmd_row(a):
                 if not summary.startswith("不做了"):
                     a.sum = "不做了:" + summary
             a.say = '不用再验:' + ';'.join(_cites) + ('。' + a.say.strip() if str(a.say or '').strip() else '')
+    if _self_close:
+        import html as _h_sc
+        import shlex as _shx_sc2
+        _sc_review_cmd2 = (
+            "python3 ~/.claude/scripts/board.py row %s --ack %s --review "
+            '--q "做了什么，请验收" --got "现在的结果" --left "无" --see "在哪看到什么变化"'
+            % (_shx_sc2.quote(str(p or "<板>")), _shx_sc2.quote(str(a.ack or "<行>")))
+        )
+        try:
+            _sa, _sb, _sz = _row_span(s, a.ack)
+        except ValueError as e:
+            checks.add("self-close-row", str(e))
+        else:
+            _stag, _sbody = s[_sa:_sb], s[_sb:_sz]
+            _sfact = _row_facts(_stag, _sbody)
+            if not _sfact.get("open"):
+                checks.add("self-close-row", "行 %s 已经做完了，无需再用 --self-close 收行。\n  ⇒ 什么都没写。" % a.ack)
+            for _cc in [c.group(0) for c in _yours_cards(s)]:
+                _ch = _cc.split('>', 1)[0]
+                _car = re.search(r'\bdata-accept-rows="([^"]*)"', _ch)
+                if re.search(r'\bdata-accept="1"', _ch) and (('href="#row-%s"' % a.ack) in _cc or (_car and a.ack in _car.group(1).split())):
+                    card_ack = _card_attr(_ch, "data-ack") or "<填验收卡号>"
+                    checks.add("self-close-row",
+                               "行 %s 还挂着验收卡（%s），不能直接 --self-close；请先处理该验收卡或改用 --review。\n  ⇒ 什么都没写。"
+                               % (a.ack, card_ack))
+                    break
+            if _card_attr(_stag, "data-asked") == "1" or _asked_arg:
+                checks.add("self-close-asked",
+                           "条件 b 不满足：行 %s 是他亲自问的问题行，问题行须挂回答卡，不能 --self-close。"
+                           "请改用 --review --asked：%s\n  ⇒ 什么都没写。" % (a.ack, _sc_review_cmd2))
+            _vclue = _selfclose_visible_clue(
+                _stag, _sbody, say=a.say, summary=getattr(a, "sum", None),
+                name=_name, url=_url, imgs=_imgs_arg or _imgs,
+            )
+            if _vclue:
+                checks.add("self-close-visible",
+                           "条件 c 不满足：行 %s 含界面/页面/截图类线索（%s），看不出变化的后台改动才可自收。"
+                           "请改用 --review 挂验收卡：%s\n  ⇒ 什么都没写。" % (a.ack, _vclue, _sc_review_cmd2))
+            _sc_old_why = _h_sc.unescape(_sfact.get("why") or "")
+            _sc_wait_m = _DONE_WAIT_ACCEPT_RE.search(_sc_old_why) or _DONE_WAIT_ACCEPT_RE.search(str(a.say or ""))
+            if _sc_wait_m:
+                checks.add("self-close-waiting",
+                           "条件 d 不满足：行 %s 现状含「%s」，不能 --self-close。"
+                           "请改用 --review 挂验收卡：%s\n  ⇒ 什么都没写。" % (a.ack, _sc_wait_m.group(0), _sc_review_cmd2))
+            if not checks.items:
+                a.status, a._selftest_done = 'done', True
+                _sc_sum = re.sub(r"\s+", " ", str(getattr(a, "sum", None) or "")).strip()
+                _sc_tested = re.sub(r"\s+", " ", str(_tested or "")).strip()
+                a.say = "自收:" + _sc_sum + "（测试:" + _sc_tested + "）" + ("。" + a.say.strip() if str(a.say or "").strip() else "")
     if _review:
         if _new:
             _half_texts.append(_title)
@@ -25222,7 +25405,7 @@ def cmd_row(a):
             push_why = getattr(a, "push_why", None)
             clock_only = (getattr(a, "_eta_at", None) and old_fact and a.eta == old_fact.get("eta_raw")
                           or getattr(a, "on_time", None) is not None)
-            _row_dv = _cov_via if _cov else ("ntc_done" if _ntc_direct_done else ("status_done" if a.status == "done" else None))
+            _row_dv = "self_close" if _self_close else (_cov_via if _cov else ("ntc_done" if _ntc_direct_done else ("status_done" if a.status == "done" else None)))
             out, notes = _row_apply(row_src, a.ack, strict_you=True, summary=getattr(a, "sum", None), need_sum=True, say=row_say, status=a.status, eta=a.eta, you=a.you, act=a.act,
                                     wait_for=a.wait_for, no_you=a.no_you, after=_after, no_after=_no_after,
                                     need_wait=True, path_hint=p, chase=getattr(a, "chase", None), push_why=None if clock_only else push_why,
@@ -25347,6 +25530,11 @@ def cmd_row(a):
             out = _board_text_attr(out, a.ack, name=_row_col_one(_name))
         if reason := getattr(a, "push_why", None):
             out = _board_text_attr(out, a.ack, eta_reason=reason)
+        if _self_close:
+            _sc_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+            _sca, _scb, _scz = _row_span(out, a.ack)
+            out = out[:_sca] + _attr_set(_attr_set(out[_sca:_scb], "data-selfclosed", _sc_iso), "data-selfclose-tested", _sc_tested) + out[_scb:]
+            notes.append("后台改动自收（测试:%s），不挂验收卡" % _sc_tested)
         if _asked_arg:                                   # 1117 你问的:行上记 data-asked="1"(--new 新行 / 已有行补标 / 送回答时顺手标)
             _qa, _qb, _qz = _row_span(out, a.ack)
             out = out[:_qa] + _attr_set(out[_qa:_qb], "data-asked", "1") + out[_qb:]
@@ -25508,6 +25696,8 @@ def cmd_row(a):
     _owe_append(_owe_ev)
     for _ow in _owe_say:
         print("  " + _ow)
+    if _self_close:
+        _board_write_event(p, "row", [], event="selfclose", row=a.ack, tested=_sc_tested, summary=_sc_sum)
     if _review and _drop is None and not _small:
         _same_board_card_hints(p, s, out, "row")
     if _answer_card and len(_because) > 400:
@@ -52596,6 +52786,10 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_rowc.add_argument("--unmerge", help="撤回一行合并，搬回它的原状态和原现状")
     p_rowc.add_argument("--covered-by", dest="covered_by", default=None,
                         help="他已经点过通过的卡号 / 行号，或别板已收的收掉类卡号(别板可加 <板文件名>: 前缀，逗号分隔)⇒ 这一行引用那次点击直接收,不再挂卡;要带 --sum")
+    p_rowc.add_argument("--self-close", dest="self_close", action="store_true",
+                        help="他看不出变化的后台改动:跑过全部测试后由本线自己收，不挂验收卡（必带 --tested 可核测试结果和 --sum 一句做了什么）")
+    p_rowc.add_argument("--tested", default=None,
+                        help="和 --self-close 同用:可核的测试结果（形如 N/N、N passed、自检 N/N、全过+数字），空话硬拒")
     p_rowc.add_argument("--check", help="有 --url 时必填:去哪看、看到什么算对(出在入口按钮旁)")
     p_rowc.add_argument("--img", action="append", default=[],
                         help='和 --review 一起用:验收卡上放本地截图，可写 --img "说明|/路径.png"，最多 4 张。'

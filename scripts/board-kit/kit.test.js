@@ -2648,3 +2648,75 @@ test('大卡七段长正文逐段全文直显', async t => {
   assert.deepEqual(await visible.allInnerTexts(), texts);
   assert.equal(await visible.evaluateAll(nodes => nodes.every(el => el.scrollHeight <= el.clientHeight + 1)), true);
 });
+
+test('selfclose1213 当天后台自收汇总行展开与重开发出知会请求', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now();
+  const dNow = new Date(now);
+  const pad = n => ('0' + n).slice(-2);
+  const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const todayIso1 = `${ymd(dNow)}T14:20:00+08:00`;
+  const todayIso2 = `${ymd(dNow)}T10:05:00+08:00`;
+  const yestIso = `${ymd(new Date(now - 864e5))}T19:30:00+08:00`;
+  const mkRow = (ack, name, sum, tested, scIso) =>
+    `<div class="crow" data-status="done" data-ack="${ack}" data-eta="${md(now)}" data-name="${name}" data-sum="${sum}" data-selfclosed="${scIso}" data-selfclose-tested="${tested}">` +
+    `<span class="mk"></span><span class="txt"><b>${name}</b><span class="res">自收:${sum}</span></span></div>`;
+  const rows = [
+    mkRow('r-sc-1', '钩子计数修正', '修正钩子内部重复累加', '12/12 passed', todayIso1),
+    mkRow('r-sc-2', '日志清理加速', '改用增量截断减少 IO', '自检 8/8', todayIso2),
+    mkRow('r-sc-old', '昨日后台整理', '清理过期缓存键', '5/5', yestIso),
+  ];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 900, height: 1400 } });
+  const errors = [], posted = [];
+  page.on('pageerror', e => errors.push(String(e)));
+  await page.route('**/*', route => {
+    const req = route.request(), { pathname } = new URL(req.url());
+    if (pathname === '/selfclose1213.html') return route.fulfill({ contentType: 'text/html', body: shell('', rows, now) });
+    if (pathname === '/selfclose1213-empty.html') return route.fulfill({ contentType: 'text/html', body: shell('', [rows[2]], now) });
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_answer' && req.method() === 'POST') {
+      const b = JSON.parse(req.postData() || '{}'); posted.push(b);
+      return route.fulfill({ json: { answers: { [b.id]: { choice: b.choice, note: b.note, ts: b.ts, sub: b.sub } } } });
+    }
+    if (pathname === '/_answers') return route.fulfill({ json: { answers: {} } });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://selfclose1213.test/selfclose1213.html');
+  const bar = page.locator('.rselfclose');
+  await bar.waitFor({ state: 'attached' });
+  // 首屏折叠账本时展开账本以便点击
+  await page.evaluate(() => {
+    const l = document.querySelector('.fsx-ledger');
+    if (l) l.open = true;
+  });
+  assert.equal(await bar.locator('summary').textContent(), '今天线自己收了 2 件后台改动');
+  assert.equal(await bar.evaluate(el => el.open), false, '汇总行默认折叠');
+  await bar.locator('summary').click();
+  assert.equal(await bar.evaluate(el => el.open), true, '点开后展开');
+  const items = bar.locator('.rselfclose-item');
+  assert.equal(await items.count(), 2, '只算当天 2 条，昨日不计入');
+  const firstText = await items.nth(0).textContent();
+  assert.match(firstText, /钩子计数修正/);
+  assert.match(firstText, /修正钩子内部重复累加/);
+  assert.match(firstText, /12\/12 passed/);
+  assert.match(firstText, /14:20/);
+  const resp = page.waitForResponse(r => new URL(r.url()).pathname === '/_answer');
+  await items.nth(0).locator('.rselfclose-reopen').click();
+  await resp;
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].page, 'selfclose1213.html');
+  assert.equal(posted[0].id, 'selfclose-r-sc-1');
+  assert.equal(posted[0].choice, '重开');
+  assert.ok(posted[0].sub, '重开应带 sub 触发通知');
+  assert.equal(await items.nth(0).locator('.rselfclose-reopen').textContent(), '已重开 · 已通知这条线');
+  assert.equal(await items.nth(0).locator('.rselfclose-reopen').isDisabled(), true);
+
+  await page.goto('https://selfclose1213.test/selfclose1213-empty.html');
+  await page.waitForTimeout(150);
+  assert.equal(await page.locator('.rselfclose').count(), 0, '无当天自收记录时不显示汇总行');
+  assert.deepEqual(errors, []);
+});

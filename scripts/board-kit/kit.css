@@ -913,6 +913,22 @@ a.autolink.plan-btn:hover{filter:brightness(1.1)}
 .rtoday-i:hover,.rtoday-more:hover{border-color:var(--signal);color:var(--signal)}
 .rtoday-i[hidden]{display:none}
 .rtoday-more{border-style:dashed;color:var(--ink-3)}
+/* 12-13 「你交代的」区顶部当天后台改动自收汇总行 */
+.rselfclose{margin:8px 0 4px;padding:7px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);font-size:12.5px;color:var(--ink-2);min-width:0}
+.rselfclose-sum{cursor:pointer;font-weight:600;color:var(--ink);list-style:none}
+.rselfclose-sum::-webkit-details-marker{display:none}
+.rselfclose-sum::before{content:"▸ ";color:var(--ink-3)}
+.rselfclose[open] .rselfclose-sum::before{content:"▾ "}
+.rselfclose-list{margin-top:8px;display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line-soft);padding-top:8px}
+.rselfclose-item{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.rselfclose-meta{min-width:0;overflow-wrap:anywhere;line-height:1.5}
+.rselfclose-name{color:var(--ink);font-weight:600}
+.rselfclose-what{color:var(--ink-2)}
+.rselfclose-tested{color:var(--ink-3);font-family:"IBM Plex Mono",monospace;font-size:11.5px}
+.rselfclose-time{color:var(--ink-3);font-size:11.5px}
+.rselfclose-reopen{flex:none;font-size:11.5px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--ink-2);cursor:pointer;line-height:1.5}
+.rselfclose-reopen:hover:not(:disabled){border-color:var(--warn);color:var(--warn)}
+.rselfclose-reopened{border-color:var(--warn);color:var(--warn);background:var(--warn-soft);cursor:default}
 /* 行尾那枚「这一棒还没核过」:灰字、虚线框,不抢红 / 橙标的位置 */
 /* 1008 行尾那枚「排在「…」后面」(data-after):可点,跳到前面那一行;前面那行不在板上了 ⇒ 虚线、不可点。长标题不许把行撑出去 */
 .rafter{display:inline-block;max-width:100%;margin-left:6px;font-size:11.5px;padding:1px 8px;border-radius:999px;border:1px solid var(--line);background:var(--line-soft);color:var(--ink-2);text-decoration:none;vertical-align:middle;line-height:1.5;overflow-wrap:anywhere;cursor:pointer}
