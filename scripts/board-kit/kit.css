@@ -913,8 +913,9 @@ a.autolink.plan-btn:hover{filter:brightness(1.1)}
 .rtoday-i:hover,.rtoday-more:hover{border-color:var(--signal);color:var(--signal)}
 .rtoday-i[hidden]{display:none}
 .rtoday-more{border-style:dashed;color:var(--ink-3)}
-/* 12-13 「你交代的」区顶部当天后台改动自收汇总行 */
+/* 12-13 「要你的」区底当天后台改动自收汇总行（紧跟卡尾或 details.passed-sum） */
 .rselfclose{margin:8px 0 4px;padding:7px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);font-size:12.5px;color:var(--ink-2);min-width:0}
+details.passed-sum+.rselfclose{margin-top:6px}
 .rselfclose-sum{cursor:pointer;font-weight:600;color:var(--ink);list-style:none}
 .rselfclose-sum::-webkit-details-marker{display:none}
 .rselfclose-sum::before{content:"▸ ";color:var(--ink-3)}

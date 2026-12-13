@@ -2720,3 +2720,97 @@ test('selfclose1213 当天后台自收汇总行展开与重开发出知会请求
   assert.equal(await page.locator('.rselfclose').count(), 0, '无当天自收记录时不显示汇总行');
   assert.deepEqual(errors, []);
 });
+
+test('selfclose-vis-1213 首屏折叠排版下自收汇总行在要你的区可见且紧跟 passed-sum', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now();
+  const dNow = new Date(now);
+  const pad = n => ('0' + n).slice(-2);
+  const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const todayIso = `${ymd(dNow)}T15:10:00+08:00`;
+  const mkDone = (ack, name, sum, tested) =>
+    `<div class="crow" data-status="done" data-ack="${ack}" data-eta="${md(now)}" data-name="${name}" data-sum="${sum}" data-selfclosed="${todayIso}" data-selfclose-tested="${tested}">` +
+    `<span class="mk"></span><span class="txt"><b>${name}</b><span class="res">自收:${sum}</span></span></div>`;
+  const mkDoing = (ack, name) =>
+    `<div class="crow" data-status="doing" data-ack="${ack}" data-eta="${md(now)}" data-upd="${stamp(now)}" data-name="${name}">` +
+    `<span class="mk"></span><span class="txt"><b>${name}</b><span class="why">现状:推进中。</span></span></div>`;
+  const yourCard = `<article class="card" data-ack="ask-scvis-1" data-since="${stamp(now - 6e5)}" data-accept="1">` +
+    `<div class="body"><div class="top"><h2 class="q">后台定时巡检策略已更新，请验收</h2></div>` +
+    `<div class="checks"><div class="crow"><span class="mk"></span><span class="txt"><b>验收</b>` +
+    `<div class="opts"><div class="opt" data-val="通过"><b>通过</b></div></div></span></div></div></div></article>`;
+  const passedMark = `<div class="passed-mark" data-passed-at="${now - 12 * 60 * 1000}" data-passed-title="旧任务已通过">旧任务已通过</div>`;
+  const rows = [
+    mkDone('r-scvis-1', '后台索引重建', '改为增量构建减少锁表', '18/18 passed'),
+    mkDoing('r-scvis-2', '队列清理任务'),
+  ];
+  const htmlNoPass = shell(yourCard, rows, now);
+  const htmlWithPass = shell(yourCard + passedMark, rows, now);
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 960, height: 1200 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+  await page.route('**/*', route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/scvis-nopass.html') return route.fulfill({ contentType: 'text/html', body: htmlNoPass });
+    if (pathname === '/scvis-pass.html') return route.fulfill({ contentType: 'text/html', body: htmlWithPass });
+    if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_answers') return route.fulfill({ json: { answers: {} } });
+    return route.fulfill({ json: {} });
+  });
+
+  const inspect = () => page.evaluate(() => {
+    const bar = document.querySelector('.rselfclose');
+    const led = document.querySelector('#fsx-ledger');
+    const ps = document.querySelector('details.passed-sum');
+    let closedAncestor = false;
+    if (bar) {
+      for (let p = bar.parentElement; p; p = p.parentElement) {
+        if (p.tagName === 'DETAILS' && !p.open) { closedAncestor = true; break; }
+      }
+    }
+    return {
+      fsxOn: document.body.classList.contains('fsx-on'),
+      ledgerExists: !!led,
+      ledgerOpen: led ? led.open : null,
+      barExists: !!bar,
+      inLedger: bar ? !!bar.closest('.fsx-ledger') : null,
+      closedAncestor,
+      visible: bar ? bar.offsetParent !== null : false,
+      text: bar ? bar.innerText : '',
+      psExists: !!ps,
+      psVisible: ps ? ps.offsetParent !== null : false,
+      rightAfterPassedSum: !!(bar && ps && bar.previousElementSibling === ps),
+    };
+  });
+
+  // 1) 首屏折叠开启、无 passed-sum：不点开任何折叠即可见
+  await page.goto('https://scvis1213.test/scvis-nopass.html');
+  await page.locator('.rselfclose').waitFor({ state: 'attached' });
+  const r1 = await inspect();
+  assert.equal(r1.fsxOn, true, '样例页应启用首屏折叠排版 body.fsx-on');
+  assert.equal(r1.ledgerExists, true, '样例页应生成折叠台账 #fsx-ledger');
+  assert.equal(r1.ledgerOpen, false, '台账默认保持折叠');
+  assert.equal(r1.inLedger, false, '自收汇总行不能落进 .fsx-ledger');
+  assert.equal(r1.closedAncestor, false, '自收汇总行不能落进任何默认关着的 details');
+  assert.equal(r1.visible, true, '自收汇总行 offsetParent 必须不为空');
+  assert.match(r1.text, /今天线自己收了 1 件/);
+
+  // 2) 页面已有 details.passed-sum：汇总行紧跟在它后面且均可见
+  await page.goto('https://scvis1213.test/scvis-pass.html');
+  await page.locator('.rselfclose').waitFor({ state: 'attached' });
+  const r2 = await inspect();
+  assert.equal(r2.fsxOn, true);
+  assert.equal(r2.ledgerOpen, false);
+  assert.equal(r2.psExists, true, '应渲染 details.passed-sum');
+  assert.equal(r2.psVisible, true, 'passed-sum 应可见');
+  assert.equal(r2.inLedger, false, '有 passed-sum 时自收汇总行也不能落进 .fsx-ledger');
+  assert.equal(r2.closedAncestor, false);
+  assert.equal(r2.visible, true, '有 passed-sum 时自收汇总行 offsetParent 必须不为空');
+  assert.equal(r2.rightAfterPassedSum, true, '有 passed-sum 时汇总行须紧跟在 details.passed-sum 后面');
+  assert.match(r2.text, /今天线自己收了 1 件/);
+  assert.deepEqual(errors, []);
+});

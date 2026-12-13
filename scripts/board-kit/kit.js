@@ -1077,17 +1077,38 @@
       (r.querySelector('.txt') || r).appendChild(tg);
     });
   }
-  // 12-13 看不出变化的后台改动自收汇总:「你交代的」区顶部当天一行「今天线自己收了 N 件后台改动」,
+  // 12-13 看不出变化的后台改动自收汇总:锚点同「刚通过 N 件」(paintRecentPasses):放在「要你的」区最后一张不在 details 里的卡后面,
+  // 页面上已有 details.passed-sum 时紧跟在它后面;首屏折叠开 / 关都不会落进 .fsx-ledger 或默认关着的 details。
   // 点开逐条列 事名 · 一句做了什么 · 测试证据 · 时间;每条旁「重开」复用 POST /_answer(selfclose-<行号>)投知会。
   // 只算当天;没有就不显示。这里折叠的是汇总清单,不是卡,卡和验收卡的样子一点不动。
   function paintSelfClose(rows) {
     Array.prototype.forEach.call(document.querySelectorAll('.rselfclose'), function (x) { x.remove(); });
-    var zc = document.getElementById(['zone-', '你交代的'].join('')), ymd = localYMD();
-    if (!zc || !zc.parentNode) return;
+    var ymd = localYMD();
     var hit = rows.filter(function (r) {
       return r.getAttribute('data-status') === 'done' && (r.getAttribute('data-selfclosed') || '').slice(0, 10) === ymd;
     });
     if (!hit.length) return;
+    var ps = document.querySelector('details.passed-sum');
+    var psParent = ps && ps.parentElement;
+    var anchor = (ps && ps.parentNode && !(psParent && (psParent.closest('.fsx-ledger') || psParent.closest('details')))) ? ps : null;
+    if (!anchor) {
+      anchor = document.getElementById(['zone-', '要你的'].join(''));
+      document.querySelectorAll('.card').forEach(function (cd) {
+        if (inYours(cd) && !cd.closest('details')) anchor = cd;
+      });
+    }
+    var insertBeforeLed = null;
+    var anc = anchor && anchor.parentElement;
+    if (!anchor || !anchor.parentNode || (anc && anc.closest && (anc.closest('.fsx-ledger') || anc.closest('details')))) {
+      var led = document.querySelector('.fsx-ledger');
+      if (led && led.parentNode) {
+        insertBeforeLed = led;
+      } else {
+        var zc = document.getElementById(['zone-', '你交代的'].join(''));
+        if (!zc || !zc.parentNode || (zc.closest && (zc.closest('.fsx-ledger') || zc.closest('details')))) return;
+        anchor = zc;
+      }
+    }
     hit = hit.map(function (r, i) { return { r: r, i: i, t: r.getAttribute('data-selfclosed') || '' }; })
       .sort(function (a, b) { return a.t < b.t ? 1 : a.t > b.t ? -1 : a.i - b.i; });
     var det = document.createElement('details'); det.classList.add('rselfclose');
@@ -1150,7 +1171,11 @@
       list.appendChild(item);
     });
     det.appendChild(list);
-    zc.parentNode.insertBefore(det, zc.nextSibling);
+    if (insertBeforeLed) {
+      insertBeforeLed.parentNode.insertBefore(det, insertBeforeLed);
+    } else {
+      anchor.parentNode.insertBefore(det, anchor.nextSibling);
+    }
   }
   function paintRowTrack() { try {
     var rows = [];
