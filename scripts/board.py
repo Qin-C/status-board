@@ -1145,15 +1145,16 @@ def _board_write_command(command):
         def run(args, *, _preview=False, _trials=None):
             import copy
 
-            _dollar_eaten_note(args)
-            board_path = getattr(args, "path", None) or getattr(args, "board", None)
-            terms = _board_terms_problem(board_path, _arg_texts(args))
-            if terms:
-                if not (_preview or getattr(args, "check_only", False)):
-                    _board_write_event(board_path, command, ["banned-term"], detail={"banned-term": terms[:60]})
-                # 不走 die():试跑改好的命令时外层的校验还挂着,die 会把这条记到外层去
-                sys.stderr.write("✗ %s\n  ⇒ 什么都没写。\n" % terms)
-                raise SystemExit(2)
+            if getattr(args, "verbatim_intake", None) is None:
+                _dollar_eaten_note(args)
+                board_path = getattr(args, "path", None) or getattr(args, "board", None)
+                terms = _board_terms_problem(board_path, _arg_texts(args))
+                if terms:
+                    if not (_preview or getattr(args, "check_only", False)):
+                        _board_write_event(board_path, command, ["banned-term"], detail={"banned-term": terms[:60]})
+                    # 不走 die():试跑改好的命令时外层的校验还挂着,die 会把这条记到外层去
+                    sys.stderr.write("✗ %s\n  ⇒ 什么都没写。\n" % terms)
+                    raise SystemExit(2)
             original = copy.deepcopy(vars(args))
             for attempt in range(1, _BOARD_WRITE_ATTEMPTS + 1):
                 checks = _WriteChecks(command, args, preview=_preview or getattr(args, "check_only", False))
@@ -9365,7 +9366,7 @@ BOARD_PROSE_ARGS_OK = {   # 放过的参数 ⇒ 为什么
             "--live": "现场读回的证据，允许版本号、提交和线上地址",
             "--other-half": "由验收逻辑拆开检查:done 查卡面文字、row 查编号、none 不上板",
             "--not-waiting": "确认已有行的等待更新，内容不上板", "--mistaken-split": "never-card 或误挂卡号",
-            "--chase-after": "天数", "--wait-progress": "开关，具体进展随 --say 校验", "--chat": "群号", "--chat-kw": "群消息关键词,不上板", "--source": "原板及卡行编号，仅用于归属"},
+            "--chase-after": "天数", "--wait-progress": "开关，具体进展随 --say 校验", "--chat": "群号", "--chat-kw": "群消息关键词,不上板", "--source": "原板及卡行编号，仅用于归属", "--verbatim-intake": "机器专用 JSON 文件路径，原话跳过 AI 内容闸"},
     "answer": {"path": "板文件", "--check-only": "只校验的开关", "--ack": "卡号", "--row": "行号", "--followup": "卡号",
                "--live": "现场读回的证据，允许版本号、提交和线上地址",
                "--why-row": "行号加现状，cmd_answer 拆开后检查等号右边的文字", "--done": "开关", "--why-replace": "开关", "--no-row": "开关",
@@ -24398,10 +24399,126 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
 
 
 
+# ── 12-13 状态板记账员 · 第一层:负责人每发一句话,原话由钩子后台调用本入口自动落成「你交代的」一行 ──
+# 否过什么、为什么:
+#   · 纯应答不建行 —— 会把板刷满;只进底账,第二层并入。
+#   · 钩子不同步写板 —— board.py 起一次要一两秒,发话钩子只有 5–10 秒且会拖慢他每一句。
+def _verbatim_title(raw_text, limit=CARD_Q_MAX):
+    """原话标题:压成单行;超上限按现有标题上限截到第一句(完整原话仍在现状栏)。"""
+    flat = re.sub(r"\s+", " ", str(raw_text or "")).strip()
+    if len(flat) <= limit:
+        return flat
+    probe = re.sub(r"https?://\S+", lambda m: "\x00" * len(m.group(0)), flat)
+    first_sent = re.search(r"[。！？!?；;]", probe)
+    if first_sent and 1 <= first_sent.start() <= limit:
+        return flat[:first_sent.start() + 1].rstrip()
+    cut = _clause(flat, limit)
+    return cut[:limit] if len(cut) > limit else cut
+
+
+def _verbatim_parse_time(ts_val):
+    """从底账 ts(ISO 串或时间戳)解析本地时间与原样字符串;缺省用当前本地时间。"""
+    if ts_val is None or str(ts_val).strip() == "":
+        now_dt = datetime.datetime.now().astimezone()
+        return now_dt.timetuple(), now_dt.isoformat(timespec="seconds")
+    ts_str = str(ts_val).strip()
+    try:
+        if isinstance(ts_val, (int, float)) or re.fullmatch(r"\d+(?:\.\d+)?", ts_str):
+            num = float(ts_str)
+            if num > 1e12:
+                num /= 1000.0
+            dt = datetime.datetime.fromtimestamp(num).astimezone()
+            return dt.timetuple(), ts_str
+        iso = ts_str[:-1] + "+00:00" if ts_str.endswith("Z") else ts_str
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.timetuple(), ts_str
+    except (ValueError, OSError, OverflowError):
+        return time.localtime(), ts_str
+
+
+def _row_verbatim_intake_html(src, raw_text, ts_val=None, taken=()):
+    """纯函数:把负责人原话插成「你交代的」一行(data-bk=\"raw\", data-bk-ts=\"...\"),返回 (新文本, 行号)。"""
+    text = str(raw_text if raw_text is not None else "")
+    if not text.strip():
+        raise ValueError("--verbatim-intake 的 text 不能为空")
+    now_tm, ts_str = _verbatim_parse_time(ts_val)
+    title = _verbatim_title(text)
+    used = set(re.findall(r'\bdata-ack\s*=\s*"([^"]*)"', src)) | set(taken or ())
+    ack = _row_new_ack(used, title, now_tm)
+    slot = _row_new_slot(src)
+    mmdd = time.strftime("%m-%d", now_tm)
+    hhmm = time.strftime("%H:%M", now_tm)
+    created = time.strftime("%Y-%m-%dT%H:%M:%S", now_tm)
+    ts_attr = _esc(ts_str).replace('"', "&quot;")
+    why_html = '<span class="why">你说 · %s · 你的原话:「%s」</span>' % (hhmm, _esc(text))
+    bone = (
+        '\n<div class="crow" data-status="todo" data-ack="%s" data-created="%s" '
+        'data-eta="%s" data-origin="you" data-bk="raw" data-bk-ts="%s">'
+        '<span class="mk"></span><span class="txt"><b>%s</b>（%s）%s</span></div>'
+        % (ack, created, mmdd, ts_attr, _esc(title), mmdd, why_html)
+    )
+    out = src[:slot] + bone + src[slot:]
+    if _div_balance(out) != _div_balance(src):
+        raise ValueError("写入原话行后 HTML 结构不平衡，已放弃写入")
+    return out, ack
+
+
+def _row_verbatim_intake(a, checks):
+    """机器专用(记账员第一层):row <板> --verbatim-intake <json 文件>。跳过 AI 内容闸，守结构与硬链锁写。"""
+    fields = [option for action in _board_parser()[1]["row"]._actions
+              if (option := next(iter(action.option_strings), None))
+              and action.dest not in ("verbatim_intake",)
+              and getattr(a, action.dest, action.default) != action.default]
+    if fields:
+        checks.add("verbatim-intake-options", "--verbatim-intake 只接受这一个参数，不能和 %s 同用" % " / ".join(fields))
+        checks.finish()
+    intake_path = os.path.abspath(os.path.expanduser(str(a.verbatim_intake)))
+    try:
+        with open(intake_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError) as exc:
+        die("读 --verbatim-intake 文件失败(%s):%s" % (intake_path, exc))
+    if not isinstance(payload, dict):
+        die("--verbatim-intake 文件必须是 JSON 对象")
+    raw_text = payload.get("text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        die("--verbatim-intake 的 text 必须是非空字符串")
+    ts_val = payload.get("ts")
+
+    p = checks.board(a.path)
+    s = checks.read_board(p)
+    arch = checks.archive(p)
+    taken = (re.findall(r'\bdata-ack\s*=\s*"([^"]*)"', _read_board_path(arch))
+             if os.path.exists(arch) else [])
+    try:
+        out, ack = _row_verbatim_intake_html(s, raw_text, ts_val=ts_val, taken=taken)
+    except ValueError as exc:
+        die(str(exc))
+    _write_back(p, s, out, pending=False)
+    checks.written = True
+    _board_write_event(p, "row-verbatim-intake", [], row=ack)
+    # 写完照常 touch / 刷新时间，静默执行不印 lint 全文
+    touch_env = dict(os.environ, BOARD_NO_BRIEF="1", BOARD_NOTE_ALREADY_PRINTED="1")
+    touch_env.pop("CLAUDE_CODE_HOST_SESSION_ID", None)
+    try:
+        subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "touch", p, "--no-claim"],
+            env=touch_env, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    print("✓ 原话已记 %s" % ack, flush=True)
+    return 0
+
+
 @_board_write_command("row")
 def cmd_row(a):
     """⭐ 0930 #5516:一行改「你交代的」某一行 —— 现状 / 状态 / 预计日 / 标要你(见 _row_apply)。"""
     checks = _CURRENT_WRITE.get()
+    if getattr(a, "verbatim_intake", None) is not None:
+        return _row_verbatim_intake(a, checks)
     if getattr(a, "handed_to", None) is not None:
         return _row_handed_to(a, checks)
     _promise_normalize(a, checks)                     # 1208 预计带钟点(见 _promise_normalize 上方)
@@ -52529,6 +52646,8 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_rowc.add_argument("--chat-kw", dest="chat_kw", default=None, help="和 --chat 一起:只认含这些词的消息(逗号连,如「样品,寄样」);给空串 \"\" 拿掉关键词(1104)")
     p_rowc.add_argument("--checked", default=None, help="换棒后核过这一行、内容仍对 ⇒ 写一句核了什么事实(例:「#3347 还开着、基建 Codex 还在改」)。"
                         "什么都没改的 row 不算核过(1028)")
+    p_rowc.add_argument("--verbatim-intake", dest="verbatim_intake", default=None,
+                        help="机器专用(记账员第一层):从 JSON 文件读负责人原话建一行「你交代的」，跳过 AI 内容闸；只接受这一个参数")
     p_head = sub.add_parser("head", help="⭐ 接班后第一件事:一条命令把板顶三样(第几棒 / 大方向 / 数据来源;那句现状可选)改成这一棒的"
                                          "(全文 board.py help head)")
     p_head.add_argument("path", help="板文件")
