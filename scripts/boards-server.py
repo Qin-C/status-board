@@ -342,6 +342,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     elif (isinstance(old, dict) and old.get("sub") and old.get("choice") == cur[k]["choice"]
                           and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, _page_mtime(data.get("page")))):
                         cur[k]["ts"], cur[k]["sub"] = old.get("ts") or cur[k]["ts"], old["sub"]   # 交了以后同一份内容重存(失焦 / 再点一下已选的项)不算又改了
+                    elif (not data.get("sub") and not annotation and _page_mtime(data.get("page")) is None
+                          and cur[k]["choice"].strip() and cur[k]["choice"].strip() not in ("其他", "(未选)")
+                          and not cur[k]["note"].strip()):
+                        # ⭐ 1213(AI Harness 转述 ask-ab62ed27):板上卡点「做完了」或选项按钮这类一键动作(纯 choice、无 note、非方案页、非批注)
+                        #   落盘即带 sub 算交卷,不再按草稿等 1 分钟;只有回复框里打字的(note 非空)才走草稿 + 停手到点 / 右下角「交给这条线」。
+                        #   否过什么、为什么:否过把有 note 的保存也自动带 sub —— 回复框每 5 秒自动存半截字必须仍是草稿;
+                        #   否过把方案页(/proposals/)纯选项也自动带 sub —— 方案页常有多题连答、统一交。
+                        import datetime
+                        cur[k]["sub"] = cut(cur[k]["ts"], 40) or (
+                            datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                        )
                     if (isinstance(old, dict) and old.get("keep") and not data.get("keep") and old.get("choice") == cur[k]["choice"]
                             and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, _page_mtime(data.get("page")))):
                         cur[k]["ts"], cur[k]["keep"] = old.get("ts") or cur[k]["ts"], old["keep"]   # 记下以后同一份内容重存,记下还算数

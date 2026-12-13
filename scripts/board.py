@@ -42396,8 +42396,10 @@ function click(rec, t) { rec.opts.filter(function (o) { return o.title === t; })
         g['存不通过+补充'] = (recs['s3'][0].get('sub') == t1 and last('s3').get('choice') == '不通过' and last('s3').get('note') == '差首屏'
                          and last('s3').get('ts') == last('s3').get('sub') == t2 and len(recs['s3']) == 2)
         g['存通过后补'] = last('s4').get('choice') == '通过' and last('s4').get('note') == '顺手把字号调大' and last('s4').get('ts') == last('s4').get('sub') == t2
-        g['存普通卡'] = ('sub' not in recs['s6'][0] and 'sub' not in recs['s6'][1] and 'sub' not in recs['s6'][2] and recs['s6'][2].get('keep') == t3
-                       and bool(recs['s6'][3].get('sub')) and _ans_submitted(recs['s6'][3], T3 + 1) and not _ans_submitted(recs['s6'][0], T1 + 5))
+        g['存普通卡'] = (recs['s6'][0].get('sub') == t1 and _ans_submitted(recs['s6'][0], T1 + 5)
+                       and 'sub' not in recs['s6'][1] and not _ans_submitted(recs['s6'][1], T2 + 5)
+                       and 'sub' not in recs['s6'][2] and recs['s6'][2].get('keep') == t3
+                       and bool(recs['s6'][3].get('sub')) and _ans_submitted(recs['s6'][3], T3 + 1))
         # 叫醒时机(cmd_wake_lines 真跑,假时间)
         d = _tf.mkdtemp(); work = os.path.join(d, 'work'); back = _pj_env(d, [work])
         saved = {k: globals()[k] for k in ('_wake_send', '_wake_live_sessions', '_wake_pick_sid', '_touch_child', '_accept_notify', '_accept_owner')}
