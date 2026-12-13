@@ -6771,7 +6771,7 @@ def _cli_session_id():
     """
     host = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID")
     if not host or "/" in host or ".." in host:      # 防路径穿越:它要被拼进 glob
-        return None
+        return _codex_thread_id()
     pat = os.path.join(BP.claude_sessions_root(), "*", "*", "%s.json" % host)   # 1023:根按系统取(macOS 原路径不变)
     for f in glob.glob(pat):
         try:
@@ -6780,6 +6780,13 @@ def _cli_session_id():
                 return v
         except (OSError, ValueError):
             continue
+    return _codex_thread_id()
+
+
+def _codex_thread_id():
+    tid = os.environ.get("CODEX_THREAD_ID", "").strip()
+    if tid and "/" not in tid and "\\" not in tid and ".." not in tid:
+        return tid
     return None
 
 
@@ -6796,6 +6803,8 @@ def _registrable_board(path):
       28,833 行是 `t.html`(63%,近 7 天 71%),本会话名下 1,872 行;每个会话每轮停下时钩子都要读这个文件。
       ⇒ 临时目录下的一律不登记,不管它里面长什么样。正经的板都在仓里(~/work/… 或 ~/.claude),不会落在临时目录。"""
     rp = os.path.realpath(path).replace(os.sep, "/")
+    if os.environ.get("BOARD_ALLOW_TMP_WRITES") == "1":
+        return "/.claude/boards/" in rp
     return "/.claude/boards/" in rp and not rp.startswith(_tmp_roots())
 
 
@@ -11912,6 +11921,92 @@ def _wake_due(ans_dir, shown, woken, now, *, expired=None, submitted=None, settl
     return out
 
 
+def _line_registry_codex_lines():
+    """从 line-registry.js 获取活跃 Codex 线；不可用或超时时静默返回 []。"""
+    cmd_env = os.environ.get("BOARD_LINE_REGISTRY_CMD", "").strip()
+    if cmd_env:
+        import shlex
+        cmd = shlex.split(cmd_env)
+    else:
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "line-registry.js")
+        if not os.path.isfile(script):
+            script = os.path.join(os.path.expanduser("~"), ".claude", "scripts", "line-registry.js")
+        if not os.path.isfile(script):
+            return []
+        cmd = ["node", script, "list", "--json"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+        if res.returncode != 0 or not res.stdout:
+            return []
+        data = json.loads(res.stdout)
+        lines = data.get("lines") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        return [x for x in lines if isinstance(x, dict) and x.get("engine") == "codex" and x.get("sessionId")]
+    except Exception:
+        return []
+
+
+def _find_codex_bin():
+    env_bin = os.environ.get("BOARD_CODEX_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    for cand in (
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("codex") or "codex"
+
+
+def _wake_send_codex(spec, text, timeout=3.0):
+    """按 inbox.js wakeCodex() 判据叫醒 Codex 线程：先 --resume --remote，失败退回只排队。"""
+    parts = spec.split("|", 3)
+    sid = parts[1] if len(parts) > 1 else ""
+    remote = parts[2] if len(parts) > 2 else ""
+    socket_path = parts[3] if len(parts) > 3 else ""
+    if not sid:
+        return "缺少 Codex 线程 ID"
+    codex_bin = _find_codex_bin()
+    codex_home = os.environ.get("CODEX_HOME") or (
+        os.path.dirname(os.path.dirname(socket_path)) if socket_path else ""
+    )
+    env = os.environ.copy()
+    if codex_home:
+        env["CODEX_HOME"] = codex_home
+    run_timeout = max(float(timeout or 3.0), 15.0)
+    socket_ok = (not socket_path) or os.path.exists(socket_path)
+    remote_reason = ""
+    if socket_ok and remote:
+        try:
+            p = subprocess.run(
+                [codex_bin, "queue", "--thread", sid, "--message", text, "--resume", "--remote", remote],
+                capture_output=True, text=True, timeout=run_timeout, env=env,
+            )
+            out = (p.stdout or "") + "\n" + (p.stderr or "")
+            if p.returncode == 0 and "could not resume thread" not in out.lower():
+                return ""
+            if p.returncode == 0 and "could not resume thread" in out.lower():
+                detail = re.sub(r"\s+", " ", (p.stderr or p.stdout or "").strip())
+                return "Codex daemon 未响应 resume，已退回只排队(%s)" % detail
+            remote_reason = re.sub(r"\s+", " ", (p.stderr or p.stdout or ("退出码 %s" % p.returncode)).strip())
+        except Exception as e:
+            remote_reason = "%s: %s" % (type(e).__name__, e)
+    else:
+        remote_reason = "daemon socket 不存在(%s)" % (socket_path or remote or "未配置")
+    try:
+        fb = subprocess.run(
+            [codex_bin, "queue", "--thread", sid, "--message", text],
+            capture_output=True, text=True, timeout=run_timeout, env=env,
+        )
+        if fb.returncode == 0:
+            return "Codex daemon 不在(%s)，已退回只排队" % remote_reason
+        detail = re.sub(r"\s+", " ", (fb.stderr or fb.stdout or ("退出码 %s" % fb.returncode)).strip())
+        return "Codex daemon 不在(%s)，退回排队也失败(%s)" % (remote_reason, detail)
+    except Exception as e:
+        return "Codex daemon 不在(%s)，退回排队也失败(%s: %s)" % (remote_reason, type(e).__name__, e)
+
+
 def _wake_live_sessions(sess_dir):
     """开着的 CLI 会话 {cliSessionId: (socket 路径, peerToken, status)}:进程活着、有收件口、钥匙读得到;status = idle / busy(读不到为空)。
     ⚠ inbox.js 的到点叫醒也在调(它的 python 小入口 import board 后按 `sock, tok, st = live[sid]` 取三项),改名 / 改参数 / 改返回值前先告诉 AI Harness(自检「1110 叫醒入口」守着)。"""
@@ -11919,7 +12014,7 @@ def _wake_live_sessions(sess_dir):
     try:
         names = os.listdir(sess_dir)
     except OSError:
-        return out
+        names = []
     for fn in names:
         m = re.fullmatch(r"(\d+)\.json", fn)
         if not m:
@@ -11939,6 +12034,16 @@ def _wake_live_sessions(sess_dir):
             continue
         if sid and sock and tok:
             out[sid] = (sock, tok, str(d.get("status") or ""))
+    default_sdir = os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+    if os.environ.get("BOARD_LINE_REGISTRY_CMD") or os.path.realpath(sess_dir) == os.path.realpath(default_sdir):
+        for entry in _line_registry_codex_lines():
+            sid = str(entry.get("sessionId") or "").strip()
+            if not sid or sid in out:
+                continue
+            wake = entry.get("wake") if isinstance(entry.get("wake"), dict) else {}
+            remote = str(wake.get("remote") or "")
+            sock_path = str(wake.get("socketPath") or "")
+            out[sid] = ("codex-queue|%s|%s|%s" % (sid, remote, sock_path), "codex", str(entry.get("status") or ""))
     return out
 
 
@@ -11962,6 +12067,8 @@ def _wake_pick_sid(board, state, writes, live):
 def _wake_send(sock_path, token, text, timeout=3.0):
     """往一条会话的收件口塞一条用户消息。成了回 "";没成回原因(⛔ 不抛)。
     ⚠ inbox.js 的到点叫醒也在调(`B._wake_send(sock, tok, text)`,按回的字符串空不空判 sent / error),改名 / 改参数 / 改返回值前先告诉 AI Harness(自检「1110 叫醒入口」守着)。"""
+    if isinstance(sock_path, str) and sock_path.startswith("codex-queue|"):
+        return _wake_send_codex(sock_path, text, timeout=timeout)
     import socket
     if not hasattr(socket, "AF_UNIX"):
         return "这台机器没有 unix socket"
@@ -11994,7 +12101,7 @@ def _wake_live_titles(sess_dir, live):
     try:
         names = os.listdir(sess_dir)
     except OSError:
-        return out
+        names = []
     for fn in names:
         if not re.fullmatch(r"\d+\.json", fn):
             continue
@@ -12004,6 +12111,11 @@ def _wake_live_titles(sess_dir, live):
             continue
         if isinstance(d, dict) and d.get("sessionId") in live:
             out[d["sessionId"]] = str(d.get("name") or d.get("title") or "")
+    if live and (os.environ.get("BOARD_LINE_REGISTRY_CMD") or os.path.realpath(sess_dir) == os.path.realpath(os.path.join(os.path.expanduser("~"), ".claude", "sessions"))):
+        for entry in _line_registry_codex_lines():
+            sid = str(entry.get("sessionId") or "").strip()
+            if sid in live and sid not in out:
+                out[sid] = str(entry.get("title") or entry.get("line") or "")
     return out
 
 
@@ -28991,7 +29103,24 @@ def _registry_sessions(reg_root=None, errs=None, *, include_archived=False):
         if sid not in best or m > best[sid][0]:
             best[sid] = (m, dict(d, sessionId=sid))
     disk.save()
-    return [d for _m, d in best.values() if include_archived or not d.get("isArchived")]
+    out = [d for _m, d in best.values() if include_archived or not d.get("isArchived")]
+    if reg_root is None:
+        seen_ids = {d.get("sessionId") for d in out} | {d.get("cliSessionId") for d in out if d.get("cliSessionId")}
+        for entry in _line_registry_codex_lines():
+            sid = str(entry.get("sessionId") or "").strip()
+            if sid and sid not in seen_ids:
+                seen_ids.add(sid)
+                out.append({
+                    "sessionId": sid,
+                    "cliSessionId": sid,
+                    "title": str(entry.get("title") or entry.get("line") or ""),
+                    "lastActivityAt": entry.get("lastActivityAt") or 0,
+                    "isArchived": False,
+                    "engine": "codex",
+                    "wake": entry.get("wake") if isinstance(entry.get("wake"), dict) else {},
+                    "status": str(entry.get("status") or ""),
+                })
+    return out
 
 
 # 12-08 注册表单份约 37KB,大头是连接器配置、旁注、提示快照,本文件一处都不读。

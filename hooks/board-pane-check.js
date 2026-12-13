@@ -120,14 +120,18 @@ function checkNew(board, mark) {
   if (!rec || typeof rec !== 'object' || !rec.board || !(Date.now() / 1000 - Number(rec.t) < STALE)) return 'none';
   return rec.board === board ? 'open' : 'other(' + rec.board + ')';
 }
-function check(board, mark) {
+function check(board, mark, isCodex = false) {
   let last = null;
   try { last = JSON.parse(fs.readFileSync(FETCH, 'utf8'))[board] || null; } catch (_) {}
   const age = last ? Math.round(Date.now() / 1000 - last) : null;
   if (age !== null && age < STALE) return null;
   const when = age === null ? '从来没被面板拉取过(服务器重启后也会这样)' : Math.round(age / 60) + ' 分钟没被面板拉取';
+  const url = 'http://127.0.0.1:8777/' + encodeURIComponent(board) + (mark ? '?s=' + mark : '');
+  const action = isCodex
+    ? '**本轮第一件事**:用浏览器打开 ' + url + ' ,再做别的。'
+    : '**本轮第一件事**:mcp__Claude_Browser__navigate({ url: "' + url + '" }),再做别的。';
   return '⚠ 状态板面板检查:「' + board + '」' + when + ' ⇒ 面板上多半没有这块板(休眠/重开对话会把 pane 整个丢掉,只有你能重开)。'
-       + '**本轮第一件事**:mcp__Claude_Browser__navigate({ url: "http://127.0.0.1:8777/' + encodeURIComponent(board) + (mark ? '?s=' + mark : '') + '" }),再做别的。'
+       + action
        + '(判据:板在面板里时每 ≤60 秒会自己回来拉一次;' + STALE + ' 秒没来 = 没人在看。)';
 }
 // ⭐ 1020 晚(负责人:「最近几个新开的对话,右边那个栏都没有办法直接启动对应的状态板」):接班的新会话还没写过板 ⇒ 上面两条链都查不到
@@ -178,7 +182,8 @@ function sessionTranscript(sid) {
 function main(input) {
   const argv = process.argv.slice(2);
   const bi = argv.indexOf('--board'), si = argv.indexOf('--session');
-  const sid = si >= 0 ? argv[si + 1] : (input.session_id || process.env.CLAUDE_CODE_SESSION_ID || '');
+  const sid = si >= 0 ? argv[si + 1] : (input.session_id || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '');
+  const isCodex = Boolean(process.env.CODEX_THREAD_ID && !process.env.CLAUDE_CODE_SESSION_ID && !process.env.CLAUDE_CODE_HOST_SESSION_ID);
   const tt = argv.indexOf('--title'), title = tt >= 0 ? argv[tt + 1] : (input.session_title || '');
   let board = bi >= 0 ? argv[bi + 1] : '', via = 'own';
   if (bi < 0) {
@@ -193,7 +198,7 @@ function main(input) {
   // 10-20 晚扫描:别线消息 / 后台通知 / 定时提醒叫醒的轮(没人在看)也逼「第一件事 navigate」,CI 一轮触发两次 ⇒ 只在他亲手发话(或读不到 prompt)时提示
   const par = childParent(board);   // 1110 子线投影:子板投影在父板上 ⇒ 不逼送面板,只记一行
   if (par) { log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} verdict=silent(child-of=${par}) prompt=${kind}`); return; }
-  const mark = paneMark(sid), oldMsg = check(board, mark), pane = checkNew(board, mark);
+  const mark = paneMark(sid), oldMsg = check(board, mark, isCodex), pane = checkNew(board, mark);
   const msg = kind === 'wrapped' || kind === 'bracket' ? null : oldMsg;
   // 手跑每次都输出即时诊断；同会话提醒只在钩子模式去重。
   const deduped = Boolean(kind !== 'manual' && msg && !shouldInjectPaneMsg(sid, board, msg));
