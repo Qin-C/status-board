@@ -40,6 +40,7 @@
  */
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
 const { createHash, randomUUID } = require('node:crypto');
+const lineRegistry = require('./line-registry');
 const HOME = os.homedir();
 const DIR = process.env.INBOX_DIR || path.join(HOME, '.status-board', 'inbox');
 const REG = process.env.INBOX_REGISTRY || path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code-sessions');
@@ -526,33 +527,23 @@ function boxFiles() {
   }
 }
 
+function registrySnap(opts = {}) {
+  return lineRegistry.loadRegistry({ claudeDir: REG, claudeSessDir: SESS, includeLiveStatus: false, ...opts });
+}
 function sessions() {
-  const out = [];
-  let accts = [];
-  try { accts = fs.readdirSync(REG); } catch { return out; }
-  for (const a of accts) {
-    let orgs = []; try { orgs = fs.readdirSync(path.join(REG, a)); } catch { continue; }
-    for (const o of orgs) {
-      let files = []; try { files = fs.readdirSync(path.join(REG, a, o)); } catch { continue; }
-      for (const f of files) {
-        if (!f.startsWith('local_') || !f.endsWith('.json')) continue;
-        try {
-          const d = JSON.parse(fs.readFileSync(path.join(REG, a, o, f), 'utf8'));
-          out.push({ id: d.sessionId, cli: d.cliSessionId, title: d.title || '', archived: !!d.isArchived, at: d.lastActivityAt || 0 });
-        } catch {}
-      }
-    }
-  }
-  return out;
+  return registrySnap().allRaw;
 }
 // 切过账号的机器上同一会话有多份副本 ⇒ 取未归档 + 最新那份(rules/common/cross-session-messaging.md「怎么发」第 3 条 + history §10-24)
-function myTitle(cli, registry = sessions()) {
-  const mine = registry.filter((s) => s.cli === cli).sort((x, y) => (x.archived - y.archived) || (y.at - x.at));
+function myTitle(cli, registry = null) {
+  if (!cli) return '';
+  const list = Array.isArray(registry) ? registry : (registry?.allRaw || sessions());
+  const mine = list.filter((s) => s.cli === cli || s.id === cli).sort((x, y) => (Number(x.archived) - Number(y.archived)) || (y.at - x.at));
   return mine[0]?.title || '';
 }
-// 线名 → 未归档会话的 cliSessionId,最新的在前(同一线可能同时开着旧棒和新棒;叫醒时取第一条活着的)
-function clisOf(line, registry = sessions()) {
-  return [...new Set(registry.filter((s) => !s.archived && s.cli && lineOf(s.title) === line).sort((x, y) => y.at - x.at).map((s) => s.cli))];
+// 线名 → 未归档 Claude 会话的 cliSessionId,最新的在前(同一线可能同时开着旧棒和新棒;叫醒时取第一条活着的)
+function clisOf(line, registry = null) {
+  const list = Array.isArray(registry) ? registry : (registry?.allRaw || sessions());
+  return [...new Set(list.filter((s) => (s.engine || 'claude') === 'claude' && !s.archived && s.cli && lineOf(s.title) === line).sort((x, y) => y.at - x.at).map((s) => s.cli))];
 }
 function readBox(line) {
   let bytes;
@@ -654,14 +645,19 @@ function send() {
   }
   const line = lineOf(to);
   const scanStart = performance.now();
-  const registry = sessions();
+  const snap = registrySnap();
+  const registry = snap.allRaw;
+  const resolved = line ? lineRegistry.resolveLine(line, snap) : null;
   const recipientScanMs = performance.now() - scanStart;
-  if (!line || !registry.some((s) => !s.archived && lineOf(s.title) === line)) {
-    const near = [...new Set(registry.filter((s) => !s.archived && s.title.includes(line.slice(0, NEAR_TITLE_PREFIX))).map((s) => s.title))].slice(0, NEAR_TITLE_CAP);
+  if (!line || !resolved) {
+    const near = line ? lineRegistry.nearLines(line, snap) : [];
     console.error(`⛔ 没有叫「${line}」的在用线(标题去掉末尾版本号和括注后比对)。${near.length ? '像的有:' + near.join(' / ') : ''}`);
     process.exit(2);
   }
-  const cli = process.env.CLAUDE_CODE_SESSION_ID || '', explicitFrom = arg('--from');
+  if (resolved.dualActive && resolved.warning && !alertId) {
+    console.error(`⚠ ${resolved.warning}`);
+  }
+  const cli = process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '', explicitFrom = arg('--from');
   const from = (cli || !explicitFrom ? myTitle(cli, registry) : '') || explicitFrom || '(未知线)';
   const box = readBox(line);
   if (alertId && box.some((m) => m.id === alertId)) {
@@ -685,6 +681,30 @@ function send() {
     log('send-slow', m, line, { recipientScanMs, senderScanMs: 0, writeBoxMs: written - writeStart, totalMs: written - scanStart });
   }
   if (askId) log('sent', m, line);
+  if (resolved.engine === 'codex' && askId) {
+    const codexMsg = `【信箱投递】发给 ${line}:\n${rowOf(m, m.text)}`;
+    const wr = wakeCodex(resolved, codexMsg, false, snap.codexPaths);
+    if (wr.status === 'sent') {
+      m.readAt = t;
+      m.wakeAt = t;
+      m.wakeSid = wr.sid;
+      m.wakeEngine = 'codex';
+      writeBox(line, box);
+      log('woken', m, line, { sid: wr.sid, engine: 'codex', lateMin: Math.round((t - m.by) / 60000) });
+      const unread = unreadOf(box);
+      console.log(`✓ 已投进「${line}」的信箱(剩余未读 ${unread.length} 条)，并已通过 codex queue 叫醒 Codex 线程 ${wr.sid}。`);
+    } else {
+      m.wakeErr = wr.err;
+      if (wr.queuedOnly) m.queuedOnly = true;
+      writeBox(line, box);
+      log('codex-wake-failed', m, line, { sid: wr.sid, queuedOnly: !!wr.queuedOnly, err: wr.err });
+      const unread = unreadOf(box);
+      console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。`);
+      console.error(`⛔ ${wr.err}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
   const unread = unreadOf(box);
   const stale = unread.filter((x) => t - x.at > STALE_MS).length;
   console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。它下次被叫醒时自动贴进去,不会为这条单独醒。`);
@@ -696,7 +716,7 @@ function send() {
   const codes = inboxReceiptIds(tag, text);
   if (codes.length || (isReceiptTag(tag) && (wakeFlag || lineOf(from) === line))) {
     let msg;
-    try { msg = receiptWake(line, m, codes, wakeFlag ? 'wake' : noWake ? 'nowake' : 'auto', registry); }
+    try { msg = receiptWake(line, m, codes, wakeFlag ? 'wake' : noWake ? 'nowake' : 'auto', snap); }
     catch (e) {
       rwLog({ code: codes[0] || null, codes, from: lineOf(from), to: line, result: 'error', err: detail(e) });
       receiptProblem(line, `判断或叫醒失败: ${detail(e)}`);
@@ -881,7 +901,84 @@ const WAKE_PY = [
   '    break',
   'print(json.dumps(r))',
 ].join('\n');
+function findCodexBin() {
+  if (process.env.INBOX_CODEX_CMD) return process.env.INBOX_CODEX_CMD;
+  const candidates = [
+    path.join(HOME, '.local', 'bin', 'codex'),
+    '/opt/homebrew/bin/codex',
+    '/usr/local/bin/codex',
+  ];
+  for (const c of candidates) {
+    try { fs.accessSync(c, fs.constants.X_OK); return c; } catch { /* 继续找 */ }
+  }
+  return 'codex';
+}
+function wakeCodex(resolved, text, probe, codexPaths = null) {
+  const sid = resolved?.sessionId;
+  if (!sid) return { status: 'dead', err: '缺少 Codex 线程 ID' };
+  const paths = codexPaths || lineRegistry.resolveCodexPaths();
+  const remote = resolved.wake?.remote || paths.remote;
+  const socketPath = resolved.wake?.socketPath ?? paths.socketPath ?? '';
+  const codexHome = paths.codexHome || (socketPath ? path.dirname(path.dirname(socketPath)) : '');
+  const locksDir = codexHome ? path.join(codexHome, 'thread-writer-locks') : '';
+  const busy = resolved.status === 'busy' || Boolean(locksDir && (fs.existsSync(path.join(locksDir, sid)) || fs.existsSync(path.join(locksDir, `${sid}.lock`))));
+  const socketOk = lineRegistry.isSocketPresent(socketPath);
+  if (probe) {
+    if (busy) return { status: 'busy', sid };
+    return socketOk ? { status: 'alive', sid } : { status: 'dead', err: `Codex daemon 不在(${socketPath || remote})` };
+  }
+  const bin = findCodexBin();
+  const spawnEnv = { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}) };
+  let remoteReason = '';
+  if (socketOk && remote) {
+    const p = cp.spawnSync(bin, ['queue', '--thread', sid, '--message', text, '--resume', '--remote', remote], {
+      encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL', env: spawnEnv,
+    });
+    const out = `${p.stdout || ''}\n${p.stderr || ''}`;
+    if (p.status === 0 && !/could not resume thread/i.test(out)) {
+      return { status: 'sent', sid, engine: 'codex' };
+    }
+    if (p.status === 0 && /could not resume thread/i.test(out)) {
+      return {
+        status: 'error',
+        sid,
+        engine: 'codex',
+        queuedOnly: true,
+        err: `Codex daemon 未响应 resume，已退回只排队(${detail(p.stderr || p.stdout).replace(/\s+/g, ' ').trim()})`,
+      };
+    }
+    remoteReason = detail(p.stderr || p.error || p.stdout || `退出码 ${p.status}`).replace(/\s+/g, ' ').trim();
+  } else {
+    remoteReason = `daemon socket 不存在(${socketPath || remote || '未配置'})`;
+  }
+  const fb = cp.spawnSync(bin, ['queue', '--thread', sid, '--message', text], {
+    encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL', env: spawnEnv,
+  });
+  if (fb.status === 0) {
+    return {
+      status: 'error',
+      sid,
+      engine: 'codex',
+      queuedOnly: true,
+      err: `Codex daemon 不在(${remoteReason})，已退回只排队`,
+    };
+  }
+  return {
+    status: 'error',
+    sid,
+    engine: 'codex',
+    queuedOnly: false,
+    err: `Codex daemon 不在(${remoteReason})，退回排队也失败(${detail(fb.stderr || fb.error || fb.stdout).replace(/\s+/g, ' ').trim()})`,
+  };
+}
 function wake(line, text, probe, registry) {
+  if (!process.env.INBOX_WAKE_CMD) {
+    const snap = (registry && !Array.isArray(registry) && Array.isArray(registry.lines)) ? registry : registrySnap();
+    const resolved = lineRegistry.resolveLine(line, snap);
+    if (resolved?.engine === 'codex') {
+      return wakeCodex(resolved, text, !!probe, snap.codexPaths);
+    }
+  }
   const input = JSON.stringify({ line, candidates: clisOf(line, registry), sessDir: SESS, boardDir: BOARD_DIR, text, probe: !!probe });
   const p = process.env.INBOX_WAKE_CMD
     ? cp.spawnSync(process.env.INBOX_WAKE_CMD, { shell: true, input, encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL' })
@@ -1048,9 +1145,10 @@ function lineActivity(line) {
 }
 const codeIn = (s, code) => new RegExp(`(?:#|回执\\s*)${code}(?![0-9a-z])`, 'i').test(String(s || ''));
 // c 的来源二:收件线会话转录里 SendMessage 发出的【要你做#编号】(直发的不进信箱,只有转录里有)
-function askInTranscripts(line, code, at, registry = sessions()) {
+function askInTranscripts(line, code, at, registry = null) {
   const cut = at - ASK_WINDOW_MS;
-  const clis = [...new Set(registry.filter((s) => s.cli && lineOf(s.title) === line && (s.at || 0) >= cut).map((s) => s.cli))];
+  const list = Array.isArray(registry) ? registry : (registry?.allRaw || sessions());
+  const clis = [...new Set(list.filter((s) => s.cli && lineOf(s.title) === line && (s.at || 0) >= cut).map((s) => s.cli))];
   if (!clis.length) return null;
   let dirs = []; try { dirs = fs.readdirSync(TRANSCRIPTS); } catch { return null; }
   const needle = `要你做#${code}`;

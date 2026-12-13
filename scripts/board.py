@@ -21352,7 +21352,7 @@ def _review_got_problem(gots, n, report=None, *, shortened=None, field="--got"):
         problem = '--got 给了 %d 条,一行最多 %d 条(他一眼看完)—— 多的写进草稿的 batch 块，用 plan.py render 出页，卡上放入口' % (len(g), REVIEW_GOT_ONE_MAX)
         if report is None:
             return problem
-        report('got-count', problem)
+        report('review-got-required' if len(g) < n else 'got-count', problem)
     if not (n == 1 and 1 <= len(g)) and len(g) != n:
         problem = ('--got 给了 %d 条,送验收的是 %d 行 —— 一行一条「现在的结果」,按 --ack 里的顺序给(例:--got "输入框滚出屏幕时钉在屏幕底部")\n'
                 '  卡上一件一行「你交代的 → 现在」,⛔ 不再搬行的现状(那是写给 AI 的进度句)' % (len(g), n))
@@ -21360,7 +21360,7 @@ def _review_got_problem(gots, n, report=None, *, shortened=None, field="--got"):
             problem = "缺 --got（还要 %d 条）。" % (n - len(g)) + problem
         if report is None:
             return problem
-        report('got-count', problem)
+        report('review-got-required' if len(g) < n else 'got-count', problem)
     for i, x in enumerate(g, 1):
         if not x:
             problem = '第 %d 条 --got 是空的 —— 写这件事现在的结果' % i
@@ -22103,8 +22103,9 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
         _hwp = _review_how_problem(how, answer_card=asked and answer is not None)
         if _hwp:
             raise ValueError(_hwp)
-    _rows = [(k, _accept_row_name(_h.unescape(fk.get('title') or k)), re.sub(r'\s+', ' ', str(g)).strip()) for (k, fk), g in zip(facts, gots)]
-    _more_got = [re.sub(r'\s+', ' ', str(g)).strip() for g in gots[len(acks):]] if len(acks) == 1 else []
+    _safe_gots = list(gots or [])
+    _rows = [(k, _accept_row_name(_h.unescape(fk.get('title') or k)), re.sub(r'\s+', ' ', str(g)).strip()) for (k, fk), g in zip(facts, _safe_gots)]
+    _more_got = [re.sub(r'\s+', ' ', str(g)).strip() for g in _safe_gots[len(acks):]] if len(acks) == 1 else []
     _todo = [re.sub(r'\s+', ' ', str(x)).strip() for x in (todo or [])]
     url, check = str(url or '').strip(), str(check or '').strip()
     _kind, _u = _review_entry(url)
@@ -24843,7 +24844,7 @@ def cmd_row(a):
         if not _small_batch and a.ack and ',' in str(a.ack):
             checks.add("small-rows", _asm + '小修清单一次一行。\n  ⇒ 每行各跑一次,同一天的会自动并进同一张清单\n  ⇒ 什么都没写。')
         if not _small_batch and len(_gots or []) != 1:
-            checks.add("small-got-count", missing_got + _asm + '小修清单一件一行。\n  ⇒ 写一条 --got「现在的结果」(≤%d 字)\n  ⇒ 什么都没写。' % REVIEW_GOT_MAX)
+            checks.add("review-got-required" if not _gots else "small-got-count", missing_got + _asm + '小修清单一件一行。\n  ⇒ 写一条 --got「现在的结果」(≤%d 字)\n  ⇒ 什么都没写。' % REVIEW_GOT_MAX)
     _small = getattr(a, 'small', False) or _auto_small      # 1116 小修每天一张(见 SMALL_MAX 上方)
     if _small and not _auto_small:
         if not _review or _drop is not None:
@@ -24857,7 +24858,7 @@ def cmd_row(a):
         if not _small_batch and a.ack and ',' in str(a.ack):
             checks.add("small-rows", '--small 一次一行;同一天再来的小修各跑一次,会自动并进今天那张卡\n  ⇒ 什么都没写。')
         if not _small_batch and len(_gots or []) != 1:
-            checks.add("small-got-count", missing_got + '--small 写一条 --got「现在的结果」(≤%d 字)—— 小修卡一件一行\n  ⇒ 什么都没写。' % REVIEW_GOT_MAX)
+            checks.add("review-got-required" if not _gots else "small-got-count", missing_got + '--small 写一条 --got「现在的结果」(≤%d 字)—— 小修卡一件一行\n  ⇒ 什么都没写。' % REVIEW_GOT_MAX)
     if _todos and not _review:
         checks.add("todo-review", '--todo 只和 --review 一起用(验收卡上「还要你做」);单独要他做事用 `board.py ask … --do`\n  ⇒ 什么都没写。')
     if _review:
@@ -25419,7 +25420,7 @@ def cmd_row(a):
             checks.holes["check"] = "<填入口的具体核对步骤和通过条件>"
         if "left-long" in keys and _board_strict():
             checks.holes["left"] = DONE_LEFT_HOLE
-        if ("small-got-count" in keys or "got-count" in keys) and not (_asked or checks.edits.get("asked") or "answer" in checks.edits):
+        if (keys & {"small-got-count", "got-count", "review-got-required"}) and not (_asked or checks.edits.get("asked") or "answer" in checks.edits):
             missing_gots = max(1, len(_batch_acks)) - len(_gots or [])
             if missing_gots > 0:
                 checks.holes.setdefault("got", list(_gots or []))
@@ -25614,7 +25615,7 @@ def cmd_row(a):
         if _review and _small:                           # 1116 小修每天一张:并进今天的小修卡
             _small_day, _small_done = _small_today(), _small_answered(p)
             _small_name = None if _batch else getattr(a, 'q', None)
-            for _small_ack, _small_got in zip(_batch or [a.ack], _gots):
+            for _small_ack, _small_got in zip(_batch or [a.ack], _gots or []):
                 out, _existing, _sn = _small_add(out, _small_ack, _small_name, _small_got, _see, _small_day,
                                                  answered=_small_done, other_half=_other_half)
                 if _existing:
