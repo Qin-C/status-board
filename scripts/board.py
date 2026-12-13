@@ -23775,7 +23775,8 @@ ROW_STUCK_MAX = 30       # 依据: 规格 6「卡在写真人或平台加等对�
 ROW_COLS = (("col_now", "现状"), ("col_next", "下一步"), ("col_you", "要你"))
 _ROW_COL_RE = {lab: re.compile(r"(?:^|[\s。，；;、·,])%s\s*[:：]\s*([^\n。；;]+)" % lab) for _k, lab in ROW_COLS}
 # 内部词:卡面那一套(PLAIN_WORDS)+ 行上常见的(诊断 E 类:55/95 行带至少一个)
-ROW_PLAIN_EXTRA = ("Codex", "本线", "主干", "集成分支", "换棒", "巡检", "子线", "压缩后")   # 12-03 回放:「起点」多是平常说法(从哪起步),删
+# 12-13 #c0d3:Codex / Gemini App / Antigravity 等他每天要去打开的产品名不算行话、不换词 —— 曾把「在 Codex 里信任钩子」换成「在帮手里…」,他找不到要去哪(ask-86c17a1a)。
+ROW_PLAIN_EXTRA = ("本线", "主干", "集成分支", "换棒", "巡检", "子线", "压缩后")   # 12-03 回放:「起点」多是平常说法(从哪起步),删
 _ROW_PLAIN_EXTRA_RE = re.compile(r"(?<![A-Za-z0-9])(?:%s)(?![A-Za-z0-9])|(?<![A-Za-z0-9#])#\d{3,}(?!\d)|(?<![A-Za-z0-9_-])(?:ask-[0-9a-f]{8}|r\d{4}-[0-9a-f]{4}|ntc-[\w-]+)"
                                  % "|".join(re.escape(w) for w in ROW_PLAIN_EXTRA), re.I)
 # 现状说做完 / 结案 / 他定了搁置(与 kit fsCols `doneLike` 同一套说法:kit 把这种行挪出三块,收进「另有 N 件做完待你验收或已搁置」)
@@ -24066,7 +24067,7 @@ def _row_readable_problems(*, new, title, name, given, say, why, old, review, dr
 # 12-08 写板机器改正(见 _AUTOFIX_KEYS):现状行话的人话说法。只收「换个词意思不变」的;机器名、编号、时刻不在表里 ⇒ 照旧交作者。
 #   否过什么、为什么:把编号 / 时刻直接删掉 —— 「#4512 合了」删成「合了」,他就不知道是哪件。
 _ROW_JARGON_PLAIN = dict(_PLAIN_REPLACEMENTS, **{
-    "codex": "帮手", "本线": "我这边", "主干": "正式版", "集成分支": "待合并的版本", "换棒": "换人接手",
+    "本线": "我这边", "主干": "正式版", "集成分支": "待合并的版本", "换棒": "换人接手",
     "巡检": "例行检查", "子线": "分出去的那条线", "压缩后": "整理记录后"})
 
 
