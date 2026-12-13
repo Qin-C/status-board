@@ -11,6 +11,7 @@
  *   · 本板和子板没有答复文件或方案入口 ⇒ 不起 python,直接静默退出(绝大多数轮走这条,约几十毫秒、0 字)。
  *   · 同一份输出对同一条会话 60 分钟内只带一次(他没粘、这条线也还没处理时,不每轮重复塞)。
  * ⛔ 纪律(与 board-pane-check.js 同一类):查询失败放行，下一轮重查；同一板连续超时从第二次起报警，其他查询错误首次报警；找不到归属板仍静默。
+ *   只有拿满 5 秒的查询超时才计入单板连续超时；整轮预算用完或截短的查询留到下一轮。
  * ⭐ 1023 晚(示例-基建转负责人:「我这个事情我要还要回复那个示例群成员,这事情怎么就直接被淹没掉了?也没放在状态板上」):
  *   板上登记了对方群的行(`board.py row --chat oc_…`),`board.py chat-watch`(本机每 10 分钟)发现群里别人说了新的、这一行还没重判
  *   ⇒ 行上带 data-chat-new。这里读板文件(纯 JS 正则,不起 python),有就提醒这条线先读群、重判那一行;同一份 60 分钟内只带一次。
@@ -27,6 +28,8 @@
  *
  * 否过什么、为什么:
  *   · 不把查询失败记成没答复，也不靠放宽单板超时掩盖慢查找：12-06 大扫除发现 228 条静默超时，发话钩子总共只有 10 秒。
+ *   · 整轮预算导致未查或截短时不计单板失败：板没有拿满 5 秒。12-06 至 12-13 的 board-answers-hook.log
+ *     有 1 次整轮预算耗尽、34 次其他首次超时、272 条 ETIMEDOUT（其中示例-选品板 179 条）和 3 条钩子超时告警。
  *   · 不把重复件整件省掉:漏接比费额度贵,11-13 起要求结果必接(出处:AI Harness #9b14 试点任务)。
  *   · 不只在 ~/.claude/boards 找板 —— 别线的板在各仓 .claude/boards/,6 天 772 次找不到板静默,负责人 10-12 在示例-选品板答的两张卡没送到(出处:7eec0fd3 10-12)
  *   · 不每轮重复塞同一份回答 —— 负责人 10-06 的条件是成本要低;同一份 60 分钟内只带一次,答案目录空就不起 python(出处:9d6ab1ff 10-06,本头注释「成本设计」)
@@ -104,6 +107,47 @@ function chatLines(t, tracker, board) {             // 1023 晚:登记的对方�
   }
   return out;
 }
+const NOTE_MAX_CHARS = 80;
+function parseStampMs(val) {
+  if (val == null || val === '') return null;
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return val >= 1e12 ? val : val * 1000;
+  }
+  const s = String(val).trim();
+  if (!s) return null;
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) return n >= 1e12 ? n : n * 1000;
+  }
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+function rowUpdatedMs(tag) {
+  let latest = null;
+  for (const attr of ['data-upd', 'data-txt-at', 'data-chk-at', 'data-present-at']) {
+    const m = new RegExp('\\s' + attr + '="([^"]+)"').exec(tag);
+    if (!m) continue;
+    const ms = parseStampMs(unq(m[1]));
+    if (ms !== null && (latest === null || ms > latest)) latest = ms;
+  }
+  return latest;
+}
+function trimNoteText(text, maxChars = NOTE_MAX_CHARS) {
+  const firstLine = String(text || '').split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+  const normalized = firstLine.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  const m = /^.+?(?:[。！？]|[.!?](?=\s|$))/.exec(normalized);
+  const sentence = m ? m[0].trim() : normalized;
+  const chars = [...sentence];
+  if (chars.length <= maxChars) return sentence;
+  return chars.slice(0, Math.max(1, maxChars - 1)).join('') + '…';
+}
+function shortNotePath(p) {
+  const cleaned = String(p || '').trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : cleaned;
+}
 function noteSection(src, sid, board, tracker) {
   const out = [];
   // 依据: board.py _note_set 按来源记 JSON，codex:运行目录、inbox:线#事件号。
@@ -112,14 +156,23 @@ function noteSection(src, sid, board, tracker) {
     const ack = /\sdata-ack="([^"]+)"/.exec(tag)?.[1];
     if (!ack) continue;
     const raw = /\sdata-machine-notes="([^"]*)"/.exec(tag)?.[1];
+    const updatedMs = rowUpdatedMs(tag);
     try {
       for (const [source, record] of Object.entries(JSON.parse(unq(raw)))) {
-        const line = `  · 行 ${ack}: ${record.fail ? '处理失败，' : ''}${record.text}${record.path ? ' · 产物 ' + record.path : ''}`;
-        if (!tracker || tracker.fresh(['note', board, ack, source], [record.ts, line], ack)) out.push(line);
+        const noteMs = parseStampMs(record?.ts);
+        if (updatedMs !== null && noteMs !== null && updatedMs > noteMs) continue;
+        const body = trimNoteText(`${record?.fail ? '处理失败，' : ''}${record?.text || ''}`);
+        const shortPath = shortNotePath(record?.path);
+        const line = `  · 行 ${ack}: ${body}${shortPath ? ' · 产物 ' + shortPath : ''}`;
+        if (tracker) {
+          if (tracker.fresh(['note', board, ack, source], [record?.ts, line], ack)) out.push(line);
+        } else if (seenOnce(`note::${sid || 'nosid'}::${board}::${ack}::${source}`, JSON.stringify([record?.ts, line]))) {
+          out.push(line);
+        }
       }
     } catch (_) {}
   }
-  if (!out.length || (!tracker && !seenOnce('notes::' + (sid || 'nosid') + '::' + board, out.join('\n')))) return '';
+  if (!out.length) return '';
   return NOTE_HEADING + out.join('\n');
 }
 function seenOnce(key, text) {                       // 同一份输出对同一条会话 60 分钟内只带一次;第一次 ⇒ true
@@ -368,6 +421,7 @@ const STOP_MODE = process.argv.slice(2).includes('stop');
 const ANSWERS_TIMEOUT_MS = 5000;
 // 否过什么、为什么:
 // · 单次超时就报警：12-07 误报，下一轮自动重查，不丢回答。
+// · 把整轮预算耗尽计作单板超时：未开查或没拿满 5 秒，留到下一轮查（见文件头 12-06 至 12-13 数据）。
 // · 整个关掉超时报警：同一板连续查不到是真故障。
 // 同一板连续 2 次超时开始报警。依据:12-04 起 5 次 ETIMEDOUT 均孤立单次,见 board-answers-hook.log。
 function queryTimeoutFile(board) {
@@ -391,7 +445,7 @@ function recordFirstQueryTimeout(board) {
 }
 function queryTimedOut(err) {
   // execFileSync 超时使用 SIGKILL；仅有信号且没有退出码时也按超时处理。
-  return err.code === 'ETIMEDOUT' || err.code === 'ROUND_TIMEOUT'
+  return err.code === 'ETIMEDOUT'
     || (!err.code && err.status == null && err.signal === 'SIGKILL');
 }
 // Keep one interpreter for the round. Query in board order so draft submission
@@ -428,14 +482,21 @@ function answersQuery(input, budget) {
   async function run(file, take) {
     const target = queryPath(file, input.cwd || process.cwd());
     const started = performance.now();
-    const limit = Math.min(deadline, started + ANSWERS_TIMEOUT_MS);
-    const timeout = Math.floor(limit - started);
+    const boardDeadline = started + ANSWERS_TIMEOUT_MS;
+    const limit = Math.min(deadline, boardDeadline);
+    const timeout = limit < boardDeadline ? Math.floor(deadline - started) : ANSWERS_TIMEOUT_MS;
     if (timeout <= 0) throw Object.assign(new Error('本轮答复查询已用完时间，下一轮重查'), { code: 'ROUND_TIMEOUT' });
+    const timeoutCode = timeout < ANSWERS_TIMEOUT_MS ? 'ROUND_TRUNCATED_TIMEOUT' : 'ETIMEDOUT';
     if (legacy) {
       // Existing overrides supply a standalone CLI. Older installs can still
       // check answers before the launcher has been copied into place.
-      return execFileSync('python3', [legacy, 'answers', target].concat(take ? ['--take-drafts'] : []),
-        { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'], killSignal: 'SIGKILL' });
+      try {
+        return execFileSync('python3', [legacy, 'answers', target].concat(take ? ['--take-drafts'] : []),
+          { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'], killSignal: 'SIGKILL' });
+      } catch (err) {
+        if (timeoutCode === 'ROUND_TRUNCATED_TIMEOUT' && queryTimedOut(err)) err.code = timeoutCode;
+        throw err;
+      }
     }
     if (worker?.closed) close();
     const current = worker ||= start();
@@ -450,7 +511,7 @@ function answersQuery(input, budget) {
       const timer = setTimeout(() => {
         cleanup();
         close(true);
-        reject(Object.assign(new Error('答复查询超时'), { code: 'ETIMEDOUT' }));
+        reject(Object.assign(new Error('答复查询超时'), { code: timeoutCode }));
       }, Math.max(1, Math.floor(limit - performance.now())));
       function cleanup() {
         clearTimeout(timer);
@@ -472,6 +533,14 @@ async function pendingAnswers(file, sid, board, prefix, take, tracker, query, ch
   try {
     raw = await query.run(file, take);
   } catch (err) {
+    if (err.code === 'ROUND_TIMEOUT') {
+      log(`${prefix} verdict=SOFT(本轮时间用完，未查，下一轮续查)`);
+      return '';
+    }
+    if (err.code === 'ROUND_TRUNCATED_TIMEOUT') {
+      log(`${prefix} verdict=SOFT(单板查询时间被整轮截短，下一轮续查)`);
+      return '';
+    }
     if (queryTimedOut(err)) {
       try {
         if (recordFirstQueryTimeout(board)) {
@@ -584,7 +653,7 @@ async function stopMain(input, sid, tag, board, tracker, query) {
   tracker?.save();
 }
 if (require.main !== module) {
-  module.exports = { answerReport, repeatReminder };
+  module.exports = { answerReport, repeatReminder, trimNoteText, shortNotePath, parseStampMs, rowUpdatedMs };
 } else if (process.stdin.isTTY || process.argv.includes('--board') || process.argv.includes('--session')) {
   main({}).catch(e => log('main threw (argv mode): ' + (e && e.stack || e)));
 } else {

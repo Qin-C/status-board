@@ -550,6 +550,9 @@ class _WriteChecks:
     def add(self, key, message):
         if message:
             message = _NO_WRITE_SUFFIX_RE.sub("", str(message)).removeprefix("✗ ")
+            if key not in _SOFT_WRITE_CLASS:
+                message = "检查键 %s 未登记，需显式定档。%s" % (key, message)
+                key = "unclassified-check"
             item = (key, message)
             if item not in self.items:
                 self.items.append(item)
@@ -806,7 +809,8 @@ class _WriteChecks:
             if not trials:
                 return None
             trial = trials[-1]
-            new = {key for key, _ in trial.items} - keys
+            new = {key for key, _ in trial.items
+                   if _board_strict() or _soft_write_class(key) == "hard"} - keys
             if not new:
                 break
             for key, message in trial.items:
@@ -815,7 +819,9 @@ class _WriteChecks:
             self.edits.update((field, value) for field, value in trial.edits.items()
                               if field not in self.holes)
             for field, value in trial.holes.items():
-                self.holes.setdefault(field, value)
+                if _board_strict() or field not in {"got", "see", "left"} or new & {
+                        "got-empty", "review-got-required", "review-jargon", "review-title"}:
+                    self.holes.setdefault(field, value)
         return None
 
     def autofix_ready(self, command):
@@ -987,7 +993,7 @@ class _WriteChecks:
                             if item[0] not in {k for k, _ in self.soft_items}:
                                 self.soft_items.append(item)
                         raise _SoftFixed(self, soft_edits)
-                hard = list(self.items)
+                hard = [("write-failed", self.items[-1][1])]
             if hard:
                 self.items = hard
             else:
@@ -1418,7 +1424,9 @@ _SOFT_WRITE_CLASS = {
     "review-check-missing": ("auto", "缺 --check 照写只记日志"),
     "review-steps": ("auto", "核对步骤格式提示照写只记日志"),
     "review-board-url": ("auto", "验收板链接提示照写只记日志"),
-    "answer-followup": ("auto", "收卡未带跟进参数照写只记日志"),
+    "answer-followup": ("remind", "待跟进：请补续卡号（--followup）或登记无后续的理由（--no-followup）"),
+    "answer-followup-invalid": ("hard", "跟进卡号或无后续的理由无效"),
+    "answer-sum-reused": ("remind", "已沿用获验收的成果结论，请核对并在需要时补写 --sum"),
     "answer-state-missing": ("auto", "回答卡缺 --state 照写只记日志"),
     "answer-asked": ("auto", "回答卡标记提示照写只记日志"),
     "answer-other-chase": ("auto", "关联追问提示照写只记日志"),
@@ -1461,7 +1469,7 @@ _SOFT_WRITE_CLASS = {
     "state-left-missing": ("auto", "半成状态缺 --left 照写只记日志"),
     "asked-question": ("auto", "回答卡问句提示照写只记日志"),
     "asked-answer-in-status": ("auto", "回答写在状态里提示照写只记日志"),
-    "covered-by-proof": ("auto", "--covered-by 缺凭据照写只记日志"),
+    "covered-by-proof": ("hard", "--covered-by 必须有有效的验收凭据"),
     "covered-by-summary": ("auto", "--covered-by 缺总结照写只记日志"),
     "row-done": ("auto", "未验收直标做完提示照写只记日志"),
     "row-now-missing": ("auto", "首屏现状提取为空照写只记日志"),
@@ -1515,8 +1523,24 @@ _SOFT_WRITE_CLASS = {
     "cols-day-ne-eta": ("auto", "分栏日期与预计日差异照写只记日志"),
     "cols-need-you": ("auto", "分栏要负责人提示照写只记日志"),
     "cols-wait-ai": ("auto", "分栏等帮手提示照写只记日志"),
-    "row-edit": ("auto", "历史归类行编辑提示（运行时致命错另拦）"),
-    "answer-edit": ("auto", "历史归类收卡编辑提示（运行时致命错另拦）"),
+    "row-edit": ("hard", "行修改失败"),
+    "answer-edit": ("hard", "收卡修改失败"),
+    "answer-result": ("hard", "缺 --res 答复或结果"),
+    "answer-sum": ("hard", "结案缺可校验的成果结论"),
+    "ntc-done-sum": ("hard", "收报警行缺 --sum"),
+    "row-why-required": ("hard", "未完行缺现状"),
+    "chase-empty": ("hard", "--chase 缺追办内容"),
+    "push-why-empty": ("hard", "--why 缺顺延理由"),
+    "escalate-empty": ("hard", "--escalate 缺升级内容"),
+    "escalate-chase": ("hard", "--escalate 缺对应的 --chase"),
+    "chase-after": ("hard", "--chase-after 超出范围"),
+    "wait-date-empty": ("hard", "--wait-for 缺日期依据"),
+    "withdraw-reason": ("hard", "撤卡缺理由"),
+    "review-title": ("hard", "验收卡标题缺结论或表达不清"),
+    "review-jargon": ("hard", "验收卡含负责人看不懂的内部词"),
+    "review-got-required": ("hard", "合验收缺逐行成果"),
+    "write-failed": ("hard", "运行时写入失败"),
+    "unclassified-check": ("hard", "检查键未登记，请显式定档"),
 }
 
 _SOFT_RERUN_DONE = ContextVar("board_soft_rerun_done", default=False)
@@ -1538,9 +1562,8 @@ def _board_strict():
 
 
 def _soft_write_class(key):
-    """三分类查表：hard / auto / remind；未入表拿不准归 auto。"""
-    entry = _SOFT_WRITE_CLASS.get(key)
-    return entry[0] if entry else "auto"
+    """未登记的检查按硬错处理，并在拒写时标明需要定档。"""
+    return _SOFT_WRITE_CLASS.get(key, _SOFT_WRITE_CLASS["unclassified-check"])[0]
 
 
 def _soft_remind_once(board_path, row_ack, remind_items):
@@ -5523,9 +5546,16 @@ def lint(path):
                          "⇒ 核一遍方案板:改了就重新 publish;确实不用改 ⇒ `board.py deep-ok <板> --ack %s` 记一次核对。"
                          % (_d["ack"], len(_hm), " / ".join("%s %s" % (datetime.datetime.fromtimestamp(t).strftime("%m-%d %H:%M"), sj[:40]) for t, _h, sj in _hm[:3]), _d["ack"]))
     _root_ps = canonical_repo_root(path)
+    checked_sources = set()
     for _d in _dp:
-        if _d["local"] and os.path.basename(os.path.dirname(_d["local"])) == "proposals":
-            _iss = _published_source_issue(_d["local"], _root_ps)
+        local = _d["local"]
+        if local and os.path.basename(os.path.dirname(local)) == "proposals" and local not in checked_sources:
+            checked_sources.add(local)
+            _iss = _published_source_issue(local, _root_ps, report_partial=True)
+            if isinstance(_iss, _PublishedSourcePartial):
+                if not _iss.fresh:
+                    continue
+                _iss = _iss.message
             if _iss:
                 warns.append("卡 `%s` 的方案板:%s" % (_d["ack"], _iss))
     if _deep_lost:
@@ -10012,13 +10042,16 @@ def _answers_drop(page, key, adir=None, *, work_source=None, expected=None):
             print("  ⚠ 那条回答没能另存(%s: %s)—— 原文见下一行,要留就抄走。" % (type(e).__name__, e))
             if expected is not None:
                 return None
+        out_rec = rec if isinstance(rec, dict) else {"choice": str(rec)}
+        ledger = _feedback_route_file(adir)
+        deliveries = _feedback_route_register(ledger, page, key, out_rec)
         # 服务端可在通知或留档期间重写答案页；重新取整页保住其他题和更新版本。
         current = _answers_raw(page, adir)
         if current is not None and current.get(key) == rec:
             current.pop(key)
             _answers_save(page, current, adir)
-        out_rec = rec if isinstance(rec, dict) else {"choice": str(rec)}
-        _feedback_route_on_consume(page, key, out_rec, adir=adir)
+        if deliveries:
+            _feedback_route_retry(ledger, only=deliveries)
         return out_rec
     except (OSError, ValueError) as e:
         print("  ⚠ 他在板上答的那条记录没清掉(%s: %s)—— 卡已经拿掉了,不影响结果;那条记录留在 %s 里。"
@@ -10215,37 +10248,71 @@ def _feedback_format_message(target, page, key, rec):
 
 
 def _feedback_route_sent_keys(ledger_path):
-    """读取已成功投递的 (page, id, ts, target) 集合;读不到返回空集。"""
+    """读已有的成功回执，兼容尚未记录投递键的流水。"""
     sent = set()
     try:
         with open(ledger_path, encoding="utf-8") as fh:
-            for ln in fh:
-                ln = ln.strip()
-                if not ln:
-                    continue
+            for line in fh:
                 try:
-                    entry = json.loads(ln)
+                    entry = json.loads(line)
                 except ValueError:
                     continue
                 if isinstance(entry, dict) and entry.get("status", "sent") == "sent":
-                    sent.add((
-                        str(entry.get("page") or ""),
-                        str(entry.get("id") or ""),
-                        str(entry.get("ts") or ""),
-                        str(entry.get("target") or ""),
-                    ))
-    except OSError:
+                    sent.add(entry.get("delivery") or _feedback_delivery_key(entry))
+    except FileNotFoundError:
         pass
     return sent
 
 
 def _feedback_route_append(ledger_path, entry):
+    with open(ledger_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _feedback_delivery_key(entry):
+    parts = [str(entry.get(field) or "") for field in ("page", "id", "ts", "target")]
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+def _feedback_pending_read(path):
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(ledger_path)), exist_ok=True)
-        with open(ledger_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError as e:
-        _wake_log("✗ 跨线反馈记账失败(%s: %s)" % (type(e).__name__, e))
+        with open(path, encoding="utf-8") as fh:
+            pending = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(pending, dict):
+        raise ValueError("跨线反馈待投记录不是 JSON 对象")
+    return pending
+
+
+def _feedback_route_register(ledger, page, key, rec):
+    plan = _feedback_plan(page, rec)
+    if not (plan["targets"] or plan["unrecognized"]):
+        return []
+    base = dict(page=str(page), id=str(key), ts=str(rec.get("ts") or ""),
+                at=datetime.datetime.now().isoformat(timespec="seconds"))
+    # 没有时间戳的旧答复仍按内容区分不同版本。
+    version = base if base["ts"] else base | {"ts": json.dumps(rec, sort_keys=True, ensure_ascii=False)}
+    pending_path = ledger + ".pending.json"
+    deliveries = []
+    with _wake_refresh_lock(ledger + ".lock"):
+        sent = _feedback_route_sent_keys(ledger)
+        pending = _feedback_pending_read(pending_path)
+        for target in plan["targets"]:
+            delivery = _feedback_delivery_key(version | {"target": target})
+            if delivery in sent or _feedback_delivery_key(base | {"target": target}) in sent:
+                continue
+            text = _feedback_format_message(target, base["page"], base["id"], rec)
+            marker = "【反馈投递 %s】" % delivery
+            pending.setdefault(delivery, base | dict(target=target, text=text + "\n" + marker, marker=marker))
+            deliveries.append(delivery)
+        if deliveries:
+            _launch_json_save(pending_path, pending)
+        for verb, frag in plan["unrecognized"]:
+            detail = "%s %s" % (verb, frag)
+            _feedback_route_append(ledger, base | dict(status="unrecognized", detail=detail))
+            _wake_log("· 跨线反馈未识别目标线 board=%s 卡=%s: %s" % (page, key, detail))
+    return deliveries
 
 
 def _feedback_deliver(target, text):
@@ -10263,53 +10330,44 @@ def _feedback_deliver(target, text):
         return "%s: %s" % (type(e).__name__, e)
 
 
-def _feedback_route_on_consume(page, key, rec, adir=None):
-    """回答消费后,若补充点名要反馈/转给别的线,机器把原话投【知会】到目标线信箱。失败只记日志,不影响消费。"""
+def _feedback_route_retry(ledger=None, *, only=None, deadline=None):
+    """串行确认同一投递键。超时或回执写失败时，重试先读信箱里的投递标记。"""
+    ledger = ledger or _feedback_route_file()
+    pending_path = ledger + ".pending.json"
+    if not os.path.isfile(pending_path):
+        return
     try:
-        if not isinstance(rec, dict) or not str(rec.get("note") or "").strip():
-            return
-        plan = _feedback_plan(page, rec)
-        targets = plan["targets"]
-        unrecognized = plan["unrecognized"]
-        if not targets and not unrecognized:
-            return
-        ledger = _feedback_route_file(adir)
-        ts_raw = str(rec.get("ts") or "")
-        now_iso = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        page_str = str(page)
-        key_str = str(key)
-        for verb, frag in unrecognized:
-            detail = "%s %s" % (verb, frag)
-            _feedback_route_append(ledger, {
-                "status": "unrecognized", "page": page_str, "id": key_str,
-                "ts": ts_raw, "detail": detail, "at": now_iso,
-            })
-            _wake_log("· 跨线反馈未识别目标线 board=%s 卡=%s: %s" % (page_str, key_str, detail))
-        if not targets:
-            return
-        sent_keys = _feedback_route_sent_keys(ledger)
-        for target in targets:
-            dedup = (page_str, key_str, ts_raw, target)
-            if dedup in sent_keys:
-                continue
-            body = _feedback_format_message(target, page_str, key_str, rec)
-            err = _feedback_deliver(target, body)
-            if err:
-                _feedback_route_append(ledger, {
-                    "status": "error", "page": page_str, "id": key_str,
-                    "ts": ts_raw, "target": target, "detail": str(err)[:300], "at": now_iso,
-                })
-                _wake_log("✗ 跨线反馈投递失败 board=%s 卡=%s 目标=%s: %s"
-                          % (page_str, key_str, target, str(err)[:300]))
-            else:
-                sent_keys.add(dedup)
-                _feedback_route_append(ledger, {
-                    "status": "sent", "page": page_str, "id": key_str,
-                    "ts": ts_raw, "target": target, "at": now_iso,
-                })
-                _wake_log("✓ 跨线反馈已投【知会】 board=%s 卡=%s 目标=%s" % (page_str, key_str, target))
-    except Exception as e:          # noqa: BLE001 —— 绝不能因为跨线转交影响回答消费
-        _wake_log("✗ 跨线反馈异常(%s: %s) board=%s 卡=%s" % (type(e).__name__, e, page, key))
+        with _wake_refresh_lock(ledger + ".lock", blocking=False):
+            pending = _feedback_pending_read(pending_path)
+            sent = _feedback_route_sent_keys(ledger)
+            for delivery in list(pending) if only is None else only:
+                if _wake_time_left(deadline) < ACCEPT_NOTIFY_TIMEOUT:
+                    break
+                if delivery not in pending:
+                    continue
+                entry = pending[delivery]
+                target, marker = entry["target"], entry["marker"]
+                receipt = {k: entry[k] for k in ("page", "id", "ts", "target")}
+                receipt.update(delivery=delivery, at=datetime.datetime.now().isoformat(timespec="seconds"))
+                if delivery not in sent:
+                    err = "" if _inbox_has(target, marker) else _feedback_deliver(target, entry["text"])
+                    if err and not _inbox_has(target, marker):
+                        detail = str(err)[:300]
+                        if entry.get("error") != detail:
+                            _feedback_route_append(ledger, receipt | dict(status="error", detail=detail))
+                            _wake_log("✗ 跨线反馈投递失败 board=%s 卡=%s 目标=%s: %s"
+                                      % (entry["page"], entry["id"], target, detail))
+                        entry["error"] = detail
+                        continue
+                    _feedback_route_append(ledger, receipt | dict(status="sent"))
+                    _wake_log("✓ 跨线反馈已投【知会】 board=%s 卡=%s 目标=%s"
+                              % (entry["page"], entry["id"], target))
+                del pending[delivery]
+            _launch_json_save(pending_path, pending)
+    except BlockingIOError:
+        return  # 另一轮正在投，登记仍在。
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _wake_log("✗ 跨线反馈待投对账失败(%s: %s)" % (type(exc).__name__, exc))
 
 
 def _ans_when(ts):
@@ -10379,14 +10437,10 @@ def _past_proposal_answer_refs(src):
 
 
 def _proposal_index_children(pages, *, cache=None, root=None):
-    """板直接链到的方案页若本身是索引页（正文链到 proposals/ 下其他页），往下认一层。
-
-    只展开一层，子页再链的第三层不算；文件缺失或不可读时按无子页处理。
-    传入 cache 字典可在单次对账跨多板复用，每个索引页文件最多读一次。
-    """
+    """往方案索引下认一层，返回 (子页, 读取失败的索引及错误)。"""
     base = os.path.join(root or BP.web_root(), "proposals")
     seen = set(pages)
-    children = {}
+    children, failed = {}, {}
     for pg in pages:
         if not BP.answers_file_name(pg) or os.path.basename(pg) != pg:
             continue
@@ -10396,14 +10450,23 @@ def _proposal_index_children(pages, *, cache=None, root=None):
             try:
                 with open(os.path.join(base, pg), encoding="utf-8") as fh:
                     linked = tuple(_proposal_answer_refs(fh.read()))
-            except (OSError, UnicodeError):
-                linked = ()
+            except (OSError, UnicodeError) as exc:
+                failed[pg] = str(exc)
+                continue
             if cache is not None:
                 cache[pg] = linked
         for child in linked:
             if child not in seen:
                 children[child] = None
-    return children
+    return children, failed
+
+
+def _proposal_index_report(failed):
+    for page, error in failed.items():
+        detail = "%s 索引读取失败，待重查：%s" % (page, error)
+        print("⚠ " + _SR.redact(detail), file=sys.stderr)
+        _board_write_event(page, "answers", [], log_path=BP.state("board-hints.log"),
+                           event="proposal-index-read", reason=_SR.redact(detail))
 
 
 def _keep_proposal_answer_refs(before, out):
@@ -10599,7 +10662,8 @@ def _answers_pending(src, board_page, ans_map, now=None, *, index_cache=None):
     direct_refs = {**_proposal_answer_refs(src), **_past_proposal_answer_refs(src)}
     # 经索引页往下认一层的审稿页按 page_refs 规则收（只收 page_wide 总评与 quote 批注，不进 deep_pages）：
     # 索引页只是链接汇总，不是板上 <a class="deep"> 方案卡入口；放进 deep_pages 会把未挂卡的逐题误算成待收。
-    index_refs = _proposal_index_children(dict.fromkeys([*deep_pages, *direct_refs]), cache=index_cache)
+    index_refs, failed = _proposal_index_children(dict.fromkeys([*deep_pages, *direct_refs]), cache=index_cache)
+    _proposal_index_report(failed)
     page_refs = {**direct_refs, **index_refs}
     for pg in dict.fromkeys([*deep_pages, *page_refs]):
         out.extend(it for it in _proposal_answer_items(pg, ans_map.get(pg), now)
@@ -10630,11 +10694,15 @@ def _proposal_answer_items(pg, records, now=None, *, card_ack=None):
     return out
 
 
-def _answers_map(path, src, adir=None):
-    """从磁盘读出这块板用得到的答案:{板文件名: …, 各方案页文件名: …}(读不到的都是 {})。"""
+def _answers_map(path, src, adir=None, *, include_index=True):
+    """读板及方案页的答案；只核卡片自身答复时无需展开方案索引。"""
     direct = dict.fromkeys([*_answers_proposal_pages(src),
                             *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)])
-    pages = dict.fromkeys([os.path.basename(path), *direct, *_proposal_index_children(direct)])
+    pages = dict.fromkeys([os.path.basename(path), *direct])
+    if include_index:
+        children, failed = _proposal_index_children(direct)
+        pages.update(children)
+        _proposal_index_report(failed)
     for _, card in _board_author_cards(src):
         pg = _card_attr(card, "data-deep-page")
         if pg and BP.answers_file_name(pg):
@@ -10681,7 +10749,7 @@ def _page_answer_lint_errors(src, path):
 def _deep_answer_lint_errors(src, path):
     if "proposals/" not in src and "data-deep-page" not in src and "data-accept-url" not in src:
         return []
-    items = _deep_card_answers(src, _answers_map(path, src))
+    items = _deep_card_answers(src, _answers_map(path, src, include_index=False))
     return ["**他答了,板还挂着**: 卡 %s · 方案页 %s [%s] · %s · %s。"
             " ⇒ 照答复办，办完用 `board.py answer %s --ack %s --res \"<他怎么答的>\"` 收卡。"
             % (it["card_ack"], it["page"], it["id"], _ans_when(it["ts"]), _ans_said(it, 40), path, it["card_ack"])
@@ -12682,17 +12750,28 @@ def _wake_machine_activity(paths, now):
     return False, "负责人 %d 天没在这条线说话" % int((now - last.timestamp()) // 86400)
 
 
-def _wake_idle_mail(line, text, day):
-    """沿用信箱读回去重，追办与钟点共用同一线的日标记。None 表示已有今日投递。"""
+def _wake_idle_mail(line, text, day, *, events=None):
+    """按待办事件读回信箱回执。None 表示所有事件均已投递。"""
     if not line:
         return "认不出主人线"
-    marker = "【状态板待办 %s】" % day
+    if events is None:
+        events, render = {("legacy", day): None}, lambda _: text
+    else:
+        events, render = events, text
     lock = BP.state("board-server", "wake-idle-mail.lock")
     try:
         with _wake_refresh_lock(lock, blocking=False):
-            if _inbox_has(line, marker):
-                return None
-            return _chase_inbox(line, "知会", marker + "\n" + text)
+            pending, markers = [], []
+            for key, item in events.items():
+                digest = hashlib.sha256(json.dumps(key, ensure_ascii=False).encode()).hexdigest()
+                marker = "【状态板待办 %s %s】" % (day, digest)
+                if not _inbox_has(line, marker):
+                    pending.append(item)
+                    markers.append(marker)
+            if pending:
+                header = "【状态板待办 %s】" % day
+                return _chase_inbox(line, "知会", "\n".join([header, render(pending), *markers]))
+            return None
     except OSError as err:
         return str(err)
 
@@ -13699,11 +13778,13 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
         if _wake_time_left(deadline) <= 0:
             break
         if not active:
-            err = _wake_idle_mail(g["line"], text, day)
+            events = {("chase", day, bp, f["ack"], why, f.get("eta_raw"), f.get("wait_since")): (bp, f, why)
+                      for bp, f, why in g["items"]}
+            err = _wake_idle_mail(g["line"], lambda items: _chase_text(g["line"], items, code), day, events=events)
             if err is None:
                 disposition(g["items"], "idle-mail-today")
                 continue
-            outcome = "✗ 没叫(%s,进了信箱)" % reason
+            outcome = "✓ 投了信箱(%s)" % reason
         elif sid:
             err = _wake_send(live[sid][0], live[sid][1], text)
             outcome = "✓ 叫了"
@@ -14056,6 +14137,7 @@ def cmd_wake_refresh():
 
 
 def _wake_maintenance(now, deadline):
+    _feedback_route_retry(deadline=deadline)
     if os.environ.get("BOARD_PRUNE_SWEEP") != "0":   # 1116 周修:每天一次全机收做完超过 7 天的行(没人 touch 的板也收;出错不挡下面转回答)
         try:
             _ps = _prune_sweep_daily(now, deadline=deadline)
@@ -14168,6 +14250,7 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
         pending.setdefault(page, {})[key] = submitted[page, key, ts][1]
     web = BP.web_root()
     boards, direct_entrances, index_entrances, index_cache = {}, {}, {}, {}
+    index_failed = {}
     for path in glob.glob(os.path.join(web, "*.html")):
         name = os.path.basename(path)
         try:
@@ -14177,7 +14260,8 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
         direct_proposals = dict.fromkeys([*_answers_proposal_pages(src),
                                           *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)])
         direct_pages = {name, *direct_proposals}
-        index_pages = _proposal_index_children(direct_proposals, cache=index_cache, root=web)
+        index_pages, failed = _proposal_index_children(direct_proposals, cache=index_cache, root=web)
+        index_failed.update(failed)
         pages = direct_pages | index_pages.keys()
         if not pages.intersection(pending):
             continue
@@ -14185,6 +14269,7 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
         for item in _answers_pending(src, name, pending, now=now, index_cache=index_cache):
             target = index_entrances if item["page"] in index_pages else direct_entrances
             target.setdefault((item["page"], item["id"]), set()).add(name)
+    _proposal_index_report(index_failed)
     routes = []
     for at, page, key, ts in sorted(waiting):
         rec = pending[page][key]
@@ -14211,6 +14296,8 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
         else:
             reason = "无可投递会话"
         route = dict(page=page, id=key, ts=ts, at=at, reason=reason, board=board, line=line)
+        if not entries and index_failed:
+            route["index_retry"] = sorted(index_failed)
         if error:
             route["error"] = error
         routes.append(route)
@@ -14219,7 +14306,8 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
 
 def _answer_route_message(route):
     return "%(page)s/%(id)s（%(ts)s） %(reason)s" % route + (
-        "：" + route["error"] if route.get("error") else "")
+        "：" + route["error"] if route.get("error") else "") + (
+        "（索引读取失败，待重查）" if route.get("index_retry") else "")
 
 
 def _answer_alarm_details(src, ack):
@@ -17293,6 +17381,7 @@ def cmd_answer_multi(a):
             for key, problem in card_checks.items:
                 checks.add(key, "%s：%s" % (ack, problem))
         else:
+            checks.soft_items.extend(card_checks.soft_items)
             planned.append((b, page, out, notes))
             out = after
     if invalid_batch:
@@ -17332,8 +17421,6 @@ def cmd_answer(a):
     page, out, notes = _answer_plan(a, p, s, why_rows, checks)
     if not checks.items:
         out = _work_followup(a, p, s, out, page)
-    if any(k == "answer-edit" for k, _ in checks.items):
-        checks.finish(fatal=True)
     checks.before_write()
     checks.restore()
     _write_back(p, s, out, pending=False, blocking=not getattr(a, "_wake_no_wait", False))
@@ -17578,6 +17665,30 @@ def _answer_other_chase_problem(src, a, path):
             'row --new --wait-for "等谁 / 等什么" 的跟进行，再收卡。')
 
 
+def _answer_approved_summary(src, card, row, done_via):
+    try:
+        if _answer_card_row(src, card, _card_attr(card, "data-ack"), None) != row:
+            return None
+        start, end, _ = _row_span(src, row)
+    except ValueError:
+        return None
+    existing = _card_attr(src[start:end], "data-sum")
+    if existing and not _sum_problem(existing):
+        return existing
+    # 单行通过的验收卡标题本身是送验的成果结论。
+    if (done_via != "accept_pass" or _card_attr(card, "data-accept-rows") or
+            _card_attr(card, "data-done-state") == "partial" or _card_attr(card, "data-small")):
+        return None
+    title = re.search(r'<h2 class="q">(.*?)</h2>', card, re.S)
+    if title:
+        result = _html_unescape_attr(re.sub(r"<[^>]+>", "", title[1])).strip()
+        result = re.sub(r"[，,。 ]*请验收[。！! ]*$", "", result).strip()
+        if (not _sum_problem(result) and not _review_q_problem(result, check_length=False)
+                and not _DONE_WAIT_ACCEPT_RE.search(result) and not _plain_problem([("--sum", result)])):
+            return result
+    return None
+
+
 def _answer_plan(a, p, s, why_rows, checks):
     _answer_page = getattr(a, '_answer_page', None) or os.path.basename(p)
     try:
@@ -17587,6 +17698,8 @@ def _answer_plan(a, p, s, why_rows, checks):
     affirm = False
     _plan_dv = None
     _plan_rk = None
+    approved = False
+    summary = getattr(a, "sum", None)
     if a.done:
         _head, _end = _yours_zone_span(s)
         _cards = _yours_cards(s[_head.end():_end]) if _head else []
@@ -17634,6 +17747,7 @@ def _answer_plan(a, p, s, why_rows, checks):
                                % (a.ack, _said))
                 else:
                     _plan_dv = _pass_via
+                    approved = True
         else:
             _plan_dv = "answer_done"
         try:
@@ -17663,7 +17777,7 @@ def _answer_plan(a, p, s, why_rows, checks):
             "     这条已经照办了、只是没经过 answers ⇒ 加 --force。\n   ⇒ 什么都没写。"
             % (_ans_when(_uv.get("ts")), re.sub(r"\s+", " ", str(_uv.get("choice") or "")).strip() or "没选",
                ";补充:" + _un if _un else "", __import__("shlex").quote(p)))
-    a._deep_answers = [it for it in _deep_card_answers(s, _answers_map(p, s))
+    a._deep_answers = [it for it in _deep_card_answers(s, _answers_map(p, s, include_index=False))
                        if it["card_ack"] == a.ack] if ("proposals/" in s or "data-deep-page" in s) else []
     a._settlement_at = datetime.datetime.now().astimezone().isoformat()
     a._settlement_records = _answer_card_snapshot(s, _answer_page, a.ack, _ar, a._deep_answers)
@@ -17674,23 +17788,45 @@ def _answer_plan(a, p, s, why_rows, checks):
             checks.holes["followup"] = "<填续卡号>"
         checks.add("answer-other-chase", problem)
     _sd = _answer_selfdo_problem(s, a, _ar)
+    pending_followup = False
     if _sd:
-        if not (getattr(a, "followup", None) or getattr(a, "no_followup", None)):
-            _sd = "缺 --followup 或 --no-followup。" + _sd
-            checks.holes["followup"] = "<填续卡号>"
-        checks.add("answer-followup", "%s\n  ⇒ 什么都没写。" % _sd)
+        missing = not (getattr(a, "followup", None) or getattr(a, "no_followup", None))
+        if missing and not (_board_strict() or _IN_TRIAL.get()):
+            pending_followup = True
+            checks.soft_items.append(("answer-followup", _sd))
+        else:
+            if missing:
+                _sd = "缺 --followup 或 --no-followup。" + _sd
+                checks.holes["followup"] = "<填续卡号>"
+            checks.add("answer-followup-invalid", _sd)
+    if (approved and not pending_followup and a.row and not a.no_row and summary is None
+            and not checks.items and not (_board_strict() or _IN_TRIAL.get())):
+        summary = _answer_approved_summary(s, _card, a.row, _plan_dv)
+        if summary:
+            checks.soft_items.append(("answer-sum-reused", summary))
+        else:
+            checks.add("answer-sum", "缺 --sum。现有验收卡和行里没有可沿用的成果结论。%s" % SUM_HELP)
+            checks.holes["sum"] = "<填一句这件事做成了什么>"
     if affirm:
         # 拒写已经有可用的收行路径；跳过普通卡的 --done 演算，它还会建议重挂验收。
         return _answer_page, s, []
     out, notes = s, []
     rec = _ar.get(a.ack)
     answer_clicked = _production_answer(a.ack, rec) and (bool(rec.get("choice")) or _ans_submitted(rec) or _ans_kept(rec))
+    why, why_mode = a.why, "add" if getattr(a, "why_add", False) else "replace" if getattr(a, "why_replace", False) else None
+    if pending_followup:
+        a.done = False
+        fact = "负责人已答：%s · 待跟进" % a.res
+        why = " · ".join(filter(None, (fact, why)))
+        why_mode = "add"
     try:
-        out, notes = _answer_apply(s, a.ack, a.res, row=a.row, done=a.done, why=a.why, no_row=a.no_row, confirm_done=True,
-                                   summary=getattr(a, "sum", None), need_sum=True, why_rows=why_rows,
-                                   why_mode="add" if getattr(a, "why_add", False) else "replace" if getattr(a, "why_replace", False) else None,
+        out, notes = _answer_apply(s, a.ack, a.res, row=a.row, done=a.done, why=why, no_row=a.no_row, confirm_done=True,
+                                   summary=summary, need_sum=True, why_rows=why_rows,
+                                   why_mode=why_mode,
                                    report=checks.add, pass_receipt=getattr(a, "_pass_receipt", False), line_accept_handoff=getattr(a, "_line_accept_handoff", False),
                                    answer_clicked=answer_clicked, done_via=_plan_dv)
+        if pending_followup:
+            notes.append("⚠ 已记录答复，待跟进：请挂续卡并记下卡号，或在关联行写明无后续的理由。")
         if a.done and not a.no_row:
             import html as _hb
             _bdrop = _accept_is_drop(s, a.ack)
@@ -17713,7 +17849,7 @@ def _answer_plan(a, p, s, why_rows, checks):
                 and str(a.why or "").strip() and not _board_strict() and not _IN_TRIAL.get()):
             try:
                 out, notes = _answer_apply(s, a.ack, a.res, row=a.row, done=a.done, why=a.why, no_row=a.no_row, confirm_done=True,
-                                           summary=getattr(a, "sum", None), need_sum=True, why_rows=why_rows,
+                                           summary=summary, need_sum=True, why_rows=why_rows,
                                            why_mode="add", report=checks.add,
                                            pass_receipt=getattr(a, "_pass_receipt", False),
                                            line_accept_handoff=getattr(a, "_line_accept_handoff", False),
@@ -17726,7 +17862,7 @@ def _answer_plan(a, p, s, why_rows, checks):
               and not a.done and not a.no_row and not _board_strict() and not _IN_TRIAL.get()):
             try:
                 out, notes = _answer_apply(s, a.ack, a.res, row=a.row, done=a.done, why=str(a.res).strip(), no_row=a.no_row, confirm_done=True,
-                                           summary=getattr(a, "sum", None), need_sum=True, why_rows=why_rows,
+                                           summary=summary, need_sum=True, why_rows=why_rows,
                                            why_mode="add", report=checks.add,
                                            pass_receipt=getattr(a, "_pass_receipt", False),
                                            line_accept_handoff=getattr(a, "_line_accept_handoff", False),
@@ -17755,7 +17891,8 @@ def _answer_plan(a, p, s, why_rows, checks):
                     message += _write_cli(*checks.command_argv(values))
                 else:
                     message = str(e)
-            checks.add("answer-edit", message)
+            key = "answer-sum" if isinstance(e, _MissingWriteArgument) and e.field == "sum" else "answer-edit"
+            checks.add(key, message)
     evidence = str(getattr(a, "live", None) or "").strip()
     if evidence and not a.no_row and out != s and not checks.items:
         head, end = _yours_zone_span(s)
@@ -17866,7 +18003,7 @@ def _row_settlement_records(page, src, out, ack, old):
     result = {(page, ack): records[ack]} if _production_answer(ack, records.get(ack)) else {}
     linked = _row_linked_cards(src, ack)
     if linked:
-        deep = _deep_card_answers(src, _answers_map(page, src))
+        deep = _deep_card_answers(src, _answers_map(page, src, include_index=False))
         still_open = {card for f in (_yours_zone_rows(out) or {}).get("facts", []) if f["ack"] and f["open"]
                       for card in _row_linked_cards(out, f["ack"])}
         for card_ack in linked:
@@ -19881,6 +20018,15 @@ def _review_title_is_question(title, *, answer=False):
     return bool(_REVIEW_TITLE_END.search(text) or _REVIEW_TITLE_MODAL.search(text))
 
 
+_REVIEW_TITLE_HARD_KEYS = {"title-missing", "title-question", "title-pointer", "title-reference", "title-vague"}
+
+
+class _ReviewEditError(ValueError):
+    def __init__(self, key, message):
+        super().__init__(message)
+        self.key = key
+
+
 def _review_q_problem(q, report=None, *, check_length=True):
     """验收卡的 --q 要写具体结论，可在结论后请他验收。纯函数。"""
     if _review_title_is_question(q):
@@ -21448,16 +21594,19 @@ def _notice_reconcile():
             records[rec["path"], rec["row"]] = rec
         except (OSError, ValueError, KeyError, TypeError) as e:
             _sweep_alert("recovery-source-read", "%s: %s" % (event, e))
+    seen_path = BP.state("board-server", "recovery-no-row.json")
+    seen = _launch_json_load(seen_path)
+    missing = {}
     for (page, ack), rec in records.items():
         try:
             src = _read_board_path(page)
             try:
                 a, b, z = _row_span(src, ack)
-            except ValueError:
-                # 12-08:行已不在板上 ⇒ 不管留档页里有没有、留档页存不存在,这条恢复记录都已无行可对,跳过。
-                #   原来留档页不存在就抛 OSError ⇒ 每轮叫醒末尾报 recovery-reconcile-error、整轮退出码 1,
-                #   16:00 起连报约 300 轮(示例-基建一条旧报警,那块板没有留档页)。
-                #   否过什么:⛔ 替别线建一份空留档页让它「找得到」—— 别线板只读,且空留档页里照样没这一行。
+            except ValueError as exc:
+                key = json.dumps([page, ack, rec.get("recovered_at")], ensure_ascii=False)
+                missing[key] = True
+                if key not in seen:
+                    _sweep_alert("recovery-no-row", "%s/%s 恢复仍无落点：%s" % (page, ack, exc))
                 continue
             fact = _row_facts(src[a:b], src[b:z])
             attr = _card_attr(src[a:b], "data-recovered-at")
@@ -21477,6 +21626,8 @@ def _notice_reconcile():
             _sweep_alert("recovery-not-reconciled", "%s/%s 恢复 %s，验收或收行未核实" % (page, ack, expected or "源已确认"))
         except (OSError, ValueError, KeyError, TypeError) as e:
             _sweep_alert("recovery-reconcile-error", "%s/%s: %s" % (page, ack, e))
+    if missing != seen:
+        _launch_json_save(seen_path, missing)
 
 
 @_board_write_command("notice")
@@ -21792,12 +21943,12 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
     if drop is None:
         if asked and (answer is not None or review_parts):
             if _review_title_is_question(q, answer=True):
-                raise ValueError("回答卡标题写结论：第一句直接回答原问题。")
+                raise _ReviewEditError("review-title", "回答卡标题写结论：第一句直接回答原问题。")
         else:
             problem = (_card_q_problem(q, check_length=not soft) if asked
                        else _review_q_problem(q, check_length=not soft))
             if problem:
-                raise ValueError(problem)
+                raise _ReviewEditError("review-title", problem)
     q = re.sub(r'\s+', ' ', str(q or '')).strip()
     drop_question = ""
     if drop is not None:
@@ -21824,7 +21975,7 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
     elif answer is None and not (title_only or review_parts) and len(acks) > 1 and len(list(gots or [])) < len(acks):
         _gp = _review_got_problem(gots, len(acks))
         if _gp:
-            raise ValueError(_gp)
+            raise _ReviewEditError("review-got-required", _gp)
     # 1116 讲人话:卡面不许有内部词;--see 给了就按同一套查(必填在命令行那一层 cmd_row,见 _review_see_problem)
     q_for_check = q if drop is None else drop_question
     _plain_fields = (([("--q", q_for_check), ("--got", list(gots or []))] if answer is None else [("--answer", answer)])
@@ -21837,7 +21988,7 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
         _pp = (_table_content_problem(_tcells, exempt=_ans_title)
                or (_review_see_problem(see) if see is not None else None))
     if _pp:
-        raise ValueError(_pp)
+        raise _ReviewEditError("review-jargon", _pp)
     if not soft:
         _brp = _board_ref_problem([("--q", q_for_check), ("--got", list(gots or [])), ("--todo", list(todo or [])), ("--see", see), ("--check", check), ("--answer", answer)])
         if _brp:                                          # 1117 晚 B
@@ -24172,10 +24323,11 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
             attrs = {n: _html_unescape_attr(m.group(1)) for n in ("data-eta-at", "data-eta-at-new", "data-eta-at-new-due", "data-eta-at-set", "data-ontime", "data-ontime-for", "data-ontime-at")
                      if (m := _row_attr_pattern(n).search(tag))}
             hit = _ontime_due(attrs, f, now_dt)
-            key = "%s|%s" % (bp, f["ack"])
-            # 旧记录带钟点后缀，升级当天也沿用已有的送达记录。
-            if hit and key not in woken and key not in legacy_woken:
-                due.append((f, hit, key))
+            if hit:
+                key = "%s|%s" % (bp, f["ack"])
+                event = ("ontime", bp, f["ack"], f.get("eta_raw"), hit[0], hit[1],
+                         attrs.get("data-eta-at-new-due"), attrs.get("data-eta-at-set"))
+                due.append((f, hit, key, event))
         if not due:
             continue
         if ctx is None:
@@ -24192,14 +24344,18 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
         if not line and sid:
             line = _TITLE_VER_RE.sub('', titles.get(sid, '')).strip() or None
         g = groups.setdefault(line or sid or bp, dict(line=line, sid=sid, items=[]))
-        g["items"] += [(bp, f, hit, key) for f, hit, key in due]
+        g["items"] += [(bp, f, hit, key, event) for f, hit, key, event in due]
     n = 0
     for name, g in groups.items():
-        items = [(bp, f, hit) for bp, f, hit, _k in g["items"]]
+        active, reason = _wake_machine_activity((bp for bp, *_ in g["items"]), now)
+        due = [(bp, f, hit, key, event) for bp, f, hit, key, event in g["items"]
+               if key not in woken and key not in legacy_woken]
+        if not due:
+            continue
+        items = [(bp, f, hit) for bp, f, hit, _key, _event in due]
         code = hashlib.sha1(("ontime|%s|%s" % (name, now_dt.isoformat(timespec="minutes"))).encode("utf-8")).hexdigest()[:4]
         text = _ontime_text(g["line"], items, code)
         what = " ".join("%s/%s" % (os.path.basename(bp), f["ack"]) for bp, f, _h in items)
-        active, reason = _wake_machine_activity((bp for bp, _, _ in items), now)
         live = ctx[0] if ctx else {}
         sid = g["sid"] if g["sid"] in live else None
         if dry:
@@ -24208,10 +24364,11 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
             print("答应的钟点 %s → %s (%s%s):%s" % (name, route, reason, mail, what))
             continue
         if not active:
-            err = _wake_idle_mail(g["line"], text, today)
+            events = {event: (bp, f, hit) for bp, f, hit, _, event in due}
+            err = _wake_idle_mail(g["line"], lambda pending: _ontime_text(g["line"], pending, code), today, events=events)
             if err is None:
                 continue
-            outcome = "✗ 没叫(%s,进了信箱)" % reason
+            outcome = "✓ 投了信箱(%s)" % reason
         elif sid:
             err = _wake_send(live[sid][0], live[sid][1], text)
             outcome = "✓ 叫了"
@@ -24226,8 +24383,9 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
         if err:
             continue
         n += 1
-        for _bp, _f, _h, key in g["items"]:
-            woken[key] = now_dt.isoformat(timespec="minutes")
+        if active:
+            for _bp, _f, _h, key, _event in due:
+                woken[key] = now_dt.isoformat(timespec="minutes")
     if not dry:
         try:
             _launch_json_save(state_path, woken)
@@ -24479,7 +24637,8 @@ def cmd_row(a):
             checks.add("state-left-conflict", '--state %s 不带 --left:还差东西就写 --state partial\n  ⇒ 什么都没写。' % _state)
             checks.edits["state"] = "partial"  # 保留作者明确写出的未完成事项。
     if len(_left_s) > DONE_LEFT_MAX:
-        checks.holes["left"] = DONE_LEFT_HOLE
+        if _board_strict():
+            checks.holes["left"] = DONE_LEFT_HOLE
         checks.add("left-long", '--left 超过 %d 字(现 %d 字):牌子一行放得下才一眼看得到;细节写进回答或 --got\n  ⇒ 什么都没写。' % (DONE_LEFT_MAX, len(_left_s)))
     if _review and _asked and (_answer is not None or _parts):
         conclusion_field, conclusion_text = ("answer", _answer) if _answer is not None else ("fixed", _parts.get("fixed"))
@@ -24488,14 +24647,15 @@ def cmd_row(a):
             checks.add("answer-title-q", "回答卡标题写结论：标题取自 --%s 第一句，去掉问句 --q。" % conclusion_field)
             checks.edits["q"] = None
         if _review_title_is_question(a.q, answer=True):
-            checks.add("answer-title-question", "--%s 第一句是问句。标题写结论：直接回答原问题。" % conclusion_field)
+            checks.add("review-title", "--%s 第一句是问句。标题写结论：直接回答原问题。" % conclusion_field)
             _, rest = _answer_split(_answer_norm(conclusion_text))
             separator = "。" if rest and not rest.startswith("\n") else ""
             checks.holes[conclusion_field] = _ANSWER_TITLE_HOLE + separator + rest
     if _review and _answer is None and _drop is None and not _asked and REVIEW_ASKED_Q_RE.search(str(getattr(a, 'q', None) or '')):    # 1117 晚 C
         checks.add("asked-question", '这是他问的问题 ⇒ 先 row --ack %s --asked 标成提问行,再 --review --answer 出回答卡(--answer 写答案本身)\n  ⇒ 什么都没写。' % (a.ack or '<行>'))
     if _review and _drop is None and _answer is None and not (_parts and _asked) and not (_small and getattr(a, 'q', None) is None):   # 1116:小修的 --q 可省(省了用行标题)
-        _review_q_problem(getattr(a, 'q', None), report=checks.add)
+        _review_q_problem(getattr(a, 'q', None), report=lambda key, message:
+                          checks.add("review-title" if key in _REVIEW_TITLE_HARD_KEYS else key, message))
     _got_split = None
     # 12-08:提问行没写 --answer 也没给 --got ⇒ 只报缺 --answer;不再同时报「缺 --got」、改好的命令里也不留 --got 占位 ——
     # 回答卡本来就不用 --got,那个占位照抄重跑会被并进回答、原样上板(写板拒占位那一版回放撞出来的)。
@@ -24509,7 +24669,7 @@ def cmd_row(a):
 
         got_previews = {}
         _review_got_problem(_gots, _got_rows, report=checks.add, shortened=got_previews)
-        if got_previews:
+        if got_previews and _board_strict():
             checks.holes["got"] = [_GOT_REWRITE_HOLE if i in got_previews else got
                                    for i, got in enumerate(_gots)]
     if _review and _drop is None and _answer is None:      # 1116 周修:做到哪(--got)别重复标题
@@ -24891,15 +25051,18 @@ def cmd_row(a):
     checks.stage = "row-edit"
     if _review and _drop is None and not _answer_card:
         keys = {key for key, _ in checks.items}
+        if "review-title" in keys:
+            checks.holes["q"] = _REVIEW_TITLE_HOLE
         for field, prefix, hole in (
                 ("q", "title-", _REVIEW_TITLE_HOLE),
                 ("see", "see-", "<填在哪看到什么变化；后台小修说明为什么看不出变化>"),
                 ("check", "review-check", "<填入口的具体核对步骤和通过条件>")):
-            if any(key.startswith(prefix) and key != "see-review" for key in keys):
+            if any(key.startswith(prefix) and key != "see-review"
+                   and (_board_strict() or key not in {"title-length", "see-length"}) for key in keys):
                 checks.holes[field] = hole
         if "review-steps" in keys:
             checks.holes["check"] = "<填入口的具体核对步骤和通过条件>"
-        if "left-long" in keys:
+        if "left-long" in keys and _board_strict():
             checks.holes["left"] = DONE_LEFT_HOLE
         if ("small-got-count" in keys or "got-count" in keys) and not (_asked or checks.edits.get("asked") or "answer" in checks.edits):
             missing_gots = max(1, len(_batch_acks)) - len(_gots or [])
@@ -25161,7 +25324,8 @@ def cmd_row(a):
                                         "data-chk-at", datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")) + out[_cb:]   # 1104:要核名单与首屏按它算「上次核过」
             notes.append("核过:%s" % _clause(_checked.strip(), 40))
     except ValueError as e:
-        checks.add("why-misplaced" if isinstance(e, _RowWhyAsSay) else "row-edit", e)
+        key = e.key if isinstance(e, _ReviewEditError) else "row-edit"
+        checks.add("why-misplaced" if isinstance(e, _RowWhyAsSay) else key, e)
         if isinstance(e, _MissingWriteArgument):
             checks.holes[e.field] = e.hole
         if isinstance(e, _RowWhyAsSay):
@@ -29504,8 +29668,9 @@ def _same_name_copies_walk(root, name):
 #   ⇒ 结果按「仓 + 文件名 + 发布那份的设备 / inode / 硬链数」记 1 小时:硬链变了立刻重走;只是多了一份不相干的同名文件,最多晚 1 小时报(只是警告)。
 #   1209:键里拿掉了改动时间 —— 慢路找的是「哪些路径和它是同一份 / 同名」,页面内容改了(sync / publish 原地重写,inode 不变)
 #     不改变答案;而示例-选品板的方案页一天重写几次,带改动时间的键几乎不命中。publish 换了文件(新 inode)、加减硬链(硬链数变)照样重走。
-#   没走完(超了 SNC_WALK_BUDGET_S)的结果也记,带 done=False:1 小时内同一份不再花这几秒,也照样不下结论。
+# 未走完的结果只短暂复用，让后面的 lint 可以重新核对。
 SNC_CACHE_S = 3600
+SNC_PARTIAL_CACHE_S = 60
 
 
 def _snc_walk_cached(root, name, st):
@@ -29519,16 +29684,16 @@ def _snc_walk_cached(root, name, st):
         d = {}
     now = time.time()
     hit = d.get(key)
-    if isinstance(hit, dict) and now - float(hit.get("t") or 0) < SNC_CACHE_S:
-        return list(hit.get("copies") or []), hit.get("done", True) is not False, False
+    if isinstance(hit, dict):
+        done = hit.get("done", True) is not False
+        if now - float(hit.get("t") or 0) < (SNC_CACHE_S if done else SNC_PARTIAL_CACHE_S):
+            return list(hit.get("copies") or []), done, False
     copies, done = _same_name_copies_walk(root, name)
     d = {k: v for k, v in d.items() if isinstance(v, dict) and now - float(v.get("t") or 0) < SNC_CACHE_S}
     d[key] = dict(t=now, copies=copies, done=done)
     try:
         os.makedirs(os.path.dirname(f), exist_ok=True)
-        with open(f + ".tmp", "w", encoding="utf-8") as fh:
-            json.dump(d, fh, ensure_ascii=False)
-        os.replace(f + ".tmp", f)
+        _launch_json_save(f, d)
     except OSError:
         pass
     return copies, done, True
@@ -29553,7 +29718,13 @@ def _untracked_but_on_main(src):
         return None
 
 
-def _published_source_issue(pub, repo_root):
+class _PublishedSourcePartial:
+    def __init__(self, message, fresh):
+        self.message = message
+        self.fresh = fresh
+
+
+def _published_source_issue(pub, repo_root, *, report_partial=False):
     """8777 上那份方案板,作者改的是不是它。返回一句要报的话,或 None。
     ⭐ 0922 cc控制 v2.5 报(负责人 09-21 问「方案板是不是和状态板一样又腐烂了」):他看到的那份硬链的是**主仓工作区一份
       git 未跟踪的副本**,比 git 里那份多一段、从没进过 git;worktree 里改 git 那份 ⇒ 他看到的不变,而一切闸都绿。
@@ -29590,6 +29761,9 @@ def _published_source_issue(pub, repo_root):
                 if _fresh:
                     _board_write_event(pub, "lint", [], log_path=BP.state("board-hints.log"), event="snc-walk-partial",
                                        repo=repo_root, budget_s=SNC_WALK_BUDGET_S, found=len(copies))
+                if report_partial:
+                    message = "%s 的同名副本扫描到时限，尚未扫完（已找到 %d 份），请稍后重查。" % (os.path.basename(pub), len(copies))
+                    return _PublishedSourcePartial(message, _fresh)
                 return None
     home = os.path.expanduser("~")
     if src is None:
@@ -35699,8 +35873,7 @@ def cmd_selftest():
              _w(o4).startswith("AAA1 已上架;BBB1 过审"),
              _why_dropped_codes("AAA1 好了;API 待接", "都好") == ["AAA1"],
              "--done --row k1 --sum" in e5 and "--why-add" in e5 and "--no-row" in e5 and "answer <板> --ack ask-aaaa1111" in e5,
-             'str(e).replace("<板>", __import__("shlex").quote(p))' in _answer_command_source(),
-             'why_mode="add" if getattr(a, "why_add", False) else "replace" if getattr(a, "why_replace", False) else None' in _answer_command_source()]
+             'str(e).replace("<板>", __import__("shlex").quote(p))' in _answer_command_source()]
         return all(g), g
 
     def _c_copyfocus1104():
@@ -36658,6 +36831,7 @@ console.log(JSON.stringify(out));
             sid = "cli-sess-1110-pane-test"
             mk, now = _pane_mark(sid), int(time.time())
             env = _st_home_env(dict(os.environ), d)
+            env.pop("CLAUDE_CODE_SESSION_ID", None)
 
             def run(last, pane, args):
                 json.dump(last, open(os.path.join(sd, "last-fetch.json"), "w"))
@@ -36681,7 +36855,7 @@ console.log(JSON.stringify(out));
                   "navigate" in o6 and "?s=" not in o6 and "new=nomark" in l6 and "mark=-" in l6]
         finally:
             shutil.rmtree(d, ignore_errors=True)
-        return all(g), g + ([] if all(g) else [l1[-120:], l2[-120:], o2[-160:]])
+        return all(g), g + ([] if all(g) else [l1[-120:], l2[-120:], o2[-160:], l6[-120:], o6[-160:]])
 
     def _c_sel1105():
         # ⭐ 1105 选品四条:① 在做的行不论球在谁,24 小时没核就进名单;只等他的卡着行不列 ② --no-row 收链着行的卡 ⇒ 记时间、进名单 / lint;改字或 --checked 就消
@@ -40082,10 +40256,6 @@ console.log(JSON.stringify(out));
     def _cd_wall1020():
         # ⭐ 1020 负责人(经 Harness v2.5):「一大坨字堆在一起…可读性几乎为0」。kit 跑不了 ⇒ 钉形状 + 回显函数真跑:
         css = _kit.get("kit.css", "")
-        i0 = _kit_js.find("\n  function numSegments(t) {")
-        ns = _kit_js[i0:_kit_js.find("\n  function unbold(el) {", i0)] if i0 >= 0 else ""
-        i1 = _kit_js.find("\n  function tameBlock(el, max) {")
-        tb = _kit_js[i1:_kit_js.find("\n  function wrapLoose(txt) {", i1)] if i1 >= 0 else ""
         i2 = _kit_js.find("\n  function hideDupLede() {")
         hd = _kit_js[i2:_kit_js.find("\n  function tameAll() {", i2)] if i2 >= 0 else ""
         ta = _kit_js[_kit_js.find("\n  function tameAll() {"):]
@@ -40105,7 +40275,9 @@ console.log(JSON.stringify(out));
             ("回显:单个圈号不当清单", bool(p2) and "项" not in p2.split("——")[1].split("\n")[0]),
             ("回显:两项还不算清单", bool(p3) and "项" not in p3.split("——")[1].split("\n")[0]),
             ("ask 成功后印回显", "_fp = _why_fold_preview(getattr(a, \"why\", None))" in inspect.getsource(cmd_ask)),
-            ("kit 门槛与回显门槛同一个数", "var TAME_MAX = %d;" % _FOLD_MAX in _kit_js)) if not v]
+            ("90 字无提示，91 字提示；显示层仍完整展示",
+             _why_fold_preview("文" * 90) is None and bool(_why_fold_preview("文" * 91))
+             and "wrapLoose(t);" in ta_body and "linkifyBare();" in ta_body)) if not v]
         return not bad, ("对不上:" + "、".join(bad)) if bad else ""
 
     def _cd_one_decision():
@@ -41298,32 +41470,68 @@ console.log(JSON.stringify({lines:rows(wb).map(function(l){return {t:l.children[
         return all(g), "got=%s lines=%s" % (g, [(x["t"], x["m"], x["n"]) for x in d["lines"]])
 
     def _l19_vz():
-        # ⑤ 机器卡不收成「背景 N 段」、不挂「这张卡没写要你答什么」;验收卡收但不挂;普通作者卡照挂(对照);展开后的全文是块级(白块不叠字)
+        # 长原文可整块移动，逐段保留全文和可见性；动作砖的长标题仍占一整行。
         import subprocess as _sp
-        m = re.search(r'\n  var VZ_CIRC = .*?\n  function vzBig\(.*?\n  \}\n', _kit_js, re.S)
-        if not m:
-            return False, "vzBig 没抽出来"
-        js = (r'''
-var made=[];function E(t){var s=this;this.t=t;this.cls=[];this.children=[];this.classList={add:function(x){s.cls.push(x)}};this.appendChild=function(x){s.children.push(x);return x};this.addEventListener=function(){};made.push(this);}
-var document={createElement:function(t){return new E(t)}};
-function TXT(s){return {textContent:s,cloneNode:function(){return {textContent:s,querySelectorAll:function(){return []}}}}}
-function ROWS(n){var o=[];for(var i=0;i<n;i++)o.push({style:{},querySelector:function(q){return q==='.txt'?TXT('第几件事 · 过了预计 3 天,现状一大段'):null}});return o}
-function CARD(attrs){return {getAttribute:function(k){return attrs[k]||null},querySelector:function(){return null}}}
-function run(attrs){made=[];var checks={insertBefore:function(){}};vzBig(CARD(attrs),checks,ROWS(7),function(){return ''});
-  return {big:made.some(function(e){return e.cls.indexOf('vz-big')>=0}),noq:made.some(function(e){return e.cls.indexOf('vz-noq')>=0})}}
-''' + m.group(0) + r'''
-console.log(JSON.stringify([run({'data-ack':'nudge-generated'}),run({'data-ack':'stale-generated'}),run({'data-ack':'rows-on-you'}),run({'data-ack':'ask-1','data-accept':'1'}),run({'data-ack':'ask-2'})]));
-''')
+        functions = [re.search(r'\n  function ' + name + r'\(.*?\n  (?:\} catch \(e\) \{\} )?\}\n', _kit_js, re.S)
+                     for name in ("vzAskText", "vzAsks")]
+        if not all(functions):
+            return False, "卡正文布置函数没抽出来"
+        js = r'''
+var VZ_STEP = /^(起点|怎么做|等多久|结果)/;
+var zoneOf = new Map();
+var document = {querySelectorAll: function () { return cards; }, createElement: function () { throw Error('长正文不应创建折叠节点'); }};
+var cards = ['nudge-generated', 'stale-generated', 'rows-on-you', 'ask-1', 'ask-2'].map(function (ack) {
+  var texts = Array.from({length: 7}, function (_, i) {
+    return {textContent: '第' + i + '段：' + '完整原文。'.repeat(60), hidden: false, style: {},
+            querySelectorAll: function () { return [{offsetHeight: 240}]; }};
+  });
+  var rows = texts.map(function (text) {
+    return {style: {}, hidden: false, querySelector: function (q) { return q === '.txt > b' ? {textContent: '背景'} : text; }};
+  });
+  var checks = {querySelectorAll: function () { return rows; }};
+  var top = [checks].concat(texts);
+  checks.parentElement = {
+    querySelectorAll: function () { return texts.slice(); },
+    querySelector: function () { return null; },
+    insertBefore: function (node, ref) {
+      top.splice(top.indexOf(node), 1);
+      top.splice(ref ? top.indexOf(ref) : top.length, 0, node);
+    }
+  };
+  top.forEach(function (node) {
+    Object.defineProperty(node, 'nextSibling', {get: function () { return top[top.indexOf(node) + 1]; }});
+  });
+  var attrs = {'data-ack': ack, 'data-accept': ack === 'ask-1' ? '1' : null};
+  var card = {
+    hasAttribute: function (k) { return Boolean(attrs[k]); },
+    getAttribute: function (k) { return attrs[k]; },
+    setAttribute: function (k, v) { attrs[k] = v; },
+    querySelector: function (q) { return q === '.checks' ? checks : null; },
+    querySelectorAll: function () { return []; },
+    verify: function () {
+      return this.hasAttribute('data-vz') && top.length === 8 && top[0] === checks &&
+        texts.every(function (text, i) {
+          return top[i + 1] === text && !text.hidden && text.style.display !== 'none' &&
+            text.textContent === '第' + i + '段：' + '完整原文。'.repeat(60);
+        }) && rows.every(function (row) { return !row.hidden && row.style.display !== 'none'; });
+    }
+  };
+  zoneOf.set(card, '要你的');
+  return card;
+});
+''' + "\n".join(fn.group() for fn in functions) + r'''
+vzAsks();
+console.log(JSON.stringify(cards.map(function (card) { return card.verify(); })));
+'''
         r = _sp.run(['node', '-e', js], capture_output=True, text=True, timeout=30)  # 依据: 现有首屏 node 自检的超时
         try:
             d = json.loads(r.stdout.strip())
         except ValueError:
             return False, "node: " + r.stderr[-300:]
         css = _kit.get("kit.css", "")
-        # 12-10 bad-1210b2:负责人拍板不要「展开全文」,六段以上大卡不再收折成 .vz-big / .vz-noq
-        g = [x == {"big": False, "noq": False} for x in d] + [
-             ".vz-act-h > a{flex:1 1 100%" in css]
-        return all(g), "got=%s node=%s" % (g, d)
+        g = d + [not re.search(r'\bvz-(?:big|noq)\b', _kit_js),
+                 ".vz-act-h > a{flex:1 1 100%" in css]
+        return all(g), "got=%s" % g
 
     def _l19_say():
         # ⑥ 「你去」在引号里 / 前面是 让 叫 推给 ⇒ 不算;真叫他去的照拦(cmd_row 真跑,板一字不变)
@@ -41348,7 +41556,7 @@ console.log(JSON.stringify([run({'data-ack':'nudge-generated'}),run({'data-ack':
             ("late", "⭐⭐ 1119 ③ 出口真跑 cmd_row:光 --checked 不清叫醒记号;改字 / 挪预计带 --why 清;--why 放开给过了预计的行", _l19_rows),
             ("late", "⭐⭐ 1119 ③ 交验收(--review)= 处理了:叫醒记号清掉", _l19_review_clears),
             ("late", "⭐⭐ 1119 ③ 首屏「卡着的」一行红「卡在 <线> · 过了预计 N 天」(node 真画 paintFirstScreen):不贴现状、不叠「N 天没核」;改了字 / 当天叫的不红", _l19_paint),
-            ("late", "⭐⭐ 1119 ⑤ 机器卡不收「背景 N 段」、不挂「没写要你答什么」;验收卡不挂;普通卡照挂(对照);展开全文块级、动作砖标题不挤", _l19_vz),
+            ("late", "⭐⭐ 1119 ⑤ 机器卡、验收卡、普通卡的长背景逐段全文照显，动作砖标题不挤", _l19_vz),
             ("row", "⭐⭐ 1119 ⑥ --say 的「你去」:引号里 / 让 叫 推给 后面不算(两条误咬放行);「你去催一下 X」照拦、板一字不变", _l19_say)):
         try:
             _ok19, _det19 = _f19()
@@ -52157,23 +52365,24 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_owe.add_argument("--json", action="store_true")
     p_owe.add_argument("--daily", action="store_true")
     p_answers = sub.add_parser(
-        "answers", help="⭐ 他在板上 / 方案页上直接点的回答里,还没消化的(只读;--mark 才写)",
+        "answers", help="⭐ 他在板上 / 方案页上直接点的回答里,还没消化的(普通查询登记已看，--mark 标已消化)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="打印这块板上【还没消化】的回答 —— 他在板上的卡、方案页的题上直接点的,由本机看板服务记下。\n"
                     "\n"
                     "  · 板上的卡:他答了、而那张卡此刻还挂在「要你的」里的(卡已经不在板上的记录不算)。\n"
                     "  · 方案页:这块板的方案板入口指向的每个方案页里,还没标成已消化的题。\n"
                     "\n"
+                    "普通查询会登记列出的答复已看；--mark 会改变回答的消化状态。\n"
                     "下一步:\n"
                     "  · 板上的卡 ⇒ 照他的回答办,然后 `board.py answer <板> --ack <卡> --res \"他怎么答的\" "
-                    "(--why \"这一行现在到哪了\" | --done)`(拿掉卡、记录一起清)。\n"
+                    "--why \"这一行现在到哪了\"`；仅已通过的验收卡用 `answer --done --row <行> --sum \"成果结论\"`。\n"
                     "    不消化的话 lint / touch 会一直报错「他答了,板还挂着」。\n"
                     "  · 方案页的题 ⇒ 消化完跑 `board.py answers <板> --mark`。\n"
                     "  · 页面级回答 ⇒ 照办后跑 `board.py answers <板> --page <页名> --mark <题号>`。同样可处理还没挂到板上的页面。\n"
                     "\n"
-                    "没有任何待消化的 ⇒ 打印「没有待处理的回答」,退出码 0。有待消化的同样退出 0(这是读,不是检查)。")
+                    "没有任何待消化的 ⇒ 打印「没有待处理的回答」,退出码 0。有待消化的同样退出 0(退出码只反映命令执行)。")
     p_answers.add_argument("path", help="板文件")
-    p_answers.add_argument("--page", metavar="页名", help="只读或标记这一方案页的回答，填 HTML 文件名。可用于还没挂到板上的页面")
+    p_answers.add_argument("--page", metavar="页名", help="查询并登记这一页答复已看，或配合 --mark 标已消化。填 HTML 文件名，也可用于还没挂板的页面")
     p_answers.add_argument("--take-drafts", action="store_true",
                            help="他在对话里叫你看板上的回复 ⇒ 这块板上他还没点交的回答当作交了,一并列出(注入钩子认出这种话时自动带)")
     p_answers.add_argument("--mark", nargs="*", default=None, metavar="题号",

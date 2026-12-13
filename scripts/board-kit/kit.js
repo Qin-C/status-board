@@ -933,7 +933,6 @@
       var stepRow = rows.filter(function (r) { return lab(r) === '要你做的步骤' && r.querySelector('ul.sub > li'); })[0];
       var copies = Array.prototype.slice.call(card.querySelectorAll('.otext.ocopy'));
       var isDo = !opts && card.getAttribute('data-accept') !== '1' && !!(steps.length || stepRow);
-      vzBig(card, checks, rows, lab);
       if (!opts && !steps.length && !stepRow && !copies.length) return;
       var box = document.createElement('div'); box.classList.add('vz-action');
       var h = document.createElement('div'); h.classList.add('vz-a-h'); h.textContent = opts ? '☑ 要你选一个' : (isDo ? '✋ 要你动手 · 做完点「做完了」' : '✋ 要你复制下面这段'); box.appendChild(h);
@@ -973,15 +972,6 @@
     var row = tb.closest('.crow'); Array.prototype.forEach.call(row.querySelectorAll('.tame-loose'), function (x) {
       if (/^\s*[（(]\d{1,2}-\d{1,2}[^)）]{0,12}[)）]\s*$/.test(x.textContent || '')) x.style.display = 'none'; });
   }); } catch (e) {} }
-  // ⭐⭐ 0923 负责人拍第四样的前一半(后一半「板上就地回复」否了:「状态板是让我快速获取信息的,是一个信息媒介,而不是我要通过状态板来发消息」):
-  //   「要你的」里一张卡摊了 6 段以上 ⇒ 把句子里带问号的挑出来编成「问1、问2…」放最前,其余每段压成一行编号 ①②…,点「全文」看原文。
-  //   他看着板、在聊天里用语音一口气说「问2 选 A,问3 先不做」就能对上号。⛔ 不放回复框、不存东西、不发消息。
-  //   问题只从卡上已有的句子里挑(以 ?/? 结尾的那句),作者不用多写;没挑出来就只做压行,不硬造问题。
-  var VZ_CIRC = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳';
-  function vzBig(card, checks, rows, lab) {
-    // 12-10 bad-1210b2:负责人要求全文直显，六段以上大卡背景不再收折，全文直接显示。
-    return;
-  }
   // ⭐⭐ 1006 负责人两句抱怨(状态板 v1.5):① 行很多,看不出今天哪几行动过;② 新一任接手后旧行原样挂着,分不清哪些是新一任确认过的。
   //   数全是 board.py touch 记在行上的(_rows_track_apply),作者一个字不填,这里只管画:
   //     data-upd   这一行内容上次变的时间(本地「YYYY-MM-DDTHH:MM」)⇒ 「你交代的」区头下面一条「今天动过 N 行」,点一项滚到那行并闪一下;
@@ -2060,100 +2050,6 @@
     // 0907 负责人:「右边那一堆小字我大概会直接跳过,去掉」⇒ 目录条只放格子;.say 若还写着就藏掉,不渲染
     var say = document.querySelector('.say'); if (say) say.hidden = true;
   }
-  // ⭐⭐⭐ 0921 负责人拿 iOS / 总控两块板截图:「密密麻麻的文字,中间一大堆乱七八糟的加粗,可读性几乎为零…
-  //   状态板一定是给我看的,是给人看的,不是给 AI 看的。」
-  //   🔑 根因不是各线不守规矩:**闸只守一个字段(.res ≤ 200 字),文字就流到了没人守的字段里** ——
-  //     iOS 把结论压成一句,把整段历史搬进了 `.why`(3,328 字、85 处加粗);总控的「大方向」框也没人管。
-  //   ⇒ 不再加规则(他同日:「能用机器直接自动算的,就让机器自动去算掉」),**在显示这一层直接保证可读**:
-  //     ① 摊在面上的文字块超过 TAME_MAX 字 ⇒ 只露第一句,其余收进「展开」;
-  //     ② 按日期往后追加的流水账((09-21 …)(09-18 …))⇒ 只露**最新那段**的第一句,展开后一段一行;
-  //     ③ 一个块里加粗超过 2 处 ⇒ 全部去掉加粗(到处都粗 = 没有重点)。
-  //   ⚠ 原文一个字不删,只是收起来 —— 搜索框照样搜得到;作者写的东西在源文件里原样保留。
-  // 依据: 793b53e44 为改善密集文字可读性，规定超过约90字的文字块只露第一句。
-  var TAME_MAX = 90;
-  function firstSentence(t, max) {
-    t = t.replace(/\s+/g, ' ').trim();
-    t = t.replace(/^[（(]\d{1,2}-\d{1,2}[^）)]{0,30}[）)]\s*/, '');   // 开头的「(09-21 v5.6 接棒复核)」标签不占露出来的那一句
-    var m = /^[\s\S]{8,}?[。；;！!？?](?=\s|$|[^」』）)])/.exec(t);
-    var out = m ? m[0] : t;
-    if (out.length > max) out = out.slice(0, max).replace(/[,，、·\s]+$/, '') + '…';
-    return out;
-  }
-  function logSegments(t) {                     // 「(MM-DD …)」开头的段落 ⇒ [{d:'09-21', text}],新的在前
-    var re = /[（(](\d{1,2})-(\d{1,2})[^）)]{0,40}[）)]/g, idx = [], m;
-    while ((m = re.exec(t))) idx.push({ at: m.index, d: +m[1] * 100 + +m[2], tag: m[0] });
-    if (idx.length < 2) return null;
-    var segs = idx.map(function (x, i) {
-      return { d: x.d, tag: x.tag, text: t.slice(x.at + x.tag.length, i + 1 < idx.length ? idx[i + 1].at : t.length).trim() };
-    });
-    var head = t.slice(0, idx[0].at).trim();
-    if (head) segs.unshift({ d: 9999, tag: '', text: head });   // 日期标记之前的开头 = 作者放在最前的那句,当最新
-    return segs.sort(function (a, b) { return b.d - a.d; });
-  }
-  // ⭐ 1020 负责人(经 Harness v2.5):「一大坨字堆在一起…可读性几乎为0」—— 那张卡的前因后果是一段写成 ①…⑧ 的清单,
-  //   渲出来一整段不换行。⇒ 和上面的流水账同一个办法:①②③ 连着出现 3 个以上 ⇒ 收起时露开头那句,展开后一项一行。
-  //   只认从 ① 起、按顺序的圈号(「第②条」这种单个引用不算);⛔ 不拒写、不改源文件。
-  var NUM_MARKS = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳';
-  function numSegments(t) {
-    var idx = [], want = 0, at;
-    while (want < NUM_MARKS.length && (at = t.indexOf(NUM_MARKS[want], idx.length ? idx[idx.length - 1] + 1 : 0)) >= 0) { idx.push(at); want++; }
-    if (idx.length < 3) return null;
-    return { head: t.slice(0, idx[0]).trim(), items: idx.map(function (x, i) {
-      return { tag: NUM_MARKS[i], text: t.slice(x + 1, i + 1 < idx.length ? idx[i + 1] : t.length).replace(/^[\s:：]+/, '').replace(/[;；,，、\s]+$/, '').trim() };
-    }) };
-  }
-  function unbold(el) {
-    Array.prototype.forEach.call(el.querySelectorAll('b, strong'), function (b) {
-      var p = b.parentNode; while (b.firstChild) p.insertBefore(b.firstChild, b); p.removeChild(b);
-    });
-  }
-  function tameBlock(el, max) {
-    if (!el || el.hasAttribute('data-tamed')) return;
-    if (el.closest('details:not([open])') || el.closest('#blocked-first')) return;
-    el.setAttribute('data-tamed', '1');
-    if (el.querySelectorAll('b, strong').length > 2) unbold(el);
-    var full = (el.textContent || '').replace(/\s+/g, ' ').trim();
-    if (full.length <= max) return;
-    var segs = logSegments(full), nums = segs ? null : numSegments(full);
-    var sum = nums ? firstSentence(nums.head.length >= 8 ? nums.head : (nums.head + ' ' + nums.items[0].tag + nums.items[0].text).trim(), max)
-                   : firstSentence(segs ? segs[0].text : full, max);
-    if (!segs && !nums && full.length - sum.length < 30) return;   // 剩不到 30 字就别折了(0921:「展开(还有 5 字)」)
-    var orig = document.createElement('span'); orig.classList.add('tame-full'); orig.hidden = true;
-    if (nums) {                                  // 1020:①②③ 清单 ⇒ 展开后开头一句 + 一项一行;原文里的链接照搬到最后
-      if (nums.head) { var hd = document.createElement('span'); hd.classList.add('tame-numhead'); hd.textContent = nums.head; orig.appendChild(hd); }
-      var ol = document.createElement('ul'); ol.classList.add('tame-log'); ol.classList.add('tame-num');
-      nums.items.forEach(function (it) {
-        var li = document.createElement('li'), dt = document.createElement('span');
-        dt.classList.add('tame-date'); dt.textContent = it.tag; li.appendChild(dt); li.appendChild(document.createTextNode(it.text)); ol.appendChild(li);
-      });
-      orig.appendChild(ol);
-      Array.prototype.forEach.call(el.querySelectorAll('a[href]'), function (a) { orig.appendChild(document.createTextNode(' ')); orig.appendChild(a.cloneNode(true)); });
-    } else if (segs) {                                  // 流水账 ⇒ 展开后一段一行,新的在前
-      var ul = document.createElement('ul'); ul.classList.add('tame-log');
-      segs.forEach(function (sg) {
-        var li = document.createElement('li');
-        if (sg.tag) { var dt = document.createElement('span'); dt.classList.add('tame-date'); dt.textContent = sg.tag.replace(/[（()）]/g, ''); li.appendChild(dt); }
-        li.appendChild(document.createTextNode(sg.text));
-        ul.appendChild(li);
-      });
-      orig.appendChild(ul);
-    } else {
-      while (el.firstChild) orig.appendChild(el.firstChild);
-    }
-    el.textContent = '';
-    var sp = document.createElement('span'); sp.classList.add('tame-sum'); sp.textContent = sum; el.appendChild(sp);
-    var more = document.createElement('a'); more.classList.add('tame-more'); more.href = '#';
-    var rest = full.length - sum.length;
-    var moreLab = nums ? ' 展开(共 ' + nums.items.length + ' 项)' : segs ? ' 展开(共 ' + segs.length + ' 段)' : ' 展开(还有 ' + Math.max(rest, 0) + ' 字)';
-    more.textContent = moreLab;
-    more.addEventListener('click', function (ev) {
-      ev.preventDefault(); ev.stopPropagation();
-      orig.hidden = !orig.hidden; sp.hidden = !orig.hidden;
-      more.textContent = orig.hidden ? moreLab : ' 收起';
-      if (orig.hidden) el.insertBefore(more, orig); else el.appendChild(more);   // 展开时「收起」放在全文后面
-    });
-    el.appendChild(more); el.appendChild(orig);
-  }
   // ⚠ 还有一种:作者直接散写在 .txt 里、不属于任何字段的文字(0921 iOS ㉓:「第一阶段已合进主干…而且比预想省…」)
   //   —— 连字段都没有,任何按字段查的闸都看不见它。⇒ 把第一个 <b>(标题)之后的散写文字 / 行内标签收成一块再处理。
   function wrapLoose(txt) {
@@ -2210,9 +2106,7 @@
       if (t.closest('details:not([open])')) return;
       wrapLoose(t);
     });
-    // 12-10 bad-1210b2:负责人要求全文直显，.tame-loose/.why/.res/.act/.sub2/.lede/.northstar/.north 全文直接显示，不再调用 tameBlock 折叠。
-    // 12-10 bad-1210b1:行标题不再被 tameBlock 折叠，全文直接换行展示。
-    linkifyBare();   // 1001:必须在收折之后(收折会按纯文字重建露出来的那一句),每次 tameAll 都跑,自己幂等
+    linkifyBare();
     markPlanLinks();   // 1210 #d41d:要在 linkifyBare 之后,它新造的链接也要认
   }
 
@@ -2305,7 +2199,7 @@
   //     「自动去发肯定是有问题的,因为我很多时候我喜欢攒着一大波事项统一回复」
   //     「有些事项我没有办法简单的用 A 选项、B 选项、C 选项来解决…可能是 A 选项加一些我的补充内容,或者说…可能是我自己想到的 D 选项」
   //     「如果能复制 N 件的话,那我想什么时候复制什么时候复制…我可以和其他事情攒着一起发」
-  //   ⚠ 这不是 0923 被他否掉的「板上就地回复」(见 vzBig 上面那段):那次否的是「通过状态板来发消息」。这里**只记、不发** ——
+  //   ⚠ 这不是 0923 被他否掉的「板上就地回复」:那次否的是「通过状态板来发消息」。这里**只记、不发** ——
   //     ⛔ 绝不自动发送任何东西、不调任何会发消息的接口;把答复交给这条线 = 他点「复制这 N 件」再自己粘进对话,想攒到什么时候都行。
   //   接口(boards-server.py `_ans_get` / `_ans_post`,只绑回环):
   //     GET  /_answers?page=<板文件名>  → {"answers": {<卡的 data-ack>: {q, choice, note, ts[, copied]}}}
@@ -5032,6 +4926,7 @@
     return out;
   }
   function accRecOf(cd) { for (var i = 0; i < ANS_CARDS.length; i++) if (ANS_CARDS[i].cd === cd) return ANS_CARDS[i]; return null; }
+  var ACC_PASS_INFLIGHT = new Map();
   function accAllPass(g, hint) {
     var skip = 0, miss = 0, saves = [];
     if (hint) hint.textContent = '正在交验收意见…';
@@ -5042,7 +4937,13 @@
       var o = rec.opts.find(function (x) { return x.title === '通过'; });
       if (!o) { miss++; return; }
       // 否过点一下就加成功数：3810e553 在请求失败时也会报通过，沿用单卡的提交结果。
-      saves.push(ansPick(rec, o.title));
+      // 组按钮和全板按钮可能同时点到同一张卡，两个提示共用这次回执。
+      var save = ACC_PASS_INFLIGHT.get(rec);
+      if (!save) {
+        save = Promise.resolve(ansPick(rec, o.title)).finally(function () { ACC_PASS_INFLIGHT.delete(rec); });
+        ACC_PASS_INFLIGHT.set(rec, save);
+      }
+      saves.push(save);
     });
     return Promise.all(saves).then(function (results) {
       var n = results.filter(function (ok) { return ok === true; }).length, failed = results.length - n;
@@ -5063,21 +4964,7 @@
       tasks.push(accAllPass(g, gh));
     });
     var singles = (groups.passable || []).filter(function (cd) { return !groups.byCard.has(cd); });
-    if (singles.length) {
-      var skip = 0, miss = 0, saves = [];
-      singles.forEach(function (cd) {
-        var rec = accRecOf(cd); if (!rec) { miss++; return; }
-        var a = ANS[rec.id];
-        if ((a && (a.choice || a.note)) || (rec.localEdit && rec.pick && rec.pick !== '通过')) { skip++; return; }
-        var o = rec.opts.find(function (x) { return x.title === '通过'; });
-        if (!o) { miss++; return; }
-        saves.push(ansPick(rec, o.title));
-      });
-      tasks.push(Promise.all(saves).then(function (results) {
-        var n = results.filter(function (ok) { return ok === true; }).length;
-        return { ok: n, skip: skip, fail: (results.length - n) + miss };
-      }));
-    }
+    if (singles.length) tasks.push(accAllPass({ cards: singles }, null));
     return Promise.all(tasks).then(function (parts) {
       var ok = 0, skip = 0, fail = 0;
       parts.forEach(function (p) { if (!p) return; ok += p.ok || 0; skip += p.skip || 0; fail += p.fail || 0; });
@@ -5708,7 +5595,6 @@
       return ts.length ? Math.min.apply(null, ts) : null;
     }
     var WT = { people: 'fsx-wt-amber', platform: 'fsx-wt-teal', other: 'fsx-wt-red', queue: 'fsx-wt-gray' };
-    function wShort(s) { return s; }
     var wCats = categories.map(function (c) {
       var xs = bins[c[0]], lines = stuckGroupLines(xs, c[0]), old = null, hot = false, who = new Map();
       xs.forEach(function (x) {
@@ -5717,12 +5603,12 @@
         if (x.it.hot || isIdle) hot = true;
         var w;
         if (c[0] === 'other') {
-          w = isIdle ? '没写在等谁' : wShort(rowTitleText(x.it.r).replace(/^(?:\d{2}-\d{2}\s+)?(?:你说[:：]\s*)?/, '').replace(/\s*[（(]\d{2}-\d{2}[）)]$/, ''));
+          w = isIdle ? '没写在等谁' : rowTitleText(x.it.r).replace(/^(?:\d{2}-\d{2}\s+)?(?:你说[:：]\s*)?/, '').replace(/\s*[（(]\d{2}-\d{2}[）)]$/, '');
         } else {
           w = x.who || stuckWho(x.it.f.waitFor) || '';
           var qm = c[0] === 'queue' && String(x.it.chip || '').match(/「(?:你说[:：])?([^」]*)」/);
           if (qm) w = '跟在「' + qm[1] + '」后面';
-          else if (!w || w === '平台') w = wShort(wMeta(String(x.it.chip || '').split(' · ')[0]).replace(/^等\s*/, ''));
+          else if (!w || w === '平台') w = wMeta(String(x.it.chip || '').split(' · ')[0]).replace(/^等\s*/, '');
         }
         who.set(w, (who.get(w) || 0) + 1);
       });

@@ -2437,3 +2437,214 @@ test('acc-batch1212 去掉 2 小时窗口合组与板级全部通过横条', { t
   await c3.ctx.close();
 });
 
+
+test('旧方案页隐藏后仍保护输入焦点、草稿和零尺寸布局，安全后才保存滚动并换页', async () => {
+  const source = require('node:child_process').execFileSync('python3', ['-B', '-c',
+    "import runpy; print(runpy.run_path('boards-server.py')['Handler'].PLAN_REFRESH_JS)"],
+    { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' });
+  let now = 0, reloads = 0, dirty = false;
+  const intervals = {}, events = {}, storage = new Map([['plan-scroll:a.html', '320']]);
+  const layout = { clientWidth: 800, clientHeight: 600 };
+  const document = {
+    hidden: true, activeElement: { tagName: 'TEXTAREA' }, documentElement: layout,
+    querySelectorAll: () => [], querySelector: s => s.includes(".float") || dirty, getElementById: () => ({}),
+    addEventListener: (name, cb) => { events[name] = cb; }
+  };
+  const ctx = {
+    document, Date: { now: () => now }, location: { pathname: '/proposals/a.html', reload: () => reloads++ },
+    fetch: async () => ({ ok: true, json: async () => ({ mtime: now, answers: {} }) }),
+    setInterval: (cb, ms) => { intervals[ms] = cb; }, addEventListener() {},
+    history: {}, requestAnimationFrame: cb => cb(), scrollTo: (_, y) => { ctx.scrollY = y; },
+    sessionStorage: { getItem: k => storage.get(k), removeItem: k => storage.delete(k), setItem: (k,v) => storage.set(k,v) }
+  };
+  ctx.window = ctx;
+  vm.runInNewContext(source, ctx);
+  await flush();
+  assert.equal(ctx.scrollY, 320);
+  assert.equal(storage.size, 0);
+  now = 61000;
+  intervals[15000]();
+  await flush();
+  assert.equal(reloads, 0, '隐藏时输入框仍有焦点');
+  document.activeElement = null;
+  dirty = true;
+  events.visibilitychange();
+  intervals[1000]();
+  assert.equal(reloads, 0, '还有未交编辑');
+  dirty = false;
+  layout.clientWidth = 0;
+  intervals[1000]();
+  assert.equal(reloads, 0, '布局不可用');
+  layout.clientWidth = 800;
+  ctx.scrollY = 510;
+  intervals[1000]();
+  assert.equal(reloads, 1);
+  assert.equal(storage.get('plan-scroll:a.html'), '510');
+});
+
+test('旧方案页默认推荐不挡刷新，改选或取消默认项才挡刷新', async () => {
+  const source = require('node:child_process').execFileSync('python3', ['-B', '-c',
+    "import runpy; print(runpy.run_path('boards-server.py')['Handler'].PLAN_REFRESH_JS)"],
+    { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' });
+  for (const type of ['radio', 'checkbox']) {
+    let now = 0, reloads = 0;
+    const intervals = {};
+    const decision = { id: 'pick', classList: { contains: () => false },
+      querySelectorAll: () => [recommended, other].filter(input => input.checked) };
+    const recommended = { type, value: '推荐', checked: true, defaultChecked: true, closest: () => decision };
+    const other = { ...recommended, value: '另一项', checked: false, defaultChecked: false };
+    const document = {
+      hidden: true, documentElement: { clientWidth: 800, clientHeight: 600 },
+      querySelector: selector => selector.includes('.float'),
+      querySelectorAll: selector => selector.includes('input:checked') ?
+        [recommended, other].filter(input => input.checked) : [recommended, other],
+      addEventListener() {}, getElementById: () => ({}),
+    };
+    const ctx = {
+      document, Date: { now: () => now }, location: { pathname: '/proposals/a.html', reload: () => reloads++ },
+      fetch: async () => ({ ok: true, json: async () => ({ mtime: now, answers: {} }) }),
+      setInterval: (cb, ms) => { intervals[ms] = cb; }, addEventListener() {},
+    };
+    ctx.window = ctx;
+    vm.runInNewContext(source, ctx);
+    await flush();
+    now = 61000;
+    recommended.checked = false;
+    other.checked = type === 'radio';
+    intervals[15000]();
+    await flush();
+    assert.equal(reloads, 0, type + ' 更改后应保留未提交选择');
+    recommended.checked = true;
+    other.checked = false;
+    intervals[1000]();
+    assert.equal(reloads, 1, type + ' 恢复原选择后应等同默认勾选');
+  }
+});
+
+test('组内与全板单张按真实回执汇总，保留已答和本地选择', async () => {
+  const sent = [], groupHint = {}, hint = {};
+  const ctx = load({
+    ACC_PASS_INFLIGHT: new Map(), ANS: { answered: { note: '有补充' } },
+    accRecOf: id => ({ id, opts: id === 'missing' ? [] : [{ title: '通过' }],
+      localEdit: id === 'draft', pick: '不通过' }),
+    ansPick: async rec => { sent.push(rec.id); return rec.id === 'ok'; }
+  }, ['accAllPass', 'accBoardAllPass']);
+  const cards = ['ok', 'answered', 'missing'];
+  await ctx.accBoardAllPass({ list: [{ cards, host: { querySelector: () => groupHint } }],
+    passable: [...cards, 'draft', 'failed'], byCard: new Set(cards) }, hint);
+  assert.deepEqual(sent, ['ok', 'failed']);
+  assert.match(groupHint.textContent, /1 件「通过」.*答过的 1 件.*1 件没点上/);
+  assert.match(hint.textContent, /1 件通过.*答过的 2 件.*2 件没交上/);
+});
+
+test('sweepfix-ui-1213 组内与全板重叠点击共用在途回执', async () => {
+  const cards = ['pending', 'answered', 'missing', 'single'].map(id => ({ id }));
+  const records = cards.filter(cd => cd.id !== 'missing').map(cd => ({
+    cd, id: cd.id, opts: [{ title: '通过' }],
+  }));
+  const writes = [];
+  let finish;
+  const delayed = new Promise(resolve => { finish = resolve; });
+  const context = { ANS_CARDS: records, ANS: { answered: { choice: '不通过' } },
+    ACC_PASS_INFLIGHT: new Map(),
+    ansPick(rec) {
+      writes.push(rec.id);
+      return rec.id === 'pending' ? delayed : Promise.resolve(true);
+    },
+  };
+  const helpers = ['accRecOf', 'accAllPass', 'accBoardAllPass'];
+  load(context, helpers);
+  const groupHint = {}, boardHint = {};
+  const group = { cards: cards.slice(0, 3), host: { querySelector: () => groupHint } };
+  const groupRun = context.accAllPass(group, groupHint);
+  const boardRun = context.accBoardAllPass({
+    list: [group], passable: cards, byCard: new Map(group.cards.map(cd => [cd, group])),
+  }, boardHint);
+  finish(false);
+  await Promise.all([groupRun, boardRun]);
+  assert.deepEqual(writes, ['pending', 'single']);
+  assert.match(groupHint.textContent, /1 件照你答的;1 件没交上.*;1 件没点上/);
+  assert.match(boardHint.textContent, /点了 1 件通过;.*1 件照你答的;2 件没交上/);
+});
+
+test('sweepfix-ui-1213 全文直显路径移除折叠实现', () => {
+  assert.doesNotMatch(kit, /\b(?:vzBig|VZ_CIRC|tameBlock|wShort)\b/);
+  const css = fs.readFileSync(path.join(path.dirname(process.env.KIT_TEST_SOURCE || __filename), 'kit.css'), 'utf8');
+  assert.doesNotMatch(css, /\.tame-(?:more|full|log|numhead|num|date|sum)\b/);
+});
+
+test('sweepfix-ui-1213 旧方案页隐藏时也检查输入、草稿和布局，安全后恢复滚动', { timeout: 30000 }, async t => {
+  const setup = hf1205Setup();
+  if (!setup) return t.skip('安装 Playwright 后运行浏览器用例');
+  const server = path.join(__dirname, '..', 'boards-server.py');
+  const refresh = require('node:child_process').execFileSync('python3', ['-B', '-c', [
+    'import runpy, sys',
+    "handler = runpy.run_path(sys.argv[1])['Handler']",
+    'request = handler.__new__(handler)',
+    "request.path = '/_plan-refresh.js'",
+    "request._send_bytes = lambda code, body, *_: sys.stdout.buffer.write(body) if code == 200 else sys.exit(code)",
+    'request.do_GET()',
+  ].join('\n'), server], { encoding: 'utf8' });
+  const browser = await setup.playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const url = 'https://sweepfix-ui-1213.invalid/proposals/legacy.html';
+  let visits = 0, mtime = 1000, prev = {};
+  await page.clock.install();
+  await page.route('**/*', route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/_plan-refresh.js') {
+      return route.fulfill({ contentType: 'application/javascript', body: refresh });
+    }
+    if (pathname === '/_answers') return route.fulfill({ json: { mtime, answers: {}, prev } });
+    if (route.request().url() !== url) return route.abort();
+    visits++;
+    return route.fulfill({ contentType: 'text/html', body: `<!doctype html>
+      <div class="decision" id="pick"><textarea class="note"></textarea></div>
+      <div style="height:2200px"></div><script src="/_plan-refresh.js" defer></script>` });
+  });
+  const first = page.waitForResponse('**/_answers?*');
+  await page.goto(url);
+  await first;
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.hasFocus = () => false;
+  });
+  await page.locator('textarea').focus();
+  mtime = 2000;
+  await page.clock.runFor(61000);
+  assert.equal(visits, 1, '隐藏页有输入焦点时不得换页');
+  await page.locator('textarea').fill('sweepfix-ui-1213 草稿');
+  await page.locator('textarea').blur();
+  await page.clock.runFor(16000);
+  assert.equal(visits, 1, '失焦后仍未收到草稿回执');
+  await page.evaluate(() => {
+    window.scrollTo(0, 420);
+    Object.defineProperty(document.documentElement, 'clientHeight', { configurable: true, value: 0 });
+  });
+  prev = { pick: { note: 'sweepfix-ui-1213 草稿' } };
+  await page.clock.runFor(16000);
+  assert.equal(visits, 1, '布局不可用时不得换页');
+  const reloaded = page.waitForEvent('load');
+  await page.evaluate(() => { delete document.documentElement.clientHeight; });
+  await page.clock.runFor(1500);
+  await reloaded;
+  await page.clock.runFor(200);
+  assert.equal(visits, 2);
+  assert.equal(await page.evaluate(() => window.scrollY), 420);
+});
+
+test('大卡七段长正文逐段全文直显', async t => {
+  const setup = hf1205Setup();
+  if (!setup) return t.skip('安装 Playwright 后运行浏览器用例');
+  const now = Date.now();
+  const texts = Array.from({ length: 7 }, (_, i) => '第' + (i + 1) + '段。' + '完整保留背景。'.repeat(25) + '段末');
+  const rows = texts.map(text => `<div class="crow"><span class="txt"><b>背景</b><span class="why">${text}</span></span></div>`);
+  const card = `<article class="card" data-ack="ask-long1213" data-since="${setup.stamp(now)}">
+    <div class="body"><div class="top"><h2 class="q">核对全文</h2>
+    <div class="checks">${rows.join('')}</div></div></div></article>`;
+  const page = await fde1209OpenCard(t, setup, card, now, { width: 1120, height: 850 });
+  const visible = page.locator('[data-ack="ask-long1213"] .why:visible');
+  assert.deepEqual(await visible.allInnerTexts(), texts);
+  assert.equal(await visible.evaluateAll(nodes => nodes.every(el => el.scrollHeight <= el.clientHeight + 1)), true);
+});

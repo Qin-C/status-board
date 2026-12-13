@@ -769,23 +769,7 @@ details.passed-sum>p{margin:2px 0 0 1.2em;font-size:13px;color:var(--ink-3)}
 .bk-flash { animation: bk-flash 1.6s ease-out; }
 @keyframes bk-flash { 0%, 100% { background: transparent; } 20% { background: var(--warn-soft); } }
 @media (max-width: 640px) { .bk-row { font-size: 13px; } .bk-age { display: none; } }
-/* ⭐⭐ 0921 显示层可读性:长文字块只露第一句,流水账只露最新一段(kit.js tameAll)。类名全部新起 tame- 前缀。 */
-.tame-more { color: var(--signal); font-size: 12.5px; text-decoration: none; white-space: nowrap; cursor: pointer; }
-.tame-more:hover { text-decoration: underline; }
-.tame-full { display: inline; }   /* 展开后接着第一句的位置读下去,不另起一段 */
-.tame-full[hidden] { display: none; }
-.tame-log { margin: 4px 0 0; padding-left: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
-.tame-log li { padding: 6px 10px; border-left: 2px solid var(--line); background: var(--sunk); border-radius: 6px; font-size: 13px; line-height: 1.55; }
-.tame-log li:first-child { border-left-color: var(--signal); }
-/* 1020:①②③ 清单展开后一项一行;不是按时间排的,第一项不高亮 */
-.tame-num li:first-child { border-left-color: var(--line); }
-.tame-numhead { display: block; margin: 2px 0 0; }
 .lede[data-dup] { display: none; }
-.tame-date { display: inline-block; font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: var(--ink-3); margin-right: 8px; }
-.tame-sum { display: inline; }
-/* ⛔ 0921 负责人截图:展开后第一句没藏住、全文又整段出一遍 —— 上面那条 display:inline 盖掉了浏览器对 [hidden] 的默认隐藏。
-   凡是给会被 hidden 的元素写了 display,必须同时写这一条。 */
-.tame-sum[hidden] { display: none; }
 .tame-loose { display: inline; }
 /* ⭐ 0922 负责人拍可视化①②:时间条 / 分项分段条 / 目录条的大数字与分段总览。颜色只用 kit 已有令牌 ⇒ 深浅色跟着走 */
 .crow .txt .rnow .rtime{display:inline-flex;align-items:center;gap:7px}
@@ -1060,7 +1044,6 @@ a.fsx-accept-btn:hover{background:#ece6ff}
 .fold1[open]>summary{margin-bottom:8px}
 .fsx-ledger>summary{cursor:pointer;padding:12px 14px;border:1px dashed var(--ink-3);border-radius:10px;font-weight:600;background:var(--card);color:var(--ink)}
 
-/* 12-10 bad-1210b2:大卡背景展开按钮与 vz-noq 样式随 vzBig 折叠一并撤掉 */
 /* 1105 暂停的线:首屏收成一句(paintFirstScreen) */
 .fsx-paused{padding:12px 14px;border:1px solid #d9d9d6;border-radius:10px;background:#f6f6f4;color:#55554f;font-size:14px;line-height:1.6}
 .fsx-paused-off{display:none !important}

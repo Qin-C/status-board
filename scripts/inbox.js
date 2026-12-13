@@ -22,7 +22,7 @@
  *   --no-impact:只配 --recovered,探针自查类恢复、期间没影响 ⇒ 恢复知会写明「没有影响,不用处理」;不带 --recovered 时忽略。
  *       持续故障先投【知会】再叫醒,恢复只投【知会】。报警状态和每日叫醒次数记在信箱目录的 .alerts.json。
  * 看:  node ~/.claude/scripts/inbox.js list            各线未读数
- *      node ~/.claude/scripts/inbox.js read <线名> [--peek]  全文(钩子贴进去的被截断时用;--peek 不标已读,发信方替对方看时用)
+ *      node ~/.claude/scripts/inbox.js read <线名> [--peek] [--all] [--id <编号>] [--since <MM-DD|小时数h>]  默认未读+24h 最多20条(单条>2000字截断);--id 取全文;--all 整箱;--peek 不标已读
  *      node ~/.claude/scripts/inbox.js report [--since YYYY-MM-DD]   【要你做】试跑四个数(日志 ~/.status-board/inbox-deadline.log)
  * 对账: node ~/.claude/scripts/inbox.js reconcile-deadlines   单独核对到期未读、退信与会话凭证。\n * 看门: node ~/.claude/scripts/inbox.js due [--dry]   LaunchAgent com.status-board.inbox-deadline 每 10 分钟跑:到期未读的【要你做】⇒ 叫醒收件线
  *       (把它全部未读拼一条送进去);叫不醒 ⇒ 给发信线投【知会】并试着叫醒发信线。同一条只升级一次。叫醒走 board.py 的
@@ -94,9 +94,20 @@ const HOOK_CAP = 1500;
 const ITEM_CAP = 300;
 // 依据: 2026-12-11 任务书定【知会】【回执】首句截断默认 90 字(可用 INBOX_FYI_MAX_CHARS 覆盖)，减少 UserPromptSubmit 注入体积
 const DEFAULT_FYI_MAX_CHARS = 90;
-// 依据: 同一轮多条机器回执合并为一行时，总摘要上限 90 字(与单条默认上限对齐)、单条取前 28 字，兼顾可读性与省字节
+// 依据: 2026-12-13 任务书定试点分支 pilotInbox()【知会】【回执】首行截断上限 80 字
+const PILOT_FYI_MAX_CHARS = 80;
+// 依据: 同一轮多条机器回执合并为一行时，总摘要上限 90 字(与单条默认上限对齐)、最多 3 条、单条取前 28 字
 const MERGED_RECEIPT_CAP = 90;
 const MERGED_ITEM_CAP = 28; // 依据: 合并行里单条取前 28 字,3 条约占满 MERGED_RECEIPT_CAP 90 字
+const MERGED_MACHINE_MAX_ITEMS = 3; // 依据: 2026-12-13 任务书定机器回执合并行最多带 3 条首行
+// 依据: 2026-12-13 任务书定 read 默认只打印未读 + 最近 24 小时内的信(含刚被钩子标已读的)
+const READ_WINDOW_MS = 24 * 3600e3;
+// 依据: 2026-12-13 任务书定 read 默认最多打印 20 条，避免整箱倒出撑爆上下文
+const READ_MAX_ITEMS = 20;
+// 依据: 2026-12-13 任务书定 read 默认单条正文超 2000 字截断并提示 --id 取全文
+const READ_BODY_CAP = 2000;
+// 依据: 2026-12-13 任务书定钩子「没贴全」提示最多列 3 个被截条目的 --id
+const TRUNCATED_HINT_MAX_IDS = 3;
 // 依据: 12-02 wakebudget 实测知会通常不到 2 秒，模拟慢读时涨到 18 秒。
 const SEND_SLOW_MS = 2000;
 const RECEIPT_TAG = /^回执(?:[ \t]*#[0-9a-f]{4})*$/i;
@@ -143,14 +154,15 @@ const ordered = (list) => [...list.filter(isAsk).sort((a, b) => a.by - b.by), ..
 const MACHINE_FROM = /[（(]机器/;
 const isMachineFrom = (from) => MACHINE_FROM.test(String(from || ''));
 const isUrgent = (m) => /^急/.test(String(m.tag || ''));
-const isMachineNotice = (m) => !isAsk(m) && !isUrgent(m) && String(m.from || '').includes('机器');
-function fyiMaxChars() {
+const MACHINE_NOTICE_FROM = /机器|codex-run|gemini-app-run|持续故障看门/i;
+const isMachineNotice = (m) => !isAsk(m) && !isUrgent(m) && MACHINE_NOTICE_FROM.test(String(m.from || ''));
+function fyiMaxChars(fallback = DEFAULT_FYI_MAX_CHARS) {
   const raw = process.env.INBOX_FYI_MAX_CHARS;
   if (raw != null && /^\d+$/.test(String(raw).trim())) {
     const n = Number(String(raw).trim());
     if (n > 0) return n;
   }
-  return DEFAULT_FYI_MAX_CHARS;
+  return fallback;
 }
 function firstSentence(text, maxChars) {
   const raw = String(text || '').trim();
@@ -723,13 +735,133 @@ function list() {
   }
 }
 
-function read(line) {
-  const box = readBox(lineOf(line));
-  for (const m of box) console.log(`[${m.tag}] ${stamp(m.at)} 来自 ${m.from}${m.ask ? `(最晚 ${stamp(m.by)})` : ''}${m.withdrawnAt ? '(已作废)' : m.readAt ? '' : '(未读)'}\n${m.text}\n`);
+const quoteLineArg = (line) => (/\s/.test(line) ? JSON.stringify(line) : line);
+
+function parseSince(spec, baseMs) {
+  const s = String(spec || '').trim();
+  const hm = /^(\d+(?:\.\d+)?)h$/i.exec(s);
+  if (hm) {
+    const hours = Number(hm[1]);
+    return hours > 0 && Number.isFinite(hours) ? baseMs - hours * 3600e3 : NaN;
+  }
+  const md = /^(\d{2})-(\d{2})$/.exec(s);
+  if (md) {
+    const mon = Number(md[1]), day = Number(md[2]);
+    const ref = new Date(baseMs);
+    let dt = new Date(ref.getFullYear(), mon - 1, day, 0, 0, 0, 0);
+    if (dt.getMonth() !== mon - 1 || dt.getDate() !== day) return NaN;
+    if (dt.getTime() - baseMs > ROLL_MS) {
+      dt = new Date(ref.getFullYear() - 1, mon - 1, day, 0, 0, 0, 0);
+      if (dt.getMonth() !== mon - 1 || dt.getDate() !== day) return NaN;
+    }
+    return dt.getTime();
+  }
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (ymd) {
+    const yr = Number(ymd[1]), mon = Number(ymd[2]), day = Number(ymd[3]);
+    const dt = new Date(yr, mon - 1, day, 0, 0, 0, 0);
+    if (dt.getFullYear() !== yr || dt.getMonth() !== mon - 1 || dt.getDate() !== day) return NaN;
+    return dt.getTime();
+  }
+  return NaN;
+}
+
+function matchReadId(box, rawIds) {
+  const matched = new Set();
+  for (const raw of rawIds) {
+    const q = String(raw || '').trim();
+    if (!q) continue;
+    const exact = box.filter((m) => m.id === q);
+    if (exact.length) {
+      for (const m of exact) matched.add(m);
+      continue;
+    }
+    const codeMatch = /^#?([0-9a-f]{4})$/i.exec(q);
+    if (codeMatch) {
+      const code = codeMatch[1].toLowerCase();
+      const primary = box.filter((m) =>
+        String(m.ask || '').toLowerCase() === code ||
+        String(m.id || '').toLowerCase() === code ||
+        hashIds(String(m.tag || '')).includes(code) ||
+        inboxReceiptIds(m.tag, String(m.text || '')).includes(code));
+      const hits = primary.length ? primary : box.filter((m) => hashIds(String(m.text || '')).includes(code));
+      for (const m of hits) matched.add(m);
+    }
+  }
+  return box.filter((m) => matched.has(m));
+}
+
+function read(line, argv = process.argv.slice(3)) {
+  let positional = '', all = false, peek = false, sinceSpec;
+  const ids = [];
+  const usage = () => { console.error('用法:inbox.js read <线名> [--peek] [--all] [--id <消息id或#4位编号>] [--since <MM-DD|小时数h>]'); process.exit(2); };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--all') all = true;
+    else if (a === '--peek') peek = true;
+    else if (a === '--id') {
+      if (i + 1 >= argv.length) usage();
+      for (const part of String(argv[++i]).split(',')) if (part.trim()) ids.push(part.trim());
+    } else if (a.startsWith('--id=')) {
+      for (const part of a.slice(5).split(',')) if (part.trim()) ids.push(part.trim());
+    } else if (a === '--since') {
+      if (i + 1 >= argv.length) usage();
+      sinceSpec = argv[++i];
+    } else if (a.startsWith('--since=')) {
+      sinceSpec = a.slice(8);
+    } else if (a.startsWith('--')) {
+      usage();
+    } else if (!positional) {
+      positional = a;
+    }
+  }
+  const canonical = lineOf(positional || line || '');
+  const box = readBox(canonical);
+  const t = now();
+  const lineArg = quoteLineArg(canonical);
+  let shown, fullBody, hidden;
+  if (ids.length) {
+    shown = matchReadId(box, ids);
+    if (!shown.length) {
+      console.error(`未找到匹配 --id ${ids.join(',')} 的信件。`);
+      process.exitCode = 1;
+      return;
+    }
+    fullBody = true;
+    hidden = 0;
+  } else if (all) {
+    shown = box;
+    fullBody = true;
+    hidden = 0;
+  } else if (sinceSpec !== undefined) {
+    const cutoff = parseSince(sinceSpec, t);
+    if (Number.isNaN(cutoff)) {
+      console.error(`无法解析 --since: ${sinceSpec}（支持 MM-DD、YYYY-MM-DD 或 小时数h 如 24h）`);
+      process.exit(2);
+    }
+    shown = box.filter((m) => m.at >= cutoff);
+    fullBody = false;
+    hidden = box.length - shown.length;
+  } else {
+    const recent = box.filter((m) => !m.readAt || (t - m.at <= READ_WINDOW_MS) || (m.readAt && t - m.readAt <= READ_WINDOW_MS));
+    shown = recent.length > READ_MAX_ITEMS ? recent.slice(-READ_MAX_ITEMS) : recent;
+    fullBody = false;
+    hidden = box.length - shown.length;
+  }
+  for (const m of shown) {
+    const rawText = String(m.text || '');
+    let body = rawText;
+    if (!fullBody && rawText.length > READ_BODY_CAP) {
+      const fullFlag = m.id ? `--id ${m.id}` : '--all';
+      body = `${rawText.slice(0, READ_BODY_CAP)}…\n(正文超 ${READ_BODY_CAP} 字已截断,全文:node ~/.claude/scripts/inbox.js read ${lineArg} ${fullFlag})`;
+    }
+    console.log(`[${m.tag}] ${stamp(m.at)} 来自 ${m.from}${m.id ? ` (#${m.id})` : ''}${m.ask ? `(最晚 ${stamp(m.by)})` : ''}${m.withdrawnAt ? '(已作废)' : m.readAt ? '' : '(未读)'}\n${body}\n`);
+  }
+  if (hidden > 0) console.log(`另有 ${hidden} 条更早的:read ${lineArg} --all 或 --id <编号>`);
   // --peek:发信方替对方看原文,不算对方读了(11-07 查出:挂满 24 小时的提醒让发信方跑 read,会把对方的信悄悄标已读)
-  if (!process.argv.includes('--peek')) {
-    const unread = unreadOf(box), observed = observeWake(box, now());
-    if (unread.length || observed) { markRead(lineOf(line), unread, now(), 'read'); writeBox(lineOf(line), box); }
+  if (!peek) {
+    const unread = unreadOf(shown), observed = observeWake(box, t);
+    if (unread.length || observed) { markRead(canonical, unread, t, 'read'); writeBox(canonical, box); }
   }
 }
 
@@ -1322,34 +1454,72 @@ function tokenPilotLine(input, feature) {
   return '';
 }
 
+function truncatedHint(line, truncatedIds) {
+  const ids = [...new Set(truncatedIds.map((id) => String(id || '').trim()).filter(Boolean))].slice(0, TRUNCATED_HINT_MAX_IDS);
+  const idArg = ids.length ? ` --id ${ids.join(',')}` : '';
+  return `\n(没贴全:node ~/.claude/scripts/inbox.js read "${line}"${idArg})`;
+}
+
 function pilotInbox(input, line, unread, t) {
-  const session = digest(String(input.session_id));
-  const state = path.join(DIR, '.token-pilot', session);
-  const repeated = [], full = [], actionable = [];
-  try { fs.mkdirSync(state, { recursive: true, mode: 0o700 }); } catch {}
-  for (const m of ordered(unread)) {
-    if (isAsk(m) || (m.by && m.by <= t)) {
-      actionable.push(m);
-    } else {
-      // An exclusive receipt keeps concurrent hooks from showing the same notice twice.
-      const id = m.id || digest(JSON.stringify([m.at, m.from, m.tag, m.text]));
-      try {
-        fs.writeFileSync(path.join(state, digest(line + ':' + id)), '', { flag: 'wx', mode: 0o600 });
-      } catch (error) {
-        if (error.code === 'EEXIST') {
-          repeated.push(id);
-          continue;
-        }
-        // If a receipt cannot be recorded, still show the notice in full.
-      }
+  const maxChars = fyiMaxChars(PILOT_FYI_MAX_CHARS);
+  const base = ordered(unread);
+  const isActionable = (m) => isAsk(m) || isUrgent(m) || (m.by && m.by <= t);
+  // 【要你做】【急】排在最前保持全文；其余【知会】【回执】按投递顺序截断且受 HOOK_CAP 约束，贴过即标已读
+  const list = [...base.filter(isActionable), ...base.filter((m) => !isActionable(m))];
+  const hasAsk = list.some(isActionable);
+  let out = hasAsk
+    ? `📬 信箱 ${list.length} 条(【知会】【回执】读到即可;【要你做】要做,做完回执带编号):`
+    : `📬 信箱 ${list.length} 条(读到即可):`;
+  const machineNotices = list.filter((m) => !isActionable(m) && isMachineNotice(m));
+  const mergeMachine = machineNotices.length >= 2;  // 依据: 同一轮至少 2 条机器回执/知会合并为一行计数 + 最多 3 条首行
+  let mergedInserted = false;
+  let anyTruncated = false;
+  let shown = 0;  // 依据: 已展示条数初值为 0
+  const seen = [];
+  const truncatedIds = [];
+  for (const m of list) {
+    if (mergeMachine && !isActionable(m) && isMachineNotice(m)) {
+      if (mergedInserted) continue;
+      const snippets = machineNotices
+        .slice(0, MERGED_MACHINE_MAX_ITEMS)
+        .map((r) => firstSentence(r.text, MERGED_ITEM_CAP).summary.replace(/…$/, ''));
+      let joined = snippets.join('；');
+      if (joined.length > MERGED_RECEIPT_CAP) joined = joined.slice(0, MERGED_RECEIPT_CAP) + '…';
+      const row = `\n- ${machineNotices.length} 条机器回执:${joined}`;
+      if (shown > 0 && out.length + row.length > HOOK_CAP) break;
+      out += row;
+      shown += machineNotices.length;
+      seen.push(...machineNotices);
+      mergedInserted = true;
+      anyTruncated = true;
+      for (const r of machineNotices) if (r.id) truncatedIds.push(r.id);
+      continue;
     }
-    full.push(rowOf(m, m.text));
+    let body;
+    let itemTruncated = false;
+    if (isActionable(m)) {
+      body = m.text;
+    } else {
+      const res = firstSentence(m.text, maxChars);
+      body = res.summary.length > maxChars ? res.summary.slice(0, Math.max(1, maxChars - 1)) + '…' : res.summary;
+      if (res.truncated || body !== m.text) itemTruncated = true;
+    }
+    const row = '\n' + rowOf(m, body);
+    if (shown > 0 && out.length + row.length > HOOK_CAP) break;
+    out += row;
+    shown++;
+    seen.push(m);
+    if (itemTruncated) {
+      anyTruncated = true;
+      if (m.id) truncatedIds.push(m.id);
+    }
   }
-  const context = [];
-  if (full.length) context.push('📬 信箱新到／待办（知会、回执读到即可；要你做完成后带编号回执）', ...full);
-  // 只报条数不列编号:这些已全文贴过,逐轮列全部编号会越滚越长(12-12 实测单行 117 个编号、占信箱注入 16%)。
-  if (repeated.length) context.push(`📬 信箱另有 ${repeated.length} 条已贴过的知会/回执未标已读(要看:inbox.js read)`);
-  return { out: context.join('\n'), actionable };
+  if (shown < list.length) {
+    const seenSet = new Set(seen);
+    for (const m of list) if (!seenSet.has(m) && m.id) truncatedIds.push(m.id);
+  }
+  if (shown < list.length || anyTruncated) out += truncatedHint(line, truncatedIds);
+  return { out, seen };
 }
 
 function formatHookOutput(line, unread) {
@@ -1365,6 +1535,7 @@ function formatHookOutput(line, unread) {
   let anyTruncated = false;
   let shown = 0;  // 依据: 已展示条数初值为 0
   const seen = [];
+  const truncatedIds = [];
   for (const m of list) {
     if (mergeMachine && isMachineNotice(m)) {
       if (mergedInserted) continue;
@@ -1378,24 +1549,34 @@ function formatHookOutput(line, unread) {
       seen.push(...machineNotices);
       mergedInserted = true;
       anyTruncated = true;
+      for (const r of machineNotices) if (r.id) truncatedIds.push(r.id);
       continue;
     }
     let body;
+    let itemTruncated = false;
     if (isAsk(m) || isUrgent(m)) {
       body = m.text.length > ITEM_CAP ? m.text.slice(0, ITEM_CAP) + '…' : m.text;
-      if (m.text.length > ITEM_CAP) anyTruncated = true;
+      if (m.text.length > ITEM_CAP) itemTruncated = true;
     } else {
       const res = firstSentence(m.text, maxChars);
       body = res.summary;
-      if (res.truncated) anyTruncated = true;
+      if (res.truncated) itemTruncated = true;
     }
     const row = '\n' + rowOf(m, body);
     if (shown > 0 && out.length + row.length > HOOK_CAP) break;
     out += row;
     shown++;
     seen.push(m);   // 11-02 复盘:原来截断的信永远不标已读、read 也不标 ⇒ 一封信每条消息重贴(最多 190 次,一周约 428K 字节);贴过一次就算读了
+    if (itemTruncated) {
+      anyTruncated = true;
+      if (m.id) truncatedIds.push(m.id);
+    }
   }
-  if (shown < unread.length || anyTruncated) out += `\n(没贴全:node ~/.claude/scripts/inbox.js read "${line}")`;
+  if (shown < unread.length) {
+    const seenSet = new Set(seen);
+    for (const m of list) if (!seenSet.has(m) && m.id) truncatedIds.push(m.id);
+  }
+  if (shown < unread.length || anyTruncated) out += truncatedHint(line, truncatedIds);
   return { out, seen };
 }
 
@@ -1412,12 +1593,12 @@ function hook(input) {
     const observed = observeWake(box, t);
     if (!unread.length) { if (observed) writeBox(line, box); return; }
     if (tokenPilotLine(input, 'TOKEN_PILOT_INBOX') === line) {
-      const { out, actionable } = pilotInbox(input, line, unread, t);
-      if (actionable.length || observed) {
-        markRead(line, actionable, t, 'hook');
+      const { out, seen } = pilotInbox(input, line, unread, t);
+      if (seen.length || observed) {
+        markRead(line, seen, t, 'hook');
         writeBox(line, box);
       }
-      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: out } }));
+      if (out) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: out } }));
       return;
     }
     const { out, seen } = formatHookOutput(line, unread);
@@ -1492,4 +1673,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isReceiptTag, receiptIds, RECEIPT_HEAD, firstSentence, formatHookOutput };
+module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isMachineNotice, isReceiptTag, receiptIds, RECEIPT_HEAD, firstSentence, formatHookOutput, pilotInbox, parseSince, matchReadId, truncatedHint };

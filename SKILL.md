@@ -180,7 +180,7 @@ python3 ~/.claude/scripts/board.py selftest            # 全绿才算升好
 | 他提了一件新的事 | `board.py row <板> --new --title "…" --say "…" --eta MM-DD` —— 不用手改 HTML |
 | 某一行有进展 / 要标成等他 | `board.py row <板> --ack <行的 data-ack> --say "最新一句"`（可加 `--status doing\|todo\|blocked\|watch`、`--eta MM-DD`、`--you decide\|do --act "他要做的一句"`） |
 | 一件小修做完了 | `board.py row <板> --ack <行> --review --small --got "现在的结果" --left "无" --see "…"`,并进今天那张小修卡。什么算小修、什么不许标 `--small`,见 `rules/status-board.md`「R2.7」 |
-| 一件做完了 | 交他验收:`board.py row <板> --ack <行> --review --q "导出记录现在包含筛选条件，请验收" --got "导出文件首行显示本次筛选条件" --left "无" --see "下载导出文件，打开后看首行"`(可加 `--todo` / `--url … --check …` / `--img`;几行一起 `--ack r1,r2`)。他已在别处点过通过 ⇒ `--covered-by <卡号\|行号> --sum "一句人话"`。尚有剩余就用 `--left` 如实写,标题标「部分完成」。验收卡 `--q` 写成果结论，回答卡标题取 `--answer` 第一句的结论（三格回答卡用 `--fixed`），决策卡 `ask --q` 写待拍板的问题。卡面怎么写、哪些写法拒写,见 `rules/status-board.md`「R2.7」;`--status done` 一律拒写 |
+| 一件做完了 | 交他验收:`board.py row <板> --ack <行> --review --q "导出记录现在包含筛选条件，请验收" --got "导出文件首行显示本次筛选条件" --left "无" --see "下载导出文件，打开后看首行"`(可加 `--todo` / `--url … --check …` / `--img`;几行一起 `--ack r1,r2`)。他已在别处点过通过 ⇒ `--covered-by <卡号\|行号> --sum "一句人话"`。尚有剩余就用 `--left` 如实写,标题标「部分完成」。验收卡 `--q` 写成果结论，回答卡标题取 `--answer` 第一句的结论（三格回答卡用 `--fixed`），决策卡 `ask --q` 写待拍板的问题。卡面怎么写、哪些写法拒写,见 `rules/status-board.md`「R2.7」。已通过验收时可用 `answer --done --row <行> --sum …` 收行 |
 | 一件不打算做了 | `board.py row <板> --ack <行>[,r2] --drop "为什么不做"`:挂卡让他点,卡标题机器写成「X 不做了,同意吗?」(⛔ 别自己把行标掉) |
 | 机器拉进来的重复行 | `board.py row <板> --ack <ntc- 开头的行> --dup-of <同一件的行>`(他交代的 r 开头行用 `--drop`) |
 | 在等外部 / 等日子、往后排 | `board.py row <板> --ack <行> --wait-for "等谁 / 等什么"`,等的就是日子写 `--wait-for "日子:<为什么是这天>" --eta MM-DD`。改成等日子或把预计日往后挪时加 `--not-waiting "现在能做的一件事"`，没有就写 `--not-waiting none`。被叫醒追过了 `--chase "追了谁、怎么问的"`(满 7 个工作日还要 `--escalate "换了什么路"`)。判据见 `rules/status-board.md`「R2.7」,参数和计时见 `board.py help row` |
@@ -191,6 +191,8 @@ python3 ~/.claude/scripts/board.py selftest            # 全绿才算升好
 | 手改了板 | `board.py touch <板>`（顺手 lint；上面三条命令自己会 touch，不用再跑） |
 | 要写一份方案给他拍 | 写一份短 Markdown 草稿（结论在最前、标题是结论句、一节没图不超过 300 字；单题用 `decision` 块，批量题用 `batch` 块）→ `plan.py coldread 草稿.md` 导出全文和冷读任务书 → `plan.py coldread 草稿.md --save 回答.json` 存回冷读记录 → `plan.py render 草稿.md -o 方案.html`（有题的页冷读不过不出页）→ `board.py publish 方案.html` 拿网址（同名页是别人的会拒发，换个不重名的文件名，确认要盖才加 `--replace`）→ `board.py ask … --q "要拍板的问题？" --deep <网址> --deep-why "…" --how "改前 → 改后的例子"` 挂到板上。格式及 `--no-coldread` 使用条件见 `scripts/plan-kit/README.md`「发之前:冷读」；只改一节用 `plan.py patch`。他在页面上点的回答，`board.py answers <板>` 读得到 |
 | 要给他看 | 把 `http://127.0.0.1:8777/<板文件名>.html` 发给他，⛔ 别发文件路径 |
+
+验收速查建议 `--got` 每条 40 字、`--see` 50 字、`--left` 16 字以内。拒写三档分别是硬错拒写、软项处理后写入、写入后提醒补充。默认模式下这些长度项保留原文并记日志，缺跟进处置等事项写入后另有提醒；`BOARD_STRICT=1` 下超长也拒写。验收卡标题须写成果结论，卡面措辞仍须过行话检查。
 
 `board.py help` 列出全部主题；动手时脚本自己会把该知道的打出来。
 
@@ -254,7 +256,7 @@ Claude Code 那边有几样是 **hook 自动做的**；Codex 没有 hook，这�
 **在那个人的仓的 `AGENTS.md` 里加一句**（`<板>` 换成 `board.py path <线名>` 给的那个路径）：
 
 ```markdown
-- 状态板：每轮开始先跑 `python ~/.claude/scripts/board.py answers <板>`，把他在板上的回答照办；照办完用 `board.py answer` 收卡，方案页的题跑 `board.py answers <板> --mark`。要问他的事一律 `board.py ask` 挂到板上，别只在聊天里问。改完板跑 `board.py touch <板>`。
+- 状态板：每轮开始先跑 `python ~/.claude/scripts/board.py answers <板>` 登记已看，再照办。普通卡用 `board.py answer --res … --why …` 收，验收通过才用 `answer --done --row <行> --sum …` 收行。方案页的题跑 `board.py answers <板> --mark`。要问他的事一律 `board.py ask` 挂到板上，别只在聊天里问。改完板跑 `board.py touch <板>`。
 ```
 
 ⚠ Codex 在 Windows 上默认的 shell 可能是 PowerShell，不是 Git Bash：PowerShell 里把 `~/.claude/...` 写成 `$HOME\.claude\...`。

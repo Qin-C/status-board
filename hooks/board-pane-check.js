@@ -29,10 +29,49 @@
  */
 const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
 const STALE = 180;                                  // 3 次轮询都没来
+const DEDUPE_MS = 15 * 60 * 1000;                   // 同一会话 15 分钟内同样提醒不重复注入
 const FETCH = path.join(os.homedir(), '.status-board', 'board-server', 'last-fetch.json');
 const { readBoardSnapshot, isRetiredBoard, ownBoard, reportBoardIssue } = require('./own-board');
 const LOG = path.join(os.homedir(), '.status-board', 'board-pane-check.log');
 const PANE = path.join(os.homedir(), '.status-board', 'board-server', 'pane-fetch.json');   // 1110 面板归属:伺服记的「哪个标记的面板此刻在拉哪块板」
+const DEDUPE_FILE = process.env.BOARD_PANE_CHECK_STATE
+  || path.join(os.homedir(), '.status-board', 'board-server', 'pane-check-seen.json');
+function nowMs() {
+  const fixed = Number(process.env.BOARD_PANE_CHECK_NOW);
+  return Number.isFinite(fixed) && fixed > 0 ? fixed : Date.now();
+}
+function paneMessageDigest(text) {
+  const normalized = String(text || '').replace(/\d+\s*分钟没被面板拉取/g, '<N> 分钟没被面板拉取');
+  return crypto.createHash('sha1').update(normalized).digest('hex');
+}
+function shouldInjectPaneMsg(sid, board, msg) {
+  const key = (sid || 'nosid') + '::' + board;
+  const h = paneMessageDigest(msg);
+  const now = nowMs();
+  let seen = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(DEDUPE_FILE, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) seen = raw;
+  } catch (_) {}
+  const prev = seen[key];
+  if (prev && prev.h === h && Number.isFinite(prev.t) && now >= prev.t && now - prev.t < DEDUPE_MS) {
+    return false;
+  }
+  const cutoff = now - 24 * 60 * 60 * 1000;
+  for (const [k, v] of Object.entries(seen)) {
+    if (!v || !Number.isFinite(v.t) || v.t < cutoff) delete seen[k];
+  }
+  seen[key] = { h, t: now };
+  const tmp = DEDUPE_FILE + '.' + process.pid + '.tmp';
+  try {
+    fs.mkdirSync(path.dirname(DEDUPE_FILE), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(seen));
+    fs.renameSync(tmp, DEDUPE_FILE);
+  } catch (_) {
+    try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+  }
+  return true;
+}
 // ⭐ 每次调用都记一行(0907 状态板线 case:它那轮「零注入」,而「判绿静默」「没被调用」「异常被吞」三者在
 //    上下文里长得一模一样 —— 正是本脚本要治的那种静默)。看这个文件就能分清是哪一种。永不抛。
 function log(line) { try { fs.appendFileSync(LOG, new Date().toISOString() + ' ' + line + '\n'); } catch (_) {} }
@@ -139,7 +178,7 @@ function sessionTranscript(sid) {
 function main(input) {
   const argv = process.argv.slice(2);
   const bi = argv.indexOf('--board'), si = argv.indexOf('--session');
-  const sid = si >= 0 ? argv[si + 1] : (input.session_id || '');
+  const sid = si >= 0 ? argv[si + 1] : (input.session_id || process.env.CLAUDE_CODE_SESSION_ID || '');
   const tt = argv.indexOf('--title'), title = tt >= 0 ? argv[tt + 1] : (input.session_title || '');
   let board = bi >= 0 ? argv[bi + 1] : '', via = 'own';
   if (bi < 0) {
@@ -156,6 +195,9 @@ function main(input) {
   if (par) { log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} verdict=silent(child-of=${par}) prompt=${kind}`); return; }
   const mark = paneMark(sid), oldMsg = check(board, mark), pane = checkNew(board, mark);
   const msg = kind === 'wrapped' || kind === 'bracket' ? null : oldMsg;
+  // 手跑每次都输出即时诊断；同会话提醒只在钩子模式去重。
+  const deduped = Boolean(kind !== 'manual' && msg && !shouldInjectPaneMsg(sid, board, msg));
+  const shown = deduped ? null : msg;
   let warning = null, nv = pane;
   if (pane?.error) {
     nv = 'unconfirmed';
@@ -166,8 +208,9 @@ function main(input) {
     }
   }
   let age = null; try { const l = JSON.parse(fs.readFileSync(FETCH, 'utf8'))[board]; age = l ? Math.round(Date.now() / 1000 - l) : null; } catch (_) {}
-  log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} age=${age === null ? 'never' : age + 's'} verdict=${nv === 'unconfirmed' ? 'unconfirmed' : msg ? 'RED(printed)' : 'green(silent)'} prompt=${kind} keys=${Object.keys(input).sort().join(',')} old=${oldMsg ? 'dead' : 'open'} new=${nv} mark=${mark || '-'}`);
-  if (warning || msg) process.stdout.write([warning, msg].filter(Boolean).join('\n') + '\n');
+  const verdict = nv === 'unconfirmed' ? 'unconfirmed' : (shown ? 'RED(printed)' : (deduped ? 'silent(dedupe,<15min)' : 'green(silent)'));
+  log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} age=${age === null ? 'never' : age + 's'} verdict=${verdict} prompt=${kind} keys=${Object.keys(input).sort().join(',')} old=${oldMsg ? 'dead' : 'open'} new=${nv} mark=${mark || '-'}`);
+  if (warning || shown) process.stdout.write([warning, shown].filter(Boolean).join('\n') + '\n');
 }
 if (process.stdin.isTTY || process.argv.includes('--board') || process.argv.includes('--session') || process.argv.includes('--title')) {
   try { main({}); } catch (e) { log('main threw (argv mode): ' + (e && e.stack || e)); }
