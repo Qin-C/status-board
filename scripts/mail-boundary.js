@@ -22,6 +22,7 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const receiptParse = require('./receipt-parse');
+const lineAlias = require('./line-alias');
 
 const MINUTE_MS = 60e3; // 依据: 标准时间单位 1 分钟 = 60000ms
 // 依据: 忙一小时场景下，等待超过 20 分钟的二档消息/回执应获得防饥饿提权，避免持续被新急件/新派活挤出展示预算。
@@ -134,8 +135,12 @@ function lineOf(title) {
   return line;
 }
 
+function canonicalLine(titleOrLine) {
+  return lineAlias.canonicalizeLine(titleOrLine);
+}
+
 function targetKey(line, engine, sessionId) {
-  const l = String(line || '').trim();
+  const l = canonicalLine(line);
   const s = String(sessionId || '').trim();
   if (!l || !s) return '';
   return `${l}::${normalizeEngine(engine)}:${s}`;
@@ -268,7 +273,7 @@ function withTargetLock(key, fn, opts = {}) {
 }
 
 function withBoxLock(line, fn, opts = {}) {
-  const canonical = lineOf(line) || String(line || '').trim();
+  const canonical = canonicalLine(line);
   if (!canonical) return fn();
   return withTargetLock(`box::${canonical}`, fn, opts);
 }
@@ -318,8 +323,8 @@ function detectBoundaryEngine(input = {}, opts = {}) {
         const engines = [...new Set(hits.map((e) => normalizeEngine(e.engine)))];
         if (engines.length === 1) return engines[0];
         if (opts.line) {
-          const canon = lineOf(opts.line);
-          const lineMatch = hits.find((e) => lineOf(e.line) === canon);
+          const canon = canonicalLine(opts.line);
+          const lineMatch = hits.find((e) => canonicalLine(e.line) === canon);
           if (lineMatch) return normalizeEngine(lineMatch.engine);
         }
       }
@@ -369,11 +374,12 @@ function saveBoundaryState(state, opts = {}) {
 }
 
 function ensureTargetEntry(state, line, engine, sessionId) {
-  const key = targetKey(line, engine, sessionId);
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, engine, sessionId);
   if (!key) return null;
   if (!state.targets[key]) {
     state.targets[key] = {
-      line,
+      line: canonLine,
       engine: normalizeEngine(engine),
       sessionId,
       pendingMsgIds: [],
@@ -492,7 +498,7 @@ function stamp(ms) {
 }
 
 function fallbackMarker(line, engine, sessionId) {
-  return `【信箱待读】发给 ${line} [target:${normalizeEngine(engine)}:${sessionId}]`;
+  return `【信箱待读】发给 ${canonicalLine(line)} [target:${normalizeEngine(engine)}:${sessionId}]`;
 }
 
 function escapeRegExp(str) {
@@ -559,15 +565,20 @@ function isOwnFallbackQueueItem(item, line, engine, sessionId, trackedQueueItemI
   if (!item) return false;
   if (trackedQueueItemId && item.id === trackedQueueItemId) return true;
   const txt = codexItemText(item);
-  if (!txt || !line) return false;
+  const names = lineAlias.equivalentLineNames(line);
+  if (!txt || !names.length) return false;
   if (sessionId) {
-    const prefix = fallbackMarker(line, engine, sessionId);
-    if (txt.startsWith(prefix)) return true;
+    for (const nm of names) {
+      const prefix = `【信箱待读】发给 ${nm} [target:${normalizeEngine(engine)}:${sessionId}]`;
+      if (txt.startsWith(prefix)) return true;
+    }
     // 若条目显式带 [target:...] 且不属于当前 sessionId，严守换棒隔离绝不误认
     if (/\[target:[^\]]+\]/.test(txt)) return false;
   }
-  const escapedLine = escapeRegExp(line);
-  return new RegExp(`^【(?:信箱投递|信箱指路|信箱待读)】发给 ${escapedLine}(?:[:：]|\\(共\\s*\\d+\\s*封|\\s*\\[)`).test(txt);
+  return names.some((nm) => {
+    const escapedLine = escapeRegExp(nm);
+    return new RegExp(`^【(?:信箱投递|信箱指路|信箱待读)】发给 ${escapedLine}(?:[:：]|\\(共\\s*\\d+\\s*封|\\s*\\[)`).test(txt);
+  });
 }
 
 function buildFallbackWakeText({ line, engine, sessionId, pendingCount, receiptCodes = [], urgentCount = 0 }) {
@@ -625,7 +636,8 @@ function classifyCodexMachineReminder(item, { line, engine = 'codex', sessionId 
   }
 
   const normalizedEng = normalizeEngine(engine);
-  let belongsToTarget = Boolean(line && targetLine === line);
+  const canonLine = canonicalLine(line);
+  let belongsToTarget = Boolean(canonLine && canonicalLine(targetLine) === canonLine);
   let keepReason = belongsToTarget ? null : 'other-thread';
 
   if (belongsToTarget && sessionId) {
@@ -828,9 +840,10 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
   }
 
   const recognizedPointers = [];
+  const canonLine = canonicalLine(line);
   for (const tl of trailingLines) {
     const pm = REMINDER_INBOX_FALLBACK_RE.exec(tl);
-    if (!pm || pm[1].trim() !== line) {
+    if (!pm || canonicalLine(pm[1].trim()) !== canonLine) {
       return { ok: false, keepReason: 'unknown-entries', entries: [], codes: extractHashCodes(txt) };
     }
     recognizedPointers.push(tl);
@@ -953,8 +966,8 @@ function verifyEntryProcessed(subEntry, ctx = {}) {
     return { processed: true, evidence: `boundary-delivered:${m.deliveredVia}:${m.deliveryBatchId}` };
   }
 
-  const line = ctx.line || '';
-  const senderLine = lineOf(m.from);
+  const line = canonicalLine(ctx.line || '');
+  const senderLine = canonicalLine(m.from);
   const readSibling = typeof ctx.readSiblingBox === 'function' ? ctx.readSiblingBox : () => [];
 
   // 派活【要你做#xxxx】：必须有收件线回发给发件线的同号回执作为双向闭环证据
@@ -964,7 +977,7 @@ function verifyEntryProcessed(subEntry, ctx = {}) {
       const senderBox = readSibling(senderLine);
       const rcpt = senderBox.find((r) =>
         r &&
-        lineOf(r.from) === line &&
+        canonicalLine(r.from) === line &&
         Number(r.at || 0) >= Number(m.at || 0) &&
         isReceiptMsg(r) &&
         extractReceiptCodes(r).includes(code)
@@ -985,7 +998,7 @@ function verifyEntryProcessed(subEntry, ctx = {}) {
         const re = new RegExp(`#${code}(?![0-9a-f])`, 'i');
         const followup = senderBox.find((r) =>
           r &&
-          lineOf(r.from) === line &&
+          canonicalLine(r.from) === line &&
           Number(r.at || 0) >= Number(m.at || 0) &&
           (re.test(String(r.text || '')) || re.test(String(r.tag || '')))
         );
@@ -1090,10 +1103,12 @@ function reconcileCodexQueueResiduals({
   evidenceChecker = null,
 }) {
   const eng = normalizeEngine(engine);
-  const key = targetKey(line, eng, sessionId);
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, eng, sessionId);
   if (eng !== 'codex' || !key) {
     return { ok: false, mode: 'read-only', reason: 'unsupported-target', deletedCount: 0, deleted: [], kept: [], skipped: [] };
   }
+  line = canonLine;
 
   const run = () => {
     const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
@@ -1481,8 +1496,10 @@ function enqueueTier2Busy({
 }) {
   const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
   const eng = normalizeEngine(engine);
-  const key = targetKey(line, eng, sessionId);
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, eng, sessionId);
   if (!key) return { ok: false, err: '缺少收件线或真实目标会话 ID' };
+  line = canonLine;
   const effectiveLevel = deliveryLevel === 1 ? 1 : 2;
 
   return withTargetLock(key, () => {
@@ -1703,8 +1720,10 @@ function deliverAtBoundary({
     return { delivered: false, reason: safety.reason };
   }
   const eng = normalizeEngine(engine);
-  const key = targetKey(line, eng, sessionId);
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, eng, sessionId);
   if (!key) return { delivered: false, reason: 'missing-target' };
+  line = canonLine;
   const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
 
   return withTargetLock(key, () => {
@@ -1894,8 +1913,10 @@ function acknowledgeDelivered({
   inboxDir,
 }) {
   const eng = normalizeEngine(engine);
-  const key = targetKey(line, eng, sessionId);
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, eng, sessionId);
   if (!key) return { cleaned: false };
+  line = canonLine;
   const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
 
   return withTargetLock(key, () => {
@@ -1959,9 +1980,10 @@ function acknowledgeLineDelivered({
   statePath,
   inboxDir,
 }) {
-  if (!line) return [];
+  const canonLine = canonicalLine(line);
+  if (!canonLine) return [];
   const initial = loadBoundaryState({ env, statePath, inboxDir });
-  const matches = Object.values(initial.targets || {}).filter((e) => e && e.line === line);
+  const matches = Object.values(initial.targets || {}).filter((e) => e && canonicalLine(e.line) === canonLine);
   const out = [];
   for (const e of matches) {
     const deleter = typeof deleteFallbackQueueItemForSession === 'function'

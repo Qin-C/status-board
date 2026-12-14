@@ -41,6 +41,7 @@
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process'), net = require('net');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const lineRegistry = require('./line-registry');
+const lineAlias = require('./line-alias');
 const mailBoundary = require(process.env.INBOX_MAIL_BOUNDARY_MODULE || './mail-boundary');
 const {
   RECEIPT_TAG,
@@ -53,7 +54,7 @@ const {
 } = require('./receipt-parse');
 
 function withBoxLock(line, fn) {
-  return mailBoundary.withTargetLock(`box::${line}`, fn);
+  return mailBoundary.withTargetLock(`box::${canonicalLine(line)}`, fn);
 }
 
 function updateBoxMessage(line, msgId, patch) {
@@ -228,7 +229,8 @@ function lineOf(title) {
   }
   return line;
 }
-const fileOf = (line) => path.join(DIR, `${line.replace(/[\/\\:]/g, '_')}.jsonl`);
+const canonicalLine = (titleOrLine) => lineAlias.canonicalizeLine(titleOrLine);
+const fileOf = (line) => path.join(DIR, `${canonicalLine(line).replace(/[\/\\:]/g, '_')}.jsonl`);
 const stamp = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, '0'); return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
 const isAsk = (m) => !!m.ask;
 const unreadOf = (box) => box.filter((m) => !m.readAt);
@@ -532,7 +534,7 @@ function alert() {
     else if (['--to', '--key', '--text'].includes(flag) && args.length) options.set(flag, args.shift());
     else { invalid = true; break; }
   }
-  const line = lineOf(options.get('--to')), key = options.get('--key')?.trim(), text = options.get('--text');
+  const line = canonicalLine(options.get('--to')), key = options.get('--key')?.trim(), text = options.get('--text');
   if (!line || !key || !text?.trim() || invalid) {
     console.error('用法:inbox.js alert --to <线> --key <故障键> --text <详情> [--recovered [--no-impact]] [--strict] [--dry-run]');
     process.exitCode = 2;
@@ -630,8 +632,9 @@ function myTitle(cli, registry = null) {
 }
 // 线名 → 未归档 Claude 会话的 cliSessionId,最新的在前(同一线可能同时开着旧棒和新棒;叫醒时取第一条活着的)
 function clisOf(line, registry = null) {
+  const canon = canonicalLine(line);
   const list = Array.isArray(registry) ? registry : (registry?.allRaw || sessions());
-  return [...new Set(list.filter((s) => (s.engine || 'claude') === 'claude' && !s.archived && s.cli && lineOf(s.title) === line).sort((x, y) => y.at - x.at).map((s) => s.cli))];
+  return [...new Set(list.filter((s) => (s.engine || 'claude') === 'claude' && !s.archived && s.cli && canonicalLine(s.title) === canon).sort((x, y) => y.at - x.at).map((s) => s.cli))];
 }
 function readBox(line) {
   let bytes;
@@ -798,7 +801,7 @@ function send() {
   const cliTitle = cli ? myTitle(cli, registry) : '';
   const senderSid = cliTitle ? cli : '';
   const from = cliTitle || explicitFrom || '(未知线)';
-  const fromLine = lineOf(from);
+  const fromLine = canonicalLine(from);
   const allowSelf = Boolean(alertId || isMachineFrom(from) || lineRegistry.isMachineSender(from) || process.argv.includes('--allow-self'));
   const targetRes = to
     ? lineRegistry.resolveTarget(to, snap, { fromSessionId: senderSid, fromTitle: from, fromLine, allowSelf, strictDualActive: true })
@@ -837,7 +840,7 @@ function send() {
     console.error(`⛔ 没有叫「${rawLine}」的在用线(标题去掉末尾版本号和括注后比对)。${near.length ? '像的有:' + near.join(' / ') : ''}`);
     process.exit(2);
   }
-  const line = resolved.line || rawLine;
+  const line = canonicalLine(resolved.line || rawLine);
   if (urgentTag && resolved.engine !== 'codex' && requestedLevel !== 1) {
     console.error(`⛔ 信箱只收【知会】【回执】【要你做#编号】(后者要带 --by)。【急】或你要对方立刻回 / 立刻动手的 ⇒ 直接 SendMessage(跨引擎脚本直发加 --level 1)。`);
     process.exit(2);
@@ -1435,7 +1438,7 @@ function send() {
 function withdraw() {
   const to = arg('--to'), id = String(arg('--id') || '').toLowerCase();
   if (!to || !/^[0-9a-f]{4}$/.test(id)) { console.error('用法:inbox.js withdraw --to "<线名>" --id a1b2'); process.exit(2); }
-  const line = lineOf(to);
+  const line = canonicalLine(to);
   const t = now();
   const outcome = withBoxLock(line, () => {
     const box = readBox(line);
@@ -1549,7 +1552,7 @@ function read(line, argv = process.argv.slice(3)) {
     }
   }
   const rawLineArg = positional || line || '';
-  const canonical = lineOf(rawLineArg);
+  const canonical = canonicalLine(rawLineArg);
   const box = readBox(canonical);
   const t = now();
   const lineArg = quoteLineArg(canonical);
@@ -1708,9 +1711,10 @@ function escapeRegExp(str) {
 
 function isOwnCodexQueueItem(item, line) {
   const txt = codexQueueItemText(item);
-  if (!txt || !line) return false;
-  const re = new RegExp(`^【(?:信箱投递|信箱指路|信箱待读)】发给 ${escapeRegExp(line)}(?:[:：]|\\(共\\s*\\d+\\s*封)`);
-  return re.test(txt) || mailBoundary.isOwnFallbackQueueItem(item, line);
+  const names = lineAlias.equivalentLineNames(line);
+  if (!txt || !names.length) return false;
+  return names.some((nm) => new RegExp(`^【(?:信箱投递|信箱指路|信箱待读)】发给 ${escapeRegExp(nm)}(?:[:：]|\\(共\\s*\\d+\\s*封)`).test(txt))
+    || mailBoundary.isOwnFallbackQueueItem(item, line);
 }
 
 function codexQueueUrgencyRank(entry) {
@@ -2596,7 +2600,7 @@ function rwLog(rec) {
 const BOARDROWS_PY = String.raw`
 import sys, json, os, glob, re
 d = json.load(sys.stdin); sys.path.insert(0, d["boardDir"]); import board as B
-want = d["line"]; out = {"boards": [], "rows": []}
+want_set = {x for x in (d.get("aliases") or [d["line"]]) if x}; out = {"boards": [], "rows": []}
 def line_of(title):
     line = str(title or "").strip()
     pairs = {"(": ")", "（": "）"}
@@ -2635,14 +2639,15 @@ for f in sorted(glob.glob(os.path.join(B.BP.web_root(), "*.html"))):
             ctx = B._wake_ctx(d.get("sessDir")); titles = B._wake_live_titles(ctx[0], ctx[1])
         sid = B._wake_pick_sid(fn, ctx[2], ctx[3], ctx[1])
         if sid: owners = {line_of(titles.get(sid))}
-    if want not in owners: continue
+    if not (want_set & owners): continue
     out["boards"].append(fn)
     for r in (B._yours_zone_rows(src) or {}).get("facts") or []:
         if r.get("open"): out["rows"].append({"board": fn, "ack": r.get("ack"), "title": r.get("title"), "wait_for": r.get("wait_for") or "", "why": r.get("why") or ""})
 print(json.dumps(out, ensure_ascii=False))
 `;
 function boardRows(line) {
-  const input = JSON.stringify({ line, boardDir: BOARD_DIR, sessDir: SESS });
+  const canon = canonicalLine(line);
+  const input = JSON.stringify({ line: canon, aliases: lineAlias.equivalentLineNames(canon), boardDir: BOARD_DIR, sessDir: SESS });
   const p = process.env.INBOX_BOARDROWS_CMD
     ? cp.spawnSync(process.env.INBOX_BOARDROWS_CMD, { shell: true, input, encoding: 'utf8', timeout: BOARD_TIMEOUT_MS })
     : cp.spawnSync('python3', ['-c', BOARDROWS_PY], { input, encoding: 'utf8', timeout: BOARD_TIMEOUT_MS });
@@ -2675,8 +2680,10 @@ const codeIn = (s, code) => new RegExp(`(?:#|回执\\s*)${code}(?![0-9a-z])`, 'i
 // c 的来源二:收件线会话转录里 SendMessage 发出的【要你做#编号】(直发的不进信箱,只有转录里有)
 function askInTranscripts(line, code, at, registry = null, fromLine = '') {
   const cut = at - ASK_WINDOW_MS;
+  const canonLine = canonicalLine(line);
+  const fromNames = fromLine && fromLine !== '(未知线)' ? lineAlias.equivalentLineNames(fromLine) : [];
   const list = Array.isArray(registry) ? registry : (registry?.allRaw || sessions());
-  const clis = [...new Set(list.filter((s) => s.cli && lineOf(s.title) === line && (s.at || 0) >= cut).map((s) => s.cli))];
+  const clis = [...new Set(list.filter((s) => s.cli && canonicalLine(s.title) === canonLine && (s.at || 0) >= cut).map((s) => s.cli))];
   if (!clis.length) return null;
   let dirs = []; try { dirs = fs.readdirSync(TRANSCRIPTS); } catch { return null; }
   const needle = `要你做#${code}`;
@@ -2699,7 +2706,7 @@ function askInTranscripts(line, code, at, registry = null, fromLine = '') {
           const msg = String((x.input && (x.input.message || x.input.text || x.input.content)) || '');
           const head = msg.split('\n').map((y) => y.trim()).filter(Boolean).slice(0, 3);
           if (!head.some((y) => askHeadRe.test(y))) continue;
-          const targetMatched = Boolean(fromLine && fromLine !== '(未知线)' && (msg.includes(fromLine) || String(x.input?.to || '').includes(fromLine)));
+          const targetMatched = Boolean(fromNames.length && fromNames.some((n) => msg.includes(n) || String(x.input?.to || '').includes(n)));
           const cand = { via: 'transcript', at: ts, cli, askId: x.id || d.uuid || `ts:${ts}`, _score: targetMatched ? 1 : 0 };
           if (!best || cand._score > best._score || (cand._score === best._score && cand.at >= best.at)) best = cand;
         }
@@ -2712,13 +2719,15 @@ function askInTranscripts(line, code, at, registry = null, fromLine = '') {
 }
 // c 的来源一:信箱里收件线发出的同号【要你做】(优先按发回执方线精确匹配最新一条)
 function askInInbox(line, code, at, fromLine = '') {
-  const targets = fromLine && fromLine !== '(未知线)' ? [fromLine] : boxFiles().map((f) => f.replace(/\.jsonl$/, ''));
+  const canonLine = canonicalLine(line);
+  const canonFrom = fromLine && fromLine !== '(未知线)' ? canonicalLine(fromLine) : '';
+  const targets = canonFrom ? [canonFrom] : boxFiles().map((f) => f.replace(/\.jsonl$/, ''));
   let best = null;
   for (const to of targets) {
     let items;
     try { items = readBox(to); } catch { continue; }
     for (const m of items) {
-      if (m.ask === code && lineOf(m.from) === line && m.at <= at && at - m.at <= ASK_WINDOW_MS) {
+      if (m.ask === code && canonicalLine(m.from) === canonLine && m.at <= at && at - m.at <= ASK_WINDOW_MS) {
         if (!best || m.at >= best.at) best = { via: 'inbox', at: m.at, to, askId: m.id || `at:${m.at}` };
       }
     }
@@ -2742,7 +2751,8 @@ function receiptJudge(to, fromLine, code, at, rows, registry, askOverride) {
   if (!r.err) {
     const a = r.rows.find((x) => codeIn(x.wait_for, code) || codeIn(x.why, code));
     if (a) { hits.push('a'); why.push(`a:${a.board} ${a.ack} 写着 #${code}`); }
-    const b = fromLine && fromLine !== '(未知线)' && r.rows.find((x) => String(x.wait_for || '').includes(fromLine));
+    const fromNames = fromLine && fromLine !== '(未知线)' ? lineAlias.equivalentLineNames(fromLine) : [];
+    const b = fromNames.length && r.rows.find((x) => fromNames.some((n) => String(x.wait_for || '').includes(n)));
     if (b) { hits.push('b'); why.push(`b:${b.board} ${b.ack} 在等「${fromLine}」`); }
   }
   const c = askOverride !== undefined ? askOverride : receiptAsk(to, fromLine, code, at, registry);
@@ -2758,10 +2768,11 @@ function receiptProblem(to, reason) {
 }
 // 落信箱之后调;mode = auto|wake|nowake。叫醒失败与入箱结果分别记录。
 function planReceiptWake(to, m, codes, mode, registry, opts = {}) {
-  const fromLine = lineOf(m.from);
+  const canonTo = canonicalLine(to);
+  const fromLine = canonicalLine(m.from);
   const isSelf = opts.targetSessionId && opts.fromSessionId
     ? (opts.targetSessionId === opts.fromSessionId)
-    : (fromLine === to);
+    : (fromLine === canonTo);
   if (isSelf) return { kind: 'self-receipt', waiting: false, latestAskAt: 0 };
   if (mode === 'nowake') return { kind: 'no-wake', waiting: false, latestAskAt: 0 };
   const st = rwLoad();
@@ -2786,7 +2797,7 @@ function planReceiptWake(to, m, codes, mode, registry, opts = {}) {
 }
 
 function finalizeTier3Receipt(to, m, codes, plan, { degradedFromCache = false, requestedLevel = null, elapsedIdle = Infinity } = {}) {
-  const fromLine = lineOf(m.from);
+  const fromLine = canonicalLine(m.from);
   const base = { code: codes[0] || null, ...(codes.length > 1 ? { codes } : {}), from: fromLine, to, msg: m.id };
   if (!plan || plan.kind === 'error') {
     const errMsg = plan?.err || '回执状态未知';
@@ -2826,7 +2837,7 @@ function finalizeTier3Receipt(to, m, codes, plan, { degradedFromCache = false, r
 }
 
 function executeReceiptWake(to, m, codes, mode, registry, plan, opts = {}) {
-  const t = now(), fromLine = lineOf(m.from);
+  const t = now(), fromLine = canonicalLine(m.from);
   const steer = Boolean(opts.steer || isUrgentMessage(m));
   const base = { code: codes[0] || null, ...(codes.length > 1 ? { codes } : {}), from: fromLine, to, msg: m.id };
   if (plan?.kind === 'self-receipt') { rwLog({ ...base, result: 'self-receipt' }); return '自发自收,只进了信箱。'; }
@@ -2906,7 +2917,7 @@ function receiptDue(dry) {
       const msg = unreadById.get(x.msg);
       if (!msg || st.woken[wakeKey]) return false;
       if (!isValidPendingReceiptCode(msg, x.code)) return false;
-      if (lineOf(x.from) === to) {
+      if (canonicalLine(x.from) === canonicalLine(to)) {
         if (!dry) rwLog({ code: x.code, from: to, to, msg: x.msg, result: 'self-receipt' });
         return false;
       }
@@ -2944,7 +2955,7 @@ function receiptDue(dry) {
 }
 // 回放(只读):拿收件线信箱里的真回执跑判断,模拟按派件去重 / 10 分钟合并;⛔ 不叫醒、不写状态、不写日志。
 function receiptReplay() {
-  const to = lineOf(arg('--to') || ''), want = String(arg('--codes') || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
+  const to = canonicalLine(arg('--to') || ''), want = String(arg('--codes') || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
   if (!to) { console.error('用法:inbox.js receipt-dry --to <收件线> [--codes 9c41,d2e6]'); process.exit(2); }
   const box = readBox(to).flatMap((m) => inboxReceiptIds(m.tag, m.text).map((code) => ({ m, code })));
   const pick = want.length ? want.map((c) => box.filter((x) => x.code === c).pop()).filter(Boolean) : box.slice(-REPLAY_CAP);
@@ -2953,7 +2964,7 @@ function receiptReplay() {
   console.log(`[dry] ${to}:板 ${rows.err ? '读不到(' + rows.err + ')' : (rows.boards.join('、') || '没认出') + `,没做完的行 ${rows.rows.length} 条(板是现在的样子,不是回执到达那一刻)`}`);
   const sim = { last: 0, lastMsg: null, woken: new Set() };
   for (const { m, code } of pick) {
-    const fromLine = lineOf(m.from);
+    const fromLine = canonicalLine(m.from);
     if (fromLine === to) {
       console.log(`  #${code} ${stamp(m.at)} 来自 ${fromLine}:自发自收,只进信箱`);
       continue;
@@ -2975,7 +2986,7 @@ function receiptReplay() {
 // ⭐ 1115 大扫除 D3a:机器发信人(名字里带「(机器」,判法见 MACHINE_FROM)的退信 → 括号前那条线(「状态板(机器:到点该追)」→「状态板」)的信箱,一天每条收件线一条
 const dayOf = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
 function bounceToOwner(m, line, t, box) {
-  const owner = lineOf(String(m.from || '').replace(/\s*[（(].*$/, '')) || '状态板';
+  const owner = canonicalLine(String(m.from || '').replace(/\s*[（(].*$/, '')) || '状态板';
   const key = `${line}|${dayOf(t)}`;
   const applyBounce = (sb) => {
     let b = sb.find((x) => x.bounce === key && !x.readAt);
@@ -3017,7 +3028,7 @@ function noteDueFailure(e) {
 }
 
 function bounceEvidence(message, line, boxes, listed) {
-  const owner = message.dueBounce?.to || lineOf(message.from);
+  const owner = canonicalLine(message.dueBounce?.to || message.from);
   if (!boxes.has(owner)) return listed.has(path.basename(fileOf(owner))) ? null : false;
   const outbox = boxes.get(owner);
   if (message.dueBounce) return outbox.some((b) => b.id === message.dueBounce.id);
@@ -3037,7 +3048,7 @@ function reconcileDeadlines(files, t) {
     const gaps = [];
     for (const m of box) {
       if (!m.ask || !Number.isFinite(m.by) || m.by > t || m.withdrawnAt) continue;
-      const sender = lineOf(m.from);
+      const sender = canonicalLine(m.from);
       if (!m.readAt) {
         const status = [`#${m.ask} 到期仍未读`];
         if (!sender) status.push('发件线未知');
@@ -3054,7 +3065,7 @@ function reconcileDeadlines(files, t) {
       // readAt 可由看门送达时写入。下轮核实际读箱/进入会话，或收到同号回执。
       if (m.dueWakeSid && m.dueAt < t && !m.dueSeenAt) {
         if (!boxes.has(sender) && listed.has(path.basename(fileOf(sender)))) continue;
-        if (!boxes.get(sender)?.some((r) => lineOf(r.from) === line && r.at >= m.at && inboxReceiptIds(r.tag, r.text).includes(m.ask))) {
+        if (!boxes.get(sender)?.some((r) => canonicalLine(r.from) === canonicalLine(line) && r.at >= m.at && inboxReceiptIds(r.tag, r.text).includes(m.ask))) {
           gaps.push(`#${m.ask} 已送到会话 ${m.dueWakeSid}，没有读箱、会话进入或同号回执凭证`);
         }
       }
@@ -3132,7 +3143,7 @@ function dueBox(line, box, hit, t, dry, senders) {
   const hitUpdates = new Map();
   const sameLineBounces = [];
   for (const m of hit) {
-    const back = lineOf(m.from);
+    const back = canonicalLine(m.from);
     if (dry) {
       outcomes.push(`#${m.ask} ${back ? `会知会发信线「${back}」` : '发信线未知，会汇总给 AI Harness'}`);
       continue;
@@ -3142,7 +3153,7 @@ function dueBox(line, box, hit, t, dry, senders) {
     log('undeliverable', m, line, { why: r.status, err: r.err || undefined });
     try {
       if (MACHINE_FROM.test(String(m.from || ''))) {
-        const owner = lineOf(String(m.from || '').replace(/\s*[（(].*$/, '')) || '状态板';
+        const owner = canonicalLine(String(m.from || '').replace(/\s*[（(].*$/, '')) || '状态板';
         if (owner === line) {
           sameLineBounces.push({ kind: 'machine', m, upd });
         } else {
@@ -3459,12 +3470,12 @@ function hook(input) {
   const t = now();
   const evName = String(input.hook_event_name || '');
   if (evName === 'PostToolBatch' || evName === 'PostToolUse' || evName === 'PreToolUse') {
-    let line = title ? lineOf(title) : '';
+    let line = title ? canonicalLine(title) : '';
     if (!line && sid) {
       try {
         const st = mailBoundary.loadBoundaryState();
         const hit = Object.values(st?.targets || {}).find((e) => e && e.sessionId === sid && e.line);
-        if (hit) line = lineOf(hit.line);
+        if (hit) line = canonicalLine(hit.line);
       } catch (_) {}
     }
     if (!line) return;
@@ -3502,7 +3513,7 @@ function hook(input) {
   }
   if (!title) return;
   if (evName === 'UserPromptSubmit') {
-    const line = lineOf(title);
+    const line = canonicalLine(title);
     const box = readBox(line);
     const unread = unreadOf(box).filter((m) => lineRegistry.isMessageForSession(m, { sessionId: sid, title }, snap));
     const observed = observeWake(box, t);
@@ -3557,15 +3568,16 @@ function hook(input) {
     const late = [];
     // 10-24 复盘:原来只认 from === 本会话标题 ⇒ 换棒后(v2.5 → v2.6)发的信、和脚本代发的「全局事实比对(AI Harness)」永远没人被提醒(眼镜总控 4 条挂了 3 天)。
     // 改成按线名比,括号里写着线名的代发信也算这条线的。
-    const me = lineOf(title);
-    const mine = (f) => !!me && (lineOf(f) === me || String(f || '').includes(`(${me})`));
+    const me = canonicalLine(title);
+    const meNames = lineAlias.equivalentLineNames(me);
+    const mine = (f) => !!me && (canonicalLine(f) === me || meNames.some((n) => String(f || '').includes(`(${n})`)));
     for (const f of files) {
       const line = f.replace(/\.jsonl$/, '');
       let box;
       try { box = readBox(line); } catch (e) { console.error(detail(e)); continue; }
       const candidates = box.filter((m) =>
         m && !m.readAt && !m.escalated && (t - m.at > STALE_MS) && mine(m.from) &&
-        !(line === me && lineOf(m.from) === me && (isReceiptTag(m.tag) || inboxReceiptIds(m.tag, m.text).length))
+        !(canonicalLine(line) === me && canonicalLine(m.from) === me && (isReceiptTag(m.tag) || inboxReceiptIds(m.tag, m.text).length))
       );
       if (!candidates.length) continue;
       let hit = 0;
@@ -3574,7 +3586,7 @@ function hook(input) {
           const latest = readBox(line);
           for (const m of latest) {
             if (m.readAt || m.escalated || !(t - m.at > STALE_MS) || !mine(m.from)) continue;
-            if (line === me && lineOf(m.from) === me && (isReceiptTag(m.tag) || inboxReceiptIds(m.tag, m.text).length)) continue;
+            if (canonicalLine(line) === me && canonicalLine(m.from) === me && (isReceiptTag(m.tag) || inboxReceiptIds(m.tag, m.text).length)) continue;
             m.escalated = t; hit++;
           }
           if (hit) writeBox(line, latest);
@@ -3623,7 +3635,7 @@ function main() {
     const cli = process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '';
     const from = cli ? myTitle(cli, snap.allRaw) : '';
     const allowSelf = Boolean(lineRegistry.isMachineSender(from) || process.argv.includes('--allow-self'));
-    const tRes = lineRegistry.resolveTarget(to, snap, { fromSessionId: cli, fromTitle: from, allowSelf, strictDualActive: true });
+    const tRes = lineRegistry.resolveTarget(to, snap, { fromSessionId: cli, fromTitle: from, fromLine: canonicalLine(from), allowSelf, strictDualActive: true });
     if (!tRes.ok || !tRes.target) {
       console.log(JSON.stringify({ status: 'error', errorCode: tRes.errorCode, err: tRes.error, candidates: tRes.candidates || [] }));
       process.exit(1);

@@ -35,6 +35,8 @@ ANNO_ID = re.compile(r"anno-[0-9a-f]{8}\.[0-9]+\.[0-9]+")
 #   5. 否过另写目录扫描器 —— 直接复用 agent-run.sh ps --json --line, 与现役状态口径保持一致。
 _HARNESS_HELPERS_LINE = "AI Harness"
 _HARNESS_HELPERS_TTL = 8.0            # 依据: 前端 5 秒轮询与多标签并发时 8 秒短缓存保持近实时且避免高频重复刷新
+_HARNESS_HELPERS_SOFT_TTL = 4.0       # 依据: 新鲜期过半(4 秒)提前单飞异步刷新, 使 5 秒轮询正常换代零假黄条且不增加阻塞
+_HARNESS_HELPERS_SWR_WAIT = 0.08      # 依据: 偶发跨过 8 秒 TTL 且上次健康时最多等 80ms 拿新快照, 超时或失败立刻降级 stale 不卡顿
 _HARNESS_HELPERS_STALE_TTL = 45.0     # 依据: 高负载抖动期允许最多 45 秒短暂旧缓存(SWR非阻塞+后台刷新), 超时停用旧缓存转 503 绝不永久挂起
 _HARNESS_HELPERS_TIMEOUT = 15.0       # 依据: 高负载下子进程回退兜底超时 15 秒
 _HARNESS_HELPERS_DONE_TTL = 180       # 依据: 已完成与失败任务在接口中保留 180 秒, 旧缓存输出时亦实时剔除超时项
@@ -1300,12 +1302,26 @@ def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, bo
         if has_cache:
             age = mono - cached_ts
             if age < _HARNESS_HELPERS_TTL:
+                soft_ttl = (
+                    min(_HARNESS_HELPERS_SOFT_TTL, _HARNESS_HELPERS_TTL * 0.5)
+                    if _HARNESS_HELPERS_SOFT_TTL > 0 else 0.0
+                )
+                if soft_ttl > 0 and age >= soft_ttl:
+                    should_pre = (
+                        not cache.get("refreshing")
+                        and mono >= float(cache.get("next_retry_ts") or 0.0)
+                        and int(cache.get("retry_count") or 0) <= _HARNESS_HELPERS_MAX_RETRIES
+                    )
+                    if should_pre:
+                        cache["refreshing"] = True
+                        _helpers_spawn_bg_refresh(line, board_name, lock, cond, cache)
                 pruned = _helpers_prune_expired_tasks(cached_tasks, cache.get("finished_epochs"), wall_now)
                 return _helpers_encode_response(
                     line, pruned, include_line, cache.get("updated_epoch"),
                     stale=False, retrying=False,
                 )
             if _HARNESS_HELPERS_STALE_TTL > 0 and age <= _HARNESS_HELPERS_STALE_TTL:
+                healthy_before = (cache.get("last_error") is None and int(cache.get("retry_count") or 0) == 0)
                 should_refresh = (
                     not cache.get("refreshing")
                     and mono >= float(cache.get("next_retry_ts") or 0.0)
@@ -1314,6 +1330,25 @@ def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, bo
                 if should_refresh:
                     cache["refreshing"] = True
                     _helpers_spawn_bg_refresh(line, board_name, lock, cond, cache)
+                if healthy_before and _HARNESS_HELPERS_SWR_WAIT > 0 and cache.get("refreshing"):
+                    cond.wait(timeout=_HARNESS_HELPERS_SWR_WAIT)
+                    mono2 = time.monotonic()
+                    wall2 = time.time()
+                    cur_ts = cache.get("ts")
+                    cur_tasks = cache.get("tasks")
+                    if (cur_ts is not None and cur_tasks is not None
+                            and (mono2 - cur_ts) < _HARNESS_HELPERS_TTL
+                            and (board_name is None or cache.get("board_name") == board_name)):
+                        pruned = _helpers_prune_expired_tasks(cur_tasks, cache.get("finished_epochs"), wall2)
+                        return _helpers_encode_response(
+                            line, pruned, include_line, cache.get("updated_epoch"),
+                            stale=False, retrying=False,
+                        )
+                    if cur_ts is not None:
+                        age = mono2 - cur_ts
+                    wall_now = wall2
+                    if cur_tasks is not None:
+                        cached_tasks = cur_tasks
                 pruned = _helpers_prune_expired_tasks(cached_tasks, cache.get("finished_epochs"), wall_now)
                 return _helpers_encode_response(
                     line, pruned, include_line, cache.get("updated_epoch"),

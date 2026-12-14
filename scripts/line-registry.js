@@ -27,6 +27,7 @@ const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
 const lineCatalog = require('./line-catalog');
+const lineAlias = require('./line-alias');
 
 // 依据: agy conversations list 本机离线 CLI 查询通常 <1s，5s 封顶防阻塞调用方。
 const AGY_TIMEOUT_MS = 5000;
@@ -442,11 +443,7 @@ function parseExclusionRedirects(excludesText) {
 }
 
 function resolveExplicitAlias(query, routing) {
-  if (!routing || !routing.aliases || routing.aliases.size === 0) return null;
-  const base = lineOf(query) || String(query || '').trim();
-  if (!base) return null;
-  const norm = normalizeTitle(base);
-  return routing.aliases.get(norm) || null;
+  return lineAlias.resolveAliasRule(query, routing);
 }
 
 function parseRoutingMarkdown(markdown) {
@@ -549,14 +546,16 @@ function loadRoutingTable(opts = {}) {
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch (e) {
+    const defaults = lineAlias.defaultAliasMaps();
     return {
       status: e.code === 'ENOENT' ? '未找到路由表' : `读取失败(${e.code || e.message})`,
       file,
       entries: [],
       pointers: [],
       byLine: new Map(),
-      aliases: new Map(),
-      aliasesByTarget: new Map(),
+      aliases: defaults.aliases,
+      aliasesByTarget: defaults.aliasesByTarget,
+      neverMatchByQuery: defaults.neverMatchByQuery,
       fallbackLine: DEFAULT_FALLBACK_LINE,
     };
   }
@@ -904,7 +903,11 @@ function loadRegistry(opts = {}) {
   const routing = opts.routing || loadRoutingTable(opts);
 
   const allRaw = [...claude.raw, ...codex.raw, ...agy.raw];
-  const allActive = [...claude.active, ...codex.active, ...agy.active];
+  const allActive = [...claude.active, ...codex.active, ...agy.active].map((entry) => {
+    const rawLine = entry.rawLine || entry.line;
+    const canonical = lineAlias.canonicalizeLine(rawLine, routing) || rawLine;
+    return { ...entry, rawLine, line: canonical };
+  });
 
   // 按 (line, engine) 聚合:保留同引擎内全部候选 sessionId，并选出该引擎最新代表条目
   const byLine = new Map();
@@ -931,14 +934,24 @@ function loadRegistry(opts = {}) {
     const candidatesByEngine = {};
     for (const [engine, entries] of group.byEngine.entries()) {
       entries.sort((a, b) => (b.lastActivityAt - a.lastActivityAt) || (statusRank(b.status) - statusRank(a.status)));
-      reps.push(entries[0]);
       candidatesByEngine[engine] = [...new Set(entries.map((e) => e.sessionId))];
+      const byRawLine = new Map();
+      for (const e of entries) {
+        const rawKey = normalizeTitle(e.rawLine || e.line);
+        if (!byRawLine.has(rawKey)) byRawLine.set(rawKey, e);
+      }
+      if (byRawLine.size >= 2) {
+        for (const rep of byRawLine.values()) reps.push(rep);
+      } else {
+        reps.push(entries[0]);
+      }
     }
-    // 跨引擎选主条目:最近活跃时间最新者优先(同时间按在线状态优先)
+    // 跨引擎或同引擎别名迁移选主条目:最近活跃时间最新者优先(同时间按在线状态优先)
     reps.sort((a, b) => (b.lastActivityAt - a.lastActivityAt) || (statusRank(b.status) - statusRank(a.status)));
     const primary = reps[0];
     const activePeers = reps.filter((r) => Math.abs((primary.lastActivityAt || 0) - (r.lastActivityAt || 0)) <= winMs);
     const dualActive = activePeers.length >= 2;
+    const hasAliasOverlap = new Set(activePeers.map((r) => normalizeTitle(r.rawLine || r.line))).size >= 2;
     let warning = null;
     if (dualActive) {
       const peerDesc = activePeers.map((r) => `${r.engine}:${r.sessionId}(${r.title})`).join(' 与 ');
@@ -961,12 +974,14 @@ function loadRegistry(opts = {}) {
       scopeReason: 'not-loaded',
       routingHint: route ? route.summary : '',
       dualActive,
+      ...(hasAliasOverlap ? { hasAliasOverlap: true } : {}),
       ...(dualActive ? {
         conflict: true,
         activeEngines: activePeers.map((r) => ({
           engine: r.engine,
           sessionId: r.sessionId,
           title: r.title,
+          rawLine: r.rawLine || r.line,
           lastActivityAt: r.lastActivityAt,
           wake: r.wake,
         })),
@@ -996,8 +1011,9 @@ function loadRegistry(opts = {}) {
 
 function collectLineSessions(targetLine, snap) {
   const bySid = new Map();
-  const normTarget = normalizeTitle(targetLine);
-  const exactActive = (snap.allActive || []).filter((entry) => entry.line === targetLine);
+  const canonTarget = lineAlias.canonicalizeLine(targetLine, snap?.routing) || targetLine;
+  const normTarget = normalizeTitle(canonTarget);
+  const exactActive = (snap.allActive || []).filter((entry) => entry.line === canonTarget);
   const matchedActive = exactActive.length
     ? exactActive
     : (snap.allActive || []).filter((entry) => normalizeTitle(entry.line) === normTarget);
@@ -1094,8 +1110,8 @@ function buildResolvedEntry(entry, lineSummary, lineSessions, matchedBy) {
 
 function resolveTarget(query, snapshot = null, opts = {}) {
   const rawQuery = String(query || '').trim();
-  const targetLine = lineOf(rawQuery);
-  if (!targetLine) {
+  const rawTargetLine = lineOf(rawQuery);
+  if (!rawTargetLine) {
     return {
       ok: false,
       target: null,
@@ -1110,38 +1126,9 @@ function resolveTarget(query, snapshot = null, opts = {}) {
   const snap = snapshot || loadRegistry(opts);
   const routing = opts.routing || snap.routing || null;
   const aliasHit = resolveExplicitAlias(rawQuery, routing);
-  let lineSessions = collectLineSessions(targetLine, snap);
-  let usedAlias = null;
-
-  if (!lineSessions.length && aliasHit) {
-    const aliasSessions = collectLineSessions(aliasHit.targetLine, snap);
-    if (aliasSessions.length) {
-      lineSessions = aliasSessions;
-      usedAlias = aliasHit;
-    }
-  } else if (lineSessions.length && aliasHit) {
-    const ownerSessions = collectLineSessions(aliasHit.targetLine, snap);
-    const hasExplicit = hasExplicitTargetSpec(rawQuery);
-    if (ownerSessions.length && !hasExplicit && (opts.strictDualActive || opts.holdPrimaryOnDualActive || opts.migrationGuard)) {
-      const both = [...ownerSessions, ...lineSessions];
-      return {
-        ok: false,
-        target: null,
-        errorCode: 'ALIAS_MIGRATION_CONFLICT',
-        query: rawQuery,
-        line: targetLine,
-        error: `⛔ 别名「${targetLine}」已有独立活跃会话，但原主线「${aliasHit.targetLine}」仍未归档，禁止提前换主；请用完整标题指定：${formatCandidateDesc(both)}`,
-        candidates: both.map((s) => ({
-          engine: s.engine,
-          sessionId: s.sessionId,
-          title: s.title,
-          status: s.status,
-          lastActivityAt: s.lastActivityAt,
-        })),
-        near: [],
-      };
-    }
-  }
+  const targetLine = aliasHit ? aliasHit.targetLine : rawTargetLine;
+  const lineSessions = collectLineSessions(targetLine, snap);
+  const usedAlias = aliasHit || null;
 
   if (!lineSessions.length) {
     const near = nearLines(rawQuery, snap);
@@ -1150,8 +1137,8 @@ function resolveTarget(query, snapshot = null, opts = {}) {
       target: null,
       errorCode: 'NOT_FOUND',
       query: rawQuery,
-      line: targetLine,
-      error: `⛔ 找不到线「${targetLine}」${near.length ? '（近似:' + near.join(' / ') + '）' : ''}`,
+      line: rawTargetLine,
+      error: `⛔ 找不到线「${rawTargetLine}」${near.length ? '（近似:' + near.join(' / ') + '）' : ''}`,
       candidates: [],
       near,
     };
@@ -1162,7 +1149,7 @@ function resolveTarget(query, snapshot = null, opts = {}) {
   const isMultiActive = lineSessions.length >= 2;
   const senderSid = String(opts.fromSessionId || '').trim();
   const senderTitle = String(opts.fromTitle || (senderSid ? titleOfSession(senderSid, snap) : '')).trim();
-  const senderLine = String(opts.fromLine || lineOf(senderTitle) || '').trim();
+  const senderLine = lineAlias.canonicalizeLine(opts.fromLine || lineOf(senderTitle) || '', routing);
   const machine = Boolean(opts.isMachine || isMachineSender(opts.fromTitle || senderTitle));
   const allowSelf = Boolean(opts.allowSelf || machine);
   const senderInLine = Boolean(
@@ -1253,13 +1240,13 @@ function resolveTarget(query, snapshot = null, opts = {}) {
         near: [],
       };
     }
-    return {
+    return withAliasMeta({
       ok: true,
       target: buildResolvedEntry(chosen, lineSummary, lineSessions, matchedBy),
       matchedBy,
       ambiguous: false,
       selfBlocked: false,
-    };
+    });
   }
 
   // 2. 带显式版本号但未精确命中任何活跃会话
@@ -1283,7 +1270,7 @@ function resolveTarget(query, snapshot = null, opts = {}) {
       if (!raw || !raw.archived) return false;
       const rawSid = String(raw.cli || raw.id || '').trim();
       if (!rawSid || rawSid === senderSid) return false;
-      if (lineOf(raw.title) !== targetLine) return false;
+      if (lineAlias.canonicalizeLine(raw.title, routing) !== canonicalLine) return false;
       return normalizeTitle(raw.title) === normQuery
         || normalizeTitle(stripTrailingParens(raw.title)) === normQueryNoParen;
     });
@@ -1342,8 +1329,16 @@ function resolveTarget(query, snapshot = null, opts = {}) {
       } else if (verifiedBoard) {
         boardStatus = 'verified';
       }
+      let normalizedConfirmedPrimary = opts.confirmedPrimary;
+      if (opts.confirmedPrimary && typeof opts.confirmedPrimary === 'object') {
+        normalizedConfirmedPrimary = { ...opts.confirmedPrimary };
+        for (const [k, v] of Object.entries(opts.confirmedPrimary)) {
+          const ck = lineAlias.canonicalizeLine(k, routing);
+          if (ck && !(ck in normalizedConfirmedPrimary)) normalizedConfirmedPrimary[ck] = v;
+        }
+      }
       const pick = lineCatalog.pickIncumbentSession(canonicalLine, activePeers, {
-        confirmedPrimary: opts.confirmedPrimary,
+        confirmedPrimary: normalizedConfirmedPrimary,
         boardData,
         verifiedBoard: verifiedBoard || null,
         extractVersion,
@@ -1360,16 +1355,19 @@ function resolveTarget(query, snapshot = null, opts = {}) {
         });
       }
       if (opts.strictDualActive || opts.holdPrimaryOnDualActive) {
+        const isAliasConflict = Boolean(usedAlias && lineSummary?.hasAliasOverlap);
         return {
           ok: false,
           target: null,
-          errorCode: 'DUAL_ACTIVE_CONFLICT',
+          errorCode: isAliasConflict ? 'ALIAS_MIGRATION_CONFLICT' : 'DUAL_ACTIVE_CONFLICT',
           query: rawQuery,
           line: canonicalLine,
           handoffReason: pick.reason,
           boardStatus,
           verifiedBoard: verifiedBoard || null,
-          error: `⛔ 线「${canonicalLine}」当前双活且无明确交接证据(${pick.reason})，拒绝按低版本或最后活跃猜主；请用完整标题指定或确认交棒：${formatCandidateDesc(lineSessions)}`,
+          error: isAliasConflict
+            ? `⛔ 别名「${rawTargetLine}」已有独立活跃会话，但原主线「${canonicalLine}」仍未归档且无明确交接证据(${pick.reason})，禁止提前换主；请用完整标题指定或确认交棒：${formatCandidateDesc(lineSessions)}`
+            : `⛔ 线「${canonicalLine}」当前双活且无明确交接证据(${pick.reason})，拒绝按低版本或最后活跃猜主；请用完整标题指定或确认交棒：${formatCandidateDesc(lineSessions)}`,
           candidates: makeCandidates(lineSessions),
           near: [],
         };
@@ -2197,6 +2195,10 @@ module.exports = {
   parseRoutingMarkdown,
   loadRoutingTable,
   resolveExplicitAlias,
+  canonicalizeLine: lineAlias.canonicalizeLine,
+  aliasesOf: lineAlias.aliasesOf,
+  equivalentLineNames: lineAlias.equivalentLineNames,
+  isSameCanonicalLine: lineAlias.isSameCanonicalLine,
   collectLineSessions,
   enrichRegistryScopes,
   formatDutyScopeText,
