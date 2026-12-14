@@ -42,6 +42,15 @@ const fs = require('fs'), os = require('os'), path = require('path'), cp = requi
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const lineRegistry = require('./line-registry');
 const mailBoundary = require(process.env.INBOX_MAIL_BOUNDARY_MODULE || './mail-boundary');
+const {
+  RECEIPT_TAG,
+  RECEIPT_HEAD,
+  extractHashCodes: hashIds,
+  isReceiptTag,
+  receiptIds,
+  inboxReceiptIds,
+  isValidPendingReceiptCode,
+} = require('./receipt-parse');
 
 function withBoxLock(line, fn) {
   return mailBoundary.withTargetLock(`box::${line}`, fn);
@@ -186,7 +195,6 @@ const READ_BODY_CAP = 2000;
 const TRUNCATED_HINT_MAX_IDS = 3;
 // 依据: 12-02 wakebudget 实测知会通常不到 2 秒，模拟慢读时涨到 18 秒。
 const SEND_SLOW_MS = 2000;
-const RECEIPT_TAG = /^回执(?:[ \t]*#[0-9a-f]{4})*$/i;
 const TAG_OK = /^(?:知会|要你做#[0-9a-f]{4})$/i;   // 回执 / 要你做带 4 位编号(peer-ask-receipt.js 按号配对)
 const ASK_TAG = /^要你做#([0-9a-f]{4})$/i;
 const URGENT_TAG = /^急(?:#[0-9a-f]{4})?$/i;
@@ -2543,17 +2551,6 @@ function wakeText(line, unread) {
 //   在等 ⇒ 叫醒一次(叫醒语只指路,原文由信箱钩子在它醒来那一轮贴出,不另标已读);同一次派件只叫一次(按派件方+收件方+编号+派件 id 去重);同一收件线 10 分钟内
 //   已因回执叫醒过 ⇒ 记成待合并,看门(due)过了 10 分钟仍没读才一次叫醒;对方正在跑 ⇒ 同样留给看门。都读不到 ⇒ 只进信箱、记日志。
 //   板只读:board.py 的 _board_claim / _wake_pick_sid / _yours_zone_rows(⛔ 不改 board.py)。
-const RECEIPT_HEAD = /【回执(?:[ \t]*#[0-9a-f]{4}\b[^】\r\n]*)?】/i;
-const hashIds = (text) => [...text.matchAll(/#([0-9a-f]{4})\b/gi)].map(([, id]) => id.toLowerCase());
-const isReceiptTag = (tag) => typeof tag === 'string' && RECEIPT_TAG.test(tag);
-function receiptIds(tag, text) {
-  const ids = new Set(isReceiptTag(tag) ? hashIds(tag) : []);
-  for (const [mark] of text.matchAll(new RegExp(RECEIPT_HEAD.source, 'gi'))) {
-    for (const id of hashIds(mark)) ids.add(id);
-  }
-  for (const [, id] of text.matchAll(/#([0-9a-f]{4})[ \t]*(?:同一件|一起)/gi)) ids.add(id.toLowerCase());
-  return ids;
-}
 // 依据: brief 11-17「发出不超过 3 天」—— 派活到回执超过 3 天的,多半已换棒或另有跟进,不再算在等。
 const ASK_WINDOW_MS = 3 * 86400e3;
 // 依据: brief 11-17「同一收件线 10 分钟内已因回执被叫醒过 ⇒ 合并」;与看门 10 分钟一轮对齐,合并的最多晚一轮送到。
@@ -2561,12 +2558,6 @@ const MERGE_MS = 10 * 60e3;
 const RW_STATE = process.env.INBOX_RECEIPT_STATE || path.join(HOME, '.status-board', 'inbox-receipt-wake.json');
 const RW_LOG = process.env.INBOX_RECEIPT_LOG || path.join(HOME, '.status-board', 'inbox-receipt-wake.log');
 const TRANSCRIPTS = process.env.INBOX_TRANSCRIPTS_DIR || path.join(HOME, '.claude', 'projects');
-function inboxReceiptIds(tag, text = '') {
-  if (isReceiptTag(tag)) return [...receiptIds(tag, text)];
-  if (tag !== '知会') return [];
-  const first = text.split('\n').find((line) => line.trim()) || '';
-  return RECEIPT_HEAD.test(first) ? [...receiptIds('', text)] : [];
-}
 function rwLoad() {
   let raw;
   try {
@@ -2908,11 +2899,13 @@ function receiptDue(dry) {
   for (const to of Object.keys(st.pending)) {
     let box;
     try { box = readBox(to); } catch (e) { noteDueFailure(e); continue; }
-    const unreadIds = new Set(unreadOf(box).map((m) => m.id));
+    const unreadById = new Map(unreadOf(box).map((m) => [m.id, m]));
     const seenKeys = new Set();
     const left = (st.pending[to] || []).filter((x) => {
       const wakeKey = x.wakeKey || receiptWakeKey(to, lineOf(x.from), x.code);
-      if (!unreadIds.has(x.msg) || st.woken[wakeKey]) return false;
+      const msg = unreadById.get(x.msg);
+      if (!msg || st.woken[wakeKey]) return false;
+      if (!isValidPendingReceiptCode(msg, x.code)) return false;
       if (lineOf(x.from) === to) {
         if (!dry) rwLog({ code: x.code, from: to, to, msg: x.msg, result: 'self-receipt' });
         return false;

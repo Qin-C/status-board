@@ -21,6 +21,7 @@ const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
+const receiptParse = require('./receipt-parse');
 
 const MINUTE_MS = 60e3; // 依据: 标准时间单位 1 分钟 = 60000ms
 // 依据: 忙一小时场景下，等待超过 20 分钟的二档消息/回执应获得防饥饿提权，避免持续被新急件/新派活挤出展示预算。
@@ -54,8 +55,7 @@ const UNSAFE_TOOL_NAMES = new Set([
 ]);
 
 const ASK_TAG = /^要你做#([0-9a-f]{4})$/i;
-const RECEIPT_TAG = /^回执(?:[ \t]*#[0-9a-f]{4})*$/i;
-const RECEIPT_HEAD = /【回执(?:[ \t]*#[0-9a-f]{4}\b[^】\r\n]*)?】/i;
+const { RECEIPT_TAG, RECEIPT_HEAD } = receiptParse;
 const URGENT_TAG = /^急(?:#[0-9a-f]{4})?$/i;
 const URGENT_TEXT_HEAD = /^\s*【急(?:[^】\r\n]*)】/;
 
@@ -453,9 +453,7 @@ function isUrgentMsg(m) {
 
 function isReceiptMsg(m) {
   if (!m) return false;
-  const tag = String(m.tag || '');
-  const text = String(m.text || '');
-  return RECEIPT_TAG.test(tag) || (tag === '知会' && RECEIPT_HEAD.test(text.split('\n')[0] || ''));
+  return receiptParse.isReceiptMessage(m.tag, m.text);
 }
 
 function isAskMsg(m) {
@@ -463,24 +461,28 @@ function isAskMsg(m) {
 }
 
 function extractHashCodes(text) {
-  return [...new Set([...String(text || '').matchAll(/#([0-9a-f]{4})\b/gi)].map((m) => m[1].toLowerCase()))];
+  return receiptParse.extractHashCodes(text);
 }
 
 function extractReceiptCodes(m) {
-  if (!m) return [];
-  const tag = String(m.tag || '');
-  const text = String(m.text || '');
-  const codes = new Set();
-  if (RECEIPT_TAG.test(tag)) {
-    for (const c of extractHashCodes(tag)) codes.add(c);
+  return receiptParse.extractReceiptCodes(m);
+}
+
+function sanitizePendingReceipts(pendingReceipts, msgById) {
+  if (!Array.isArray(pendingReceipts) || !pendingReceipts.length) return [];
+  const out = [];
+  const seen = new Set();
+  for (const r of pendingReceipts) {
+    if (!r || !r.msgId || !r.code) continue;
+    const msg = msgById.get(r.msgId);
+    if (!msg) continue;
+    if (!receiptParse.isValidPendingReceiptCode(msg, r.code)) continue;
+    const dedupeKey = `${r.msgId}|${r.wakeKey || String(r.code).toLowerCase()}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(r);
   }
-  for (const [mark] of text.matchAll(new RegExp(RECEIPT_HEAD.source, 'gi'))) {
-    for (const c of extractHashCodes(mark)) codes.add(c);
-  }
-  for (const [, id] of text.matchAll(/#([0-9a-f]{4})[ \t]*(?:同一件|一起)/gi)) {
-    codes.add(id.toLowerCase());
-  }
-  return [...codes];
+  return out;
 }
 
 function stamp(ms) {
@@ -1515,6 +1517,7 @@ function enqueueTier2Busy({
     }
     for (const rcpt of receiptEntries) {
       if (!rcpt || !rcpt.code) continue;
+      if (!receiptParse.isValidPendingReceiptCode(targetMsg, rcpt.code)) continue;
       const exists = entry.pendingReceipts.some((r) => r.wakeKey === rcpt.wakeKey && r.msgId === targetMsg.id);
       if (!exists) {
         entry.pendingReceipts.push({
@@ -1528,10 +1531,10 @@ function enqueueTier2Busy({
     }
     entry.updatedAt = t;
 
-    // 统计当前实际未读的二档积压（自动剔除已被 read/UserPromptSubmit 读掉的）
+    // 统计当前实际未读的二档积压（自动剔除已被 read/UserPromptSubmit 读掉的，以及旧状态里误提取的错误回执编号）
     const unreadMap = new Map(box.filter((x) => x && !x.readAt && !x.withdrawnAt).map((x) => [x.id, x]));
     entry.pendingMsgIds = entry.pendingMsgIds.filter((id) => unreadMap.has(id));
-    entry.pendingReceipts = entry.pendingReceipts.filter((r) => unreadMap.has(r.msgId));
+    entry.pendingReceipts = sanitizePendingReceipts(entry.pendingReceipts, unreadMap);
 
     const pendingMsgs = entry.pendingMsgIds.map((id) => unreadMap.get(id)).filter(Boolean);
     const receiptCodes = [...new Set(entry.pendingReceipts.map((r) => r.code))];
@@ -1652,7 +1655,8 @@ function queueUrgentFallback(opts) {
  */
 function collectPendingTier2(box, entry, key, sessionId = '') {
   const pendingSet = new Set(entry?.pendingMsgIds || []);
-  const pendingRcptMsgSet = new Set((entry?.pendingReceipts || []).map((r) => r.msgId));
+  const unreadById = new Map(box.filter((m) => m && !m.readAt && !m.withdrawnAt).map((m) => [m.id, m]));
+  const pendingRcptMsgSet = new Set(sanitizePendingReceipts(entry?.pendingReceipts || [], unreadById).map((r) => r.msgId));
   return box.filter((m) => {
     if (!m || m.readAt || m.withdrawnAt) return false;
     if (m.deliveryLevel === 3) return false;
@@ -1793,8 +1797,10 @@ function deliverAtBoundary({
       if (dirty) writeBox(line, latestBox);
     }, { env, statePath, inboxDir });
 
-    // 同步清理 rw.pending 中已随本批送达的回执，防止 due 事后重复叫醒
-    const deliveredRcpts = entry.pendingReceipts.filter((r) => seenIds.has(r.msgId));
+    // 同步清理 rw.pending 中已随本批送达的回执，防止 due 事后重复叫醒（并过滤旧状态里误提取的错误编号）
+    const boxMap = new Map(box.filter((m) => m && m.id).map((m) => [m.id, m]));
+    const validPendingRcpts = sanitizePendingReceipts(entry.pendingReceipts, boxMap);
+    const deliveredRcpts = validPendingRcpts.filter((r) => seenIds.has(r.msgId));
     if (deliveredRcpts.length && typeof rwLoad === 'function' && typeof rwSave === 'function') {
       try {
         const rw = rwLoad();
@@ -1816,7 +1822,7 @@ function deliverAtBoundary({
     }
 
     entry.pendingMsgIds = entry.pendingMsgIds.filter((id) => !seenIds.has(id));
-    entry.pendingReceipts = entry.pendingReceipts.filter((r) => !seenIds.has(r.msgId));
+    entry.pendingReceipts = validPendingRcpts.filter((r) => !seenIds.has(r.msgId));
     entry.lastBoundaryDeliverAt = t;
     entry.updatedAt = t;
 
@@ -1898,9 +1904,9 @@ function acknowledgeDelivered({
     if (!entry) return { cleaned: false };
     const box = withBoxLock(line, () => readBox(line), { env, statePath, inboxDir });
     const pending = collectPendingTier2(box, entry, key, sessionId);
-    const pendingIdSet = new Set(pending.map((m) => m.id));
-    entry.pendingMsgIds = entry.pendingMsgIds.filter((id) => pendingIdSet.has(id));
-    entry.pendingReceipts = entry.pendingReceipts.filter((r) => pendingIdSet.has(r.msgId));
+    const pendingMap = new Map(pending.map((m) => [m.id, m]));
+    entry.pendingMsgIds = entry.pendingMsgIds.filter((id) => pendingMap.has(id));
+    entry.pendingReceipts = sanitizePendingReceipts(entry.pendingReceipts, pendingMap);
     entry.updatedAt = t;
 
     if (pending.length === 0) {
@@ -2091,10 +2097,12 @@ function flushFallbackWakes({
           }
           if (dirty) writeBox(line, latestBox);
         }, { env, statePath, inboxDir });
-        if (entry.pendingReceipts.length && typeof rwLoad === 'function' && typeof rwSave === 'function') {
+        const boxMap = new Map(box.filter((m) => m && m.id).map((m) => [m.id, m]));
+        const validPendingRcpts = sanitizePendingReceipts(entry.pendingReceipts, boxMap);
+        if (validPendingRcpts.length && typeof rwLoad === 'function' && typeof rwSave === 'function') {
           try {
             const rw = rwLoad();
-            for (const r of entry.pendingReceipts) {
+            for (const r of validPendingRcpts) {
               if (seenIds.has(r.msgId) && r.wakeKey) rw.woken[r.wakeKey] = t;
             }
             if (Array.isArray(rw.pending?.[line])) {
@@ -2105,7 +2113,7 @@ function flushFallbackWakes({
           } catch (_) {}
         }
         entry.pendingMsgIds = entry.pendingMsgIds.filter((id) => !seenIds.has(id));
-        entry.pendingReceipts = entry.pendingReceipts.filter((r) => !seenIds.has(r.msgId));
+        entry.pendingReceipts = validPendingRcpts.filter((r) => !seenIds.has(r.msgId));
         if (!entry.pendingMsgIds.length) {
           entry.fallbackWake.armed = false;
           entry.fallbackWake.queueItemId = null;
@@ -2141,6 +2149,9 @@ module.exports = {
   detectBoundaryEngine,
   loadBoundaryState,
   saveBoundaryState,
+  isReceiptMsg,
+  extractReceiptCodes,
+  sanitizePendingReceipts,
   isSafeToolBoundary,
   isBotCodexQueueItem,
   reorderPreservingHuman,

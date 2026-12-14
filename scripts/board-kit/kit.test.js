@@ -3871,3 +3871,332 @@ test('partial-progress 1214 只有部分完成时：0 待处理仍清晰可读�
     await page.close();
   }
 });
+
+test('live-panel 1214 #41ce 板顶原位刷新：只改 northstar 副句与生成时间/来源，保留草稿/焦点/滚动，失败恢复清红条且识别新脚本版本', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md } = s;
+  const now = Date.now();
+  const makeBoard = ({ gen, genTime, source, sub2, kitHash }) => `<!doctype html><meta charset="utf-8"><title>示例项目-工具优化 状态板</title>
+<link rel="stylesheet" href="/kit.css">
+<div class="wrap">
+  <header class="head">
+    <div class="eyebrow" data-head-ok="v3.7">示例项目-工具优化 · v3.7</div>
+    <h1>示例项目-工具优化 状态板</h1>
+    <p class="sub" id="freshness" data-gen="${gen}" data-note-gen="aa11bb">生成于 <b>${genTime}</b> · <span id="age"></span> · 数据来源：<code>${source}</code></p>
+  </header>
+  <div class="northstar" data-dir-fp="fp1" data-dir-at="2026-12-14T19:52">
+    <span class="lab">大方向</span>
+    <p><b>负责全机 AI 的协作规则与后台派活</b></p>
+    <span class="sub2">${sub2}</span>
+  </div>
+  <p class="say">当前无阻塞。</p>
+  <div class="zone" id="zone-要你的"><h2>要你的</h2><span class="n">1</span></div>
+  <article class="card" data-ack="ask-lp-1" data-since="${stamp(now - 60000)}"><div class="body"><div class="top"><h2 class="q">请确认原位刷新草稿保留</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt" data-val="ok"><b>同意</b></div></div></span></div></div></div></article>
+  <div style="height:900px"></div>
+  <div class="zone"><h2>你交代的</h2></div>
+  <article class="card" data-ack="ledger"><div class="body"><div class="checks"><div class="crow" id="row-r1214-lp" data-status="doing" data-ack="r1214-lp" data-eta="${md(now)}" data-created="${stamp(now - 60000)}" data-fp0="${stamp(now - 60000)}" data-upd="${stamp(now - 60000)}" data-txt-at="${stamp(now - 60000)}"><span class="mk"></span><span class="txt"><b>测试台账行</b><span class="why">现状:未改动。</span></span></div></div></div></article>
+  <div id="refresh-badge"><span id="refresh-text">自动刷新中</span></div>
+  <p class="foot">本地文件<br><a href="./_index.html">↗ 全部状态板(总览页)</a></p>
+</div>
+<script src="/kit.js" data-board-kit="${kitHash}"></script>`;
+
+  let mode = 'v1';
+  const pages = {
+    v1: makeBoard({ gen: '1797249120', genTime: '2026-12-14 19:52', source: '旧数据来源-1952', sub2: '旧副句 108/110 正在跑', kitHash: 'oldhash111' }),
+    v2: makeBoard({ gen: '1797249206', genTime: '2026-12-14 19:53', source: '新数据来源-195326', sub2: '新副句 109/110 已就绪', kitHash: 'oldhash111' }),
+    v3: makeBoard({ gen: '1797249300', genTime: '2026-12-14 19:55', source: '恢复后来源-1955', sub2: '恢复后 110/110 全部完成', kitHash: 'newhash222' }),
+  };
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+  let docReqs = 0;
+  await page.route('**/*', r => {
+    const { pathname } = new URL(r.request().url());
+    if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_board_helpers.json') return r.fulfill({ status: 404, json: { error: 'unmapped' } });
+    if (pathname === '/board.html') {
+      docReqs++;
+      if (mode === 'fail') return r.fulfill({ status: 503, body: 'unavailable' });
+      return r.fulfill({ contentType: 'text/html; charset=utf-8', body: pages[mode] });
+    }
+    return r.fulfill({ json: {} });
+  });
+
+  await page.goto('http://127.0.0.1:8777/board.html');
+  await page.locator('#freshness b').waitFor();
+  const ta = page.locator('article.card[data-ack="ask-lp-1"] textarea').first();
+  await ta.fill('草稿不许丢-41ce');
+  await ta.focus();
+  await page.evaluate(() => {
+    window.__lpMarker = 'same-doc';
+    window.scrollTo(0, 260);
+    const el = document.querySelector('article.card[data-ack="ask-lp-1"] textarea');
+    if (el) el.setSelectionRange(2, 6);
+  });
+
+  // ① 只改板顶 northstar 副句与生成时间/来源，原位刷新生效，不重载，保留草稿/焦点/选区/滚动
+  mode = 'v2';
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForFunction(() => /109\/110/.test(document.querySelector('.northstar .sub2')?.textContent || ''));
+  const st1 = await page.evaluate(() => {
+    const el = document.querySelector('article.card[data-ack="ask-lp-1"] textarea');
+    return {
+      marker: window.__lpMarker,
+      genTime: document.querySelector('#freshness b')?.textContent,
+      source: document.querySelector('#freshness code')?.textContent,
+      sub2: document.querySelector('.northstar .sub2')?.textContent,
+      draft: el?.value,
+      focused: document.activeElement === el,
+      selStart: el?.selectionStart,
+      selEnd: el?.selectionEnd,
+      scrollY: Math.round(window.scrollY),
+    };
+  });
+  assert.equal(st1.marker, 'same-doc', '未触发整页 reload');
+  assert.equal(st1.genTime, '2026-12-14 19:53');
+  assert.equal(st1.source, '新数据来源-195326');
+  assert.match(st1.sub2, /109\/110/);
+  assert.equal(st1.draft, '草稿不许丢-41ce');
+  assert.equal(st1.focused, true);
+  assert.equal(st1.selStart, 2);
+  assert.equal(st1.selEnd, 6);
+  assert.ok(Math.abs(st1.scrollY - 260) <= 5, '保留滚动位置: ' + st1.scrollY);
+
+  // ② 连续失败 3 次弹红条不丢输入，恢复后清除红条并同步 v3 + 标记新脚本待闲时切换
+  mode = 'fail';
+  for (let i = 0; i < 3; i++) {
+    await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+    await page.waitForTimeout(80);
+  }
+  await page.locator('#board-liveness').waitFor({ state: 'visible' });
+  assert.equal(await ta.inputValue(), '草稿不许丢-41ce', '断连时不丢草稿');
+
+  mode = 'v3';
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForFunction(() => !document.getElementById('board-liveness') && /110\/110/.test(document.querySelector('.northstar .sub2')?.textContent || ''));
+  const st2 = await page.evaluate(() => ({
+    marker: window.__lpMarker,
+    livenessGone: !document.getElementById('board-liveness'),
+    genTime: document.querySelector('#freshness b')?.textContent,
+    source: document.querySelector('#freshness code')?.textContent,
+    refreshText: document.getElementById('refresh-text')?.textContent,
+    draft: document.querySelector('article.card[data-ack="ask-lp-1"] textarea')?.value,
+  }));
+  assert.equal(st2.marker, 'same-doc', '恢复与新脚本检测不打断前台输入');
+  assert.equal(st2.livenessGone, true, '恢复后自动清除 #board-liveness');
+  assert.equal(st2.genTime, '2026-12-14 19:55');
+  assert.equal(st2.source, '恢复后来源-1955');
+  assert.match(st2.refreshText, /新脚本待闲时切换/);
+  assert.equal(st2.draft, '草稿不许丢-41ce');
+  assert.ok(docReqs >= 5);
+  assert.deepEqual(errors, []);
+});
+
+test('live-panel 1214 底部后台栏真实响应：首次载入中与失败分开不伪报0、陈旧标时间重试、过期清空旧任务、恢复即清、按板隔离、默认收起且宽度恒定', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css } = s;
+  const html = `<!doctype html><meta charset="utf-8"><title>示例项目-工具优化 状态板</title>
+<link rel="stylesheet" href="/kit.css">
+<div class="wrap">
+  <header class="head"><h1>示例项目-工具优化 状态板</h1><p class="sub" id="freshness" data-gen="1797249120">生成于 <b>2026-12-14 19:52</b> · <span id="age"></span></p></header>
+  <p class="foot"><a href="./_index.html">↗ 全部状态板(总览页)</a></p>
+</div>
+<script src="/kit.js" data-board-kit="h1"></script>`;
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+
+  let respSpec = { status: 503, body: { error: 'warming up', status: 'loading', initial_load: true, retrying: true } };
+  await page.route('**/*', r => {
+    const { pathname } = new URL(r.request().url());
+    if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_board_helpers.json') return r.fulfill({ status: respSpec.status, json: respSpec.body });
+    if (pathname.endsWith('.html')) return r.fulfill({ contentType: 'text/html; charset=utf-8', body: html });
+    return r.fulfill({ json: {} });
+  });
+
+  await page.goto('http://127.0.0.1:8777/%E6%9C%AC%E6%9C%BA-Harness%E4%BC%98%E5%8C%96.html');
+  const bar = page.locator('#hbar');
+  await bar.waitFor({ state: 'visible' });
+
+  const measure = () => page.evaluate(() => {
+    const b = document.getElementById('hbar');
+    const list = document.getElementById('hbar-list');
+    const rect = b.getBoundingClientRect();
+    return {
+      cls: b.className,
+      text: b.textContent || '',
+      width: Math.round(rect.width),
+      listHidden: !!list.hidden,
+      lineCount: document.querySelectorAll('.hbar-line').length,
+      state: window.__hbarState ? window.__hbarState() : null,
+    };
+  });
+
+  // 1) 首次载入中：与失败分开，绝不伪报 0
+  await page.waitForFunction(() => document.getElementById('hbar')?.classList.contains('hbar-loading'));
+  const mLoading = await measure();
+  assert.match(mLoading.text, /首次载入中/);
+  assert.doesNotMatch(mLoading.text, /后台在跑 0 个|首次载入失败/);
+  assert.equal(mLoading.lineCount, 0);
+
+  // 2) 首次载入失败：与载入中分开，绝不伪报 0
+  respSpec = { status: 503, body: { error: 'timeout', status: 'error', initial_load: true, retrying: true } };
+  await page.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+  await page.waitForFunction(() => /首次载入失败/.test(document.getElementById('hbar')?.textContent || ''));
+  const mInitErr = await measure();
+  assert.match(mInitErr.cls, /hbar-down/);
+  assert.doesNotMatch(mInitErr.text, /后台在跑 0 个|首次载入中/);
+  assert.equal(mInitErr.width, mLoading.width, '宽度恒定: loading vs init-error');
+
+  // 3) 正常 200：默认收起，显示在跑数量，且宽度恒定
+  respSpec = {
+    status: 200,
+    body: {
+      line: 'AI Harness', status: 'ok', stale: false, updated_at: '2026-12-14T19:53:00+08:00', retrying: false,
+      tasks: [{ name: '原位刷新验收', engine: 'agy', state: 'running', round: 1, elapsed: 120, activity: '正在跑单测' }],
+    },
+  };
+  await page.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+  await page.waitForFunction(() => /后台在跑 1 个/.test(document.getElementById('hbar')?.textContent || ''));
+  const mOkFolded = await measure();
+  assert.equal(mOkFolded.listHidden, true, '默认收起');
+  assert.match(mOkFolded.cls, /hbar-folded/);
+  assert.doesNotMatch(mOkFolded.cls, /hbar-down|hbar-loading|hbar-stale/);
+  assert.equal(mOkFolded.width, mLoading.width, '宽度恒定: loading vs ok-folded');
+
+  // 展开后宽度仍恒定
+  await page.locator('.hbar-fold').click();
+  const mOkOpen = await measure();
+  assert.equal(mOkOpen.listHidden, false, '点击展开后列表可见');
+  assert.equal(mOkOpen.width, mLoading.width, '宽度恒定: ok-folded vs ok-open');
+
+  // 4) 陈旧 SWR（200 stale:true）：标明最后时间与正在重试
+  respSpec = {
+    status: 200,
+    body: {
+      line: 'AI Harness', status: 'stale', stale: true, updated_at: '2026-12-14T19:53:00+08:00', stale_age: 22, retrying: true,
+      tasks: [{ name: '原位刷新验收', engine: 'agy', state: 'running', round: 1, elapsed: 142, activity: '正在跑单测' }],
+    },
+  };
+  await page.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+  await page.waitForFunction(() => document.getElementById('hbar')?.classList.contains('hbar-stale'));
+  const mStale = await measure();
+  assert.match(mStale.text, /数据陈旧/);
+  assert.match(mStale.text, /19:53/);
+  assert.match(mStale.text, /正在重试/);
+  assert.equal(mStale.width, mLoading.width, '宽度恒定: stale');
+
+  // 5) 陈旧过期（503 initial_load:false）：必须清空旧任务列表，绝不持续把旧数据当正在运行
+  respSpec = {
+    status: 503,
+    body: { error: 'stale expired', status: 'error', initial_load: false, last_updated_at: '2026-12-14T19:53:00+08:00', retrying: true },
+  };
+  await page.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+  await page.waitForFunction(() => /旧数据已停用/.test(document.getElementById('hbar')?.textContent || ''));
+  const mExpired = await measure();
+  assert.match(mExpired.cls, /hbar-down/);
+  assert.equal(mExpired.lineCount, 0, '过期后绝不继续渲染旧任务');
+  assert.doesNotMatch(mExpired.text, /原位刷新验收|后台在跑/);
+  assert.match(mExpired.text, /19:53/);
+  assert.match(mExpired.text, /正在重试/);
+  assert.equal(mExpired.width, mLoading.width, '宽度恒定: expired');
+
+  // 6) 恢复后清掉所有陈旧与错误态
+  respSpec = {
+    status: 200,
+    body: {
+      line: 'AI Harness', status: 'ok', stale: false, updated_at: '2026-12-14T19:56:00+08:00', retrying: false,
+      tasks: [{ name: '恢复后新任务', engine: 'Gemini App', state: 'running', round: 1, elapsed: 15, activity: '已恢复' }],
+    },
+  };
+  await page.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+  await page.waitForFunction(() => /恢复后新任务/.test(document.getElementById('hbar-list')?.textContent || ''));
+  const mRec = await measure();
+  assert.doesNotMatch(mRec.cls, /hbar-down|hbar-loading|hbar-stale/);
+  assert.doesNotMatch(mRec.text, /数据陈旧|旧数据已停用|不可用/);
+  assert.equal(mRec.width, mLoading.width, '宽度恒定: recovered');
+
+  // 7) 按板隔离：切到另一块板路径后状态独立（默认收起、未继承上板数据）
+  const iso = await page.evaluate(() => {
+    const k1 = window.__hbar.boardKey({ pathname: '/%E6%9C%AC%E6%9C%BA-Harness%E4%BC%98%E5%8C%96.html' });
+    const k2 = window.__hbar.boardKey({ pathname: '/%E7%8A%B6%E6%80%81%E6%9D%BF.html' });
+    history.pushState({}, '', '/%E7%8A%B6%E6%80%81%E6%9D%BF.html');
+    const st2 = window.__hbarState();
+    return { k1, k2, st2 };
+  });
+  assert.notEqual(iso.k1, iso.k2);
+  assert.equal(iso.st2.key, '/状态板.html');
+  assert.equal(iso.st2.folded, true, '新板状态独立且默认收起');
+  assert.equal(iso.st2.taskCount, 0, '新板不继承旧板任务');
+  assert.deepEqual(errors, []);
+});
+
+test('live-panel 1214 工作线目录入口：仅本机 8777 挂到页脚次要入口，file/他端口/远端不露坏链且不干扰首屏', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css } = s;
+  const html = `<!doctype html><meta charset="utf-8"><title>测试板</title>
+<link rel="stylesheet" href="/kit.css">
+<div class="wrap">
+  <header class="head"><h1>测试板</h1><p class="sub" id="freshness" data-gen="1797249120">生成于 <b>2026-12-14 19:52</b> · <span id="age"></span></p></header>
+  <div style="height:900px"></div>
+  <p class="foot">本地文件<br><a href="./_index.html">↗ 全部状态板(总览页)</a> · 外壳</p>
+</div>
+<script src="/kit.js" data-board-kit="d1"></script>`;
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  await page.route('**/*', r => {
+    const { pathname } = new URL(r.request().url());
+    if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_board_helpers.json') return r.fulfill({ status: 404, json: {} });
+    if (pathname === '/b.html') return r.fulfill({ contentType: 'text/html; charset=utf-8', body: html });
+    return r.fulfill({ json: {} });
+  });
+
+  // 本机 8777：页脚出现 /directory/ 链接，且不在首屏（y > 800）
+  await page.goto('http://127.0.0.1:8777/b.html');
+  const on8777 = await page.evaluate(() => {
+    const a = document.querySelector('.foot a.kit-dir-link');
+    const r = a ? a.getBoundingClientRect() : null;
+    const fn = window.__boardDirEntry.isLocal8777;
+    return {
+      exists: !!a,
+      href: a ? a.getAttribute('href') : '',
+      text: a ? a.textContent : '',
+      inFoot: !!(a && a.closest('.foot')),
+      topY: r ? Math.round(r.top) : -1,
+      checks: {
+        ip8777: fn({ protocol: 'http:', hostname: '127.0.0.1', port: '8777' }),
+        lh8777: fn({ protocol: 'http:', hostname: 'localhost', port: '8777' }),
+        sub8777: fn({ protocol: 'http:', hostname: 'app.localhost', port: '8777' }),
+        otherPort: fn({ protocol: 'http:', hostname: '127.0.0.1', port: '8778' }),
+        fileProto: fn({ protocol: 'file:', hostname: '', port: '' }),
+        https8777: fn({ protocol: 'https:', hostname: '127.0.0.1', port: '8777' }),
+        remote: fn({ protocol: 'http:', hostname: 'example.com', port: '8777' }),
+      },
+    };
+  });
+  assert.equal(on8777.exists, true);
+  assert.equal(on8777.href, '/directory/');
+  assert.equal(on8777.text, '工作线目录');
+  assert.equal(on8777.inFoot, true);
+  assert.ok(on8777.topY > 800, '页脚次要入口不干扰首屏: top=' + on8777.topY);
+  assert.deepEqual(on8777.checks, { ip8777: true, lh8777: true, sub8777: true, otherPort: false, fileProto: false, https8777: false, remote: false });
+
+  // 非 8777（其他端口与远端域名）：绝不渲染链接，不露坏链
+  for (const url of ['http://127.0.0.1:9999/b.html', 'https://boards.example.com/b.html']) {
+    await page.goto(url);
+    assert.equal(await page.locator('.kit-dir-link').count(), 0, '非 8777 不应渲染目录链接: ' + url);
+  }
+});
