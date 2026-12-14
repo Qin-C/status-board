@@ -3066,8 +3066,13 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     // 默认就列每件:任务名 / 引擎 / 动静 / 轮次 / 已跑分钟
     assert.equal(await rows.count(), 2);
     assert.equal(await lines.first().isVisible(), true, '默认可见每行');
-    assert.equal(await lines.first().innerText(), `Gemini App · ${marker} 修排序 — 在改 kit.js\n在干 · 第 2 轮 · 已跑 29 分`);
-    assert.match(await lines.nth(1).innerText(), /agy · hbarfix1214 排队件 — 等并发位[\s\S]*排队 · 不到 1 分/);
+    if (viewport.width > 640) {
+      assert.equal(await lines.first().innerText(), `Gemini App · ${marker} 修排序 — 在改 kit.js\n在干 · 第 2 轮 · 已跑 29 分`);
+      assert.match(await lines.nth(1).innerText(), /agy · hbarfix1214 排队件 — 等并发位[\s\S]*排队 · 不到 1 分/);
+    } else {   // 1214 窄栏一件两行:第二行是动静,破折号不显示
+      assert.match(await lines.first().innerText(), /Gemini App[\s\S]*hbarfix1214 修排序[\s\S]*在改 kit\.js[\s\S]*在干 · 第 2 轮 · 已跑 29 分/);
+      assert.match(await lines.nth(1).innerText(), /agy[\s\S]*hbarfix1214 排队件[\s\S]*等并发位[\s\S]*排队 · 不到 1 分/);
+    }
     assert.equal(await page.locator('.hbar-det').first().isVisible(), false, '详情默认收起');
     await lines.first().click();
     assert.equal(await page.locator('.hbar-det').first().isVisible(), true, '点一行展开详情');
@@ -3097,7 +3102,8 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     assert.equal(await rows.count(), 4);
     assert.deepEqual(await rows.evaluateAll(xs => xs.map(x => x.dataset.state)), ['running', 'running', 'done', 'failed']);
     assert.equal(await page.locator('.hbar-fails .hbar-row').count(), 1, '失败单列一组');
-    assert.match(await page.locator('.hbar-fails').innerText(), /失败 1 件[\s\S]*Gemini App · hbarfix1214 修排序 — 超时退出[\s\S]*失败 · 第 2 轮 · 跑了 30 分/);
+    assert.match(await page.locator('.hbar-fails').innerText(), viewport.width > 640 ? /失败 1 件[\s\S]*Gemini App · hbarfix1214 修排序 — 超时退出[\s\S]*失败 · 第 2 轮 · 跑了 30 分/
+      : /失败 1 件[\s\S]*Gemini App[\s\S]*hbarfix1214 修排序[\s\S]*超时退出[\s\S]*失败 · 第 2 轮 · 跑了 30 分/);
     assert.equal(await page.locator('.hbar-row.hbar-open').count(), 1, '刷新后已展开的那行(按引擎+名字)保留');
     assert.match(await page.locator('.hbar-row.hbar-open .hbar-name').textContent(), /排队件/);
     assert.equal(await page.locator('#hbar img, #hbar b').count(), 0, '名字和动静不变成标签');
@@ -3134,4 +3140,144 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     assert.equal(await other.locator('#hbar, .hbar-pad').count(), 0, `${u} 不应有后台条`);
   }
   assert.equal(hits, 0, '别板不请求 /_harness_helpers.json');
+});
+
+test('Harness 后台条让位:971/460/1280 带内联刷新标、提交浮钮,矩形互不遮挡;点开收起、刷新、失败态、窄栏两行(1214 hbar 让位)', { timeout: 90000 }, async t => {
+  let playwright;
+  try {
+    playwright = require(process.env.KIT_TEST_PLAYWRIGHT || 'playwright');
+  } catch (error) {
+    if (process.env.KIT_TEST_PLAYWRIGHT || error.code !== 'MODULE_NOT_FOUND') throw error;
+    return t.skip('安装 Playwright 后运行浏览器用例');
+  }
+  const css = fs.readFileSync(path.join(path.dirname(process.env.KIT_TEST_SOURCE || __filename), 'kit.css'), 'utf8');
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const marker = 'hbardodge1214';
+  // 刷新标照 board.py 外壳原样:内联 fixed 右 14 下 14 z99
+  const badge = `<div id="refresh-badge" style="position:fixed;right:14px;bottom:14px;z-index:99;background:var(--card);border:1px solid var(--line);border-radius:999px;padding:6px 12px;font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--ink-3);box-shadow:var(--shadow);display:flex;align-items:center;gap:7px">
+    <span style="width:6px;height:6px;border-radius:50%;background:var(--good);flex:none"></span><span id="refresh-text">自动刷新中 · 3 分钟前载入</span>
+  </div>`;
+  const cards = Array.from({ length: 6 }, (_, i) => `<article class="card"><div class="body"><h2 class="q">${marker} 卡片 ${i}</h2><p>${'正文 '.repeat(40)}</p></div></article>`).join('');
+  const board = `<!doctype html><html lang="zh"><meta charset="utf-8"><link rel="stylesheet" href="/kit.css"><main class="wrap">
+    <p data-gen="${Math.floor(Date.now() / 1000)}">${marker}</p>${cards}</main>${badge}<button type="button" class="ans-subfab" hidden>重交给这条线</button><script src="/kit.js"></script></html>`;
+  const long = '跨线消息分三档 Codex 与 Claude 共用信箱的第二档合并送达和第三档随本轮提示一起出';
+  const payloads = {
+    two: { tasks: [
+      { engine: 'Gemini App', state: 'running', name: `${marker} ${long}`, elapsed: 790, activity: '执行中·文件有更新', round: 3 },
+      { engine: 'agy', state: 'running', name: `${marker} Gemini App 出问题后的自动转派改成先转给 agy 再回落`, elapsed: 250, activity: '执行中·持续输出', round: 3 },
+    ] },
+    failed: { tasks: [
+      { engine: 'Gemini App', state: 'failed', name: `${marker} ${long}`, elapsed: 1800, activity: '超时退出', round: 3 },
+      { engine: 'agy', state: 'running', name: `${marker} Gemini App 出问题后的自动转派改成先转给 agy 再回落`, elapsed: 300, activity: '跑测试', round: 3 },
+    ] },
+  };
+  let mode = 'two';
+  const route = async r => {
+    const { pathname } = new URL(r.request().url());
+    if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_harness_helpers.json') return mode === '503' ? r.fulfill({ status: 503, body: 'busy' }) : r.fulfill({ json: payloads[mode] });
+    if (pathname.endsWith('.html')) return r.fulfill({ contentType: 'text/html', body: board });
+    return r.fulfill({ json: {} });
+  };
+  const geo = page => page.evaluate(() => {
+    const R = n => { if (!n || n.hidden || !n.getClientRects().length) return null; const r = n.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width }; };
+    const bar = document.querySelector('#hbar');
+    return { bar: bar && !bar.hidden ? R(bar) : null, list: R(document.querySelector('#hbar-list')), badge: R(document.querySelector('#refresh-badge')),
+      fab: R(document.querySelector('.ans-subfab')), tails: [...document.querySelectorAll('#hbar .hbar-tail')].map(R),
+      acts: [...document.querySelectorAll('#hbar .hbar-act')].map(R), vw: document.documentElement.clientWidth, vh: innerHeight };
+  });
+  const cross = (a, b) => !!(a && b && a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b);
+  const clear = (g, why) => {
+    const pairs = [['条', g.bar, '刷新标', g.badge], ['条', g.bar, '提交', g.fab], ['刷新标', g.badge, '提交', g.fab]];
+    g.tails.forEach((x, i) => { pairs.push([`用时${i}`, x, '刷新标', g.badge], [`用时${i}`, x, '提交', g.fab]); });
+    for (const [n1, a, n2, b] of pairs) assert.ok(!cross(a, b), `${why}: ${n1} 与 ${n2} 重叠 ${JSON.stringify({ a, b })}`);
+    for (const x of [g.bar, g.badge, g.fab]) if (x) assert.ok(x.l >= 0 && x.r <= g.vw && x.t >= 0 && x.b <= g.vh, `${why}: 出界 ${JSON.stringify(x)}`);
+    g.tails.forEach((x, i) => { if (x && g.list) assert.ok(x.r <= g.list.r + 0.5 && x.l >= g.list.l - 0.5, `${why}: 用时${i} 被横向截 ${JSON.stringify({ x, list: g.list })}`); });
+  };
+  const harness = 'http://127.0.0.1:8777/' + encodeURIComponent('示例项目-工具优化.html');
+  for (const viewport of [{ width: 971, height: 970 }, { width: 460, height: 900 }, { width: 1280, height: 800 }]) {
+    const w = viewport.width;
+    const page = await browser.newPage({ viewport });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.route('**/*', route);
+    const until = async (fn, why) => {
+      for (let i = 0; i < 60; i++) {
+        await page.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+        if (await fn()) return;
+        await page.waitForTimeout(100);
+      }
+      assert.fail(why);
+    };
+    const settle = () => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const lines = page.locator('#hbar .hbar-line');
+    mode = 'two';
+    await page.goto(harness);
+    await until(async () => (await page.locator('#hbar .hbar-row').count()) === 2, `${w}: 两件出现`);
+    await settle();
+    let g = await geo(page);
+    clear(g, `${w} 平时`);
+    if (w === 1280) assert.ok(Math.round(g.bar.w) === 880 && g.bar.r <= g.badge.l, `1280 放得下:条保持 880 宽,只在碰到刷新标时左挪 ${JSON.stringify(g.bar)}`);
+    if (w === 971) assert.ok(g.bar.r <= g.badge.l, '971:条让出右下刷新标(实测原先盖住第二行用时)');
+    // 窄栏一件两行:动静有实宽、在条内可读,用时不被截
+    if (w === 460) {
+      for (const a of g.acts) assert.ok(a && a.w > 120 && a.r <= g.bar.r, `460: 动静被长名挤掉 ${JSON.stringify(a)}`);
+      assert.match(await lines.first().innerText(), /在干 · 第 3 轮 · 已跑 13 分/);
+      assert.match(await lines.first().innerText(), /执行中·文件有更新/);
+      const rowsAt = await page.evaluate(() => [...document.querySelectorAll('#hbar .hbar-line')].map(l => {
+        const top = s => l.querySelector(s).getBoundingClientRect();
+        return { me: top('.hbar-me').top, name: top('.hbar-name').top, nameB: top('.hbar-name').bottom, act: top('.hbar-act').top, actB: top('.hbar-act').bottom, line: l.getBoundingClientRect().bottom };
+      }));
+      for (const r of rowsAt) assert.ok(Math.abs(r.me - r.name) < 4 && r.act >= r.nameB - 1 && r.actB <= r.line + 0.5, `460: 一件正好两行(引擎+名字一行、动静一行) ${JSON.stringify(r)}`);
+    }
+    // 有更新露字
+    await page.evaluate(() => { const rt = document.getElementById('refresh-text'); rt.textContent = '有更新 · 你停手几秒就自动换上'; rt.closest('#refresh-badge').classList.add('upd-pending'); });
+    await settle(); clear(await geo(page), `${w} 有更新`);
+    // 提交浮钮出现
+    await page.evaluate(() => { document.querySelector('.ans-subfab').hidden = false; });
+    await settle(); clear(await geo(page), `${w} 有更新+提交`);
+    await page.evaluate(() => { document.querySelector('#refresh-badge').classList.remove('upd-pending'); document.getElementById('refresh-text').textContent = '自动刷新中 · 3 分钟前载入'; });
+    await settle(); g = await geo(page); clear(g, `${w} 提交`);
+    if (w <= 640) assert.ok(g.badge.w < 30, '窄栏平时刷新标仍是小点');
+    // 点开第一项:第二项用时完整可见;刷新后仍不重叠
+    await lines.first().click(); await settle();
+    assert.equal(await page.locator('.hbar-det').first().isVisible(), true, `${w}: 点开详情`);
+    g = await geo(page); clear(g, `${w} 点开第一项`);
+    assert.ok(g.tails[1] && g.tails[1].t >= g.list.t && g.tails[1].b <= g.list.b, `${w}: 第二项用时完整可见 ${JSON.stringify(g.tails[1])}`);
+    await page.evaluate(() => window.__hbarRefresh()); await page.waitForTimeout(200); await settle();
+    clear(await geo(page), `${w} 点开后刷新`);
+    await lines.first().click(); await settle();
+    assert.equal(await page.locator('.hbar-det').first().isVisible(), false, `${w}: 再点收起`);
+    clear(await geo(page), `${w} 收起详情`);
+    await page.locator('#hbar .hbar-fold').click(); await settle(); clear(await geo(page), `${w} 整块收起`);
+    await page.locator('#hbar .hbar-fold').click(); await settle(); clear(await geo(page), `${w} 整块展开`);
+    // 失败态:失败单列一组 + 不可用
+    mode = 'failed';
+    await until(async () => (await page.locator('.hbar-fails .hbar-row').count()) === 1, `${w}: 失败单列`);
+    await settle(); clear(await geo(page), `${w} 失败单列`);
+    mode = '503';
+    await until(async () => /后台 不可用/.test(await page.locator('#hbar .hbar-sum').textContent()), `${w}: 503 不可用`);
+    await settle(); clear(await geo(page), `${w} 不可用`);
+    // 滚到底最后一张卡不被条或抬起的浮钮盖住
+    mode = 'two';
+    await until(async () => (await page.locator('#hbar .hbar-row').count()) === 2, `${w}: 恢复`);
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await settle();
+    const last = await page.evaluate(() => [...document.querySelectorAll('article.card')].pop().getBoundingClientRect().bottom);
+    g = await geo(page);
+    for (const x of [g.bar, g.fab]) if (x && x.l < g.vw / 2 + 200) assert.ok(last <= x.t + 0.5, `${w}: 最后一张卡被盖 ${last} ${JSON.stringify(x)}`);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  // 别板:没有条,刷新标与提交原样不动
+  const other = await browser.newPage({ viewport: { width: 971, height: 970 } });
+  await other.route('**/*', route);
+  await other.goto('http://127.0.0.1:8777/' + encodeURIComponent('本机-示例业务.html'));
+  await other.evaluate(() => { document.querySelector('.ans-subfab').hidden = false; });
+  await other.waitForTimeout(300);
+  const og = await geo(other);
+  assert.equal(og.bar, null);
+  assert.equal(await other.evaluate(() => document.documentElement.className), '');
+  assert.deepEqual([og.vw - og.badge.r, og.vh - og.badge.b, og.vh - og.fab.b], [14, 14, 58], '别板刷新标右 14 下 14、提交下 58 不变');
 });

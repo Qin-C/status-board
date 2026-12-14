@@ -1330,3 +1330,20 @@ a.accept-ans-v b{font-weight:700}
 .hbar-k{flex-shrink:0;width:56px;color:var(--dim)}
 .hbar-v{min-width:0;overflow-wrap:anywhere}
 @media (max-width:520px){.hbar-tail{font-size:11px}.hbar-line{gap:6px;padding:6px 10px}}
+/* 1214 后台条让位(kit.js dodge):只在条显示且真碰到右下「刷新标 / 提交」时由 kit 加 html 类;放得下时条自己收窄(内联 left/width),放不下才走下面三条。
+   否过什么、为什么:⛔ 改 board.py 外壳里刷新标的内联样式 —— 每块板都要重生成,且别的板不该动;⛔ 抬刷新标常驻 —— 平时小点不碰条,只在露字时抬。 */
+html.hbar-tight #refresh-badge:not(.upd-pending){right:3px !important;bottom:8px !important;padding:3px !important;gap:0 !important;opacity:.85}
+html.hbar-tight #refresh-badge:not(.upd-pending) #refresh-text{display:none}
+html.hbar-lift-badge #refresh-badge{bottom:var(--hbar-lift,14px) !important}
+html.hbar-lift-fab .ans-subfab{bottom:var(--hbar-lift-fab,58px)}
+/* 窄栏(右栏约 460):一件两行 —— 第一行「引擎 · 任务名」+ 右边轮次与分钟,第二行最近动静;长名只截名字,动静不再被整条挤掉 */
+@media (max-width:640px){
+  .hbar-line{align-items:flex-start}
+  .hbar-l{display:flex;flex-wrap:wrap;align-items:baseline;white-space:normal;overflow:visible}
+  .hbar-caret,.hbar-me,.hbar-dot{flex-shrink:0;white-space:nowrap}
+  .hbar-dot{padding:0 .3em}
+  .hbar-name{flex:1 1 0;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .hbar-dash{display:none}
+  .hbar-act{flex:0 0 100%;box-sizing:border-box;padding-left:12px;color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .hbar-tail{padding-top:1px}
+}

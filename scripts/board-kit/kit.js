@@ -6431,11 +6431,82 @@
     bar.appendChild(top); bar.appendChild(list);
     pad = el('div', 'hbar-pad'); pad.hidden = true; pad.setAttribute('aria-hidden', 'true');
     document.body.appendChild(pad); document.body.appendChild(bar);
-    toggleBtn.addEventListener('click', function () { folded = !folded; fold(); });
+    toggleBtn.addEventListener('click', function () { folded = !folded; fold(); dodge(); });
     head.addEventListener('click', function () { if (folded) { folded = false; fold(); } });
-    if (typeof ResizeObserver === 'function') new ResizeObserver(fitPad).observe(bar);
+    if (typeof ResizeObserver === 'function') { RO = new ResizeObserver(function () { fitPad(); dodgeSoon(); }); RO.observe(bar); }
+    if (typeof MutationObserver === 'function') new MutationObserver(dodgeSoon).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden'] });
+    window.addEventListener('resize', dodgeSoon);
   }
-  function fitPad() { if (bar && pad && !bar.hidden) pad.style.height = (bar.offsetHeight + 24) + 'px'; }
+  function fitPad() { if (bar && pad && !bar.hidden) pad.style.height = Math.max(bar.offsetHeight + 24, liftPad) + 'px'; }
+  // 1214 让位(实测 971×970:内联 #refresh-badge 右 14 下 14 z99 压住第二行用时;.ans-subfab 在下 58):
+  //   只在条显示、且条的矩形真碰到右下浮着的「刷新标 / 提交」时才动,没碰到一律不改(1280 居中不变、别板没有条也不跑)。
+  //   放得下(条让出右侧一栏后仍 ≥ 560 宽)⇒ 条收窄、右边留给它们;放不下 ⇒ 刷新标沿用窄屏小点(html.hbar-tight),
+  //   有更新(upd-pending 露字)和「提交」浮钮这两样再往上抬到条的上方(hbar-lift-*),页尾空位跟着加高,能滚到最后一张卡。
+  //   否过什么、为什么:⛔ 改刷新标的内联样式 —— 外壳由 board.py 生成,让位写在 html 类 + CSS !important 上,条一收就原样恢复;
+  //   ⛔ 一律把条缩到右边留空 —— 460 窄栏再缩就只剩几个字;⛔ 抬刷新标常驻 —— 平时小点不碰条,只有露字时才抬。
+  var RO = null, ROSEEN = [], liftPad = 0, dodgeRaf = 0;
+  function dodgeSoon() {
+    if (dodgeRaf) return;
+    var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
+    dodgeRaf = raf(function () { dodgeRaf = 0; dodge(); });
+  }
+  function hbarFloats() {
+    var out = [], badge = document.querySelector('#refresh-badge');
+    if (badge) out.push(badge);
+    Array.prototype.forEach.call(document.querySelectorAll('.ans-subfab'), function (f) { out.push(f); });
+    return out.filter(function (n) {
+      if (n.hidden || !n.getClientRects().length) return false;
+      if (RO && ROSEEN.indexOf(n) < 0) { ROSEEN.push(n); RO.observe(n); }
+      return getComputedStyle(n).position === 'fixed';
+    });
+  }
+  function hbarHit(a, b) { return a.left < b.right + 6 && b.left < a.right + 6 && a.top < b.bottom + 6 && b.top < a.bottom + 6; }
+  function dodge() {
+    if (!bar) return;
+    var root = document.documentElement, cls = root.classList;
+    var was = [bar.style.left, bar.style.width, bar.style.transform, cls.contains('hbar-tight'), cls.contains('hbar-lift-badge'), cls.contains('hbar-lift-fab'), liftPad].join('|');
+    bar.style.left = bar.style.width = bar.style.transform = '';
+    cls.remove('hbar-tight', 'hbar-lift-badge', 'hbar-lift-fab'); root.style.removeProperty('--hbar-lift'); root.style.removeProperty('--hbar-lift-fab');
+    liftPad = 0;
+    cls.toggle('hbar-on', !bar.hidden);
+    if (!bar.hidden) {
+      var vw = document.documentElement.clientWidth, vh = window.innerHeight;
+      var floats = hbarFloats(), b = bar.getBoundingClientRect();
+      var hits = floats.filter(function (f) { return hbarHit(b, f.getBoundingClientRect()); });
+      if (hits.length) {
+        var gutter = 0;
+        for (var k = 0; k < 3 && hits.length; k++) {
+          hits.forEach(function (f) { gutter = Math.max(gutter, vw - f.getBoundingClientRect().left + 8); });
+          var w = Math.min(880, vw - 12 - gutter);
+          if (w < 560) { gutter = -1; break; }
+          bar.style.transform = 'none'; bar.style.width = w + 'px'; bar.style.left = Math.max(12, Math.min((vw - w) / 2, vw - gutter - w)) + 'px';
+          b = bar.getBoundingClientRect();
+          hits = floats.filter(function (f) { return hbarHit(b, f.getBoundingClientRect()); });
+        }
+        if (gutter < 0 || hits.length) {
+          bar.style.left = bar.style.width = bar.style.transform = '';
+          cls.add('hbar-tight');
+          b = bar.getBoundingClientRect();
+          var base = vh - b.top + 8, top = b.top;
+          hbarFloats().forEach(function (f) {
+            var r = f.getBoundingClientRect(); if (!hbarHit(b, r)) return;
+            if (f.id === 'refresh-badge') {
+              cls.add('hbar-lift-badge'); root.style.setProperty('--hbar-lift', base + 'px');
+            } else { cls.add('hbar-lift-fab'); }
+          });
+          var fabAt = base;
+          if (cls.contains('hbar-lift-badge')) { var rb = document.querySelector('#refresh-badge').getBoundingClientRect(); top = Math.min(top, rb.top); fabAt = vh - rb.top + 8; }
+          if (cls.contains('hbar-lift-fab')) {
+            root.style.setProperty('--hbar-lift-fab', fabAt + 'px');
+            Array.prototype.forEach.call(document.querySelectorAll('.ans-subfab'), function (f) { if (!f.hidden && f.getClientRects().length) top = Math.min(top, f.getBoundingClientRect().top); });
+          }
+          if (top < b.top) liftPad = Math.ceil(vh - top + 16);
+        }
+      }
+    }
+    var now = [bar.style.left, bar.style.width, bar.style.transform, cls.contains('hbar-tight'), cls.contains('hbar-lift-badge'), cls.contains('hbar-lift-fab'), liftPad].join('|');
+    if (now !== was) fitPad();
+  }
   function fold() {
     var can = lastTasks.length > 0 && !bar.classList.contains('hbar-down');
     list.hidden = folded || !can;
@@ -6491,7 +6562,7 @@
       bar.hidden = false; pad.hidden = false; bar.classList.add('hbar-down');
       chip(head, 'hbar-n', '后台 不可用'); chip(head, 'hbar-why', res.why + ' · 自动再试');
       bar.title = '后台任务数据暂时拿不到(' + res.why + '),页面会自动再试';
-      lastTasks = []; list.textContent = ''; fold(); return;
+      lastTasks = []; list.textContent = ''; fold(); dodge(); return;
     }
     bar.classList.remove('hbar-down'); bar.removeAttribute('title');
     lastTasks = res.tasks;
@@ -6507,7 +6578,7 @@
       head.appendChild(g);
     });
     if (!folded && res.tasks.length) chip(head, 'hbar-hint', '点一行看详情');
-    paintList(); fold();
+    paintList(); fold(); dodge();
   }
   function refresh() {
     if (busy || document.hidden) return Promise.resolve();
