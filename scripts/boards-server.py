@@ -23,21 +23,31 @@ PORT = BP.port()
 # 点号保留给机器编号，草稿里的手写题号不能用。
 ANNO_ID = re.compile(r"anno-[0-9a-f]{8}\.[0-9]+\.[0-9]+")
 
-# 只读接口 GET /_harness_helpers.json: 仅返回 AI Harness 线(覆盖同线 Claude 与 Codex)的 Gemini App / agy 帮手摘要。
-# 固定线名且拒绝任何查询参数; 仅限本机回环 Host 与同源读取(无 CORS, Cross-Origin-Resource-Policy: same-origin, no-store)。
-# 复用同目录 agent-run.sh ps --json --line 'AI Harness', 进程级单飞锁 + 短缓存防并发风暴, 异常或超时返回 503 绝不伪装空闲。
+# 只读接口 GET /_harness_helpers.json(兼容旧前端,固定 AI Harness) 与 GET /_board_helpers.json(全已登记工作线通用接口)。
+# 拒绝任何查询参数; 仅限本机回环 Host 与同源读取(无 CORS, Cross-Origin-Resource-Policy: same-origin, no-store)。
+# /_board_helpers.json 由服务端按同源合法板 Referer + line-registry 权威映射确定本板归属工作线, 拒绝客户端传线名/路径与未知/无映射板。
+# 复用同目录 agent-run.sh ps --json --line <归属线>, 按线隔离单飞锁 + 短缓存防并发风暴, 异常或超时返回 503 绝不伪装空闲或泄别线。
 # 否过什么、为什么(12-14):
-#   1. 否过允许 ?line= 选线 —— 固定 AI Harness 并拒绝一切 query 参数, 避免跨线串读;
-#   2. 否过原文黑名单脱敏 —— brief / last_activity 可能含路径、ID、命令与凭据, 改用字段与词表白名单;
-#   3. 否过异常回退 {tasks:[]} 或陈旧缓存 —— 超时/非零退出/坏 JSON 一律 503, 避免把探针故障伪装成空闲;
-#   4. 否过另写目录扫描器 —— 直接复用 agent-run.sh ps --json --line, 与现役状态口径保持一致。
+#   1. 否过允许 ?line= / ?board= 选线 —— 拒绝一切 query 参数, 由服务端按同源 Referer 固定映射, 避免跨线串读与伪造归属;
+#   2. 否过按页面显示名/标题猜线 —— 只认 line-registry + launch-titles/精确板文件名/launch-sessions/writes.jsonl 权威映射;
+#   3. 否过原文黑名单脱敏 —— brief / last_activity 可能含路径、ID、命令与凭据, 改用字段与词表白名单;
+#   4. 否过异常回退 {tasks:[]} 或陈旧缓存 —— 超时/非零退出/坏 JSON 一律 503, 且只清该线缓存不波及别线;
+#   5. 否过另写目录扫描器 —— 直接复用 agent-run.sh ps --json --line, 与现役状态口径保持一致。
 _HARNESS_HELPERS_LINE = "AI Harness"
-_HARNESS_HELPERS_TTL = 3.0       # 依据: 多标签或轮询并发时 3 秒短缓存防重复拉起 ps 子进程, 同时保持近实时
-_HARNESS_HELPERS_TIMEOUT = 5.0   # 依据: 正常 ps --json 耗时 <0.5 秒, 5 秒兜底防止卡死伺服线程
-_HARNESS_HELPERS_DONE_TTL = 180  # 依据: 已完成与失败任务在接口中保留 180 秒
+_HARNESS_HELPERS_TTL = 3.0            # 依据: 多标签或轮询并发时 3 秒短缓存防重复拉起 ps 子进程, 同时保持近实时
+_HARNESS_HELPERS_TIMEOUT = 5.0        # 依据: 正常 ps --json 耗时 <0.5 秒, 5 秒兜底防止卡死伺服线程
+_HARNESS_HELPERS_DONE_TTL = 180       # 依据: 已完成与失败任务在接口中保留 180 秒
+_BOARD_HELPERS_REGISTRY_TTL = 15.0    # 依据: line-registry 列表变化低频, 15 秒短缓存避免每次轮询起 node 子进程
+_BOARD_HELPERS_REGISTRY_TIMEOUT = 5.0 # 依据: 正常 line-registry list <0.5 秒, 5 秒兜底防止卡死伺服线程
 _HARNESS_HELPERS_LOCK = threading.Lock()
-_HARNESS_HELPERS_CACHE = {"ts": None, "body": None}
+_HARNESS_HELPERS_CACHE = {"ts": None, "body": None, "body_with_line": None}
+_HELPERS_CACHE_GUARD = threading.Lock()
+_HELPERS_LINE_LOCKS = {_HARNESS_HELPERS_LINE: _HARNESS_HELPERS_LOCK}
+_HELPERS_LINE_CACHE = {_HARNESS_HELPERS_LINE: _HARNESS_HELPERS_CACHE}
+_BOARD_REGISTRY_LOCK = threading.Lock()
+_BOARD_REGISTRY_CACHE = {"ts": None, "data": None}
 _HARNESS_PS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-run.sh")
+_BOARD_LINE_REGISTRY_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "line-registry.js")
 _HARNESS_ENGINE_MAP = {"gemini-app": "Gemini App", "agy": "agy"}
 _HARNESS_SAFE_WORDS = {
     "gemini": "Gemini", "app": "App", "agy": "agy", "codex": "Codex",
@@ -63,6 +73,11 @@ _HARNESS_HELPERS_HEADERS = (
     ("Cross-Origin-Resource-Policy", "same-origin"),
     ("X-Content-Type-Options", "nosniff"),
     ("Vary", "Origin, Sec-Fetch-Site"),
+)
+_BOARD_HELPERS_HEADERS = (
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Vary", "Origin, Referer, Sec-Fetch-Site"),
 )
 
 
@@ -186,14 +201,17 @@ def _harness_safe_activity(row, engine_label, state, now):
     return "执行中"
 
 
-def _harness_sanitize_rows(rows, now):
+def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE):
     if not isinstance(rows, list):
         raise ValueError("ps output must be a list")
+    target_norm = _harness_norm_line(line)
+    if not target_norm:
+        raise ValueError("invalid target line")
     tasks = []
     for row in rows:
         if not isinstance(row, dict):
             continue
-        if _harness_norm_line(row.get("line")) != _HARNESS_HELPERS_LINE:
+        if _harness_norm_line(row.get("line")) != target_norm:
             continue
         engine_label = _HARNESS_ENGINE_MAP.get(str(row.get("engine") or "").strip().lower())
         if not engine_label:
@@ -247,10 +265,26 @@ def _harness_sanitize_rows(rows, now):
     return {"tasks": tasks}
 
 
-def _harness_run_ps(timeout):
+def _helpers_line_slot(line):
+    key = _harness_norm_line(line)
+    if not key:
+        raise ValueError("invalid target line")
+    with _HELPERS_CACHE_GUARD:
+        lock = _HELPERS_LINE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _HELPERS_LINE_LOCKS[key] = lock
+        cache = _HELPERS_LINE_CACHE.get(key)
+        if cache is None:
+            cache = {"ts": None, "body": None, "body_with_line": None}
+            _HELPERS_LINE_CACHE[key] = cache
+        return lock, cache
+
+
+def _harness_run_ps(timeout, line=_HARNESS_HELPERS_LINE):
     import json, subprocess
     proc = subprocess.run(
-        [_HARNESS_PS_SCRIPT, "ps", "--json", "--line", _HARNESS_HELPERS_LINE],
+        [_HARNESS_PS_SCRIPT, "ps", "--json", "--line", line],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -261,25 +295,203 @@ def _harness_run_ps(timeout):
     return json.loads(proc.stdout)
 
 
-def _harness_helpers_snapshot():
+def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False):
     import json, time
-    with _HARNESS_HELPERS_LOCK:
+    lock, cache = _helpers_line_slot(line)
+    body_key = "body_with_line" if include_line else "body"
+    with lock:
         mono = time.monotonic()
-        cached_ts = _HARNESS_HELPERS_CACHE["ts"]
-        cached_body = _HARNESS_HELPERS_CACHE["body"]
+        cached_ts = cache.get("ts")
+        cached_body = cache.get(body_key)
         if cached_ts is not None and cached_body is not None and (mono - cached_ts) < _HARNESS_HELPERS_TTL:
             return cached_body
         try:
-            rows = _harness_run_ps(_HARNESS_HELPERS_TIMEOUT)
-            payload = _harness_sanitize_rows(rows, time.time())
+            rows = _harness_run_ps(_HARNESS_HELPERS_TIMEOUT, line=line)
+            payload = _harness_sanitize_rows(rows, time.time(), line=line)
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            body_with_line = json.dumps({"line": line, "tasks": payload["tasks"]}, ensure_ascii=False).encode("utf-8")
         except Exception:
-            _HARNESS_HELPERS_CACHE["ts"] = None
-            _HARNESS_HELPERS_CACHE["body"] = None
+            cache["ts"] = None
+            cache["body"] = None
+            cache["body_with_line"] = None
             raise
-        _HARNESS_HELPERS_CACHE["ts"] = time.monotonic()
-        _HARNESS_HELPERS_CACHE["body"] = body
-        return body
+        cache["ts"] = time.monotonic()
+        cache["body"] = body
+        cache["body_with_line"] = body_with_line
+        return body_with_line if include_line else body
+
+
+def _board_registry_load():
+    import json, shlex, subprocess, time
+    with _BOARD_REGISTRY_LOCK:
+        mono = time.monotonic()
+        cached_ts = _BOARD_REGISTRY_CACHE.get("ts")
+        cached_data = _BOARD_REGISTRY_CACHE.get("data")
+        if cached_ts is not None and cached_data is not None and (mono - cached_ts) < _BOARD_HELPERS_REGISTRY_TTL:
+            return cached_data
+        try:
+            override = (os.environ.get("BOARD_LINE_REGISTRY_CMD") or "").strip()
+            cmd = shlex.split(override) + ["list", "--json"] if override else ["node", _BOARD_LINE_REGISTRY_SCRIPT, "list", "--json"]
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=_BOARD_HELPERS_REGISTRY_TIMEOUT,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError("line-registry failed")
+            raw = json.loads(proc.stdout)
+            if not isinstance(raw, dict) or not isinstance(raw.get("lines"), list):
+                raise ValueError("invalid line-registry payload")
+            reg_lines = {}
+            sid_to_line = {}
+            for item in raw["lines"]:
+                if not isinstance(item, dict):
+                    continue
+                canonical = str(item.get("line") or "").strip()
+                if not canonical or canonical.startswith("【"):
+                    continue
+                norm_key = _harness_norm_line(canonical).lower()
+                if not norm_key:
+                    continue
+                reg_lines.setdefault(norm_key, canonical)
+                sids = []
+                if item.get("sessionId"):
+                    sids.append(item["sessionId"])
+                for ae in (item.get("activeEngines") or []):
+                    if isinstance(ae, dict) and ae.get("sessionId"):
+                        sids.append(ae["sessionId"])
+                cands = item.get("candidates")
+                if isinstance(cands, dict):
+                    for group in cands.values():
+                        if isinstance(group, list):
+                            for cand in group:
+                                if isinstance(cand, dict) and cand.get("sessionId"):
+                                    sids.append(cand["sessionId"])
+                for sid in sids:
+                    s = str(sid or "").strip()
+                    if s:
+                        sid_to_line.setdefault(s, canonical)
+            parsed = (reg_lines, sid_to_line)
+        except Exception:
+            _BOARD_REGISTRY_CACHE["ts"] = None
+            _BOARD_REGISTRY_CACHE["data"] = None
+            raise
+        _BOARD_REGISTRY_CACHE["ts"] = time.monotonic()
+        _BOARD_REGISTRY_CACHE["data"] = parsed
+        return parsed
+
+
+def _board_helpers_referer_board(referer, root=None):
+    from urllib.parse import unquote, urlsplit
+    if not referer:
+        return None, 400
+    try:
+        parts = urlsplit(str(referer).strip())
+    except ValueError:
+        return None, 400
+    raw_path = parts.path or ""
+    if not raw_path.startswith("/"):
+        return None, 400
+    low = raw_path.lower()
+    if "%2f" in low or "%5c" in low or "%00" in low or "\\" in raw_path or "\x00" in raw_path:
+        return None, 400
+    raw_rel = raw_path[1:]
+    if not raw_rel or "/" in raw_rel:
+        return None, 400
+    name = unquote(raw_rel)
+    if (not name or len(name) > 200 or "/" in name or "\\" in name or ".." in name
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)
+            or name.startswith((".", "_")) or name == "index.html" or not name.endswith(".html")):
+        return None, 400
+    base_root = root or ROOT
+    cand = os.path.join(base_root, name)
+    if os.path.islink(cand):
+        return None, 400
+    real_root = os.path.realpath(base_root)
+    real_cand = os.path.realpath(cand)
+    if os.path.dirname(real_cand) != real_root:
+        return None, 400
+    if not os.path.isfile(cand):
+        return None, 404
+    return name, 200
+
+
+def _board_helpers_resolve_line(board_name):
+    import json
+    reg_lines, sid_to_line = _board_registry_load()
+    if not board_name or not board_name.endswith(".html"):
+        return None
+
+    # 1. launch-titles.json: 权威标题/线名 -> 板文件名映射(多线撞同一块板时保守拒映射)
+    try:
+        with open(BP.state("launch-titles.json"), encoding="utf-8") as fh:
+            titles = json.load(fh)
+        if isinstance(titles, dict):
+            matched = set()
+            for k, v in titles.items():
+                if os.path.basename(str(v or "")) == board_name:
+                    canon = reg_lines.get(_harness_norm_line(k).lower())
+                    if canon:
+                        matched.add(canon)
+            if len(matched) == 1:
+                return next(iter(matched))
+            if len(matched) > 1:
+                return None
+    except (OSError, ValueError):
+        pass
+
+    # 2. 精确板文件名(去 .html) 命中已登记工作线(不做显示名或模糊猜测)
+    stem_canon = reg_lines.get(_harness_norm_line(board_name[:-5]).lower())
+    if stem_canon:
+        return stem_canon
+
+    # 3. launch-sessions.json 关联 line-registry sessionId -> line
+    try:
+        with open(BP.state("launch-sessions.json"), encoding="utf-8") as fh:
+            sessions = json.load(fh)
+        if isinstance(sessions, dict):
+            matched = set()
+            for sid, val in sessions.items():
+                b = val.get("board") if isinstance(val, dict) else val
+                if os.path.basename(str(b or "")) == board_name:
+                    canon = sid_to_line.get(str(sid or "").strip())
+                    if canon:
+                        matched.add(canon)
+            if len(matched) == 1:
+                return next(iter(matched))
+            if len(matched) > 1:
+                return None
+    except (OSError, ValueError):
+        pass
+
+    # 4. board-stop-hook/writes.jsonl 最近一次合法写板会话关联 line-registry
+    try:
+        writes_path = BP.state("board-stop-hook", "writes.jsonl")
+        with open(writes_path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+        for raw in reversed(lines):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            b = os.path.basename(str(rec.get("board") or rec.get("file") or rec.get("path") or ""))
+            if b != board_name:
+                continue
+            sid = str(rec.get("session_id") or rec.get("sid") or rec.get("sessionId") or "").strip()
+            canon = sid_to_line.get(sid)
+            if canon:
+                return canon
+    except OSError:
+        pass
+
+    return None
 
 
 # ⭐ 1029 负责人(经示例-选品 v2.9,retro-1029.html):「方案板上我回答了一轮,然后你进行了第二轮以后,方案板没有任何动静……我记得原来已经出过这个问题了」
@@ -1148,6 +1360,42 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
                                     extra_headers=_HARNESS_HELPERS_HEADERS)
         return self._send_bytes(200, body, extra_headers=_HARNESS_HELPERS_HEADERS)
 
+    def _board_helpers_get(self):
+        import subprocess
+        if not self._harness_helpers_local_ok():
+            return self._send_bytes(403, b'{"error":"local same-origin request required"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
+        if "?" in self.path:
+            return self._send_bytes(400, b'{"error":"query parameters not allowed"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
+        board_name, ref_code = _board_helpers_referer_board(self.headers.get("Referer"), root=ROOT)
+        if ref_code == 400:
+            return self._send_bytes(400, b'{"error":"invalid board referer"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
+        if ref_code == 404 or not board_name:
+            return self._send_bytes(404, b'{"error":"board not found"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
+        try:
+            line = _board_helpers_resolve_line(board_name)
+        except subprocess.TimeoutExpired:
+            return self._send_bytes(503, b'{"error":"board line registry timeout"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
+        except (OSError, ValueError, RuntimeError):
+            return self._send_bytes(503, b'{"error":"board line registry unavailable"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
+        if not line:
+            return self._send_bytes(404, b'{"error":"unmapped board"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
+        try:
+            body = _harness_helpers_snapshot(line=line, include_line=True)
+        except subprocess.TimeoutExpired:
+            return self._send_bytes(503, b'{"error":"board helpers timeout"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
+        except (OSError, ValueError, RuntimeError):
+            return self._send_bytes(503, b'{"error":"board helpers unavailable"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
+        return self._send_bytes(200, body, extra_headers=_BOARD_HELPERS_HEADERS)
+
     # ⭐ 0908 负责人:面板被拆后右侧会留一个 launch.json 的「▶ 状态板」按钮,点了却进总览 —— 桌面端只接受 origin 不接受路径。
     #   ⇒ 用 Host 区分:`http://<alias>.localhost:8777`(Chromium 把 *.localhost 全解析到回环)。alias = 板顶 eyebrow 的
     #   workline slug,表由 boards-index.py 写在 webroot/_hosts.json;命中就 302 到那块板。各线在自己 worktree 的
@@ -1181,6 +1429,8 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
             return self._send_bytes(200, json.dumps(_wake_health_load()).encode("utf-8"))
         if self.path.split("?", 1)[0] == "/_harness_helpers.json":
             return self._harness_helpers_get()
+        if self.path.split("?", 1)[0] == "/_board_helpers.json":
+            return self._board_helpers_get()
         if self.path.split("?", 1)[0] == "/_answers":
             return self._ans_get()
         if self.path.split("?", 1)[0] == "/_pane-handoff":
@@ -1318,6 +1568,9 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
         if self.path.split("?", 1)[0] == "/_harness_helpers.json":
             return self._send_bytes(405, b'{"error":"method not allowed"}',
                                     extra_headers=_HARNESS_HELPERS_HEADERS + (("Allow", "GET"),))
+        if self.path.split("?", 1)[0] == "/_board_helpers.json":
+            return self._send_bytes(405, b'{"error":"method not allowed"}',
+                                    extra_headers=_BOARD_HELPERS_HEADERS + (("Allow", "GET"),))
         if self.path.split("?", 1)[0] == "/_projection-issue":
             return self._projection_issue(json)
         if self.path.split("?", 1)[0] == "/_save-image":
