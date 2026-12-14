@@ -15,7 +15,7 @@
  *       today = 投递后 2 小时;MM-DD = 那天 09:00;到点没读 ⇒ 看门只叫醒平时活跃的收件线，idle 则留箱。没 --by / --by now / 已过 ⇒ 拒收,改 SendMessage 直发
  *      node ~/.claude/scripts/inbox.js withdraw --to "<线名>" --id a1b2   作废一条对方还没读的【要你做】(中途变急、改直发时用)
  *      回执#编号(或正文第一行带【回执#编号】):落信箱后机器判收件线在不在等(板上有行写着 #编号 / 在等发件线 / 它 3 天内发过同号【要你做】),
- *       在等 ⇒ 叫醒它一次(同号一次;10 分钟内已叫过 ⇒ 合并给看门)。--wake 明知对方在等、强制叫一次;--no-wake 不叫。日志 ~/.status-board/inbox-receipt-wake.log
+ *       在等 ⇒ 叫醒它一次(按派件去重:派件方+收件方+编号+派件 id 只叫一次;10 分钟内已叫过 ⇒ 合并给看门)。--wake 明知对方在等、强制叫一次;--no-wake 不叫。日志 ~/.status-board/inbox-receipt-wake.log
  *       自发自收的回执只进信箱、记跳过日志。自发自收的【要你做】到期未读照常叫醒。
  *      node ~/.claude/scripts/inbox.js receipt-dry --to "<收件线>" [--codes 9c41,d2e6]   只读回放:信箱里的真回执会不会叫醒、命中哪条(不送、不写)
  * 报警: node ~/.claude/scripts/inbox.js alert --to "<线名>" --key "<故障键>" --text "<详情>" [--recovered [--no-impact]] [--strict] [--dry-run] [--daily-fyi]
@@ -45,8 +45,15 @@ const HOME = os.homedir();
 const DIR = process.env.INBOX_DIR || path.join(HOME, '.status-board', 'inbox');
 const REG = process.env.INBOX_REGISTRY || path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code-sessions');
 const LOG = process.env.INBOX_LOG || path.join(HOME, '.status-board', 'inbox-deadline.log');
+const SEND_LOG = process.env.INBOX_SEND_LOG || (process.env.INBOX_DIR ? path.join(DIR, '.send.log') : path.join(HOME, '.status-board', 'inbox-send.log'));
 const SESS = process.env.INBOX_SESS_DIR || path.join(HOME, '.claude', 'sessions');
 const BOARD_DIR = process.env.INBOX_BOARD_DIR || __dirname;
+// 依据: 1 分钟固定等于 60000 毫秒(标准时间单位换算)
+const MINUTE_MS = 60e3;
+// 依据: 2026-12-14 OpenAI Prompt Caching 文档(https://developers.openai.com/api/docs/guides/prompt-caching) + 本机 gpt-6.3-astra 实测(29.8m 命中 95.2%, 34.7m 0%): GPT-6 系列 prompt_cache_options.ttl 默认保证 30 分钟(命中续期, ChatGPT 登录享 95% 额度折扣; 旧 prompt_cache_retention="24h" 不适用于 GPT-5.6+/gpt-6.3-astra)。可用 INBOX_CODEX_CACHE_TTL_MS 覆盖。
+const DEFAULT_CODEX_CACHE_TTL_MS = 30 * MINUTE_MS;
+// 依据: 2026-12-14 Claude Code Prompt Caching 文档(https://code.claude.com/docs/en/prompt-caching) + ~/.claude/settings.json(subagentPromptCacheTtl="1h") + 本机 60 个转录实测(ephemeral_1h 104401:0, 30–59m 命中 214/214=100%, 60.5m 起断崖失效): 订阅额度内提示缓存 1 小时(命中续期)。可用 INBOX_CLAUDE_CACHE_TTL_MS 覆盖。
+const DEFAULT_CLAUDE_CACHE_TTL_MS = 60 * MINUTE_MS;
 const ALERT_LINE = 'AI Harness';
 const ALERT_DIR = path.join(DIR, '.integrity');
 const ALERT_STATE = path.join(DIR, '.alerts.json');
@@ -67,6 +74,8 @@ const ALERT_TIMEOUT_MS = 20000;
 const ALERT_LOCKED_TIMEOUT_MS = 4 * ALERT_TIMEOUT_MS;
 // 依据:未定,12-03 大扫除登记待负责人定
 const WAKE_TIMEOUT_MS = 15000;
+// 依据: Codex 本机 app-server thread/queue/* RPC 通常 <50ms；设 2 秒超时避免老版本/不回包 mock 阻塞投递，可用 INBOX_CODEX_QUEUE_RPC_TIMEOUT_MS 覆盖。
+const DEFAULT_CODEX_QUEUE_RPC_TIMEOUT_MS = 2000;
 // 依据:未定,12-03 大扫除登记待负责人定
 const BOARD_TIMEOUT_MS = 20000;
 // 依据:未定,12-03 大扫除登记待负责人定
@@ -581,6 +590,32 @@ function writeBox(line, items) {
     incident(`box-write:${line}`, null, { label: `${line} 信箱写入` });
   } catch (e) { throw boxProblem(line, e, { writing: true }); }
 }
+function cacheTtlMs(engine) {
+  const isCodex = engine === 'codex';
+  const raw = isCodex ? process.env.INBOX_CODEX_CACHE_TTL_MS : process.env.INBOX_CLAUDE_CACHE_TTL_MS;
+  if (raw != null && /^\d+$/.test(String(raw).trim())) return Number(String(raw).trim());
+  return isCodex ? DEFAULT_CODEX_CACHE_TTL_MS : DEFAULT_CLAUDE_CACHE_TTL_MS;
+}
+function isRealUnixSocket(socketPath) {
+  if (!socketPath) return false;
+  try { return fs.statSync(socketPath).isSocket(); } catch { return false; }
+}
+function hasCodexWriterLock(resolved, codexPaths) {
+  const sid = resolved?.sessionId;
+  if (!sid) return false;
+  const paths = codexPaths || lineRegistry.resolveCodexPaths();
+  const socketPath = resolved.wake?.socketPath ?? paths.socketPath ?? '';
+  const codexHome = paths.codexHome || (socketPath ? path.dirname(path.dirname(socketPath)) : '');
+  if (!codexHome) return false;
+  const locksDir = path.join(codexHome, 'thread-writer-locks');
+  return fs.existsSync(path.join(locksDir, sid)) || fs.existsSync(path.join(locksDir, `${sid}.lock`));
+}
+function sendAuditLog(rec) {
+  try {
+    fs.mkdirSync(path.dirname(SEND_LOG), { recursive: true });
+    fs.appendFileSync(SEND_LOG, JSON.stringify({ ts: now(), at: stamp(now()), ...rec }) + '\n');
+  } catch { /* 投递档位日志失败不阻断信件落盘 */ }
+}
 function log(event, m, to, extra) {
   try {
     fs.mkdirSync(path.dirname(LOG), { recursive: true });
@@ -594,7 +629,7 @@ function log(event, m, to, extra) {
 function markRead(line, list, t, via) {
   for (const m of list) {
     m.readAt = t;
-    if (isAsk(m)) log('read', m, line, { readAt: t, lateMin: Math.round((t - m.by) / 60000), via });
+    if (isAsk(m)) log('read', m, line, { readAt: t, lateMin: Math.round((t - m.by) / MINUTE_MS), via });
   }
 }
 function arg(name) { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; }
@@ -620,7 +655,24 @@ function send() {
   const tag = legacyReport ? '知会' : requestedTag;
   const alertId = process.env.INBOX_ALERT_CHILD;
   const steerFlag = process.argv.includes('--steer');
-  if (!to || !tag || !text) { console.error('用法:inbox.js send --to "<对方标题或线名>" --tag 知会|回执|要你做#a1b2 [--by today|MM-DD] [--steer] --text "结论 + 链接"'); process.exit(2); }
+  const hasLevelFlag = process.argv.includes('--level') || process.argv.some((a) => a.startsWith('--level='));
+  const rawLevel = process.argv.find((a) => a.startsWith('--level='))?.slice(8) ?? arg('--level');
+  let requestedLevel = null;
+  if (hasLevelFlag) {
+    if (!/^[123]$/.test(String(rawLevel || '').trim())) {
+      console.error('⛔ --level 只接受 1、2、3(1=插进当前回合, 2=忙时排队/闲时缓存期内叫醒否则退3档, 3=只落信箱不叫醒)。');
+      process.exit(2);
+    }
+    requestedLevel = Number(String(rawLevel).trim());
+  }
+  if (steerFlag) {
+    if (requestedLevel != null && requestedLevel !== 1) {
+      console.error(`⛔ --steer 等同 --level 1，不能与 --level ${requestedLevel} 同时传。`);
+      process.exit(2);
+    }
+    requestedLevel = 1;
+  }
+  if (!to || !tag || !text) { console.error('用法:inbox.js send --to "<对方标题或线名>" --tag 知会|回执|要你做#a1b2 [--by today|MM-DD|now] [--level 1|2|3] [--steer] --text "结论 + 链接"'); process.exit(2); }
   if (/^要你做$/.test(tag)) { console.error('⛔ 【要你做】要带 4 位十六进制编号:--tag "要你做#a1b2"(回执按号配对)。'); process.exit(2); }
   const urgentTag = URGENT_TAG.test(tag);
   if (!TAG_OK.test(tag) && !RECEIPT_TAG.test(tag) && !urgentTag) {
@@ -634,13 +686,27 @@ function send() {
   const wakeFlag = process.argv.includes('--wake'), noWake = process.argv.includes('--no-wake');
   if (wakeFlag && noWake) { console.error('⛔ --wake 和 --no-wake 只能选一个。'); process.exit(2); }
   if ((wakeFlag || noWake) && !/^回执/.test(tag)) { console.error('⛔ --wake / --no-wake 只给【回执】用(【要你做】到期由看门按平时活跃筛选叫醒,【知会】不叫醒;急的 SendMessage 直发)。'); process.exit(2); }
+  if (noWake && (requestedLevel === 1 || requestedLevel === 2)) {
+    console.error('⛔ --no-wake(不叫醒=3档)不能与 --level 1/2 或 --steer 同时传。');
+    process.exit(2);
+  }
+  if (wakeFlag && requestedLevel === 3) {
+    console.error('⛔ --wake(强制叫醒)不能与 --level 3(只落信箱)同时传。');
+    process.exit(2);
+  }
   const t = now();
   const askId = (tag.match(ASK_TAG) || [])[1]?.toLowerCase();
+  const byArg = arg('--by');
+  const isByNow = Boolean(askId && byArg && /^(now|现在|拿不准)$/i.test(String(byArg).trim()));
   let by;
   if (askId) {
-    const r = deadline(arg('--by'), t);
-    if (r.err) { console.error(r.err); process.exit(2); }
-    by = r.by;
+    if (isByNow) {
+      by = t;
+    } else {
+      const r = deadline(byArg, t);
+      if (r.err) { console.error(r.err); process.exit(2); }
+      by = r.by;
+    }
   }
   // 10-22 负责人拍(板 ask-cf7ad326):【知会】里在请对方做事 ⇒ 拒投,改【要你做】。【要你做】不受这条限制。
   //   历史 69 条【知会】里 7 条是这种(请核 / 要你手动再调 / 请你跑部署 / 找你讨论),对方不会为信箱醒,事就搁着。
@@ -652,7 +718,7 @@ function send() {
   }
   const line = lineOf(to);
   const scanStart = performance.now();
-  const snap = registrySnap();
+  const snap = registrySnap({ includeLiveStatus: true });
   const registry = snap.allRaw;
   const resolved = line ? lineRegistry.resolveLine(line, snap) : null;
   const recipientScanMs = performance.now() - scanStart;
@@ -661,8 +727,12 @@ function send() {
     console.error(`⛔ 没有叫「${line}」的在用线(标题去掉末尾版本号和括注后比对)。${near.length ? '像的有:' + near.join(' / ') : ''}`);
     process.exit(2);
   }
-  if (urgentTag && resolved.engine !== 'codex') {
-    console.error(`⛔ 信箱只收【知会】【回执】【要你做#编号】(后者要带 --by)。【急】或你要对方立刻回 / 立刻动手的 ⇒ 直接 SendMessage。`);
+  if (urgentTag && resolved.engine !== 'codex' && requestedLevel !== 1) {
+    console.error(`⛔ 信箱只收【知会】【回执】【要你做#编号】(后者要带 --by)。【急】或你要对方立刻回 / 立刻动手的 ⇒ 直接 SendMessage(跨引擎脚本直发加 --level 1)。`);
+    process.exit(2);
+  }
+  if (isByNow && resolved.engine !== 'codex' && requestedLevel !== 1) {
+    console.error(`⛔ --by ${byArg}:现在就要 / 拿不准的不进信箱。${DIRECT}`);
     process.exit(2);
   }
   if (resolved.dualActive && resolved.warning && !alertId) {
@@ -670,6 +740,7 @@ function send() {
   }
   const cli = process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '', explicitFrom = arg('--from');
   const from = (cli || !explicitFrom ? myTitle(cli, registry) : '') || explicitFrom || '(未知线)';
+  const fromLine = lineOf(from);
   const box = readBox(line);
   if (alertId && box.some((m) => m.id === alertId)) {
     console.log(`INBOX_ALERT_DELIVERED ${alertId}`);
@@ -678,7 +749,7 @@ function send() {
   if (askId && box.some((m) => m.ask === askId && !m.readAt)) { console.error(`⛔ 「${line}」信箱里已有一条没读的 #${askId},换个编号,或先 withdraw。`); process.exit(2); }
   const m = { id: alertId || `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: t, from, tag, text };
   if (askId) Object.assign(m, { ask: askId, by });
-  if (steerFlag) m.steer = true;
+  if (steerFlag || requestedLevel === 1) m.steer = true;
   box.push(m);
   const writeStart = performance.now();
   writeBox(line, box);
@@ -693,17 +764,183 @@ function send() {
     log('send-slow', m, line, { recipientScanMs, senderScanMs: 0, writeBoxMs: written - writeStart, totalMs: written - scanStart });
   }
   if (askId) log('sent', m, line);
-  const urgent = shouldSteerMessage(tag, text, steerFlag);
+
   const codes = inboxReceiptIds(tag, text);
   const isReceipt = isReceiptTag(tag) || codes.length > 0;
-  if (resolved.engine === 'codex' && (askId || (urgent && !isReceipt))) {
+  const hasReceiptCheck = Boolean(codes.length || (isReceiptTag(tag) && (wakeFlag || fromLine === line)));
+  const receiptMode = wakeFlag ? 'wake' : noWake ? 'nowake' : 'auto';
+  let rcptPlan = null;
+  if (hasReceiptCheck) {
+    try {
+      rcptPlan = planReceiptWake(line, m, codes, receiptMode, snap);
+    } catch (e) {
+      rcptPlan = { kind: 'error', waiting: false, err: detail(e), latestAskAt: 0 };
+    }
+  }
+
+  let defaultLevel, defaultWhy;
+  if (isReceipt) {
+    if (isUrgentText(text)) {
+      defaultLevel = 1;
+      defaultWhy = '【回执】正文带【急】默认 1 档';
+    } else if (rcptPlan?.waiting) {
+      defaultLevel = 2;
+      defaultWhy = receiptMode === 'wake' ? '【回执】--wake 强制叫醒默认 2 档' : '【回执】对方在等默认 2 档';
+    } else {
+      defaultLevel = 3;
+      defaultWhy = rcptPlan?.kind === 'already'
+        ? '【回执】同派件已叫醒过默认 3 档'
+        : rcptPlan?.kind === 'self-receipt'
+          ? '【回执】自发自收默认 3 档'
+          : rcptPlan?.kind === 'no-wake'
+            ? '【回执】--no-wake 默认 3 档'
+            : '【回执】对方没在等默认 3 档';
+    }
+  } else if (urgentTag || isUrgentText(text)) {
+    defaultLevel = 1;
+    defaultWhy = '【急】默认 1 档';
+  } else if (askId) {
+    if (isByNow) {
+      defaultLevel = 1;
+      defaultWhy = `【要你做】--by ${byArg}(现在就要)默认 1 档`;
+    } else if (fromLine === line && requestedLevel == null) {
+      defaultLevel = 3;
+      defaultWhy = '【要你做】自发自收留箱待到期看门默认 3 档';
+    } else {
+      defaultLevel = 2;
+      defaultWhy = `【要你做】--by ${byArg}(当天/某天)默认 2 档`;
+    }
+  } else {
+    defaultLevel = 3;
+    defaultWhy = '【知会】默认 3 档';
+  }
+
+  const candidateLevel = requestedLevel ?? defaultLevel;
+  let effectiveLevel = candidateLevel;
+  let degradedFromCache = false;
+  const cacheWindow = cacheTtlMs(resolved.engine);
+  const lastActiveAt = Math.max(Number(resolved.lastActivityAt || 0), Number(rcptPlan?.latestAskAt || 0));
+  const elapsedIdle = lastActiveAt > 0 ? Math.max(0, t - lastActiveAt) : Infinity;
+  const withinCache = elapsedIdle <= cacheWindow;
+  const forceWake = Boolean(wakeFlag && requestedLevel == null);
+  let codexBusy = resolved.engine === 'codex' && (resolved.status === 'busy' || hasCodexWriterLock(resolved, snap.codexPaths));
+  const claudeBusy = resolved.engine !== 'codex' && resolved.status === 'busy';
+
+  if (candidateLevel === 2) {
+    if (resolved.engine === 'codex') {
+      if (!codexBusy && !withinCache && !forceWake) {
+        const paths = snap.codexPaths || lineRegistry.resolveCodexPaths();
+        const socketPath = resolved.wake?.socketPath ?? paths.socketPath ?? '';
+        const remote = resolved.wake?.remote || paths.remote;
+        if (isRealUnixSocket(socketPath)) {
+          const probeRes = runCodexSteer({ socketPath, remote, threadId: resolved.sessionId, probeOnly: true });
+          if (probeRes.state === 'busy') codexBusy = true;
+        }
+      }
+      if (!codexBusy && !withinCache && !forceWake) {
+        effectiveLevel = 3;
+        degradedFromCache = true;
+      }
+    } else if (!claudeBusy && !withinCache && !forceWake) {
+      effectiveLevel = 3;
+      degradedFromCache = true;
+    }
+  }
+
+  const baseWhy = requestedLevel != null
+    ? `${steerFlag ? '显式 --steer(=1 档)' : `显式 --level ${requestedLevel}`}，原${defaultWhy}`
+    : defaultWhy;
+  const ttlMinutes = Math.round(cacheWindow / MINUTE_MS);
+  const idleSummary = Number.isFinite(elapsedIdle)
+    ? `已空闲 ${Math.floor(elapsedIdle / MINUTE_MS)}m > ${resolved.engine} 缓存 ${ttlMinutes}m`
+    : `无近期活动(> ${resolved.engine} 缓存 ${ttlMinutes}m)`;
+  let tierWhy = degradedFromCache
+    ? `${baseWhy}；空闲超过缓存时长,退 3 档(${idleSummary})`
+    : baseWhy;
+  const recordSend = (outcome, extra = {}) => sendAuditLog({
+    id: m.id,
+    from,
+    to: line,
+    engine: resolved.engine,
+    tag,
+    defaultLevel,
+    requestedLevel,
+    level: effectiveLevel,
+    degradedFromCache,
+    withinCache,
+    busy: resolved.engine === 'codex' ? codexBusy : claudeBusy,
+    cacheTtlMin: ttlMinutes,
+    idleMin: Number.isFinite(elapsedIdle) ? Math.floor(elapsedIdle / MINUTE_MS) : null,
+    outcome,
+    why: tierWhy,
+    ...extra,
+  });
+
+  // === 3 档: 只落信箱，绝不进 Codex 队列、绝不叫醒 ===
+  if (effectiveLevel === 3) {
+    const unread = unreadOf(box);
+    const stale = unread.filter((x) => t - x.at > STALE_MS).length;
+    console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。它下次被叫醒时自动贴进去,不会为这条单独醒。`);
+    console.log(`  档位: 3 档(${tierWhy})`);
+    if (askId) console.log(`  最晚 ${stamp(by)} 前要;到点还没读 ⇒ 对方平时活跃才叫醒，idle 就只留信箱。中途变急 ⇒ inbox.js withdraw --to "${line}" --id ${askId},再直发。`);
+    // 11-25 负责人:「你说你现在在等状态板回复……他根本就没在干活」—— 信箱里的活对方在到点前不会动。
+    if (askId) console.log(`  ⚠ 到 ${stamp(by)} 之前「${line}」不会为这条动。他交代的事要等它的结果才能交差 ⇒ 这不是「当天内」,是「现在就要」:withdraw 后 SendMessage 直发。\n    回复和板上照实写「在 ${line} 的信箱,期限 ${stamp(by)},到点未读且对方平时活跃才叫醒」,⛔ 别写成「${line} 在做 / 等它回」。`);
+    if (stale) console.log(`⚠ 它信箱里有 ${stale} 条挂满 24 小时没读 ⇒ 这条线可能停了;要它知道就 SendMessage 直发一条汇总。`);
+    if (hasReceiptCheck) {
+      const msg = finalizeTier3Receipt(line, m, codes, rcptPlan, { degradedFromCache, requestedLevel, elapsedIdle });
+      console.log(`  回执:${msg}`);
+    }
+    recordSend('inbox-only');
+    return;
+  }
+
+  // === 1 档 / 2 档 带编号回执 ===
+  if (hasReceiptCheck) {
+    let msg;
+    if (rcptPlan?.kind === 'error') {
+      rwLog({ code: codes[0] || null, ...(codes.length > 1 ? { codes } : {}), from: fromLine, to: line, result: 'error', err: rcptPlan.err });
+      receiptProblem(line, `判断或叫醒失败: ${rcptPlan.err}`);
+      msg = '判断在不在等或叫醒时出错,回执已进信箱。';
+    } else {
+      try {
+        msg = executeReceiptWake(line, m, codes, receiptMode, snap, rcptPlan, {
+          steer: effectiveLevel === 1,
+          forceEligible: requestedLevel === 1 || requestedLevel === 2,
+        });
+      } catch (e) {
+        rwLog({ code: codes[0] || null, ...(codes.length > 1 ? { codes } : {}), from: fromLine, to: line, result: 'error', err: detail(e) });
+        receiptProblem(line, `判断或叫醒失败: ${detail(e)}`);
+        msg = '判断在不在等或叫醒时出错,回执已进信箱。';
+      }
+    }
+    const unread = unreadOf(box);
+    const stale = unread.filter((x) => t - x.at > STALE_MS).length;
+    console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。`);
+    console.log(`  档位: ${effectiveLevel} 档(${tierWhy})`);
+    if (stale) console.log(`⚠ 它信箱里有 ${stale} 条挂满 24 小时没读 ⇒ 这条线可能停了;要它知道就 SendMessage 直发一条汇总。`);
+    console.log(`  回执:${msg}`);
+    recordSend('receipt-wake', { receiptMsg: msg });
+    return;
+  }
+
+  // === Codex 1 档(忙 turn/steer / 闲立即 resume)与 2 档(忙排轮末并合并排序 / 闲在 30m 缓存内立即 resume) ===
+  if (resolved.engine === 'codex') {
+    const steer = effectiveLevel === 1;
     const codexMsg = `【信箱投递】发给 ${line}:\n${rowOf(m, m.text)}`;
-    const wr = wakeCodex(resolved, codexMsg, false, snap.codexPaths, { steer: urgent });
+    const wr = wakeCodex(resolved, codexMsg, false, snap.codexPaths, {
+      steer,
+      tier: effectiveLevel,
+      line,
+      msg: m,
+      box,
+    });
     if (wr.status === 'sent') {
-      m.readAt = t;
+      if (!wr.mergedPointerOnly) m.readAt = t;
       m.wakeAt = t;
       m.wakeSid = wr.sid;
       m.wakeEngine = 'codex';
+      m.deliveryLevel = effectiveLevel;
+      if (wr.queueItemId) m.codexQueueItemId = wr.queueItemId;
       if (wr.steered) {
         m.wakeSteered = true;
         if (wr.turnId) m.wakeTurnId = wr.turnId;
@@ -712,46 +949,154 @@ function send() {
       log('woken', m, line, {
         sid: wr.sid,
         engine: 'codex',
+        level: effectiveLevel,
         steered: !!wr.steered,
+        ...(wr.merged ? { merged: true, mergedCount: wr.mergedCount || null, mergedPointerOnly: !!wr.mergedPointerOnly } : {}),
+        ...(wr.queueItemId ? { queueItemId: wr.queueItemId } : {}),
         ...(wr.turnId ? { turnId: wr.turnId } : {}),
-        ...(m.by ? { lateMin: Math.round((t - m.by) / 60000) } : {}),
+        ...(m.by ? { lateMin: Math.round((t - m.by) / MINUTE_MS) } : {}),
       });
       const unread = unreadOf(box);
+      const detailWhy = wr.steered
+        ? `${tierWhy}；对方在忙，turn/steer 插进当前回合`
+        : wr.mergedPointerOnly
+          ? `${tierWhy}；对方在忙且已有待发条目，已复用该条不重复排队(正文留信箱)`
+          : wr.merged
+            ? `${tierWhy}；对方在忙，已合并进同一待发条目(共 ${wr.mergedCount || 2} 封，按急缓排序)`
+            : (codexBusy || wr.queuedForTurnEnd)
+              ? `${tierWhy}；对方在忙，排到当前回合结束接着跑`
+              : `${tierWhy}；对方空闲${effectiveLevel === 2 ? '且在缓存期内' : ''}，立即叫醒`;
+      tierWhy = detailWhy;
       if (wr.steered) {
         console.log(`✓ 已投进「${line}」的信箱(剩余未读 ${unread.length} 条)，并已通过 turn/steer 引导插进 Codex 线程 ${wr.sid} 当前回合 ${wr.turnId || ''}。`);
+      } else if (wr.mergedPointerOnly) {
+        console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)，Codex 线程 ${wr.sid} 已有待发条目，已合并指路不重复排队(正文留信箱)。`);
+      } else if (wr.merged) {
+        console.log(`✓ 已投进「${line}」的信箱(剩余未读 ${unread.length} 条)，已合并进 Codex 线程 ${wr.sid} 同一待发条目(共 ${wr.mergedCount || 2} 封，按急缓排序)。`);
       } else {
         console.log(`✓ 已投进「${line}」的信箱(剩余未读 ${unread.length} 条)，并已通过 codex queue 叫醒 Codex 线程 ${wr.sid}。`);
       }
+      console.log(`  档位: ${effectiveLevel} 档(${tierWhy})`);
+      const outcome = wr.steered
+        ? 'codex-steered'
+        : wr.merged
+          ? 'codex-queued-merged'
+          : (codexBusy || wr.queuedForTurnEnd ? 'codex-queued-turn-end' : 'codex-woken');
+      recordSend(outcome, {
+        sid: wr.sid,
+        turnId: wr.turnId || null,
+        merged: !!wr.merged,
+        mergedCount: wr.mergedCount || null,
+        queueItemId: wr.queueItemId || null,
+      });
     } else {
       m.wakeErr = wr.err;
       if (wr.queuedOnly) m.queuedOnly = true;
+      if (wr.queueItemId) {
+        m.codexQueueItemId = wr.queueItemId;
+        m.wakeSid = wr.sid;
+      }
       writeBox(line, box);
-      log('codex-wake-failed', m, line, { sid: wr.sid, queuedOnly: !!wr.queuedOnly, steerFailed: !!wr.steerFailed, err: wr.err });
+      log('codex-wake-failed', m, line, {
+        sid: wr.sid,
+        level: effectiveLevel,
+        queuedOnly: !!wr.queuedOnly,
+        steerFailed: !!wr.steerFailed,
+        placedFirst: !!wr.placedFirst,
+        merged: !!wr.merged,
+        err: wr.err,
+      });
       const unread = unreadOf(box);
       console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。`);
+      console.log(`  档位: ${effectiveLevel} 档(${tierWhy})`);
       console.error(`⛔ ${wr.err}`);
+      recordSend('codex-wake-failed', {
+        err: wr.err,
+        queuedOnly: !!wr.queuedOnly,
+        placedFirst: !!wr.placedFirst,
+        merged: !!wr.merged,
+      });
       process.exitCode = 1;
     }
     return;
   }
+
+  // === Claude 1 档(UDS 直发插进当前回合/立即叫醒) ===
+  if (effectiveLevel === 1) {
+    const claudeMsg = `【信箱直发】发给 ${line}:\n${rowOf(m, m.text)}`;
+    const wr = wake(line, claudeMsg, false, snap, { steer: true });
+    if (wr.status === 'sent') {
+      m.readAt = t;
+      m.wakeAt = t;
+      m.wakeSid = wr.sid;
+      m.wakeEngine = 'claude';
+      m.deliveryLevel = 1;
+      if (wr.steered || claudeBusy) m.wakeSteered = true;
+      writeBox(line, box);
+      log('woken', m, line, {
+        sid: wr.sid,
+        engine: 'claude',
+        level: 1,
+        steered: Boolean(wr.steered || claudeBusy),
+        ...(m.by ? { lateMin: Math.round((t - m.by) / MINUTE_MS) } : {}),
+      });
+      const unread = unreadOf(box);
+      tierWhy = (wr.steered || claudeBusy)
+        ? `${tierWhy}；对方在忙，UDS 直发插进当前回合`
+        : `${tierWhy}；对方空闲，UDS 直发立即叫醒`;
+      console.log(`✓ 已投进「${line}」的信箱(剩余未读 ${unread.length} 条)，并已通过 UDS 直发${(wr.steered || claudeBusy) ? '插进' : '叫醒'} Claude 会话 ${wr.sid}${(wr.steered || claudeBusy) ? ' 当前回合' : ''}。`);
+      console.log(`  档位: 1 档(${tierWhy})`);
+      recordSend((wr.steered || claudeBusy) ? 'claude-steered' : 'claude-woken', { sid: wr.sid });
+    } else {
+      const unread = unreadOf(box);
+      console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)，1 档直发未送达(${wr.status}${wr.err ? ':' + wr.err : ''})，已留信箱。`);
+      console.log(`  档位: 1 档(${tierWhy})`);
+      recordSend('claude-wake-undelivered', { status: wr.status, err: wr.err || null });
+    }
+    return;
+  }
+
+  // === Claude 2 档: 忙时不打断留信箱；空闲且在 1h 缓存期内先探活再叫醒 ===
+  if (!claudeBusy) {
+    const pr = wake(line, '', true, snap);
+    if (pr.status === 'alive') {
+      const wr = wake(line, `【信箱投递】发给 ${line}:\n${rowOf(m, m.text)}`, false, snap);
+      if (wr.status === 'sent') {
+        m.readAt = t;
+        m.wakeAt = t;
+        m.wakeSid = wr.sid;
+        m.wakeEngine = 'claude';
+        m.deliveryLevel = 2;
+        writeBox(line, box);
+        log('woken', m, line, {
+          sid: wr.sid,
+          engine: 'claude',
+          level: 2,
+          steered: false,
+          ...(m.by ? { lateMin: Math.round((t - m.by) / MINUTE_MS) } : {}),
+        });
+        const unread = unreadOf(box);
+        tierWhy = `${tierWhy}；对方空闲且在 1h 缓存期内，立即叫醒`;
+        console.log(`✓ 已投进「${line}」的信箱(剩余未读 ${unread.length} 条)，对方空闲且在缓存期内，已立即叫醒 Claude 会话 ${wr.sid}。`);
+        console.log(`  档位: 2 档(${tierWhy})`);
+        recordSend('claude-warm-woken', { sid: wr.sid });
+        return;
+      }
+    }
+    tierWhy = pr.status === 'busy'
+      ? `${tierWhy}；Claude 忙时外部 UDS 无轮末排队通道，不打断当前回合，留信箱`
+      : `${tierWhy}；收件会话未在线(${pr.status})，留信箱`;
+  } else {
+    tierWhy = `${tierWhy}；Claude 忙时外部 UDS 无轮末排队通道，不打断当前回合，留信箱`;
+  }
   const unread = unreadOf(box);
   const stale = unread.filter((x) => t - x.at > STALE_MS).length;
   console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。它下次被叫醒时自动贴进去,不会为这条单独醒。`);
+  console.log(`  档位: 2 档(${tierWhy})`);
   if (askId) console.log(`  最晚 ${stamp(by)} 前要;到点还没读 ⇒ 对方平时活跃才叫醒，idle 就只留信箱。中途变急 ⇒ inbox.js withdraw --to "${line}" --id ${askId},再直发。`);
-  // 11-25 负责人:「你说你现在在等状态板回复……他根本就没在干活」—— 信箱里的活对方在到点前不会动。
   if (askId) console.log(`  ⚠ 到 ${stamp(by)} 之前「${line}」不会为这条动。他交代的事要等它的结果才能交差 ⇒ 这不是「当天内」,是「现在就要」:withdraw 后 SendMessage 直发。\n    回复和板上照实写「在 ${line} 的信箱,期限 ${stamp(by)},到点未读且对方平时活跃才叫醒」,⛔ 别写成「${line} 在做 / 等它回」。`);
   if (stale) console.log(`⚠ 它信箱里有 ${stale} 条挂满 24 小时没读 ⇒ 这条线可能停了;要它知道就 SendMessage 直发一条汇总。`);
-  // 1117:带编号的回执 ⇒ 看收件线在不在等,在等就叫醒一次(--wake 强制 / --no-wake 不叫)
-  if (codes.length || (isReceiptTag(tag) && (wakeFlag || lineOf(from) === line))) {
-    let msg;
-    try { msg = receiptWake(line, m, codes, wakeFlag ? 'wake' : noWake ? 'nowake' : 'auto', snap, { steer: urgent }); }
-    catch (e) {
-      rwLog({ code: codes[0] || null, codes, from: lineOf(from), to: line, result: 'error', err: detail(e) });
-      receiptProblem(line, `判断或叫醒失败: ${detail(e)}`);
-      msg = '判断在不在等或叫醒时出错,回执已进信箱。';
-    }
-    console.log(`  回执:${msg}`);
-  }
+  recordSend('claude-inbox-queued');
 }
 
 function withdraw() {
@@ -922,10 +1267,10 @@ const WAKE_PY = [
   'for c in d["candidates"]:',
   '    if c not in live: continue',
   '    sock, tok, st = live[c]',
-  '    if st == "busy": r = {"status": "busy", "sid": c}',
+  '    if st == "busy" and not d.get("steer"): r = {"status": "busy", "sid": c}',
   '    elif d.get("probe"): r = {"status": "alive", "sid": c}',
   '    else:',
-  '        e = B._wake_send(sock, tok, d["text"]); r = {"status": "error" if e else "sent", "sid": c, "err": e}',
+  '        e = B._wake_send(sock, tok, d["text"]); r = {"status": "error" if e else "sent", "sid": c, "err": e, **({"steered": True} if st == "busy" and not e else {})}',
   '    break',
   'print(json.dumps(r))',
 ].join('\n');
@@ -963,7 +1308,178 @@ function encodeWsClientFrame(payloadBuf, opcode = 0x1) {
   return Buffer.concat([header, mask, masked]);
 }
 
-function codexSteerRpc({ socketPath, remote, threadId, text, timeoutMs = WAKE_TIMEOUT_MS }) {
+function codexQueueRpcTimeoutMs() {
+  const raw = Number(process.env.INBOX_CODEX_QUEUE_RPC_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_CODEX_QUEUE_RPC_TIMEOUT_MS;
+}
+
+function codexQueueItemText(item) {
+  const inputs = Array.isArray(item?.input) ? item.input : [];
+  return inputs
+    .filter((x) => x && x.type === 'text' && typeof x.text === 'string')
+    .map((x) => x.text)
+    .join('\n')
+    .trim();
+}
+
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isOwnCodexQueueItem(item, line) {
+  const txt = codexQueueItemText(item);
+  if (!txt || !line) return false;
+  const re = new RegExp(`^【(?:信箱投递|信箱指路)】发给 ${escapeRegExp(line)}(?:[:：]|\\(共\\s*\\d+\\s*封)`);
+  return re.test(txt);
+}
+
+function codexQueueUrgencyRank(entry) {
+  const tag = String(entry?.tag || '');
+  const lineText = String(entry?.textLine || '');
+  if (
+    entry?.level === 1 ||
+    entry?.steer === true ||
+    URGENT_TAG.test(tag) ||
+    isUrgentText(lineText) ||
+    /^-\s*\[急\]/.test(lineText)
+  ) {
+    return 0;
+  }
+  if (ASK_TAG.test(tag) || /^-\s*\[要你做#[0-9a-f]{4}\]/i.test(lineText)) {
+    return 1;
+  }
+  if (isReceiptTag(tag) || /^-\s*\[回执/.test(lineText)) {
+    return 2;
+  }
+  return 3;
+}
+
+function compareCodexQueueEntries(a, b) {
+  const ra = codexQueueUrgencyRank(a);
+  const rb = codexQueueUrgencyRank(b);
+  if (ra !== rb) return ra - rb;
+  if (ra === 1) {
+    const ba = Number.isFinite(a?.by) ? a.by : Infinity;
+    const bb = Number.isFinite(b?.by) ? b.by : Infinity;
+    if (ba !== bb) return ba - bb;
+  }
+  const aa = Number.isFinite(a?.at) ? a.at : 0;
+  const ab = Number.isFinite(b?.at) ? b.at : 0;
+  return aa - ab;
+}
+
+function parseCodexQueueEntries(text, line) {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  const headerRe = new RegExp(`^【(?:信箱投递|信箱指路)】发给 ${escapeRegExp(line)}[^\\n]*\\n?`);
+  const body = raw.replace(headerRe, '').trim();
+  if (!body) return [];
+  const lines = body.split('\n');
+  const blocks = [];
+  for (const ln of lines) {
+    if (/^-\s*\[/.test(ln)) {
+      blocks.push(ln);
+    } else if (blocks.length) {
+      blocks[blocks.length - 1] += `\n${ln}`;
+    } else {
+      blocks.push(ln);
+    }
+  }
+  return blocks.map((block, idx) => {
+    const m = /^-\s*\[([^\]]+)\]/.exec(block);
+    return {
+      textLine: block,
+      tag: m ? m[1] : '',
+      at: idx,
+    };
+  });
+}
+
+function mergeCodexQueueBundle({ existingItem, line, newMsg, newLevel, newTextFallback, box }) {
+  const existingId = existingItem?.id || null;
+  const existingText = codexQueueItemText(existingItem);
+  const entries = [];
+  const seenText = new Set();
+  const seenIds = new Set();
+  const pushEntry = (e) => {
+    if (!e || !e.textLine) return;
+    if (e.id && seenIds.has(e.id)) return;
+    if (seenText.has(e.textLine)) return;
+    if (e.id) seenIds.add(e.id);
+    seenText.add(e.textLine);
+    entries.push(e);
+  };
+  if (existingId && Array.isArray(box)) {
+    for (const item of box) {
+      if (!item || item.codexQueueItemId !== existingId) continue;
+      if (newMsg && item.id === newMsg.id) continue;
+      pushEntry({
+        id: item.id,
+        tag: item.tag,
+        level: item.deliveryLevel,
+        steer: Boolean(item.steer),
+        by: item.by,
+        at: item.at,
+        textLine: rowOf(item, item.text),
+      });
+    }
+  }
+  for (const parsed of parseCodexQueueEntries(existingText, line)) {
+    pushEntry(parsed);
+  }
+  if (newMsg) {
+    pushEntry({
+      id: newMsg.id,
+      tag: newMsg.tag,
+      level: newLevel,
+      steer: Boolean(newMsg.steer || newLevel === 1),
+      by: newMsg.by,
+      at: newMsg.at,
+      textLine: rowOf(newMsg, newMsg.text),
+    });
+  } else if (newTextFallback) {
+    for (const parsed of parseCodexQueueEntries(newTextFallback, line)) {
+      pushEntry(parsed);
+    }
+  }
+  entries.sort(compareCodexQueueEntries);
+  const hasUrgent = entries.some((e) => codexQueueUrgencyRank(e) === 0);
+  const text = entries.length <= 1
+    ? `【信箱投递】发给 ${line}:\n${entries[0]?.textLine || ''}`
+    : `【信箱投递】发给 ${line}(共 ${entries.length} 封，按急缓排序):\n${entries.map((e) => e.textLine).join('\n')}`;
+  return { text, count: entries.length, hasUrgent, entries };
+}
+
+function hasCodexSqliteQueuedItems(codexHome, sid) {
+  if (!codexHome || !sid) return false;
+  const dbPath = path.join(codexHome, 'queue_1.sqlite');
+  if (!fs.existsSync(dbPath)) return false;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = db.prepare('SELECT 1 AS ok FROM queued_items WHERE thread_id = ? LIMIT 1').get(sid);
+      return Boolean(row && row.ok);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+function codexSteerRpc({
+  socketPath,
+  remote,
+  threadId,
+  text,
+  probeOnly = false,
+  op = 'steer',
+  queuedSubmissionId = null,
+  moveToFront = false,
+  matchText = '',
+  timeoutMs = WAKE_TIMEOUT_MS,
+}) {
   return new Promise((resolve) => {
     let done = false;
     let sock = null;
@@ -974,7 +1490,7 @@ function codexSteerRpc({ socketPath, remote, threadId, text, timeoutMs = WAKE_TI
       try { sock?.destroy(); } catch {}
       resolve(res);
     };
-    const timer = setTimeout(() => finish({ ok: false, state: 'error', err: `turn/steer 超时(${timeoutMs}ms)` }), timeoutMs);
+    const timer = setTimeout(() => finish({ ok: false, state: 'error', err: `${op} 超时(${timeoutMs}ms)` }), timeoutMs);
     let connectOpts, hostHeader = 'localhost', reqPath = '/';
     if (socketPath) {
       connectOpts = { path: socketPath };
@@ -1087,12 +1603,69 @@ function codexSteerRpc({ socketPath, remote, threadId, text, timeoutMs = WAKE_TI
         upgraded = true;
         drainFrames();
         try {
-          await rpcCall('initialize', { clientInfo: { name: 'inbox-js', version: '1.0.0' } });
+          await rpcCall('initialize', {
+            clientInfo: { name: 'inbox-js', version: '1.0.0' },
+            capabilities: { experimentalApi: true },
+          });
           sendJson({ jsonrpc: '2.0', method: 'initialized' });
+          if (op === 'queue-list') {
+            const listRes = await rpcCall('thread/queue/list', { threadId });
+            const items = Array.isArray(listRes?.data) ? listRes.data : [];
+            return finish({ ok: true, state: 'listed', items });
+          }
+          if (op === 'queue-update') {
+            await rpcCall('thread/queue/update', {
+              threadId,
+              queuedSubmissionId,
+              input: [{ type: 'text', text }],
+            });
+            let reordered = false;
+            if (moveToFront) {
+              try {
+                const listRes = await rpcCall('thread/queue/list', { threadId });
+                const items = Array.isArray(listRes?.data) ? listRes.data : [];
+                const ids = items.map((x) => x?.id).filter(Boolean);
+                if (ids.length > 1 && ids[0] !== queuedSubmissionId && ids.includes(queuedSubmissionId)) {
+                  await rpcCall('thread/queue/reorder', {
+                    threadId,
+                    queuedSubmissionIds: [queuedSubmissionId, ...ids.filter((id) => id !== queuedSubmissionId)],
+                  });
+                  reordered = true;
+                }
+              } catch { /* reorder 失败不掩盖已完成的 update */ }
+            }
+            return finish({ ok: true, state: 'updated', queueItemId: queuedSubmissionId, reordered });
+          }
+          if (op === 'queue-reorder-front') {
+            const listRes = await rpcCall('thread/queue/list', { threadId });
+            const items = Array.isArray(listRes?.data) ? listRes.data : [];
+            const ids = items.map((x) => x?.id).filter(Boolean);
+            let targetId = queuedSubmissionId;
+            if (!targetId && matchText) {
+              const matched = [...items].reverse().find((it) => codexQueueItemText(it) === String(matchText).trim());
+              targetId = matched?.id || null;
+            }
+            if (!targetId && items.length) targetId = items[items.length - 1]?.id || null;
+            if (!targetId || !ids.includes(targetId)) {
+              return finish({ ok: false, state: 'not-found', itemsCount: ids.length });
+            }
+            if (ids[0] === targetId) {
+              return finish({ ok: true, state: 'already-front', queueItemId: targetId, front: true, itemsCount: ids.length });
+            }
+            await rpcCall('thread/queue/reorder', {
+              threadId,
+              queuedSubmissionIds: [targetId, ...ids.filter((id) => id !== targetId)],
+            });
+            return finish({ ok: true, state: 'reordered', queueItemId: targetId, front: true, itemsCount: ids.length });
+          }
           const readRes = await rpcCall('thread/read', { threadId, includeTurns: true });
           const thread = readRes?.thread;
           const turns = Array.isArray(thread?.turns) ? thread.turns : [];
           const activeTurn = [...turns].reverse().find((x) => x && x.status === 'inProgress' && x.id);
+          if (probeOnly) {
+            const st = thread?.status?.type || 'idle';
+            return finish({ ok: true, state: (activeTurn || st === 'active') ? 'busy' : 'idle', turnId: activeTurn?.id || null });
+          }
           if (!activeTurn) {
             const st = thread?.status?.type || 'idle';
             if (st === 'active') {
@@ -1116,10 +1689,32 @@ function codexSteerRpc({ socketPath, remote, threadId, text, timeoutMs = WAKE_TI
   });
 }
 
-function runCodexSteer({ socketPath, remote, threadId, text }) {
-  const input = JSON.stringify({ socketPath, remote, threadId, text, timeoutMs: WAKE_TIMEOUT_MS });
+function runCodexSteer({
+  socketPath,
+  remote,
+  threadId,
+  text,
+  probeOnly = false,
+  op = 'steer',
+  queuedSubmissionId = null,
+  moveToFront = false,
+  matchText = '',
+  timeoutMs = WAKE_TIMEOUT_MS,
+}) {
+  const input = JSON.stringify({
+    socketPath,
+    remote,
+    threadId,
+    text: text || '',
+    probeOnly,
+    op,
+    queuedSubmissionId,
+    moveToFront,
+    matchText,
+    timeoutMs,
+  });
   const p = cp.spawnSync(process.execPath, [__filename, '_codex-steer'], {
-    input, encoding: 'utf8', timeout: WAKE_TIMEOUT_MS + 2000, killSignal: 'SIGKILL',
+    input, encoding: 'utf8', timeout: timeoutMs + 2000, killSignal: 'SIGKILL',
   });
   try {
     const line = String(p.stdout || '').trim().split('\n').pop();
@@ -1145,6 +1740,16 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
   const bin = findCodexBin();
   const spawnEnv = { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}) };
   const steer = Boolean(opts.steer);
+  const line = opts.line || '';
+  const box = Array.isArray(opts.box) ? opts.box : null;
+  const newMsg = opts.msg || null;
+  const qTimeout = codexQueueRpcTimeoutMs();
+  const hasTrackedQueue = Boolean(
+    hasCodexSqliteQueuedItems(codexHome, sid) ||
+    (box && box.some((x) => x && x.wakeSid === sid && x.codexQueueItemId))
+  );
+
+  // 1 档(急): 永远先走 turn/steer 插队；失败回落排队时必须放到队首并明说「插队失败,已排第一」
   if (steer) {
     let steerErr = '';
     if (socketOk) {
@@ -1159,10 +1764,76 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
       steerErr = `daemon socket 不存在(${socketPath || remote || '未配置'})`;
     }
     if (steerErr) {
+      let existingItems = null;
+      let ownItem = null;
+      if (socketOk && (busy || hasTrackedQueue || line)) {
+        const lr = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
+        if (lr.ok && Array.isArray(lr.items)) {
+          existingItems = lr.items;
+          if (line) ownItem = existingItems.find((it) => isOwnCodexQueueItem(it, line)) || null;
+        }
+      }
+      // 队列里已有本程序排入的待发条目 ⇒ 直接合并且急件置顶，同时把该条移至队首，不新增第二条
+      if (ownItem && socketOk) {
+        const merged = mergeCodexQueueBundle({
+          existingItem: ownItem,
+          line,
+          newMsg,
+          newLevel: 1,
+          newTextFallback: text,
+          box,
+        });
+        const ur = runCodexSteer({
+          socketPath,
+          remote,
+          threadId: sid,
+          op: 'queue-update',
+          queuedSubmissionId: ownItem.id,
+          text: merged.text,
+          moveToFront: true,
+          timeoutMs: qTimeout,
+        });
+        if (ur.ok) {
+          return {
+            status: 'error',
+            sid,
+            engine: 'codex',
+            steered: false,
+            queuedOnly: true,
+            steerFailed: true,
+            placedFirst: true,
+            merged: true,
+            mergedCount: merged.count,
+            queueItemId: ownItem.id,
+            err: `插队失败,已排第一(${steerErr})；已合并进队首待发条目且置顶，只排队了,对方这一轮做完才看到`,
+          };
+        }
+      }
       const fb = cp.spawnSync(bin, ['queue', '--thread', sid, '--message', text], {
         encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL', env: spawnEnv,
       });
       if (fb.status === 0) {
+        let placedFirst = true;
+        let queueItemId = null;
+        if (socketOk && Array.isArray(existingItems)) {
+          if (existingItems.length > 0) {
+            const rr = runCodexSteer({
+              socketPath,
+              remote,
+              threadId: sid,
+              op: 'queue-reorder-front',
+              matchText: text,
+              timeoutMs: qTimeout,
+            });
+            placedFirst = Boolean(rr.ok && rr.front);
+            queueItemId = rr.queueItemId || null;
+          } else {
+            const lrAfter = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
+            if (lrAfter.ok && Array.isArray(lrAfter.items) && lrAfter.items.length) {
+              queueItemId = lrAfter.items[lrAfter.items.length - 1]?.id || null;
+            }
+          }
+        }
         return {
           status: 'error',
           sid,
@@ -1170,7 +1841,11 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
           steered: false,
           queuedOnly: true,
           steerFailed: true,
-          err: `引导失败(${steerErr})，只排队了,对方这一轮做完才看到`,
+          placedFirst,
+          ...(queueItemId ? { queueItemId } : {}),
+          err: placedFirst
+            ? `插队失败,已排第一(${steerErr})；只排队了,对方这一轮做完才看到`
+            : `插队失败(${steerErr})；未能移至队首，只排队了,对方这一轮做完才看到`,
         };
       }
       return {
@@ -1184,14 +1859,82 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
       };
     }
   }
+
+  // 2 档(非 steer): 对方忙或已有待发队列时，若队列中已有本程序排入的未处理条目，则合并并按急缓排序，不新排第二条
+  const shouldCheckMerge = Boolean(!steer && line && socketOk && (busy || hasTrackedQueue));
+  if (shouldCheckMerge) {
+    const lr = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
+    if (lr.ok && Array.isArray(lr.items)) {
+      const ownItem = lr.items.find((it) => isOwnCodexQueueItem(it, line));
+      if (ownItem) {
+        const merged = mergeCodexQueueBundle({
+          existingItem: ownItem,
+          line,
+          newMsg,
+          newLevel: opts.tier || 2,
+          newTextFallback: text,
+          box,
+        });
+        const ur = runCodexSteer({
+          socketPath,
+          remote,
+          threadId: sid,
+          op: 'queue-update',
+          queuedSubmissionId: ownItem.id,
+          text: merged.text,
+          moveToFront: merged.hasUrgent,
+          timeoutMs: qTimeout,
+        });
+        if (ur.ok) {
+          return {
+            status: 'sent',
+            sid,
+            engine: 'codex',
+            queuedForTurnEnd: true,
+            merged: true,
+            mergedCount: merged.count,
+            queueItemId: ownItem.id,
+          };
+        }
+        // daemon 不支持改已排条目时：不再新排第二条，复用已有条目指路、正文留信箱
+        return {
+          status: 'sent',
+          sid,
+          engine: 'codex',
+          queuedForTurnEnd: true,
+          merged: true,
+          mergedPointerOnly: true,
+          mergedCount: merged.count,
+          queueItemId: ownItem.id,
+        };
+      }
+    }
+  }
+
   let remoteReason = '';
   if (socketOk && remote) {
     const p = cp.spawnSync(bin, ['queue', '--thread', sid, '--message', text, '--resume', '--remote', remote], {
       encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL', env: spawnEnv,
     });
     const out = `${p.stdout || ''}\n${p.stderr || ''}`;
-    if (p.status === 0 && !/could not resume thread/i.test(out)) {
-      return { status: 'sent', sid, engine: 'codex' };
+    const queuedOk = (p.status === 0 && !/could not resume thread/i.test(out))
+      || (p.status === 0 && !steer && /already has an active writer/i.test(out));
+    if (queuedOk) {
+      let queueItemId = null;
+      if (!steer && busy && socketOk && line) {
+        const lrAfter = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
+        if (lrAfter.ok && Array.isArray(lrAfter.items)) {
+          const ownAfter = [...lrAfter.items].reverse().find((it) => isOwnCodexQueueItem(it, line));
+          queueItemId = ownAfter?.id || null;
+        }
+      }
+      return {
+        status: 'sent',
+        sid,
+        engine: 'codex',
+        ...(busy || /already has an active writer/i.test(out) ? { queuedForTurnEnd: true } : {}),
+        ...(queueItemId ? { queueItemId } : {}),
+      };
     }
     if (p.status === 0 && /could not resume thread/i.test(out)) {
       return {
@@ -1227,15 +1970,23 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
   };
 }
 function wake(line, text, probe, registry, opts = {}) {
+  const steer = Boolean(opts.steer || isUrgentText(text));
   if (!process.env.INBOX_WAKE_CMD) {
     const snap = (registry && !Array.isArray(registry) && Array.isArray(registry.lines)) ? registry : registrySnap();
     const resolved = lineRegistry.resolveLine(line, snap);
     if (resolved?.engine === 'codex') {
-      const steer = Boolean(opts.steer || isUrgentText(text));
       return wakeCodex(resolved, text, !!probe, snap.codexPaths, { ...opts, steer });
     }
   }
-  const input = JSON.stringify({ line, candidates: clisOf(line, registry), sessDir: SESS, boardDir: BOARD_DIR, text, probe: !!probe });
+  const input = JSON.stringify({
+    line,
+    candidates: clisOf(line, registry),
+    sessDir: SESS,
+    boardDir: BOARD_DIR,
+    text,
+    probe: !!probe,
+    ...(steer ? { steer: true } : {}),
+  });
   const p = process.env.INBOX_WAKE_CMD
     ? cp.spawnSync(process.env.INBOX_WAKE_CMD, { shell: true, input, encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL' })
     : cp.spawnSync('python3', ['-c', WAKE_PY], { input, encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL' });
@@ -1259,7 +2010,7 @@ function wakeText(line, unread) {
 //     a. 收件线板上没做完的行,现状 / 在等里写着这个 #编号(或「回执 编号」);
 //     b. 收件线板上没做完的行,在等里写着发件线线名(去掉版本号);
 //     c. 收件线自己发过同号【要你做】,且不超过 3 天(信箱记录 / 它的会话转录里 SendMessage 头三行带【要你做#编号】)。
-//   在等 ⇒ 叫醒一次(叫醒语只指路,原文由信箱钩子在它醒来那一轮贴出,不另标已读);同号只叫一次;同一收件线 10 分钟内
+//   在等 ⇒ 叫醒一次(叫醒语只指路,原文由信箱钩子在它醒来那一轮贴出,不另标已读);同一次派件只叫一次(按派件方+收件方+编号+派件 id 去重);同一收件线 10 分钟内
 //   已因回执叫醒过 ⇒ 记成待合并,看门(due)过了 10 分钟仍没读才一次叫醒;对方正在跑 ⇒ 同样留给看门。都读不到 ⇒ 只进信箱、记日志。
 //   板只读:board.py 的 _board_claim / _wake_pick_sid / _yours_zone_rows(⛔ 不改 board.py)。
 const RECEIPT_HEAD = /【回执(?:[ \t]*#[0-9a-f]{4}\b[^】\r\n]*)?】/i;
@@ -1401,13 +2152,15 @@ function lineActivity(line) {
 }
 const codeIn = (s, code) => new RegExp(`(?:#|回执\\s*)${code}(?![0-9a-z])`, 'i').test(String(s || ''));
 // c 的来源二:收件线会话转录里 SendMessage 发出的【要你做#编号】(直发的不进信箱,只有转录里有)
-function askInTranscripts(line, code, at, registry = null) {
+function askInTranscripts(line, code, at, registry = null, fromLine = '') {
   const cut = at - ASK_WINDOW_MS;
   const list = Array.isArray(registry) ? registry : (registry?.allRaw || sessions());
   const clis = [...new Set(list.filter((s) => s.cli && lineOf(s.title) === line && (s.at || 0) >= cut).map((s) => s.cli))];
   if (!clis.length) return null;
   let dirs = []; try { dirs = fs.readdirSync(TRANSCRIPTS); } catch { return null; }
   const needle = `要你做#${code}`;
+  const askHeadRe = new RegExp(`【要你做#${code}】`, 'i');
+  let best = null;
   for (const cli of clis) {
     for (const dd of dirs) {
       const f = path.join(TRANSCRIPTS, dd, `${cli}.jsonl`);
@@ -1424,27 +2177,44 @@ function askInTranscripts(line, code, at, registry = null) {
           if (x.type !== 'tool_use' || !/^(?:SendMessage|.*send_message)$/.test(String(x.name || ''))) continue;
           const msg = String((x.input && (x.input.message || x.input.text || x.input.content)) || '');
           const head = msg.split('\n').map((y) => y.trim()).filter(Boolean).slice(0, 3);
-          if (head.some((y) => new RegExp(`【要你做#${code}】`, 'i').test(y))) return { via: 'transcript', at: ts, cli };
+          if (!head.some((y) => askHeadRe.test(y))) continue;
+          const targetMatched = Boolean(fromLine && fromLine !== '(未知线)' && (msg.includes(fromLine) || String(x.input?.to || '').includes(fromLine)));
+          const cand = { via: 'transcript', at: ts, cli, askId: x.id || d.uuid || `ts:${ts}`, _score: targetMatched ? 1 : 0 };
+          if (!best || cand._score > best._score || (cand._score === best._score && cand.at >= best.at)) best = cand;
         }
       }
     }
   }
-  return null;
+  if (!best) return null;
+  const { _score, ...res } = best;
+  return res;
 }
-// c 的来源一:信箱里收件线发出的同号【要你做】
-function askInInbox(line, code, at) {
-  for (const f of boxFiles()) {
-    const to = f.replace(/\.jsonl$/, '');
+// c 的来源一:信箱里收件线发出的同号【要你做】(优先按发回执方线精确匹配最新一条)
+function askInInbox(line, code, at, fromLine = '') {
+  const targets = fromLine && fromLine !== '(未知线)' ? [fromLine] : boxFiles().map((f) => f.replace(/\.jsonl$/, ''));
+  let best = null;
+  for (const to of targets) {
     let items;
     try { items = readBox(to); } catch { continue; }
     for (const m of items) {
-      if (m.ask === code && lineOf(m.from) === line && m.at <= at && at - m.at <= ASK_WINDOW_MS) return { via: 'inbox', at: m.at, to: f.replace(/\.jsonl$/, '') };
+      if (m.ask === code && lineOf(m.from) === line && m.at <= at && at - m.at <= ASK_WINDOW_MS) {
+        if (!best || m.at >= best.at) best = { via: 'inbox', at: m.at, to, askId: m.id || `at:${m.at}` };
+      }
     }
   }
-  return null;
+  return best;
+}
+function receiptAsk(to, fromLine, code, at, registry = null) {
+  return askInInbox(to, code, at, fromLine) || askInTranscripts(to, code, at, registry, fromLine);
+}
+// 按「这次派件」构造回执叫醒去重键:派件方线(to) + 收件方线(fromLine) + 编号 + 派件信件 id(若有)
+function receiptWakeKey(to, fromLine, code, ask = null) {
+  const base = `${to}|${fromLine || '(未知线)'}#${code}`;
+  const askId = typeof ask === 'string' ? ask : ask?.askId;
+  return askId ? `${base}@${askId}` : base;
 }
 // 三条判据;rows = boardRows() 的结果(可预先给,回放时同一条线只读一次板)
-function receiptJudge(to, fromLine, code, at, rows, registry) {
+function receiptJudge(to, fromLine, code, at, rows, registry, askOverride) {
   const r = rows || boardRows(to);
   incident(`receipt-board:${to}`, r.err ? `${to} 回执判定读板失败: ${r.err}` : null, { label: `${to} 回执判定读板` });
   const hits = [], why = [];
@@ -1454,59 +2224,125 @@ function receiptJudge(to, fromLine, code, at, rows, registry) {
     const b = fromLine && fromLine !== '(未知线)' && r.rows.find((x) => String(x.wait_for || '').includes(fromLine));
     if (b) { hits.push('b'); why.push(`b:${b.board} ${b.ack} 在等「${fromLine}」`); }
   }
-  const c = askInInbox(to, code, at) || askInTranscripts(to, code, at, registry);
+  const c = askOverride !== undefined ? askOverride : receiptAsk(to, fromLine, code, at, registry);
   if (c) { hits.push('c'); why.push(`c:${c.via === 'inbox' ? '信箱' : '转录'}里有它 ${stamp(c.at)} 发出的【要你做#${code}】`); }
-  return { hits, why, boardErr: r.err || null, boards: r.boards || [] };
+  return { hits, why, boardErr: r.err || null, boards: r.boards || [], ask: c };
 }
 function receiptWakeText(line, items) {
-  const codes = items.map((x) => '#' + x.code).join(' '), froms = [...new Set(items.map((x) => x.from))].join('、');
+  const codes = [...new Set(items.map((x) => '#' + x.code))].join(' '), froms = [...new Set(items.map((x) => x.from))].join('、');
   return `【回执到了】发给 ${line}:你等的回执 ${codes} 到了,来自 ${froms}。去读信箱(本轮信箱钩子会贴出原文;没贴全 node ~/.claude/scripts/inbox.js read "${line}"),把结果报给负责人、更新板上在等它的那一行。`;
 }
 function receiptProblem(to, reason) {
   incident(`receipt-wake:${to}`, reason ? `${to} 回执叫醒: ${reason}` : null, { label: `${to} 回执叫醒` });
 }
 // 落信箱之后调;mode = auto|wake|nowake。叫醒失败与入箱结果分别记录。
-function receiptWake(to, m, codes, mode, registry, opts = {}) {
-  const t = now(), fromLine = lineOf(m.from);
-  const steer = Boolean(opts.steer || isUrgentMessage(m));
-  const base = { code: codes[0] || null, ...(codes.length > 1 ? { codes } : {}), from: fromLine, to, msg: m.id };
-  if (fromLine === to) { rwLog({ ...base, result: 'self-receipt' }); return '自发自收,只进了信箱。'; }
-  if (mode === 'nowake') { rwLog({ ...base, result: 'no-wake' }); return '--no-wake:没叫醒,只进了信箱。'; }
+function planReceiptWake(to, m, codes, mode, registry) {
+  const fromLine = lineOf(m.from);
+  if (fromLine === to) return { kind: 'self-receipt', waiting: false, latestAskAt: 0 };
+  if (mode === 'nowake') return { kind: 'no-wake', waiting: false, latestAskAt: 0 };
   const st = rwLoad();
-  const remaining = (codes.length ? codes : [m.id]).filter((code) => !st.woken[`${to}#${code}`]);
-  if (!remaining.length) {
+  const entries = (codes.length ? codes : [m.id]).map((code) => {
+    const ask = codes.length ? receiptAsk(to, fromLine, code, m.at, registry) : null;
+    return { code, ask, wakeKey: receiptWakeKey(to, fromLine, code, ask) };
+  });
+  const remaining = entries.filter((e) => !st.woken[e.wakeKey]);
+  if (!remaining.length) return { kind: 'already', waiting: false, st, entries, remaining, latestAskAt: 0 };
+  if (mode === 'wake') {
+    const latestAskAt = Math.max(0, ...remaining.map((e) => Number(e.ask?.at || 0)));
+    return { kind: 'waiting', waiting: true, st, entries, remaining, eligible: remaining, why: [], hits: ['--wake'], latestAskAt };
+  }
+  const rows = boardRows(to);
+  const judged = remaining.map((e) => ({ ...e, ...receiptJudge(to, fromLine, e.code, m.at, rows, registry, e.ask) }));
+  const waiting = judged.filter((j) => j.hits.length);
+  if (!waiting.length) return { kind: 'not-waiting', waiting: false, st, entries, remaining, rows, latestAskAt: 0 };
+  const why = [...new Set(waiting.flatMap((j) => j.why))];
+  const hits = [...new Set(waiting.flatMap((j) => j.hits))];
+  const latestAskAt = Math.max(0, ...waiting.map((j) => Number(j.ask?.at || 0)));
+  return { kind: 'waiting', waiting: true, st, entries, remaining, eligible: waiting, why, hits, rows, latestAskAt };
+}
+
+function finalizeTier3Receipt(to, m, codes, plan, { degradedFromCache = false, requestedLevel = null, elapsedIdle = Infinity } = {}) {
+  const fromLine = lineOf(m.from);
+  const base = { code: codes[0] || null, ...(codes.length > 1 ? { codes } : {}), from: fromLine, to, msg: m.id };
+  if (!plan || plan.kind === 'error') {
+    const errMsg = plan?.err || '回执状态未知';
+    rwLog({ ...base, result: 'error', err: errMsg });
+    receiptProblem(to, `判断或叫醒失败: ${errMsg}`);
+    return '判断在不在等或叫醒时出错,回执已进信箱。';
+  }
+  if (plan.kind === 'self-receipt') {
+    rwLog({ ...base, result: 'self-receipt' });
+    return '自发自收,只进了信箱。';
+  }
+  if (plan.kind === 'no-wake') {
+    rwLog({ ...base, result: 'no-wake' });
+    return '--no-wake:没叫醒,只进了信箱。';
+  }
+  if (plan.kind === 'already') {
     rwLog({ ...base, result: 'already' });
     return `#${codes.join(' #')} 已因回执叫醒过对方一次,这次只进了信箱。`;
   }
-  let eligible = remaining, why = [], hits = ['--wake'];
-  if (mode !== 'wake') {
-    const rows = boardRows(to);
-    const judged = remaining.map((code) => ({ code, ...receiptJudge(to, fromLine, code, m.at, rows, registry) }));
-    const waiting = judged.filter((j) => j.hits.length);
-    if (!waiting.length) {
-      rwLog({ ...base, hits: [], result: 'not-waiting', boardErr: rows.err || undefined });
-      return `对方没在等(板上没有行在等 #${remaining.join(' #')} / 「${fromLine}」,也查不到它发过这些编号${rows.err ? ';板这一次没读到' : ''}),只进了信箱。`;
-    }
-    eligible = waiting.map((j) => j.code);
-    why = [...new Set(waiting.flatMap((j) => j.why))];
-    hits = [...new Set(waiting.flatMap((j) => j.hits))];
+  if (degradedFromCache) {
+    rwLog({
+      ...base,
+      hits: plan.hits || [],
+      why: plan.why || [],
+      result: 'cache-expired-tier3',
+      idleMin: Number.isFinite(elapsedIdle) ? Math.floor(elapsedIdle / MINUTE_MS) : null,
+    });
+    return '对方在等,但空闲超过缓存时长,退 3 档:只进了信箱,不冷启动叫醒。';
   }
-  const items = eligible.map((code) => ({ code, from: fromLine, msg: m.id, at: t, ...(steer ? { steer: true } : {}) }));
-  const snooze = () => { (st.pending[to] ||= []).push(...items); rwSave(st); };
-  if (mode !== 'wake' && st.last[to] && t - st.last[to] < MERGE_MS) {
+  if (requestedLevel === 3 && plan.waiting) {
+    rwLog({ ...base, hits: plan.hits || [], why: plan.why || [], result: 'level-3' });
+    return '--level 3:只进了信箱,不叫醒。';
+  }
+  const rem = plan.remaining || [];
+  rwLog({ ...base, hits: [], result: 'not-waiting', boardErr: plan.rows?.err || undefined });
+  return `对方没在等(板上没有行在等 #${rem.map((e) => e.code).join(' #')} / 「${fromLine}」,也查不到它发过这些编号${plan.rows?.err ? ';板这一次没读到' : ''}),只进了信箱。`;
+}
+
+function executeReceiptWake(to, m, codes, mode, registry, plan, opts = {}) {
+  const t = now(), fromLine = lineOf(m.from);
+  const steer = Boolean(opts.steer || isUrgentMessage(m));
+  const base = { code: codes[0] || null, ...(codes.length > 1 ? { codes } : {}), from: fromLine, to, msg: m.id };
+  if (plan?.kind === 'self-receipt') { rwLog({ ...base, result: 'self-receipt' }); return '自发自收,只进了信箱。'; }
+  const st = plan?.st || rwLoad();
+  let eligible = plan?.eligible;
+  let why = plan?.why || [];
+  let hits = plan?.hits || [];
+  if (!eligible?.length) {
+    if (!opts.forceEligible) return finalizeTier3Receipt(to, m, codes, plan);
+    eligible = (plan?.remaining?.length ? plan.remaining : (codes.length ? codes : [m.id]).map((code) => ({
+      code,
+      wakeKey: receiptWakeKey(to, fromLine, code, null),
+    })));
+    hits = [steer ? '--level=1' : '--level=2'];
+    why = [];
+  }
+  const items = eligible.map(({ code, wakeKey }) => ({ code, from: fromLine, msg: m.id, at: t, wakeKey, ...(steer ? { steer: true } : {}) }));
+  const snooze = () => {
+    const list = (st.pending[to] ||= []);
+    const seenKeys = new Set(list.map((x) => x.wakeKey || receiptWakeKey(to, lineOf(x.from), x.code)));
+    for (const it of items) {
+      if (!seenKeys.has(it.wakeKey)) { list.push(it); seenKeys.add(it.wakeKey); }
+    }
+    rwSave(st);
+  };
+  if (mode !== 'wake' && !opts.forceEligible && st.last[to] && t - st.last[to] < MERGE_MS) {
     snooze();
     rwLog({ ...base, hits, why, result: 'merged' });
     return `对方在等(${why.join(';')}),但 ${stamp(st.last[to])} 刚因回执叫醒过它 ⇒ 合并:看门过了 10 分钟它还没读就一次叫醒。`;
   }
   const r = wake(to, receiptWakeText(to, items), false, registry, { steer });
   if (r.status === 'sent') {
-    for (const code of eligible) st.woken[`${to}#${code}`] = t;
+    for (const { wakeKey } of eligible) st.woken[wakeKey] = t;
     st.last[to] = t; rwSave(st);
     rwLog({ ...base, hits, why, result: 'woken', sid: r.sid, ...(r.steered ? { steered: true, turnId: r.turnId } : {}) });
     receiptProblem(to, null);
+    const label = mode === 'wake' ? '--wake' : (why.join(';') || hits.join(';'));
     return r.steered
-      ? `已通过 turn/steer 引导插进对方当前回合(${mode === 'wake' ? '--wake' : why.join(';')})。`
-      : `已叫醒对方(${mode === 'wake' ? '--wake' : why.join(';')})。`;
+      ? `已通过 turn/steer 引导插进对方当前回合(${label})。`
+      : `已叫醒对方(${label})。`;
   }
   if (r.status === 'busy') {
     snooze();
@@ -1514,8 +2350,14 @@ function receiptWake(to, m, codes, mode, registry, opts = {}) {
     return `对方在等,但它正在跑 ⇒ 交给看门:10 分钟内它还没读就叫醒。`;
   }
   rwLog({ ...base, hits, why, result: r.status === 'dead' ? 'dead' : 'error', err: r.err || undefined });
-  receiptProblem(to, `#${eligible.join(' #')} ${r.status} ${r.err || ''}`);
+  receiptProblem(to, `#${eligible.map((e) => e.code).join(' #')} ${r.status} ${r.err || ''}`);
   return `对方在等,但没开着 / 叫不醒(${r.status}${r.err ? ':' + r.err : ''}),只进了信箱,它下次醒来贴。`;
+}
+
+function receiptWake(to, m, codes, mode, registry, opts = {}) {
+  const plan = planReceiptWake(to, m, codes, mode, registry);
+  if (!plan.waiting) return finalizeTier3Receipt(to, m, codes, plan);
+  return executeReceiptWake(to, m, codes, mode, registry, plan, opts);
 }
 // 看门每轮:合并 / 正在跑而留下的回执,过了 10 分钟还没读 ⇒ 一次叫醒
 function receiptDue(dry) {
@@ -1525,23 +2367,33 @@ function receiptDue(dry) {
     let box;
     try { box = readBox(to); } catch (e) { noteDueFailure(e); continue; }
     const unreadIds = new Set(unreadOf(box).map((m) => m.id));
+    const seenKeys = new Set();
     const left = (st.pending[to] || []).filter((x) => {
-      if (!unreadIds.has(x.msg) || st.woken[`${to}#${x.code}`]) return false;
-      if (lineOf(x.from) !== to) return true;
-      if (!dry) rwLog({ code: x.code, from: to, to, msg: x.msg, result: 'self-receipt' });
-      return false;
+      const wakeKey = x.wakeKey || receiptWakeKey(to, lineOf(x.from), x.code);
+      if (!unreadIds.has(x.msg) || st.woken[wakeKey]) return false;
+      if (lineOf(x.from) === to) {
+        if (!dry) rwLog({ code: x.code, from: to, to, msg: x.msg, result: 'self-receipt' });
+        return false;
+      }
+      if (seenKeys.has(wakeKey)) return false;
+      seenKeys.add(wakeKey);
+      return true;
     });
     if (left.length !== (st.pending[to] || []).length) { dirty = true; }
     if (!left.length) { delete st.pending[to]; dirty = true; continue; }
     st.pending[to] = left;
     if (st.last[to] && t - st.last[to] < MERGE_MS) continue;
-    const codes = left.map((x) => '#' + x.code).join(' ');
+    const codes = [...new Set(left.map((x) => '#' + x.code))].join(' ');
     if (dry) { console.log(`[dry] ${to} → 会因合并的回执 ${codes} 叫醒一次`); continue; }
     const steer = left.some((x) => x.steer || isUrgentMessage(box.find((m) => m.id === x.msg)));
     const r = wake(to, receiptWakeText(to, left), false, null, { steer });
     if (r.status === 'busy') { console.log(`${to} → 回执 ${codes} 先不叫:正在跑`); continue; }
     if (r.status === 'sent') {
-      for (const x of left) { st.woken[`${to}#${x.code}`] = t; rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'woken-merged', sid: r.sid }); }
+      for (const x of left) {
+        const wakeKey = x.wakeKey || receiptWakeKey(to, lineOf(x.from), x.code);
+        st.woken[wakeKey] = t;
+        rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'woken-merged', sid: r.sid });
+      }
       st.last[to] = t; delete st.pending[to]; dirty = true;
       receiptProblem(to, null);
       console.log(`✓ ${to} → 因回执 ${codes} 叫醒了 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}`);
@@ -1555,7 +2407,7 @@ function receiptDue(dry) {
   }
   if (dirty && !dry) rwSave(st);
 }
-// 回放(只读):拿收件线信箱里的真回执跑判断,模拟同号一次 / 10 分钟合并;⛔ 不叫醒、不写状态、不写日志。
+// 回放(只读):拿收件线信箱里的真回执跑判断,模拟按派件去重 / 10 分钟合并;⛔ 不叫醒、不写状态、不写日志。
 function receiptReplay() {
   const to = lineOf(arg('--to') || ''), want = String(arg('--codes') || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
   if (!to) { console.error('用法:inbox.js receipt-dry --to <收件线> [--codes 9c41,d2e6]'); process.exit(2); }
@@ -1572,12 +2424,13 @@ function receiptReplay() {
       continue;
     }
     const j = receiptJudge(to, fromLine, code, m.at, rows);
+    const wakeKey = receiptWakeKey(to, fromLine, code, j.ask);
     let verdict;
-    if (sim.woken.has(code)) verdict = '同号已叫过,不再叫';
+    if (sim.woken.has(wakeKey)) verdict = '同号已叫过,不再叫';
     else if (!j.hits.length) verdict = '不叫醒,只进信箱';
-    else if (sim.lastMsg === m) { verdict = '随同一封回执一起叫醒'; sim.woken.add(code); }
+    else if (sim.lastMsg === m) { verdict = '随同一封回执一起叫醒'; sim.woken.add(wakeKey); }
     else if (sim.last && m.at - sim.last < MERGE_MS) verdict = `合并(${stamp(sim.last)} 刚叫过,交看门)`;
-    else { verdict = '叫醒'; sim.last = m.at; sim.lastMsg = m; sim.woken.add(code); }
+    else { verdict = '叫醒'; sim.last = m.at; sim.lastMsg = m; sim.woken.add(wakeKey); }
     console.log(`  #${code} ${stamp(m.at)} 来自 ${fromLine}:命中 ${j.hits.join('+') || '无'} ⇒ ${verdict}${j.why.length ? '\n     ' + j.why.join('\n     ') : ''}`);
   }
   const p = wake(to, '', true);

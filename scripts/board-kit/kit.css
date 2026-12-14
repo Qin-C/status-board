@@ -1231,6 +1231,12 @@ a.accept-ans-v b{font-weight:700}
 .fsx-dg-day{white-space:nowrap}
 /* 1207 复核四轮 ⑥:来源「经 X」「12-05 你问」整体不拆行 */
 .fsx-dg-when{margin-left:6px;font-size:11.5px;font-weight:400;color:var(--ink-3);white-space:nowrap}
+/* ⭐ 1214 今天交代的先露、当天做完的结论看得见(kit.js fsDigest 1214 段,负责人 12-14 卡 ask-4e5bf656):
+   今天做完的行绿边 + 「今天做完」绿标;同一件另有几行时事名后一个小灰字,不折行。
+   否过什么、为什么:⛔ 做完的行整行变灰 —— 他要一眼看到今天做成了什么,灰掉就读成不重要 */
+.fsx-dg-done{box-shadow:inset 3px 0 0 var(--good)}
+.nx-tag.nx-done{background:var(--good-soft);color:var(--good)}
+.fsx-dg-dup{margin-left:6px;font-size:11.5px;font-weight:400;color:var(--ink-3);white-space:nowrap}
 .fsx-dg-restblk{border-top-color:var(--line)}
 .fsx-dg-grp-h{padding:10px 14px 4px;font-size:12px;font-weight:600;color:var(--ink-3)}
 .fsx-dg-grp-h:not(:first-child){border-top:1px solid var(--line-soft)}

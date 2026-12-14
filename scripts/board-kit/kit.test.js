@@ -2814,3 +2814,139 @@ test('selfclose-vis-1213 首屏折叠排版下自收汇总行在要你的区可�
   assert.match(r2.text, /今天线自己收了 1 件/);
   assert.deepEqual(errors, []);
 });
+
+// ⭐ 1214 今天交代的先露、当天做完的结论看得见、同一件只露一行(dg1214;负责人 12-14 卡 ask-4e5bf656:
+//   「最近的进展？那肯定要放在最前面啊……里面东西太乱太多了，而且根本看不懂……你给我16件事情，我怎么看得清楚啊？」)。
+//   锁住:① 等你的真卡行 → 今天亲口交代的(新的在前)→ 过了预计 → 旧的他说的;旧事没结论不挤掉今天的 ② 今天做完的标「今天做完」+ 作者结论,
+//   去掉派件编号和提交号;不是今天交代的做完行不挤占 ③ 同名 / 「你已验收通过「…」那一行」只露一行,另一行收在「其余」、点开跳原行
+//   ④ 露出不超过 7 行,其余带件数、默认收起 ⑤ 1280×800 和 460 窄栏都不横向溢出,块在「要你做的」后面 ⑥ 空板不出块、不报错。
+test('dg1214 最近的进展:今天交代的先露、新旧混排、同一件合并、今天做完有结论、展开与跳转、空数据', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), H = 36e5, D = 864e5, t0 = new Date(now).setHours(0, 0, 0, 0);
+  const ago = min => Math.max(now - min * 60e3, t0 + (300 - min) * 1000);   // 今天的、按分钟先后;凌晨跑也留在今天
+  const row = (ack, { st = 'doing', created, upd = now - 30 * 60e3, eta = now, title, why = '', res = '', extra = '' }) =>
+    `<div class="crow" id="row-${ack}" data-status="${st}" data-ack="${ack}" data-eta="${md(eta)}" data-created="${stamp(created)}" data-fp0="${stamp(created)}"
+    data-upd="${stamp(upd)}" data-txt-at="${stamp(upd)}" ${extra}><span class="mk"></span><span class="txt"><b>${title}</b>`
+    + (why ? `<span class="why">${why}</span>` : '') + (res ? `<span class="res">${res}</span>` : '') + '</span></div>';
+  const rows = [
+    // 等你:挂在「要你的」那张真卡上
+    row('r1214-card', { created: ago(15), title: '12-14 你说:后台帮手状态放哪 dg1214', why: '现状:查到右栏能读状态。下一步:你定位置。',
+      extra: 'data-origin="you" data-name="后台帮手状态放哪" data-you="decide" data-you-card="ask-1214card"' }),
+    // 今天交代的(按落行时刻:t2 20 分钟前、t3 做完 40 分钟前、t1 50 分钟前);t4 和 t2 同名、t5 指名 t1
+    row('r1214-t2', { created: ago(20), title: '12-14 你说:导出页改版要快 dg1214', why: '现状:新版页面已画好(a1b2c3d4、/tmp/sample/runs/abc)。',
+      extra: `data-origin="you" data-name="导出页改版" data-eta-what="测试线 ${md(now)} 交回改好的页面"` }),
+    row('r1214-t3', { st: 'done', created: ago(40), upd: ago(5), title: '12-14 你说:导出按钮失灵 dg1214',
+      res: '自收:导出改好了', extra: 'data-origin="you" data-name="导出按钮失灵" data-sum="导出改好了,已在真入口试过 #ab12;已回执状态板 #9c3d(3b41692a 在远端)"' }),
+    row('r1214-t1', { created: ago(50), title: '12-14 你问:同步为什么慢 dg1214', why: '现状:找到慢在第二步。',
+      extra: 'data-origin="you" data-asked="1" data-name="同步为什么慢" data-wait-for="同事补日志"' }),
+    row('r1214-t4', { created: ago(60), title: '12-14 你说:导出页改版那件再催一下 dg1214', why: '现状:已转给测试线。', extra: 'data-origin="you" data-name="导出页改版"' }),
+    row('r1214-t5', { st: 'done', created: ago(70), upd: ago(6), title: '可以 dg1214', res: '不用再验:你已验收通过「12-14 你问:同步为什么…」那一行',
+      extra: 'data-origin="you" data-sum="同步那件你已点通过"' }),
+    // 12-14 派活线插话:刚说的原话里整段写着别的行唯一的事名「同步为什么慢」⇒ 同一件,由真叫这个名字的 t1 当代表;
+    //   只写了「导出按钮」(另一行事名「导出按钮失灵」的一截)⇒ 不是精确事名,不并
+    row('r1214-t7', { created: ago(10), title: '你这个消息,同步为什么慢这事得赶紧弄完啊 dg1214', why: '你说 · 13:41 · 你的原话:「同步为什么慢这事得赶紧弄完啊」' , extra: 'data-origin="you"' }),
+    row('r1214-t8', { created: ago(30), title: '12-14 你说:导出按钮颜色改一下 dg1214', why: '现状:颜色已改。', extra: 'data-origin="you"' }),
+    // 12-14 派活线插话(第二轮):今天早上交代、早已做完的行,不能因「说了超过 2 小时」被当成没结论排到今天没做完的前面
+    row('r1214-t9', { st: 'done', created: ago(250), upd: ago(4), title: '12-14 你说:早上的事 dg1214', res: '自收:做完了', extra: 'data-origin="you" data-name="早上的事" data-sum="早上的事已做完"' }),
+    // 过了预计(不是今天交代的)
+    row('r1214-late', { created: now - 3 * D, eta: now - D, title: '接口改造 dg1214', why: '现状:接口改好了,在等部署。' }),
+    // 旧的他问的、没结论(3 天前,超过 2 小时没卡)× 6
+    ...Array.from({ length: 6 }, (_, i) => row(`r1214-old${i}`, { created: now - 3 * D, upd: now - 5 * 60e3, eta: now + D,
+      title: `旧事${i}还没结论 dg1214`, why: '现状:在查。', extra: 'data-asked="1"' + (i ? '' : ' data-name="constructor"') })),   // 事名叫 constructor 也不崩
+    // 不是今天交代的做完行、以及 3 天前做完的:都不该挤进首屏
+    row('r1214-doneo', { st: 'done', created: now - 3 * D, upd: ago(3), title: '经 别线:别人的活做完了 dg1214', res: '自收:做完了', extra: 'data-sum="别线的活做完了"' }),
+    row('r1214-doneold', { st: 'done', created: now - 5 * D, upd: now - 3 * D, title: '三天前做完的 dg1214', res: '做完了', extra: 'data-origin="you" data-sum="早就做完了"' }),
+  ];
+  const card = `<article class="card" data-ack="ask-1214card" data-since="${stamp(now - 10 * 60e3)}"><div class="body"><div class="top">
+    <h2 class="q">后台帮手状态放在右栏标题旁吗？</h2><a href="#row-r1214-card">那一行</a></div>
+    <div class="checks"><div class="crow"><span class="mk"></span><span class="txt"><b>选一个</b><div class="opts"><div class="opt" data-val="放">
+    <b>放</b></div></div></span></div></div></div></article>`;
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const errors = [];
+  const open = async (w, h, body) => {
+    const page = await browser.newPage({ viewport: { width: w, height: h } });
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+      if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+      if (pathname === '/b.html') return route.fulfill({ contentType: 'text/html', body });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto('https://dg1214.test/b.html');
+    return page;
+  };
+  const read = (page, sel) => page.evaluate(sel => Array.from(document.querySelectorAll(sel)).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
+    const name = a.querySelector('.nx-t').cloneNode(true); name.querySelectorAll('.nx-tag, .fsx-dg-when, .fsx-dg-dup, .tried-mark').forEach(x => x.remove());
+    const tag = a.querySelector('.nx-tag'), sub = a.querySelector('.fsx-dg-now'), dup = a.querySelector('.fsx-dg-dup');
+    return { name: name.textContent.trim(), tag: tag ? tag.textContent : '', sub: sub ? sub.textContent : '', dup: dup ? dup.textContent : '',
+      href: a.getAttribute('href'), done: a.classList.contains('fsx-dg-done'), overflow: a.scrollWidth > a.clientWidth + 1 };
+  }), sel);
+  const body = shell(card, rows, now);
+  for (const [w, h] of [[1280, 800], [460, 900]]) {
+    const page = await open(w, h, body);
+    await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+    const vis = await read(page, '#fsx-host-digest a.fsx-row');
+    // ④ 露出不超过 DG_VIS 7 行
+    assert.ok(vis.length <= 7, `露出 ${vis.length} 行`);
+    // ① 次序:等你的真卡行 → 今天交代的新的在前 → 过了预计 → 旧的
+    const names = vis.map(x => x.name.replace(/ dg1214$/, ''));
+    assert.deepEqual(names, ['后台帮手状态放哪', '同步为什么慢', '导出页改版', '导出按钮颜色改一下', '导出按钮失灵', '早上的事', '接口改造'],
+      '今天没做完的(新的在前)→ 今天做完的 → 过了预计;旧事没结论也挤不掉今天的 ' + JSON.stringify(names));
+    assert.equal(vis[0].tag, '等你');
+    assert.equal(vis[5].tag, '今天做完');
+    // ② 今天做完:标签 + 作者结论,去掉派件编号、提交号、「已回执 X」
+    const t3 = vis[4];
+    assert.equal(t3.tag, '今天做完'); assert.equal(t3.done, true);
+    assert.equal(t3.sub, '导出改好了,已在真入口试过');
+    assert.equal(vis.some(x => /别人的活|三天前做完/.test(x.name)), false, '不是今天交代的做完行 / 早先做完的不挤进首屏');
+    // 下一步与日子:今天交代的、有结论没标签 ⇒ 补「下一步」,今天的日子写成「今天」;在等谁写进标签
+    assert.equal(vis[2].sub, '新版页面已画好 · 下一步:测试线今天交回改好的页面', '去掉提交号和本机路径');
+    assert.equal(vis[1].tag, '等同事补日志');
+    assert.equal(vis.some(x => /你的原话/.test(x.sub)), false, '不拿「你的原话」当进展');
+    // ③ 同一件只露一行,事名后写明另有几行
+    assert.equal(vis[2].dup, '同一件另有 1 行'); assert.equal(vis[1].dup, '同一件另有 2 行', 't5 指名 + t7 原话里的唯一事名');
+    assert.equal(vis[3].dup, '', '只写了事名的一截 ⇒ 不并');
+    assert.equal(vis.some(x => /^#row-r1214-t[457]$/.test(x.href)), false, '同名 / 指名 / 原话提到事名的那行不在首屏重复');
+    // ⑤ 不横向溢出;「最近的进展」在「要你做的」后面(宽屏在右边一列,窄栏在下面)
+    assert.equal(vis.some(x => x.overflow), false, `${w} 宽有行横向溢出`);
+    const pos = await page.evaluate(() => {
+      const y = document.getElementById('fsx-host-you').getBoundingClientRect(), d = document.getElementById('fsx-host-digest').getBoundingClientRect();
+      return { after: !!(document.getElementById('fsx-host-you').compareDocumentPosition(document.getElementById('fsx-host-digest')) & 4), below: d.top >= y.bottom - 1, right: d.left >= y.right - 1,
+        wide: document.documentElement.scrollWidth <= innerWidth };
+    });
+    assert.ok(pos.after && (w > 900 ? pos.right : pos.below), JSON.stringify(pos)); assert.ok(pos.wide, '页面不横向滚动');
+    // ④ 其余默认收起、带件数;点开后同一件的另一行在里面,点它跳到台账那一行
+    const rh = page.locator('.fsx-dg-rest-h');
+    assert.match(await rh.textContent(), /^其余 \d+ 件 ▸$/);
+    assert.equal(await page.locator('.fsx-dg-rest-l a.fsx-row').first().evaluate(a => a.checkVisibility({ checkVisibilityCSS: true })), false, '默认收起');
+    await rh.click();
+    const rest = await read(page, '.fsx-dg-rest-l a.fsx-row');
+    assert.ok(rest.some(x => x.href === '#row-r1214-t4'), '同名那行在「其余」里,点开照旧能跳原行');
+    assert.ok(rest.some(x => x.href === '#row-r1214-t7'), '原话那行也在「其余」里');
+    assert.equal(rest.some(x => /别人的活|三天前做完/.test(x.name)), false, '已结和历史不塞进「其余」');
+    assert.ok(rest.some(x => /^可以/.test(x.name) && x.tag === '今天做完'), '指名那行(今天做完)在「其余」里');
+    assert.ok(await page.locator('.fsx-dg-rest-l .fsx-dg-grp-h', { hasText: '今天做完' }).count(), '今天做完单列一段');
+    const restN = +(/其余 (\d+) 件/.exec(await rh.textContent())[1]);
+    assert.equal(rest.length, restN, '件数和点开后的行数同口径');
+    for (const [sel, ack] of [['.fsx-dg-rest-l a.fsx-row[href="#row-r1214-t4"]', 'r1214-t4'], ['#fsx-host-digest a.fsx-row:has-text("导出按钮失灵")', 'r1214-t3']]) {
+      await page.locator(sel).first().click();
+      await page.waitForFunction(ack => { const r = document.querySelector(`.crow[data-ack="${ack}"]:not(a)`); const b = r && r.getBoundingClientRect();
+        return r && r.checkVisibility({ checkVisibilityCSS: true }) && b.top >= 0 && b.bottom <= innerHeight + 1; }, ack, { timeout: 5000 });
+    }
+    await page.close();
+  }
+  // ⑥ 空板:没有行 ⇒ 不出「最近的进展」、不报错;只有今天做完(他交代的)⇒ 块照出,一行「今天做完」
+  const empty = await open(1280, 800, shell('', [], now));
+  await empty.waitForTimeout(300);
+  assert.equal(await empty.locator('#fsx-host-digest').count(), 0);
+  await empty.close();
+  const onlyDone = await open(1280, 800, shell('', [rows[2]], now));
+  await onlyDone.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+  const od = await read(onlyDone, '#fsx-host-digest a.fsx-row');
+  assert.deepEqual(od.map(x => [x.name, x.tag]), [['导出按钮失灵', '今天做完']]);
+  await onlyDone.close();
+  assert.deepEqual(errors, []);
+});

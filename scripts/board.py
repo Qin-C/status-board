@@ -8845,9 +8845,15 @@ def _accept_noimg_warns(src):
     return out
 
 
+def _ask_as_label(send_as=None):
+    """发消息稿卡(带 --to)的发送身份显示:默认「你的账号」,只有显式写 bot / 机器人 才显示「机器人」(用户 12-14 定)。"""
+    s = str(send_as or "").strip().lower()
+    return "机器人" if s in ("bot", "机器人") else "你的账号"
+
+
 def _ask_card_html(q, rec, cost=None, opts=(), card=None, why=None, steps=None, now=None,
                    deep=None, deep_why=None, deep_label=None, row=None, texts=None, deep_q=None, deep_page=None, copies=None,
-                   how=None, acceptance=None, imgs=None, accept_fmt2=None, table=None, why_not_ai=None, previous_text="", to=None):
+                   how=None, acceptance=None, imgs=None, accept_fmt2=None, table=None, why_not_ai=None, previous_text="", to=None, send_as=None):
     """`board.py ask` 生成的那张卡(纯函数,selftest 直接核它;0930 从 cmd_ask 原样抽出)。now = time.struct_time,缺省现在。
     texts = 背景或发消息的原文，一段一格、换行照留。to = 发消息的收件人，写在标题前。
     row = 这张卡对应「你交代的」里哪一行(那一行的 data-ack;1006):链接接在「前因后果」那一行末尾,没给 why 就接在「我的建议」末尾。
@@ -8879,8 +8885,9 @@ def _ask_card_html(q, rec, cost=None, opts=(), card=None, why=None, steps=None, 
     recipient = ""
     if to:
         from html import escape
-        _lk += ' data-ask-to="%s"' % escape(to, quote=True)
-        recipient = '<p class="ask-to"><b>发给:</b>%s</p>' % _esc(to)
+        _as_label = _ask_as_label(send_as)
+        _lk += ' data-ask-to="%s" data-ask-as="%s"' % (escape(to, quote=True), escape(_as_label, quote=True))
+        recipient = '<p class="ask-to"><b>发给:</b>%s　<b>用谁的身份发:</b>%s</p>' % (_esc(to), _esc(_as_label))
     return ('\n<article class="card" data-ack="%s" data-since="%s"%s><div class="stripe s-warn"></div><div class="body">'
             '<div class="top"><div class="chips">%s<span class="chip">%s</span></div>'
             '%s<h2 class="q">%s</h2>%s</div></div></article>\n'
@@ -9399,7 +9406,7 @@ BOARD_PROSE_ARGS = {      # 会印到他板上的文字参数:参数 ⇒ argpars
 }
 BOARD_PROSE_ARGS_OK = {   # 放过的参数 ⇒ 为什么
     "ask": {"path": "板文件", "--check-only": "只校验的开关", "--card": "卡号(写前另有校验)", "--no-touch": "开关", "--do": "开关", "--not-row": "开关", "--row": "行号",
-            "--text": "认 @文件:读内容当原文(_text_at_read)", "--copy": "命令 / 链接 / 口令:放过裸路径,拒 @路径(_copy_path_problem)",
+            "--as": "发送身份只显示账号或机器人，不显示原文", "--text": "认 @文件:读内容当原文(_text_at_read)", "--copy": "命令 / 链接 / 口令:放过裸路径,拒 @路径(_copy_path_problem)",
             "--img": "本来就是本地图片路径", "--deep": "方案页网址", "--deep-q": "题号",
             "--replaces": "旧卡号，仅用于定位旧卡", "--source": "原板及卡行编号，仅用于归属",
             "--not-same": "原卡编号和放行理由，仅记查重日志",
@@ -28026,7 +28033,8 @@ def cmd_ask(a):
                                         deep=_deep, deep_why=_deep_why, deep_label=getattr(a, "deep_label", None),
                                         row=None, texts=_texts, deep_q=_dq, deep_page=_dpage if _dq else None,
                                         copies=getattr(a, "copy", None), how=getattr(a, "how", None), imgs=_imgs,
-                                        table=_answer_table_rows(_table), why_not_ai=_why_not_ai, to=_to)
+                                        table=_answer_table_rows(_table), why_not_ai=_why_not_ai, to=_to,
+                                        send_as=getattr(a, "send_as", None))
     except Exception:
         _blank_preview = None          # 预览画不出来 ⇒ 交给后面的真写路径报错,这道闸不替它下结论
     if _blank_preview is not None and _card_blank(_blank_preview):
@@ -28045,7 +28053,8 @@ def cmd_ask(a):
                           row=(str(_row).strip() if _row else None), texts=_texts,
                           deep_q=_dq, deep_page=_dpage if _dq else None, copies=getattr(a, "copy", None),
                           how=getattr(a, "how", None), imgs=_imgs, table=_answer_table_rows(_table),
-                          why_not_ai=_why_not_ai, previous_text=previous_text, to=_to)
+                          why_not_ai=_why_not_ai, previous_text=previous_text, to=_to,
+                          send_as=getattr(a, "send_as", None))
     card = _unique_card_ack(s, card)
     card_id = re.search(r'data-ack="([^"]+)"', card).group(1)
     _how_hint = _ask_how_problem(a.q, getattr(a, "how", None), _deep, getattr(a, "do", False), _texts, getattr(a, "copy", None))
@@ -44923,6 +44932,10 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         rc, out, card = _j17_ask(bd, q=question, rec=recommendation, text=[background])
         sent, sent_out, draft = _j17_ask(bd, q="这段话能发给样例组吗？", rec="照原文发",
                                           to='样例组 "A" & B', text=["asktext1204 正文"])
+        bot_sent, bot_out, bot_draft = _j17_ask(bd, q="这段通知用机器人发到样例项目群吗？", rec="照原文发",
+                                                 to="样例项目", send_as="bot", text=["asktext1204 通知正文"])
+        bot_cn_sent, bot_cn_out, bot_cn_draft = _j17_ask(bd, q="这段通知用机器人发到样例项目群吗？", rec="照原文发",
+                                                          to="样例项目", send_as="机器人", text=["asktext1204 通知正文"])
         denied, denied_out, unchanged = _j17_ask(bd, q="请把下面这段转发给样例组吗？",
                                                    text=["asktext1204 正文"])
         empty_rec, no_rec_out, no_rec = _j17_ask(bd, q=question, rec=None, text=[background])
@@ -44932,11 +44945,17 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         group = {
             "坏例是决策卡": (rc == 0 and all(word not in card for word in ("发出去", "照原文发", "请你过目的原文"))
                               and all(word in card for word in ("照建议做", "不这样做", "在补充里说", "背景", background)), out),
-            "收件人先于标题，属性转义，保留发送选项": (
+            "收件人先于标题，属性转义，保留发送选项，默认显示你的账号": (
                 sent == 0 and 'data-ask-to="样例组 &quot;A&quot; &amp; B"' in draft
-                and '<p class="ask-to"><b>发给:</b>样例组 "A" &amp; B</p><h2 class="q">' in draft
+                and 'data-ask-as="你的账号"' in draft
+                and '<p class="ask-to"><b>发给:</b>样例组 "A" &amp; B　<b>用谁的身份发:</b>你的账号</p><h2 class="q">' in draft
                 and all(word in draft for word in ("请你过目的原文", "发出去", "再改"))
                 and not _cards_with_bad_kids(draft), sent_out),
+            "显式指定机器人时显示用谁的身份发:机器人": (
+                bot_sent == 0 and 'data-ask-as="机器人"' in bot_draft
+                and '<p class="ask-to"><b>发给:</b>样例项目　<b>用谁的身份发:</b>机器人</p><h2 class="q">' in bot_draft
+                and bot_cn_sent == 0 and '<b>用谁的身份发:</b>机器人</p>' in bot_cn_draft
+                and not _cards_with_bad_kids(bot_draft), bot_out + bot_cn_out),
             "缺收件人合并报错并给完整命令": (
                 denied == "exit" and unchanged == baseline and '加 --to "<发给谁>"' in denied_out
                 and "改好的整条命令:" in denied_out and "--to '<发给谁>'" in denied_out
@@ -53106,7 +53125,9 @@ def _board_parser(parser_class=argparse.ArgumentParser):
                        help="这张卡是要他**动手**(不是要他选)⇒ 必须同时给 --steps,四行:起始界面 / 怎么做 / 等多久 / 结果怎么给我;没给就报错、不写板")
     p_ask.add_argument("--why-not-ai", help="--do 确实需要多步或两个以上复制块时，用一句话写为什么 AI 做不了（≤60 字），出在步骤前")
     p_ask.add_argument("--to", metavar="收件人",
-                       help="发消息稿卡的收件人（人名 / 群名 / 线名）。卡首行显示「发给:收件人」，没给 --opt 时带「发出去」「再改」。")
+                       help="发消息稿卡的收件人（人名 / 群名 / 线名）。卡首行显示「发给:收件人」与「用谁的身份发」，没给 --opt 时带「发出去」「再改」。")
+    p_ask.add_argument("--as", dest="send_as", default=None, metavar="身份",
+                       help="发消息稿卡(带 --to)的发送身份:默认显示「你的账号」;只有显式写 bot / 机器人 才显示「机器人」。")
     p_ask.add_argument("--text", action="append", default=[],
                        help="背景或参考原文；带 --to 时为「请你过目的原文」。可给多次，换行照留。"
                             "里面的外部网址、「今天 / 明天」不拦(那是引用);多行用 --text \"$(cat 文件)\",或 --text @文件(读文件内容,UTF-8,≤%d 字;1117 #b7d1)" % ASK_TEXT_FILE_MAX)

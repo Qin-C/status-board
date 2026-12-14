@@ -4407,7 +4407,32 @@
           all.push({ it: it, grp: inFold ? 'watch' : p[0] });   // 1207:红不再沿用分块的 nxRed(那里含「等太久」),见下面 dgRed
         });
       });
-      if (!all.length) return;
+      // ⭐⭐ 1214 今天交代的先露、当天做完的结论看得见(负责人 12-14 卡 ask-4e5bf656:「最近的进展？那肯定要放在最前面啊……
+      //   里面东西太乱太多了，而且根本看不懂……你给我16件事情，我怎么看得清楚啊？」)。
+      //   ① 今天亲口交代的(data-origin="you" 或 hisOf 认出的「你说 / 你问」,且 data-created 是今天)排在「等你」的真卡行之后、
+      //      其他红行和普通进展之前,按落行时刻新的在前(同日倒序);旧事没结论也不挤掉今天的新事。
+      //   ② 今天做完的行(data-status=done,最近一次改字在今天)也进来,标「今天做完」,下面一句只取作者写的结论(data-sum),
+      //      没写结论就只写「今天做完」,不按状态猜。今天交代的做完了照 ① 的位置排,别的排在过了预计 / 改了钟点之后。
+      //   ③ 同一件事只露一行:同一个 data-name、同一张 data-you-card、或机器写的「你已验收通过「…」那一行」指名的行,
+      //      露第一行、后面那行收进「其余」照旧能点开跳原行;不按字面相似合并(怕吞掉不同的事)。
+      //   ④ 露出件数仍是 DG_VIS(没加新上限),其余照旧收进带件数的「其余 N 件 ▸」,今天做完的在里面单列一段。
+      //   否过什么、为什么:
+      //     ⛔ 今天交代的单独再开一块 —— 首屏又多一块要读,他嫌的就是多;复用「最近的进展」这一块只改排序。
+      //     ⛔ 今天的全部露出不收 —— 一天能交代十几件,全露就是又给他 16 件;仍按 DG_VIS 露,多的写进件数。
+      //     ⛔ 按标题字面相似去重 —— 「改 A 店」「改 B 店」会被吞成一件;只认明确关联。
+      //     ⛔ 做完的行用 data-status 写「已修好」之类结论 —— 状态常不准(见 tagOf 上方),只用作者写的 data-sum。
+      var doneT = [], t0d = t0;
+      Array.prototype.forEach.call(document.querySelectorAll('div.crow[data-ack][data-status="done"]'), function (r) {
+        if (seenR && seenR.has(r)) return;
+        if (r.closest && (r.closest('.fsx-blk') || r.closest('.fsx-dg-keep'))) return;
+        var cd = r.closest && r.closest('article.card'); if (cd && inYours(cd)) return;
+        var dt = null;
+        ['data-selfclosed', 'data-accept-at', 'data-txt-at', 'data-upd'].some(function (k) { dt = stampMs(r.getAttribute(k)); return dt !== null; });   // 收口时刻:自收 / 验收先,没有才用最近一次改字
+        if (dt === null || dt < t0d || dt > cx.now + 6e4) return;
+        if (seenR) seenR.add(r);
+        doneT.push({ it: { r: r, f: rowFacts(r), title: rowTitleText(r), mv: { t: dt, src: 'txt' } }, grp: 'done', doneT: true, dt: dt });
+      });
+      if (!all.length && !doneT.length) return;
       var moved = function (x) { var mv = x.it.mv; return mv && mv.t !== null && mv.src !== 'fp0' ? mv.t : null; };
       var now = cx.now;
       // ⭐ 1207 复核四轮 ②(独立冷读:三问能答 16/28):「等你」只认「要你的」里真有一张没点的卡挂着这一行 ——
@@ -4520,6 +4545,13 @@
       }
       var hm = function (t) { var d = new Date(t); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); };
       all.forEach(function (x) { x.his = hisOf(x.it.r); x.red = dgRed(x.it); });
+      doneT.forEach(function (x) { x.his = hisOf(x.it.r); if (x.his) x.his.open = false; x.red = null; });   // 做完了就不是「说了还没结论」
+      // 1214 ①:今天亲口交代的(见 doneT 上方那段)。落行时刻取 data-created,没有退 data-fp0
+      var bornAt = function (r) { var v = stampMs(r.getAttribute('data-created')); return v === null ? stampMs(r.getAttribute('data-fp0')) : v; };
+      all.concat(doneT).forEach(function (x) {
+        var r = x.it.r, b = bornAt(r);
+        x.born = b; x.today = b !== null && b >= t0 && (r.getAttribute('data-origin') === 'you' || !!x.his);
+      });
       // ⭐ 1208 冷读:说过赶不上、新钟点还没到 ⇒ 不红,橙色标签「原定 HH:MM 已过,改到 HH:MM」(见 promiseOf 上方)
       all.forEach(function (x) { var ps = x.red || x.done ? null : promiseState(x.it.r, x.it.f); x.amber = ps && ps.kind === 'moved' ? ps.label : ''; });
       // ⭐⭐⭐ 1207 「最近的进展」改成一眼读得懂(负责人 12-07 15:2x 在示例-选品:「你这个最近的进展啊，这个也太多太多……这都什么玩意？……
@@ -4547,7 +4579,61 @@
       var take = function (x) { if (vis.length >= DG_VIS || (inVis && inVis.has(x))) return; vis.push(x); if (inVis) inVis.add(x); };
       // 1207 复核:头部写「标红的共 10 件」、列表只露 4 件红的,另 6 件折进「其余 30 件」,他找不到 ⇒ 红行全部先露(到 DG_VIS 为止),再放他说过的非红行;
       //   红行超过 DG_VIS 时头部明说「标红 N 件,这里先列 M 件」(M = 实际露出的红行数)。否过:⛔ 红行单独再给一个上限(原 RED_SHOW 4)—— 头部的数和看得见的红行对不上
-      reds.forEach(take); amber.forEach(take); his.forEach(take); calm.forEach(take); all.forEach(take);   // 最后一轮补没记过动静的,别让列表空着
+      // ⭐ 1214 ③ 同一件只露一行:键 = 同名(data-name)/ 同一张 data-you-card / 机器写的「你已验收通过「…」那一行」指名的行(见 doneT 上方)
+      var dupKeys = function (x) {
+        var r = x.it.r, ks = ['a:' + (r.getAttribute('data-ack') || '')], nm = (r.getAttribute('data-name') || '').replace(/\s+/g, ' ').trim(), yc = r.getAttribute('data-you-card') || '';
+        if (nm) ks.push('n:' + nm);
+        if (yc) ks.push('c:' + yc);
+        var res = r.querySelector('.txt .res'), m = res && /你已验收通过「([^」]{4,}?)…?」那一行/.exec(res.textContent || '');
+        if (m) {
+          var pre = m[1].replace(/…$/, '');
+          for (var i = 0; i < all.length + doneT.length; i++) {
+            var y = i < all.length ? all[i] : doneT[i - all.length];
+            if (y !== x && rowTitleText(y.it.r).replace(/^\s+/, '').indexOf(pre) === 0) { ks.push('a:' + (y.it.r.getAttribute('data-ack') || '')); break; }
+          }
+        }
+        // 12-14 派活线插话:标题里整段写着另一行唯一的、足够长(≥ NAME_MIN 字)的事名(232b 原话里的「跨线消息分三档」= 5e97 的 data-name)也算同一件。
+        //   只认整段精确出现、且全板只有一行叫这个名字;标题里同时出现两个事名 ⇒ 说不清是哪件,不并。否过:⛔ 按字面相似 / 分词重合 —— 会吞掉不同的事
+        var tt = rowTitleText(r), hit = [];
+        Object.keys(nameIdx).forEach(function (n) { if (n !== nm && Array.from(n).length >= NAME_MIN && nameIdx[n].length === 1 && nameIdx[n][0] !== x && tt.indexOf(n) >= 0) hit.push(n); });
+        if (hit.length === 1) ks.push('n:' + hit[0]);
+        return ks;
+      };
+      var NAME_MIN = 5, nameIdx = Object.create(null);   // 空原型:事名叫 constructor / __proto__ 也不撞对象自带的键
+      all.concat(doneT).forEach(function (x) { var n = (x.it.r.getAttribute('data-name') || '').replace(/\s+/g, ' ').trim(); if (n) (nameIdx[n] = nameIdx[n] || []).push(x); });
+      var keyOwner = Object.create(null);
+      //   先判是不是已露那件的另一行(露满了也判,好在事名后写「另有几行」),再看露没露满
+      take = function (x) {
+        if ((inVis && inVis.has(x)) || x.dupOf) return;
+        var ks = dupKeys(x), own = null, hitK = '';
+        for (var i = 0; i < ks.length && !own; i++) if (keyOwner[ks[i]] && keyOwner[ks[i]] !== x) { own = keyOwner[ks[i]]; hitK = ks[i]; }
+        if (own) {
+          var xn = 'n:' + (x.it.r.getAttribute('data-name') || '').replace(/\s+/g, ' ').trim();
+          if (hitK === xn && 'n:' + (own.it.r.getAttribute('data-name') || '').replace(/\s+/g, ' ').trim() !== xn) {
+            //   先露的那行只是标题里提到这个事名、这一行才真叫这个名字 ⇒ 换成这一行当代表(它有现状 / 下一步),原来那行收进「其余」
+            vis[vis.indexOf(own)] = x; if (inVis) { inVis.delete(own); inVis.add(x); }
+            x.dups = (own.dups || []).concat([own]); own.dups = null; own.dupOf = x;
+            x.dups.forEach(function (d) { d.dupOf = x; });
+            Object.keys(keyOwner).forEach(function (k) { if (keyOwner[k] === own) keyOwner[k] = x; });
+            ks.forEach(function (k) { keyOwner[k] = x; });
+            return;
+          }
+          x.dupOf = own; (own.dups = own.dups || []).push(x); return;
+        }
+        if (vis.length >= DG_VIS) return;
+        ks.forEach(function (k) { keyOwner[k] = x; });
+        vis.push(x); if (inVis) inVis.add(x);
+      };
+      //   只有露出的行占键:谁先露谁当代表,后来撞键的那行记 dupOf、留在「其余」里(点开照旧跳原行)
+      // 1214 ① 排序:等你的真卡行 → 今天亲口交代的(开着的和今天做完的,新的在前)→ 其余红行 → 改了钟点 → 今天做完的别的事 → 旧的他说的 → 最近动过的
+      var youRed = reds.filter(function (x) { return x.red.you; });
+      var todayL = all.concat(doneT).filter(function (x) { return x.today && !(x.red && x.red.you); }).sort(function (a, b) {
+        return ((a.doneT ? 1 : 0) - (b.doneT ? 1 : 0)) || ((b.his && b.his.open ? 1 : 0) - (a.his && a.his.open ? 1 : 0)) || (b.born || 0) - (a.born || 0);   // 今天没做完的在前(其中说了超过 2 小时还没结论的先,1205 规则;新的在前),今天做完的结果排在后面(12-14 派活线插话)
+      });
+      var doneO = doneT.filter(function (x) { return !x.today; }).sort(function (a, b) { return b.dt - a.dt; });
+      //   不是他今天交代的做完行只补空位(排在最后):1113 定了首屏不拿做完的挤在办的事,rotfix1205 守
+      youRed.forEach(take); todayL.forEach(take); reds.forEach(take); amber.forEach(take);
+      his.forEach(take); calm.forEach(take); all.forEach(take); doneO.forEach(take);   // 最后一轮补没记过动静的,别让列表空着
       // ⭐ 1208 冷读:过了答应时刻(别的线没做到、机器已追)不算进头部「标红」的件数,另起一句说「不用你」;只剩它时头部不写「先看」
       // ⭐ 1208 冷读(只看截图):「标红的共 N 件」把「过了预计 N 天」(球在线上、不要他动手)和「等你」合在一起数、用同一种红 ⇒ 分开数、分开颜色,
       //   照上面「过了答应时刻」的做法:等你 = 红,单独数;过了预计 = 琥珀(.fsx-dg-late / .nx-late),另起一句写明不用你动手;只剩它时整块琥珀。
@@ -4570,7 +4656,7 @@
           + (lateR.length ? '另有过了预计 ' + lateR.length + ' 件,' + lateTail + '。' : '') + (owedSay ? owedSay + '。' : '');
       } else if (lateR.length) {
         var l0 = lateR[0], m0 = rowName(l0.it.r, l0.it.title || rowTitleText(l0.it.r));
-        say = noWaitSay + '先看「' + m0 + '」:' + redSay(l0) + (lateR.length > lateVis ? '(过了预计 ' + lateR.length + ' 件,这里先列 ' + lateVis + ' 件)'
+        say = noWaitSay + '先看「' + m0 + '」:' + redSay(l0) + (lateR.length > lateVis ? (lateVis ? '(过了预计 ' + lateR.length + ' 件,这里先列 ' + lateVis + ' 件)' : '(过了预计 ' + lateR.length + ' 件,排在今天交代的后面,点「其余」看)')
           : lateR.length > 1 ? '(过了预计的共 ' + lateR.length + ' 件)' : '') + ',' + lateTail + '。' + (owedSay ? owedSay + '。' : '');
       } else if (owedSay) say = noWaitSay + owedSay + '。';
       else say = null;   // 见下面 shownLatest:列表画完再填
@@ -4612,9 +4698,9 @@
       function waitTxt(it) {   // --wait-for 里等的是什么(不带「在等」);没写、或是等日子 ⇒ ''
         var wf = (it.f.waitFor || '').trim();
         if (!wf || /^日子\s*[:：]/.test(wf)) return '';
-        var hw = noParen(humanWait(wf.replace(/^在?等(?![到了待])\s*/, '')));
+        var hw = noParen(humanWait(wf.replace(/^在?等(?![到了待])\s*/, '').replace(/(?:~|\/Users|\/private|\/var|\/tmp)\/[^\s，,。;；）)]+/g, '').trim()));   // 1214:等的是本机路径(派件目录)他看不懂,去掉
         //   等自己的子线 / Codex 而话里没写「AI 帮手」⇒ 补一句是 AI 帮手在做(1207 复核 ② 三轮:话里已有就不叠)
-        if (isAiWho('', wf) && !/AI 帮手/.test(hw)) hw = 'AI 帮手在做:' + hw;
+        if (isAiWho('', wf) && !/AI 帮手/.test(hw)) hw = hw ? 'AI 帮手在做:' + hw : 'AI 帮手在做';
         return padMD(hw);
       }
       // ⭐⭐ 1207 复核四轮 ①(独立冷读:三问能答 16/28,标签推错是主因):事名前的标签只留推得准的四种,全从行上的真字段来 ——
@@ -4636,6 +4722,7 @@
       }
       function tagOf(x) {
         var it = x.it, wt, dp, m;
+        if (x.doneT) return { tag: '今天做完', wait: '', done: 1 };   // 1214 ②
         if (x.done) return { tag: '', wait: '' };
         if (x.red && x.red.unsettledDrop) return { tag: '已收掉', wait: '' };
         if (x.red && x.red.you) return { tag: '等你', wait: x.red.label };
@@ -4645,7 +4732,7 @@
         if (x.amber) return { tag: x.amber, wait: dp ? dp.full : wt ? cjkJoin('在等', wt) : '', wf: dp ? '' : wt, amber: 1 };   // 1208 改了钟点、新钟点没到
         if (dp) return { tag: dp.tag, wait: dp.why };
         if (!wt) return { tag: '', wait: '' };
-        if (Array.from(wt).length <= 8) return { tag: cjkJoin('等', wt), wait: '' };
+        if (Array.from(wt).length <= 8) return { tag: /^AI 帮手/.test(wt) ? wt : cjkJoin('等', wt), wait: '' };
         //   「同事：货损流程图和看板方案」⇒ 标签「等同事」、尾巴「货损流程图和看板方案」;冒号前是钟点(「16:37 …」)不拆
         if ((m = /^([^:：\s]{0,7}[^\d:：\s])\s*[:：]\s*(\S[\s\S]*)$/.exec(wt)) && !/AI 帮手/.test(m[1])) return { tag: cjkJoin('等', m[1]), wait: m[2], wf: wt };
         return { tag: '在等', wait: wt, wf: wt };
@@ -4669,6 +4756,9 @@
           .replace(/^按?(?:你|负责人)\s*(?:\d{2}-\d{2}\s*)?(?:\d{1,2}:\d[\dx]\s*)?(?:问|说|定|交代)的?「[^」]{0,60}」\s*[，,]\s*/, '')   // 「(按)你 12-02 问的「…」，」是复述他的话,不是结论(board.py _row_now_shown 同一条)
           .replace(/\s+/g, ' ').trim();
         if (!s) return '';
+        return fitGist(s);
+      }
+      function fitGist(s) {   // 1214:收短那段抽出来,做完的结论(doneGist)走同一套
         var len = function (x) { return Array.from(x).length; };
         if (len(s) <= DG_NOW_MAX) return s;
         var first = (sentences(s)[0] || '').replace(/[。；;！!？?\s]+$/, '');
@@ -4774,12 +4864,27 @@
         }
         return got;
       }
+      // 12-14 派活线插话:首屏一句里不出本机路径和提交号(他看不懂);括号里只剩标点的一并去掉。只改显示,行上原文不动
+      function scrubIds(s) {
+        if (!s) return s;
+        return String(s).replace(/(?:~|\/Users|\/private|\/var|\/tmp)\/[^\s，,。;；）)]+/g, '')
+          .replace(/(^|[^0-9A-Za-z])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9A-Za-z])(?:\s*在远端)?/g, '$1')
+          .replace(/[（(]\s*[、,，;；\s]*/g, function (m) { return m.charAt(0); }).replace(/[、,，;；\s]*[）)]/g, function (m) { return m.charAt(m.length - 1); })
+          .replace(/[（(]\s*[）)]/g, '').replace(/\s{2,}/g, ' ').replace(/^[\s、,，;；·]+|[\s、,，;；·]+$/g, '').trim();
+      }
       function nowLine(x, S) {   // 一句结论 · 标签没说完的那段;没有结论 ⇒ 只出那段(见上面 1207 readable)
-        var it = x.it, mine = !!(x.red && x.red.you), d = el('span', 'fsx-dg-now'), g = dedupeGist(padMD(dgGist(it)));
+        var it = x.it, mine = !!(x.red && x.red.you), d = el('span', 'fsx-dg-now'), g = dedupeGist(padMD(x.doneT ? doneGist(it.r) : dgGist(it)));
         if (!mine && youNow(g)) g = '';
-        var w = g ? S.wait : stateOf(it, S, mine), parts = [];
+        if (/^(?:你(?:说|问)\s*·\s*\d{1,2}:\d{2}\s*·\s*)?你的原话\s*[:：]/.test(g)) g = '';   // 1214:「你的原话:「…」」是把他的话再贴一遍,不是进展
+        var w = x.doneT ? '' : g ? S.wait : stateOf(it, S, mine), parts = [];
+        // 1214:有结论、标签又没说在等谁 / 哪天再看 ⇒ 补上「下一步 / 预计哪天」,他知道下次什么时候有结果、在等谁;只用行上写的下一步和预计日,不编
+        if (g && !w && !S.tag && !x.doneT && x.today && it.f.open && !/今天|明天|\d{2}-\d{2}/.test(g)) {
+          var nt = stateOf(it, S, mine);
+          if (nt) { nt = relDays(nt); if (it.f.eta !== null && !/\d{2}-\d{2}|今天|明天/.test(nt)) nt += ' · 预计' + relDays(fmtMD(it.f.eta)); w = trimDup(g, nt); }
+        }
         if (g && w && w === S.wait && !mine) { var w2 = trimDup(g, w); if (w2 !== w) { w = w2; S = { tag: S.tag, wait: S.wait }; } }   // 改过的不参加「同上」
         x.shownG = g;
+        g = scrubIds(g); w = scrubIds(w);
         if (g) parts.push(document.createTextNode(g));
         if (w) {
           var ws = el('span', 'fsx-dg-wait'), dm = /^(\d{2}-\d{2}) /.exec(w);   // 「12-09 再看」的日子不在「12-」处折行(460 宽实拍折过)
@@ -4789,6 +4894,24 @@
         }
         parts.forEach(function (p, i) { if (i) d.appendChild(document.createTextNode(' · ')); d.appendChild(p); });
         return d;
+      }
+      // 1214 ② 做完的行那一句:只取作者写的 data-sum,去掉他看不懂的派件编号 / 提交号 /「已回执 X」;没写就空(标签已说今天做完)
+      function doneGist(r) {
+        var s0 = String(r.getAttribute('data-sum') || '').trim();
+        if (/^验收通过\s*[:：]/.test(s0)) return r.getAttribute('data-accept-at') || /验收通过/.test(r.textContent || '') ? '你已验收通过' : '';   // 机器照标题拼的「验收通过: 12 14 …」不是结论
+        if (/^(?:\d{2}-\d{2}\s*)?看过了回答\s*[:：]/.test(s0)) return '你已看过回答';   // 同上:「12-14看过了回答: 你 12 14 11 2x 说 …」是把标题再贴一遍
+        var s = s0.replace(/\s*#(?=[0-9]*[a-f])[0-9a-f]{4}(?![0-9A-Za-z])/g, '')
+          .replace(/[;；,，]?\s*已回执[^;；,，。]*/g, '')
+          .replace(/[（(]?\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b[)）]?(?:\s*在远端)?/g, '')
+          .replace(/\s+/g, ' ').replace(/^[\s,，;；:：]+|[\s,，;；:：。]+$/g, '').trim();
+        if (!s) return '';
+        return fitGist(s);
+      }
+      function relDays(s) {   // 今天 / 明天的 MM-DD 写成字(同 dayParts)
+        return String(s || '').replace(/(^|[^\d])(\d{1,2})-(\d{1,2})(?![\d:])/g, function (all, p, mm, dd) {
+          var t = mdDate(mm, dd, 'near'), k = t === null ? null : Math.round((t - t0) / DAY_MS);
+          return k === 0 ? p + '今天' : k === 1 ? p + '明天' : all;
+        }).replace(/(今天|明天) (?=[\u4e00-\u9fff])/g, '$1').replace(/([\u4e00-\u9fff]) (今天|明天)/g, '$1$2');
       }
       function dgRow(x) {
         var it = x.it, r = it.r, h = x.his, full = it.title || rowTitleText(r), tg = null;
@@ -4804,6 +4927,7 @@
           tg = el('span', 'nx-tag fsx-dg-st', S.tag);
           if (x.red) tg.classList.add(x.red.you || x.red.promise ? 'nx-red' : 'nx-late');
           if (S.amber) tg.classList.add('nx-amber');
+          if (S.done) tg.classList.add('nx-done');
           t.appendChild(tg);
         }
         t.appendChild(document.createTextNode(rowName(r, full)));
@@ -4818,6 +4942,8 @@
         var src = srcOf(r);
         x.shownW = src === '你问' ? (h && h.md) || '' : src;   // 日期统一 MM-DD;今天问的也写日期,不写钟点
         if (x.shownW) t.appendChild(el('span', 'fsx-dg-when', x.shownW));
+        if (x.dups && x.dups.length) { var du = el('span', 'fsx-dg-dup', '同一件另有 ' + x.dups.length + ' 行'); du.title = '另外那几行在下面「其余」里,点开可跳到原行'; t.appendChild(du); }   // 1214 ③
+        if (x.doneT) a.classList.add('fsx-dg-done');
         a.appendChild(t); a.appendChild(nowLine(x, S));
         deidNode(a); a.fsIt = it; a.nxRed = !!x.red;
         return a;
@@ -4880,8 +5006,8 @@
       }
       blk.appendChild(list);
       // ④ 其余只有一层:按原来的分块分段列出,点开一次全露;做完待验收 / 已搁置的排最后
-      var restX = all.filter(function (x) { return inVis ? !inVis.has(x) : vis.indexOf(x) < 0; });
-      var GRP = [['wait', '卡着的'], ['external', '在等别人'], ['doing', '在推进'], ['watch', '定了日子、到点再看'], ['', '其他']];
+      var restX = all.concat(doneT.filter(function (x) { return x.dupOf; })).filter(function (x) { return inVis ? !inVis.has(x) : vis.indexOf(x) < 0; });   // 1214:做完的只把首屏那件的另一行收进「其余」(保留能跳原行),其余做完的留在台账 —— 12-14 派活线插话:已结和历史别全塞进其余(改前 18 件,全塞进去变 70 件)
+      var GRP = [['wait', '卡着的'], ['external', '在等别人'], ['doing', '在推进'], ['watch', '定了日子、到点再看'], ['done', '今天做完'], ['', '其他']];
       var knownGroups = GRP.map(function (g) { return g[0]; });
       var rest = el('div', 'fsx-dg-rest'), rh = el('button', 'fsx-dg-rest-h'), rl = el('div', 'fsx-dg-rest-l'), rb = el('section', 'fsx-blk fsx-teal fsx-dg-restblk');
       rh.type = 'button';
