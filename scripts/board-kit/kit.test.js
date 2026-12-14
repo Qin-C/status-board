@@ -4986,3 +4986,203 @@ test('orphan-guard 1215: 点记下后收卡零误报，未交长文保留中性�
   assert.ok(res.vals.some(v => v.includes('30天前未送出的长文仍应保留')), '30天前草稿正文完整可查');
   assert.deepEqual(errors, []);
 });
+
+
+test('other31 1214 普通卡未选直接输入自动选「其他(我自己写)」：IME/粘贴/空白不选/清空复原/已选不抢/续写刷新撤回失败重试/验收与放弃卡语义保留', { timeout: 60000 }, async (t) => {
+  let playwright;
+  try { playwright = require('playwright'); } catch { t.skip('安装 Playwright 后运行浏览器用例'); return; }
+  const http = require('node:http');
+  const kitJs = fs.readFileSync(path.join(__dirname, 'kit.js'), 'utf8');
+  const kitCss = fs.readFileSync(path.join(__dirname, 'kit.css'), 'utf8');
+
+  const cardsHtml = [
+    `<article class="card" data-ack="ask-ao1" data-since="2026-12-15T00:01:00+08:00"><div class="stripe s-you"></div><div class="body"><div class="top"><div class="chips"><span class="chip">要你拍</span></div><h2 class="q">普通决策卡1：直接输入自动选其他</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><div class="opts"><div class="opt pick" data-val="方案A"><b>方案A</b></div><div class="opt" data-val="方案B"><b>方案B</b></div></div></span></div></div></div></article>`,
+    `<article class="card" data-ack="ask-ao2" data-since="2026-12-15T00:02:00+08:00"><div class="stripe s-you"></div><div class="body"><div class="top"><div class="chips"><span class="chip">要你拍</span></div><h2 class="q">普通决策卡2：手点其他与已选不抢</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><div class="opts"><div class="opt pick" data-val="同意"><b>同意</b></div><div class="opt" data-val="再改"><b>再改</b></div></div></span></div></div></div></article>`,
+    `<article class="card" data-ack="ask-ao-send" data-ask-to="运营同事" data-since="2026-12-15T00:03:00+08:00"><div class="stripe s-you"></div><div class="body"><div class="top"><div class="chips"><span class="chip">发消息</span></div><h2 class="q">对外发消息卡：绝不自动批准发出去</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><div class="opts"><div class="opt pick" data-val="发出去"><b>发出去</b></div><div class="opt" data-val="再改"><b>再改</b></div></div></span></div></div></div></article>`,
+    `<article class="card" data-ack="ask-ao-acc" data-accept="1" data-done-state="done" data-since="2026-12-15T00:04:00+08:00"><div class="stripe s-ok"></div><div class="body"><div class="top"><div class="chips"><span class="chip">验收</span></div><h2 class="q">验收卡：直接输入仍记成不通过</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><div class="opts"><div class="opt pick" data-val="通过"><b>通过</b></div><div class="opt" data-val="不通过"><b>不通过</b></div></div></span></div></div></div></article>`,
+    `<article class="card" data-ack="ask-ao-drop" data-accept="1" data-drop="1" data-done-state="done" data-since="2026-12-15T00:05:00+08:00"><div class="stripe s-warn"></div><div class="body"><div class="top"><div class="chips"><span class="chip">建议不做</span></div><h2 class="q">放弃卡：直接输入仍记成接着做</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><div class="opts"><div class="opt pick" data-val="同意不做"><b>同意不做</b></div><div class="opt" data-val="接着做"><b>接着做</b></div></div></span></div></div></div></article>`,
+  ].join('\n');
+
+  let gen = '1797260000';
+  const makePage = () => `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>自动选其他测试</title>
+<style>${kitCss}</style></head><body><div class="wrap">
+<header class="head"><div class="eyebrow">状态板线 · 第 v1 棒</div><h1>自动选其他测试</h1><div id="freshness" data-gen="${gen}"><span id="age"></span></div></header>
+<div class="northstar"><b>目标</b> 自动选其他回归</div>
+<div class="zone" id="zone-要你的"><h2>要你的</h2><span class="n">5 件</span></div>
+${cardsHtml}
+<div class="zone" id="zone-你交代的"><h2>你交代的</h2><span class="n">0 件</span></div>
+</div><script data-board-kit="ao1">${kitJs}</script></body></html>`;
+
+  const answersStore = {};
+  const postLog = [];
+  let failNextPost = false;
+  const srv = http.createServer((req, res) => {
+    const u = req.url.split('?')[0];
+    if (u === '/board.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(makePage());
+      return;
+    }
+    if (u === '/_answers') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ answers: answersStore }));
+      return;
+    }
+    if (u === '/_answer' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        const j = JSON.parse(body || '{}');
+        postLog.push(j);
+        if (failNextPost) {
+          failNextPost = false;
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false }));
+          return;
+        }
+        if (Array.isArray(j.submit)) {
+          const now = new Date().toISOString();
+          for (const id of j.submit) {
+            if (answersStore[id]) answersStore[id].sub = now;
+          }
+        } else if (j.clear && j.id) {
+          delete answersStore[j.id];
+        } else if (j.id) {
+          const cur = answersStore[j.id] || {};
+          answersStore[j.id] = {
+            ...cur,
+            q: j.q || cur.q || '',
+            choice: j.choice ?? '',
+            note: j.note ?? '',
+            ts: j.ts || new Date().toISOString(),
+            ...(j.sub ? { sub: j.sub } : {}),
+            ...(j.keep ? { keep: j.keep } : {}),
+          };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, answers: answersStore }));
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const port = srv.address().port;
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+
+  await page.goto(`http://127.0.0.1:${port}/board.html`);
+  await page.waitForSelector('article.card[data-ack="ask-ao1"] textarea.ans-note');
+
+  const c1 = page.locator('article.card[data-ack="ask-ao1"]');
+  const n1 = c1.locator('textarea.ans-note');
+  const other1 = c1.locator('.opt.ans-other');
+  const save1 = c1.locator('button.ans-save');
+
+  // 1) 空白不选
+  await n1.fill('   \n\t  ');
+  assert.equal(await other1.getAttribute('aria-checked'), 'false', '纯空白绝不选中其他');
+  assert.equal(await other1.evaluate(el => el.classList.contains('ans-on')), false);
+
+  // 2) 非空输入（直接输入）立即选中「其他(我自己写)」
+  await n1.fill('直接写我的处理方式');
+  assert.equal(await other1.getAttribute('aria-checked'), 'true');
+  assert.equal(await other1.evaluate(el => el.classList.contains('ans-on')), true);
+  assert.equal(await c1.locator('textarea').count(), 1, '仍保持单框');
+
+  // 3) 清空自动选项复原
+  await n1.fill('');
+  assert.equal(await other1.getAttribute('aria-checked'), 'false', '清空自动选项必须复原');
+  assert.equal(await other1.evaluate(el => el.classList.contains('ans-on')), false);
+
+  // 4) 中文输入法 compositionend 与粘贴立即选中「其他」
+  await n1.evaluate(el => {
+    el.value = '中文输入法上屏内容';
+    el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '中文输入法上屏内容' }));
+  });
+  assert.equal(await other1.getAttribute('aria-checked'), 'true', 'IME compositionend 立即选中其他');
+  await n1.fill('');
+  assert.equal(await other1.getAttribute('aria-checked'), 'false', 'IME 清空复原');
+  await n1.evaluate(el => {
+    el.value = '粘贴进来的说明';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  assert.equal(await other1.getAttribute('aria-checked'), 'true', '粘贴触发 input 立即选中其他');
+
+  // 5) 失败重试不丢：强制首次 POST 失败，再点记下成功，再交给这条线
+  failNextPost = true;
+  await save1.click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"] .ans-hint')?.classList.contains('ans-fail'));
+  assert.equal(await n1.inputValue(), '粘贴进来的说明', '保存失败后文字不丢');
+  assert.equal(await other1.getAttribute('aria-checked'), 'true', '保存失败后其他高亮不丢');
+
+  await save1.click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"] .ans-hint')?.textContent?.includes('已记下'));
+  assert.equal(answersStore['ask-ao1'].choice, '', '与手点其他提交语义一致：choice 为空串');
+  assert.equal(answersStore['ask-ao1'].note, '粘贴进来的说明');
+
+  // 6) 续写修改 + 交给这条线 + 整页刷新不丢 + 撤回
+  await n1.fill('粘贴进来的说明\n续写第二段');
+  await save1.click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"] .ans-hint')?.textContent?.includes('已记下'));
+  await page.locator('button.ans-subfab').click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"]')?.classList.contains('ans-done'));
+  assert.equal(answersStore['ask-ao1'].choice, '');
+  assert.equal(answersStore['ask-ao1'].note, '粘贴进来的说明\n续写第二段');
+  assert.ok(answersStore['ask-ao1'].sub, '交给这条线带 sub');
+
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"]')?.classList.contains('ans-done'));
+  assert.equal(await other1.getAttribute('aria-checked'), 'true', '刷新后其他高亮保留');
+  assert.equal(await n1.inputValue(), '粘贴进来的说明\n续写第二段', '刷新后正文保留');
+
+  await c1.locator('button.ans-undo').click();
+  await page.waitForFunction(() => !document.querySelector('article.card[data-ack="ask-ao1"]')?.classList.contains('ans-done'));
+  assert.equal(answersStore['ask-ao1'], undefined, '撤回清空服务端记录');
+
+  // 7) 手点其他后清空不取消；明确已选不抢
+  const c2 = page.locator('article.card[data-ack="ask-ao2"]');
+  const n2 = c2.locator('textarea.ans-note');
+  const other2 = c2.locator('.opt.ans-other');
+  const optAgree = c2.locator('.opt.ans-opt', { hasText: '同意' });
+  await other2.click();
+  assert.equal(await other2.getAttribute('aria-checked'), 'true');
+  await n2.fill('手点其他后写字');
+  await n2.fill('');
+  assert.equal(await other2.getAttribute('aria-checked'), 'true', '手点其他后清空不取消');
+
+  await optAgree.click();
+  await n2.fill('同意并补充一点细节');
+  assert.equal(await optAgree.getAttribute('aria-checked'), 'true', '明确已选不抢');
+  assert.equal(await other2.getAttribute('aria-checked'), 'false');
+
+  // 8) 发消息卡直接输入「发吧」只选其他、不自动批准发出去，且触发防误发提醒
+  const cSend = page.locator('article.card[data-ack="ask-ao-send"]');
+  await cSend.locator('textarea.ans-note').fill('发吧');
+  assert.equal(await cSend.locator('.opt.ans-other').getAttribute('aria-checked'), 'true');
+  assert.equal(await cSend.locator('.opt.ans-opt', { hasText: '发出去' }).getAttribute('aria-checked'), 'false');
+  await cSend.locator('button.ans-save').click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao-send"] .ans-hint')?.textContent?.includes('选的是「其他」'));
+  assert.equal(answersStore['ask-ao-send'].choice, '', '发消息卡绝不自动选成发出去');
+  assert.equal(answersStore['ask-ao-send'].sub, undefined, '普通卡绝不自动发送提交');
+
+  // 9) 保留验收卡不通过与放弃卡接着做等既有特殊语义
+  const cAcc = page.locator('article.card[data-ack="ask-ao-acc"]');
+  await cAcc.locator('textarea.ans-note').fill('样式还要再调');
+  assert.equal(await cAcc.locator('.opt.ans-opt', { hasText: '不通过' }).getAttribute('aria-checked'), 'true');
+  assert.equal(await cAcc.locator('.opt.ans-other').getAttribute('aria-checked'), 'false');
+
+  const cDrop = page.locator('article.card[data-ack="ask-ao-drop"]');
+  await cDrop.locator('textarea.ans-note').fill('这个不能停，继续做');
+  assert.equal(await cDrop.locator('.opt.ans-opt', { hasText: '接着做' }).getAttribute('aria-checked'), 'true');
+  assert.equal(await cDrop.locator('.opt.ans-other').getAttribute('aria-checked'), 'false');
+
+  assert.deepEqual(errors, []);
+});

@@ -50,6 +50,10 @@ import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # 0928 cc控制报:别处 import 本文件要先设 PYTHONPATH,否则找不到 board_paths
 import board_paths as BP        # 落点表(缺省 = 本机现状);为 skill 化而抽出,见 board_paths.py
+try:
+    import board_reask_check as _REASK_CHK  # #6a38 同交付已答查重提示（仅提示不阻断）
+except ImportError:
+    _REASK_CHK = None
 import secret_redact as _SR     # 1113:凭据打码用全机共用的一份(正则与豁免只在 secret_redact.py 改,归 AI Harness;skill 包里一起带)
 import board_answer_search as BAS   # 1214 #c01a:历史回答结构化存储与跨状态全文检索独立模块
 # 依据: 负责人 11-13 14:40 卡 ask-1845f4d9 定机器直接收、不叫醒;BP._load 只读取 DEFAULTS 中登记的键。
@@ -4041,6 +4045,9 @@ def cmd_recheck(a):
             print("📌 板顶要核 · %s · %d 件(他开板第一眼看的)" % (os.path.basename(p), len(hd)))
             for h in hd:
                 print("  · %s" % h["text"])
+        if _REASK_CHK is not None and not a.quiet:
+            for _rl in _REASK_CHK.format_handoff_reask_hint(p, BP.state("board-server", "answers")):
+                print(_rl)
         if not rows:
             if hd:
                 shown += 1
@@ -6830,8 +6837,294 @@ def _record_write_skip(path, sess):
     return bool(_ONEOFF_TITLE_RE.match(title)) and not _ONEOFF_BOARD_RE.match(os.path.basename(str(path)))
 
 
-def _write_claim_conflict(records, board, sid):
-    """从登记表找本会话已有的板和目标板最后一位有会话 ID 的登记者。"""
+_CLAIM_EXPLICIT_ALIASES = (
+    ("运维", "示例-运维", ("AI平台-运维", "ops-repo")),
+)
+_CLAIM_VER_TAIL_RE = re.compile(r"\s*v[0-9]+(?:\.[0-9]+)*$", re.I)
+
+
+def _claim_strip_line(title):
+    """剥掉标题末尾的 `vX.Y` 和成对括号，对齐 line-alias.js:lineOf。"""
+    line = str(title or "").strip()
+    pairs = {"(": ")", "（": "）"}
+    while line:
+        m = _CLAIM_VER_TAIL_RE.search(line)
+        if m:
+            line = line[:m.start()].rstrip()
+            continue
+        if line[-1] not in (")", "）"):
+            break
+        closers = []
+        i = len(line)
+        while i > 0:
+            i -= 1
+            ch = line[i]
+            if ch in (")", "）"):
+                closers.append(ch)
+            elif ch in pairs:
+                if not closers or pairs[ch] != closers[-1]:
+                    break
+                closers.pop()
+                if not closers:
+                    break
+        if closers:
+            break
+        line = line[:i].rstrip()
+    return line
+
+
+def _claim_norm_line(name):
+    s = _claim_strip_line(name)
+    s = s.replace("\u3000", " ").replace("（", "(").replace("）", ")")
+    s = re.sub(r"\s+", " ", s)
+    s = re.sub(r"\s*\(\s*", "(", s)
+    s = re.sub(r"\s*\)", ")", s)
+    return s.strip().lower()
+
+
+def _claim_alias_maps():
+    """仅精确归一化完整线名的明确别名表（内置对齐 line-alias.js，有 line-routing.md 时补充读取）。"""
+    aliases, by_target, never = {}, {}, {}
+    entries = list(_CLAIM_EXPLICIT_ALIASES)
+    routing = os.path.join(os.path.expanduser("~"), ".claude", "reference", "rules-ondemand", "line-routing.md")
+    if os.path.isfile(routing):
+        try:
+            txt = open(routing, encoding="utf-8", errors="replace").read()
+            for m in re.finditer(r"`([^`]+)`\s*→\s*`([^`]+)`(?:（([^）]*)）|\(([^)]*)\))?", txt):
+                al, tgt = m.group(1).strip(), m.group(2).strip()
+                note = (m.group(3) or m.group(4) or "").strip()
+                nm = []
+                nm_m = re.search(r"绝不匹配\s*([^；;。]+)", note)
+                if nm_m:
+                    nm = [x.strip(" `、,，") for x in re.split(r"[、,，/]+", nm_m.group(1)) if x.strip(" `、,，")]
+                entries.append((al, tgt, tuple(nm)))
+        except OSError:
+            pass
+    for al, tgt, nm_list in entries:
+        na, nt = _claim_norm_line(al), _claim_norm_line(tgt)
+        if not na or not nt or na == nt or na in aliases:
+            continue
+        aliases[na] = tgt
+        by_target.setdefault(nt, []).append(al)
+        for nm in nm_list:
+            nn = _claim_norm_line(nm)
+            if nn:
+                never.setdefault(nn, set()).add(nt)
+    return aliases, by_target, never
+
+
+def _claim_canonical_line(name):
+    base = _claim_strip_line(name)
+    if not base:
+        return "", []
+    norm = _claim_norm_line(base)
+    aliases, by_target, never = _claim_alias_maps()
+    tgt = aliases.get(norm)
+    if tgt and _claim_norm_line(tgt) in never.get(norm, set()):
+        tgt = None
+    canon = tgt or base
+    cn = _claim_norm_line(canon)
+    equivs = [canon]
+    for al in by_target.get(cn, []):
+        if al not in equivs:
+            equivs.append(al)
+    if base not in equivs:
+        equivs.append(base)
+    return canon, equivs
+
+
+def _codex_db_path(db_path=None):
+    explicit_db = str(db_path or os.environ.get("LINE_REGISTRY_CODEX_DB", "")).strip()
+    if explicit_db:
+        return explicit_db
+    explicit_home = os.environ.get("CODEX_HOME", "").strip()
+    if explicit_home:
+        return os.path.join(explicit_home, "state_5.sqlite")
+    if os.environ.get("BOARD_SELFTEST") or os.environ.get("INBOX_REGISTRY"):
+        return None
+    return os.path.join(os.path.expanduser("~"), ".codex", "state_5.sqlite")
+
+
+def _codex_threads_read(db_path=None):
+    """只读查询 Codex state_5.sqlite 的 threads 表（独立真实会话来源，不依赖 writes.jsonl）。"""
+    path = _codex_db_path(db_path)
+    if not path or not os.path.isfile(path):
+        return []
+    import sqlite3
+    from urllib.parse import quote
+    uri = "file:%s?mode=ro" % quote(os.path.abspath(path), safe="/")
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)").fetchall()}
+        if "id" not in cols:
+            return []
+        sel = [
+            "id",
+            "name" if "name" in cols else "NULL AS name",
+            "title" if "title" in cols else "'' AS title",
+            "source" if "source" in cols else "'' AS source",
+            "archived" if "archived" in cols else "0 AS archived",
+            "attached_thread_parent_id" if "attached_thread_parent_id" in cols else "NULL AS attached_thread_parent_id",
+        ]
+        out = []
+        for tid, name, title, source, archived, parent in conn.execute("SELECT %s FROM threads" % ", ".join(sel)):
+            if parent:
+                continue
+            if str(source or "").startswith('{"subagent"'):
+                continue
+            tid_s = str(tid or "").strip()
+            if not tid_s:
+                continue
+            disp = str(name or "").strip() or str(title or "").splitlines()[0].strip() if (name or title) else ""
+            if not disp:
+                continue
+            out.append({"id": tid_s, "title": disp, "archived": bool(archived)})
+        return out
+    except (OSError, sqlite3.Error):
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _head_sessions_path():
+    f = BP.state("board-server", "head-sessions.json")
+    if os.path.basename(str(f)) != "head-sessions.json":
+        f = os.path.join(os.path.dirname(str(f)), "head-sessions.json")
+    return f
+
+
+def _claim_active_peers(canon, sess):
+    """收集同规范线的未归档活跃会话（Claude 注册表 + Codex SQLite），用于双活不猜判定。"""
+    cn = _claim_norm_line(canon)
+    peers = {}
+
+    def _add(peer_id, title, engine):
+        if not peer_id or not title:
+            return
+        if _ONEOFF_TITLE_RE.match(title.strip()):
+            return
+        c, _ = _claim_canonical_line(title)
+        if _claim_norm_line(c) != cn:
+            return
+        m = _TITLE_VER_RE.search(title.strip())
+        ver = m.group(1).lower() if m else ""
+        peers[peer_id] = {"id": peer_id, "title": title.strip(), "ver": ver, "engine": engine}
+
+    if sess and sess.get("title"):
+        my_id = str(sess.get("cli_sid") or sess.get("sid") or "").strip()
+        _add(my_id, sess["title"], sess.get("engine") or "self")
+    try:
+        for s in _registry_sessions(reg_root=BP.claude_sessions_root(), include_archived=False):
+            if not isinstance(s, dict) or s.get("isArchived"):
+                continue
+            pid = str(s.get("cliSessionId") or s.get("sessionId") or "").strip()
+            _add(pid, str(s.get("title") or ""), "claude")
+    except Exception:
+        pass
+    for row in _codex_threads_read():
+        if row.get("archived"):
+            continue
+        _add(row["id"], row["title"], "codex")
+    return list(peers.values())
+
+
+def _verify_board_claim(path, sid, sess, owner):
+    """用独立非循环证据核验本会话是否有权认领 path（绝不读 writes.jsonl / launch-sessions.json）。
+
+    返回 (status, reason):
+      - 'verified': 真实会话身份 + 独立板映射 + 接班/板头证据确认（或单活新板）
+      - 'foreign': 真实会话归属线与该板明确不匹配
+      - 'ambiguous': 同线双活未签收、板头棒次/盖戳冲突，或旧棒/未签收新棒试图覆盖已有主人
+      - 'unknown': 无法核实会话真实身份（如无注册表/伪造 ID/测试 mock 空身份）
+    """
+    if not isinstance(sess, dict) or sess.get("state") not in ("ok", "nover"):
+        return ("unknown", "no-verified-session")
+    base = str(sess.get("base") or "").strip()
+    if not base:
+        return ("unknown", "no-base")
+    engine = sess.get("engine")
+    if engine == "claude" and sess.get("cli_sid") and sess["cli_sid"] != sid:
+        return ("unknown", "sid-mismatch")
+    if engine == "codex" and sess.get("sid") and sess["sid"] != sid:
+        return ("unknown", "sid-mismatch")
+
+    fn = os.path.basename(str(path))
+    stem = fn[:-len(".html")] if fn.endswith(".html") else fn
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        text = ""
+    tm = re.search(r"<title>(.*?)</title>", text, re.S)
+    btitle = re.sub(r"\s*状态板\s*$", "", tm.group(1).strip()) if tm else ""
+
+    canon, equivs = _claim_canonical_line(base)
+    equiv_norms = {_claim_norm_line(x) for x in equivs if x}
+    direct_match = (_claim_norm_line(stem) in equiv_norms) or bool(btitle and _claim_norm_line(btitle) in equiv_norms)
+
+    learned = _launch_json_load(_launch_titles_path())
+    mapped_boards = set()
+    caller_oneoff = bool(_ONEOFF_TITLE_RE.match(str(sess.get("title") or "").strip()))
+    for k, v in (learned.items() if isinstance(learned, dict) else ()):
+        if not isinstance(v, str) or not v.strip():
+            continue
+        if not caller_oneoff and _ONEOFF_TITLE_RE.match(str(k).strip()):
+            continue
+        kc, _ = _claim_canonical_line(k)
+        if _claim_norm_line(k) in equiv_norms or _claim_norm_line(kc) in equiv_norms:
+            mapped_boards.add(os.path.basename(v.strip()))
+    mapped_to_this = fn in mapped_boards
+    mapped_to_other = bool(mapped_boards and not mapped_to_this)
+
+    if not (direct_match or mapped_to_this):
+        return ("foreign", "board-mismatch")
+    if mapped_to_other and not direct_match:
+        return ("foreign", "mapped-other-board")
+
+    stamp = str(_head_stamp(text) or "").strip().lower()
+    baton = str(_board_baton(text) or "").strip().lower()
+    if stamp and baton and stamp != baton:
+        return ("ambiguous", "stale-board-header")
+
+    my_ver = str(sess.get("ver") or "").strip().lower()
+    peers = _claim_active_peers(canon, sess)
+    dual_active = len(peers) >= 2
+    same_ver_peers = [p for p in peers if my_ver and p.get("ver") == my_ver]
+
+    confirmed = False
+    # 1. head-sessions.json（由 board.py head / boards-server.py 写入）唯一匹配本会话且与板头一致
+    hs = _launch_json_load(_head_sessions_path())
+    rec = hs.get(fn) if isinstance(hs, dict) else None
+    if isinstance(rec, dict) and my_ver:
+        rec_baton = str(rec.get("baton") or "").strip().lower()
+        rec_title = str(rec.get("title") or "").strip()
+        rec_mark = str(rec.get("mark") or "").strip()
+        rec_sid = str(rec.get("sessionId") or "").strip()
+        my_mark = _pane_mark(sid)
+        id_hit = bool((rec_sid and rec_sid == sid) or (rec_mark and my_mark and rec_mark == my_mark) or (rec_title and _claim_norm_line(rec_title) in equiv_norms and (not rec_baton or rec_baton == my_ver)))
+        baton_ok = (not rec_baton or rec_baton == my_ver) and (not stamp or stamp == my_ver) and (not baton or baton == my_ver)
+        if id_hit and baton_ok and len(same_ver_peers) <= 1:
+            confirmed = True
+    # 2. 原板头 data-head-ok 接班戳与棒次一致，且在活跃会话中唯一匹配本会话版本
+    if not confirmed and stamp and my_ver and stamp == my_ver and (not baton or baton == stamp):
+        if len(same_ver_peers) == 1:
+            confirmed = True
+
+    if confirmed:
+        return ("verified", "confirmed-handoff")
+    if dual_active:
+        return ("ambiguous", "dual-active-unconfirmed")
+    if owner is not None and owner != sid:
+        return ("ambiguous", "handoff-unconfirmed")
+    return ("verified", "single-active-match")
+
+
+def _write_claim_state(records, board, sid):
+    """从登记表找本会话是否已有登记以及目标板最后一位有会话 ID 的登记者。"""
     own, owner = False, None
     for line in records:
         try:
@@ -6844,6 +7137,12 @@ def _write_claim_conflict(records, board, sid):
             own = True
         if entry["board"] == board:
             owner = entry["sid"]
+    return own, owner
+
+
+def _write_claim_conflict(records, board, sid):
+    """从登记表找本会话已有的板和目标板最后一位有会话 ID 的登记者。"""
+    own, owner = _write_claim_state(records, board, sid)
     return own and owner is not None and owner != sid
 
 
@@ -6880,6 +7179,7 @@ def _record_write(path, *, no_claim=False, check_only=False):
         return False
     if _record_write_skip(path, _session_ident()):
         return False   # 子线的侧栏归属由 _write_launch 自己判断
+    sess = _session_ident()
     try:
         ledger = BP.state("board-stop-hook", "writes.jsonl")
         sid = _cli_session_id()
@@ -6887,12 +7187,32 @@ def _record_write(path, *, no_claim=False, check_only=False):
             return False
         if not check_only:
             os.makedirs(os.path.dirname(ledger), exist_ok=True)
+        if check_only and not os.path.exists(ledger):
+            status, _why = _verify_board_claim(path, sid, sess, None)
+            if status in ("foreign", "ambiguous"):
+                print("  ⏭ %s：归属核验未通过（%s），已跳过认领。替别线刷新可用 touch --no-claim。" % (board, _why))
+                return True
+            return False
         with open(ledger, "r" if check_only else "a+", encoding="utf-8", errors="replace") as f:
             if not check_only:
                 BP.lock_fd(f.fileno())   # 同一次锁内判断和追加，两个 touch 不会读到同一个旧主人
             if sid:
                 f.seek(0)
-                if _write_claim_conflict(f, board, sid):
+                _own, owner = _write_claim_state(f, board, sid)
+                status, _why = _verify_board_claim(path, sid, sess, owner)
+                if status == "foreign":
+                    if owner is not None and owner != sid:
+                        print("  ⏭ %s：本会话归属线与这块板不匹配，且这块板最近由其他会话登记，已跳过认领。替别线刷新可用 touch --no-claim。" % board)
+                    else:
+                        print("  ⏭ %s：本会话归属线与这块板不匹配，已跳过认领。替别线刷新可用 touch --no-claim。" % board)
+                    return True
+                if status == "ambiguous":
+                    if owner is not None and owner != sid:
+                        print("  ⏭ %s：这块板最近由其他会话登记，且同线交接/板头未确认（%s），已跳过认领。先跑 board.py head 确认接班，或替别线刷新可用 touch --no-claim。" % (board, _why))
+                    else:
+                        print("  ⏭ %s：同线双活或板头未确认接班（%s），已跳过认领。先跑 board.py head 确认接班，或替别线刷新可用 touch --no-claim。" % (board, _why))
+                    return True
+                if status == "unknown" and owner is not None and owner != sid:
                     print("  ⏭ %s：本会话已有自己的板，这块板最近由其他会话登记，已跳过认领。替别线刷新可用 touch --no-claim。" % board)
                     return True
             if not check_only:
@@ -10479,23 +10799,42 @@ def _proposal_answer_page(url):
 
 
 def _proposal_answer_refs(src):
-    """板正文里的页面链接，含卡上 --see 印出的本机网址。"""
-    visible = _mask_noncontent(src)
+    """板正文里的页面链接，含卡上 --see 印出的本机网址（排除机器回填的截断预览）。"""
+    visible = _NOTE_HTML.sub("", _mask_noncontent(src))
     hrefs = (m[1] for m in re.finditer(r"""\bhref\s*=\s*["']([^"']+)["']""", visible, re.I))
     urls = [*hrefs, *_local_urls(visible)]
     return dict.fromkeys(page for url in urls if (page := _proposal_answer_page(url)))
 
 
-def _past_proposal_answer_refs(src):
+def _heal_proposal_ref(pg, *, root=None):
+    """旧索引里被截断成 .htm 的条目：仅当 proposals/<pg> 不存在且 <pg>l（即 .html）存在时自愈为 .html。
+    真 .htm 存在（含 .htm/.html 双页共存）时原样保留，缺页时也原样保留以便继续提醒。"""
+    if not pg or not BP.answers_file_name(pg) or os.path.basename(pg) != pg or not pg.endswith(".htm"):
+        return pg
+    base = os.path.join(root or BP.web_root(), "proposals")
+    if os.path.isfile(os.path.join(base, pg)):
+        return pg
+    candidate = pg + "l"
+    if BP.answers_file_name(candidate) and os.path.isfile(os.path.join(base, candidate)):
+        return candidate
+    return pg
+
+
+def _past_proposal_answer_refs_raw(src):
     return dict.fromkeys(_urlparse.unquote(page) for m in _PAGE_ANSWER_REFS.finditer(src) for page in m[1].split())
+
+
+def _past_proposal_answer_refs(src, *, root=None):
+    return dict.fromkeys(_heal_proposal_ref(page, root=root) for page in _past_proposal_answer_refs_raw(src))
 
 
 def _proposal_index_children(pages, *, cache=None, root=None):
     """往方案索引下认一层，返回 (子页, 读取失败的索引及错误)。"""
     base = os.path.join(root or BP.web_root(), "proposals")
-    seen = set(pages)
+    healed = dict.fromkeys(_heal_proposal_ref(pg, root=root) for pg in pages)
+    seen = set(healed)
     children, failed = {}, {}
-    for pg in pages:
+    for pg in healed:
         if not BP.answers_file_name(pg) or os.path.basename(pg) != pg:
             continue
         if cache is not None and pg in cache:
@@ -10523,12 +10862,12 @@ def _proposal_index_report(failed):
                            event="proposal-index-read", reason=_SR.redact(detail))
 
 
-def _keep_proposal_answer_refs(before, out):
-    refs = dict.fromkeys([*_past_proposal_answer_refs(before), *_past_proposal_answer_refs(out),
+def _keep_proposal_answer_refs(before, out, *, root=None):
+    refs = dict.fromkeys([*_past_proposal_answer_refs(before, root=root), *_past_proposal_answer_refs(out, root=root),
                           *_proposal_answer_refs(before)])
     for page in _proposal_answer_refs(out):
         refs.pop(page, None)
-    if refs.keys() == _past_proposal_answer_refs(out).keys():
+    if list(refs.keys()) == list(_past_proposal_answer_refs_raw(out).keys()):
         return out
     out = re.sub(_PAGE_ANSWER_REFS.pattern + r"\n?", "", out)
     if refs:
@@ -10962,7 +11301,9 @@ def _answers_auto_accept(src, items, now=None):
         if x.get("kind") != "card" or str(x.get("choice") or "") not in _ACCEPT_YES or str(x.get("note") or "").strip():
             continue
         t = _ans_ts_epoch(x.get("ts"))
-        if t is None or now - t > WAKE_FRESH_S or not _accept_card(src, x["id"]):
+        _ac = _accept_card(src, x["id"]) if (t is not None and now - t <= WAKE_FRESH_S) else None
+        _ac_asked = bool(_ac and re.search(r'\bdata-asked="1"', _ac.split('>', 1)[0]))
+        if not _ac or (_card_is_partial(_ac) and not _ac_asked):
             continue
         out.append(x)
     return out
@@ -11128,6 +11469,9 @@ def cmd_answers(a):
     if auto:
         print("  (另:验收卡 %s 他点了通过,没写补充 —— 机器约 %d 秒内自动收行、投知会,别手收)"
               % (" ".join(x["id"] for x in auto), ACCEPT_GRACE_S))
+    if _REASK_CHK is not None and page is None:
+        for _rl in _REASK_CHK.format_handoff_reask_hint(p, BP.state("board-server", "answers"), src=s):
+            print(_rl)
     _answers_shown_mark(items)
     mk = getattr(a, "mark", None)
     if mk is None or mk is False:
@@ -11383,27 +11727,139 @@ def _owe_key(board, row, card):
     return "%s#%s" % (board, row or ("card:%s" % card))
 
 
+def _owe_item_from_event(e):
+    """把单条 open 流水规整为独立子项，保留各自的卡号、原题、原话、时间与原行。"""
+    return {
+        "card": e.get("card"),
+        "q": e.get("q") or "",
+        "said": e.get("said") or "",
+        "kind": e.get("kind") or "",
+        "due": e.get("due"),
+        "at": e.get("at"),
+        "answer_ts": e.get("answer_ts"),
+        "src": e.get("src"),
+        "owner": e.get("owner"),
+        "display": e.get("display"),
+        "moved_from": e.get("moved_from"),
+        "moved_back_from": e.get("moved_back_from"),
+        "origin_row": e.get("origin_row") or e.get("moved_from") or e.get("row"),
+    }
+
+
+def _owe_item_sort_key(item):
+    d_ep = _ans_ts_epoch(item.get("due"))
+    a_ep = _ans_ts_epoch(item.get("answer_ts"))
+    t_ep = _ans_ts_epoch(item.get("at"))
+    return (
+        d_ep if d_ep is not None else float("inf"),
+        a_ep if a_ep is not None else float("inf"),
+        t_ep if t_ep is not None else float("inf"),
+        str(item.get("card") or ""),
+        str(item.get("origin_row") or ""),
+    )
+
+
+def _owe_sync_cur(cur, *, recompute_due=False):
+    """按 items 确定性同步顶层兼容字段：card/q/said/kind 同属主项，due 取最早，answer_ts 取最新。"""
+    items = sorted(cur.get("items") or [], key=_owe_item_sort_key)
+    cur["items"] = items
+    if not items:
+        return
+    primary = items[0]
+    cur["card"] = primary.get("card")
+    cur["q"] = primary.get("q") or ""
+    cur["said"] = primary.get("said") or ""
+    if primary.get("kind"):
+        cur["kind"] = primary["kind"]
+    due_cands = [it.get("due") for it in items if it.get("due")]
+    if not recompute_due and cur.get("due"):
+        due_cands.append(cur["due"])
+    if due_cands:
+        cur["due"] = min(due_cands, key=lambda d: _ans_ts_epoch(d) if _ans_ts_epoch(d) is not None else float("inf"))
+    ans_cands = [it.get("answer_ts") for it in items if it.get("answer_ts")]
+    if ans_cands:
+        cur["answer_ts"] = max(ans_cands, key=lambda t: _ans_ts_epoch(t) if _ans_ts_epoch(t) is not None else float("-inf"))
+    at_cands = [it.get("at") for it in items if it.get("at")]
+    if at_cands:
+        cur["last_at"] = max(at_cands, key=lambda t: _ans_ts_epoch(t) if _ans_ts_epoch(t) is not None else float("-inf"))
+
+
 def _owe_fold(events):
     """流水 ⇒ {键: 这件事现在的样子}。开着的 open=True;新稿挂出来记过 deliver 的有 delivered_at(=等他点)。纯函数。
-    同一件还开着时又来一笔打回 / 补充:新稿还没交 ⇒ 期限不往后推(不能靠他多说一句就延期);新稿已交、他又打回 ⇒ 新一轮,期限重算。"""
-    st = {}
+    同一件还开着时又来一笔打回 / 补充:新稿还没交 ⇒ 期限不往后推(不能靠他多说一句就延期),同时在 items 中保留各自原题/原话/卡号身份;
+    新稿已交、他又打回 ⇒ 新一轮,期限重算。支持 settle_item 单笔结项与 unmove 撤合并、并兼容回放旧版合并塌缩流水。"""
+    merge_open_counts = {}
+    for e in events:
+        if e.get("ev") == "open" and e.get("src") == "merge" and e.get("moved_from"):
+            mk = (e.get("board"), e.get("moved_from"), e.get("row"), e.get("at"))
+            merge_open_counts[mk] = merge_open_counts.get(mk, 0) + 1
+    st, merged_snapshots = {}, {}
     for e in events:
         k, ev = e.get("key"), e.get("ev")
         cur = st.get(k)
         if ev == "open":
+            mk = (e.get("board"), e.get("moved_from"), e.get("row"), e.get("at")) if (
+                e.get("src") == "merge" and e.get("moved_from")) else None
+            if mk and merge_open_counts.get(mk) == 1 and len(merged_snapshots.get(mk) or ()) > 1:
+                new_items = [dict(it, moved_from=e.get("moved_from"), at=e.get("at"), src="merge",
+                                  display=e.get("display")) for it in merged_snapshots[mk]]
+            else:
+                new_items = [_owe_item_from_event(e)]
             if cur and cur.get("open") and not cur.get("delivered_at"):
                 cur["n"] = cur.get("n", 1) + 1
-                cur["said"] = e.get("said") or cur.get("said")
-                cur["last_at"] = e.get("at")
-                cur["answer_ts"] = e.get("answer_ts") or cur.get("answer_ts")
+                items = cur.setdefault("items", [])
+                for it in new_items:
+                    it_card, it_ep = it.get("card"), _ans_ts_epoch(it.get("answer_ts"))
+                    dup = bool(it_card) and any(
+                        x.get("card") == it_card
+                        and _ans_ts_epoch(x.get("answer_ts")) == it_ep
+                        and (x.get("q") or "") == (it.get("q") or "")
+                        and (x.get("said") or "") == (it.get("said") or "")
+                        for x in items
+                    )
+                    if not dup:
+                        items.append(it)
+                _owe_sync_cur(cur, recompute_due=False)
                 continue
-            st[k] = dict(e, open=True, opened_at=e.get("at"), delivered_at=None, closed_at=None,
-                         n=(cur or {}).get("n", 0) + 1, reopened=bool(cur and not cur.get("open")))
+            cur = dict(e, open=True, opened_at=e.get("at"), delivered_at=None, closed_at=None,
+                       n=(cur or {}).get("n", 0) + 1, reopened=bool(cur and not cur.get("open")),
+                       items=list(new_items), settled_items=[])
+            _owe_sync_cur(cur, recompute_due=True)
+            st[k] = cur
         elif cur is None:
             continue
         elif ev == "deliver" and cur.get("open"):
             cur["delivered_at"] = e.get("at")
+        elif ev == "unmove" and cur.get("open") and e.get("moved_back"):
+            mb = e.get("moved_back")
+            cur["items"] = [it for it in (cur.get("items") or []) if it.get("moved_from") != mb]
+            if cur["items"]:
+                _owe_sync_cur(cur, recompute_due=True)
+        elif ev == "settle_item" and cur.get("open"):
+            t_card = e.get("card")
+            t_ep = _ans_ts_epoch(e.get("answer_ts")) if e.get("answer_ts") is not None else None
+            kept, settled = [], []
+            for it in (cur.get("items") or []):
+                same_card = it.get("card") == t_card
+                same_ts = t_ep is None or _ans_ts_epoch(it.get("answer_ts")) == t_ep
+                if same_card and same_ts:
+                    settled.append(dict(it, settled_at=e.get("at"), why=e.get("why"), evidence=e.get("evidence"),
+                                        proof_row=e.get("proof_row"), proof_card=e.get("proof_card"),
+                                        proof_ts=e.get("proof_ts")))
+                else:
+                    kept.append(it)
+            if settled:
+                cur["items"] = kept
+                cur.setdefault("settled_items", []).extend(settled)
+                if kept:
+                    _owe_sync_cur(cur, recompute_due=True)
+                else:
+                    cur.update(open=False, closed_at=e.get("at"), why=e.get("why"))
         elif ev == "close" and cur.get("open"):
+            if e.get("src") == "merge" and e.get("moved_to"):
+                merged_snapshots[(e.get("board"), e.get("row"), e.get("moved_to"), e.get("at"))] = [
+                    dict(it) for it in (cur.get("items") or [])
+                ]
             cur.update(open=False, closed_at=e.get("at"), why=e.get("why"))
         elif ev == "due" and cur.get("open") and e.get("due"):
             cur["due"] = e["due"]          # 第二步的口子:负责线写新日子(方案页「到期只能二选一:交付,或写新日子和理由」)
@@ -11432,7 +11888,7 @@ def _owe_open_rows(board, events=None):
 #   否过什么、为什么:⛔ 移交时自动把账跨板转到接手板 —— 欠的是原线答应他的新稿,换线交要他知道,不由机器悄悄改主人;
 #     ⛔ retire --force 越过欠账 —— --force 是「没做完的行我确定不要了」,欠他的新稿只有他能说不要;
 #     ⛔ 只看流水或只看行上 data-owe 之一 —— 两边任一开着都算欠(流水读不出时照行上的挡,与收行同口径)。
-_OWE_FOLD_ONLY = ("open", "opened_at", "delivered_at", "closed_at", "n", "reopened", "last_at", "why")
+_OWE_FOLD_ONLY = ("open", "opened_at", "delivered_at", "closed_at", "n", "reopened", "last_at", "why", "items", "settled_items")
 OWE_REFUSE_HINT = "先把新稿挂回这一行等他点通过,或让他在卡上点「不要了」(row --drop 挂卡)"
 
 
@@ -11471,20 +11927,32 @@ def _owe_merge_plan(board, src, out, acks, target, *, events=None, now=None):
         o = st.get(key)
         tag = _owe_row_tag(src, ack) or ""
         if o and o.get("open"):
-            base = {k: v for k, v in o.items() if k not in _OWE_FOLD_ONLY}
             closes.append(dict(ev="close", key=key, board=board, row=ack, card=o.get("card"), at=at,
                                why="并进 %s" % target, moved_to=target, src="merge"))
+            o_items = o.get("items") or [_owe_item_from_event(o)]
+            for it in o_items:
+                moved.append(dict(
+                    ev="open", key=tkey, board=board, row=target, at=at, src="merge",
+                    moved_from=ack, origin_row=it.get("origin_row") or ack, display=True,
+                    card=it.get("card"), q=it.get("q") or "", said=it.get("said") or "",
+                    kind=it.get("kind") or o.get("kind") or "补充",
+                    due=it.get("due") or o.get("due"),
+                    answer_ts=it.get("answer_ts"),
+                    owner=it.get("owner") or o.get("owner") or (board[:-5] if board.endswith(".html") else board),
+                ))
         else:
             due = _owe_local_due(_card_attr(tag, "data-owe")) if 'data-owe="' in tag else None
             if not due:
                 continue
-            base = dict(kind=_card_attr(tag, "data-owe-kind") or "补充", due=due, said="", card=None,
-                        owner=board[:-5] if board.endswith(".html") else board)
-        moved.append(dict(base, ev="open", key=tkey, board=board, row=target, at=at, src="merge",
-                          moved_from=ack, display=True))
+            moved.append(dict(
+                ev="open", key=tkey, board=board, row=target, at=at, src="merge",
+                moved_from=ack, origin_row=ack, display=True,
+                kind=_card_attr(tag, "data-owe-kind") or "补充", due=due, said="", q="", card=None,
+                owner=board[:-5] if board.endswith(".html") else board,
+            ))
     if not moved:
         return out, []
-    moved.sort(key=lambda e: _ans_ts_epoch(e.get("due")) or float("inf"))
+    moved.sort(key=_owe_item_sort_key)
     entries = closes + moved
     cur = st.get(tkey)
     earliest = moved[0].get("due")
@@ -11506,32 +11974,42 @@ def _owe_unmerge_plan(board, out, ack, target, *, events=None, now=None):
     key, tkey = _owe_key(board, ack, None), _owe_key(board, target, None)
     st = _owe_fold(events)
     cur_t = st.get(tkey)
-    start = max((i for i, e in enumerate(events) if e.get("key") == tkey and e.get("ev") == "close"), default=-1)
-    mine = max((i for i, e in enumerate(events) if e.get("key") == tkey and e.get("ev") == "open"
-                and e.get("moved_from") == ack), default=None)
     restored_tag = _owe_row_tag(out, ack) or ""
-    if mine is None or mine < start or not (cur_t and cur_t.get("open")):
+    mine_items = [it for it in ((cur_t or {}).get("items") or []) if it.get("moved_from") == ack] if (
+        cur_t and cur_t.get("open")) else []
+    if not mine_items:
         if 'data-owe="' in restored_tag and not (st.get(key) or {}).get("open"):
             out = _board_text_attr(out, ack, owe=None, owe_kind=None, owe_sent=None)
         return out, []
     at = _owe_iso(time.time() if now is None else now)
-    base = {k: v for k, v in events[mine].items() if k not in ("ev", "key", "row", "at", "src", "moved_from", "display")}
-    entries = [dict(base, ev="open", key=key, board=board, row=ack, at=at, src="unmerge", moved_back_from=target, display=True),
-               dict(ev="unmove", key=tkey, board=board, row=target, at=at, moved_back=ack, src="unmerge")]
-    out = _board_text_attr(out, ack, owe=_owe_attr_due(base.get("due")), owe_kind=base.get("kind") or "补充", owe_sent=None)
-    gone = {e.get("moved_back") for e in events[start + 1:] if e.get("key") == tkey and e.get("ev") == "unmove"} | {ack}
-    left = [e for i, e in enumerate(events) if i > start and e.get("key") == tkey and e.get("ev") == "open"
-            and not (e.get("moved_from") and e["moved_from"] in gone)]
-    if not left:
+    entries = []
+    for it in sorted(mine_items, key=_owe_item_sort_key):
+        entries.append(dict(
+            ev="open", key=key, board=board, row=ack, at=at, src="unmerge",
+            moved_back_from=target, origin_row=it.get("origin_row") or ack, display=True,
+            card=it.get("card"), q=it.get("q") or "", said=it.get("said") or "",
+            kind=it.get("kind") or cur_t.get("kind") or "补充",
+            due=it.get("due") or cur_t.get("due"),
+            answer_ts=it.get("answer_ts"),
+            owner=it.get("owner") or cur_t.get("owner") or (board[:-5] if board.endswith(".html") else board),
+        ))
+    entries.append(dict(ev="unmove", key=tkey, board=board, row=target, at=at, moved_back=ack, src="unmerge"))
+    left_items = [it for it in (cur_t.get("items") or []) if it.get("moved_from") != ack]
+    if not left_items:
         entries.append(dict(ev="close", key=tkey, board=board, row=target, card=cur_t.get("card"), at=at,
                             why="撤合并,账退回 %s" % ack, src="unmerge"))
+        final_a = _owe_fold(events + entries)[key]
+        out = _board_text_attr(out, ack, owe=_owe_attr_due(final_a.get("due")), owe_kind=final_a.get("kind") or "补充", owe_sent=None)
         out = _board_text_attr(out, target, owe=None, owe_kind=None, owe_sent=None)
         return out, entries
-    due = min((e.get("due") for e in left if e.get("due")), key=lambda d: _ans_ts_epoch(d) or float("inf"), default=None)
+    after = _owe_fold(events + entries)
+    final_a, final_t = after[key], after[tkey]
+    out = _board_text_attr(out, ack, owe=_owe_attr_due(final_a.get("due")), owe_kind=final_a.get("kind") or "补充", owe_sent=None)
+    due = final_t.get("due")
     if due and due != cur_t.get("due") and not cur_t.get("delivered_at"):
         entries.append(dict(ev="due", key=tkey, board=board, row=target, at=at, due=due, src="unmerge",
                             why="撤合并后按剩下的最早期限"))
-        out = _board_text_attr(out, target, owe=_owe_attr_due(due))
+    out = _board_text_attr(out, target, owe=_owe_attr_due(due), owe_kind=final_t.get("kind") or "补充")
     return out, entries
 
 
@@ -12051,8 +12529,9 @@ def cmd_owe(as_json=False, daily=False, settle_card=None, board=None, evidence=N
         return 0
     print("欠账:新开 %(new)d · 了结 %(closed)d · 欠线 %(owe_line)d · 等他 %(wait_him)d · 逾期 %(overdue)d · 若开汇总会列 %(summary)d" % stats)
     for o in opened:
-        print("  %s %s · %s · %s前交 · 他%s:%s" % ("等他" if o.get("delivered_at") else "欠线", o.get("owner"),
-              o.get("row") or "卡 %s" % o.get("card"), _ans_when(o.get("due")), o.get("kind"), _clause(o.get("said") or "", 40)))
+        extra = " (+%d卡)" % (len(o["items"]) - 1) if len(o.get("items") or ()) > 1 else ""
+        print("  %s %s · %s · %s前交 · 他%s:%s%s" % ("等他" if o.get("delivered_at") else "欠线", o.get("owner"),
+              o.get("row") or "卡 %s" % o.get("card"), _ans_when(o.get("due")), o.get("kind"), _clause(o.get("said") or "", 40), extra))
     return 0
 
 
@@ -12174,8 +12653,34 @@ def _wake_due(ans_dir, shown, woken, now, *, expired=None, submitted=None, settl
     return out
 
 
-def _line_registry_codex_lines():
-    """从 line-registry.js 获取活跃 Codex 线；不可用或超时时静默返回 []。"""
+_LINE_REG_CACHE = ContextVar("_LINE_REG_CACHE", default=None)
+
+
+def _line_registry_allowed(sess_dir=None):
+    """仅在真实会话目录或显式隔离注册表环境变量下允许查询 line-registry.js，避免纯临时单测误扫本机真状态。"""
+    if (os.environ.get("BOARD_LINE_REGISTRY_CMD")
+            or os.environ.get("INBOX_REGISTRY")
+            or os.environ.get("LINE_REGISTRY_CLAUDE_DIR")
+            or os.environ.get("LINE_REGISTRY_CODEX_DB")):
+        return True
+    if not sess_dir:
+        return False
+    default_sdir = os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+    try:
+        return os.path.realpath(sess_dir) == os.path.realpath(default_sdir)
+    except OSError:
+        return False
+
+
+def _line_registry_lines(sess_dir=None):
+    """获取现行严格注册表 line-registry.js list --json 快照；单轮内复用 _LINE_REG_CACHE 避免多次全量扫描。"""
+    cache = _LINE_REG_CACHE.get()
+    if cache is not None and "reg_lines" in cache:
+        return cache["reg_lines"]
+    if sess_dir is not None and not _line_registry_allowed(sess_dir):
+        if cache is not None:
+            cache["reg_lines"] = None
+        return None
     cmd_env = os.environ.get("BOARD_LINE_REGISTRY_CMD", "").strip()
     if cmd_env:
         import shlex
@@ -12185,17 +12690,44 @@ def _line_registry_codex_lines():
         if not os.path.isfile(script):
             script = os.path.join(os.path.expanduser("~"), ".claude", "scripts", "line-registry.js")
         if not os.path.isfile(script):
-            return []
-        cmd = ["node", script, "list", "--json"]
+            if cache is not None:
+                cache["reg_lines"] = None
+            return None
+        cmd = [_find_node_bin(), script, "list", "--json"]
+    env = os.environ.copy()
+    if "LINE_REGISTRY_BOARD_STATE_DIR" not in env:
+        try:
+            env["LINE_REGISTRY_BOARD_STATE_DIR"] = str(BP.state_dir())
+        except Exception:
+            pass
+    if "LINE_REGISTRY_BOARD_WEB_ROOT" not in env:
+        try:
+            env["LINE_REGISTRY_BOARD_WEB_ROOT"] = str(BP.web_root())
+        except Exception:
+            pass
+    if sess_dir and "LINE_REGISTRY_CLAUDE_SESS_DIR" not in env and "INBOX_SESS_DIR" not in env:
+        env["LINE_REGISTRY_CLAUDE_SESS_DIR"] = str(sess_dir)
+    result = None
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
-        if res.returncode != 0 or not res.stdout:
-            return []
-        data = json.loads(res.stdout)
-        lines = data.get("lines") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        return [x for x in lines if isinstance(x, dict) and x.get("engine") == "codex" and x.get("sessionId")]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, env=env)
+        if res.returncode == 0 and res.stdout:
+            data = json.loads(res.stdout)
+            lines = data.get("lines") if isinstance(data, dict) else (data if isinstance(data, list) else None)
+            if isinstance(lines, list):
+                result = [x for x in lines if isinstance(x, dict)]
     except Exception:
+        result = None
+    if cache is not None:
+        cache["reg_lines"] = result
+    return result
+
+
+def _line_registry_codex_lines():
+    """从 line-registry.js 获取活跃 Codex 线；不可用或超时时静默返回 []。"""
+    lines = _line_registry_lines()
+    if not lines:
         return []
+    return [x for x in lines if x.get("engine") == "codex" and x.get("sessionId")]
 
 
 def _find_codex_bin():
@@ -13195,11 +13727,31 @@ def _accept_late_forward(page, cid, rec, old, owner, adir=None, *, deadline=None
     return True
 
 
+def _card_is_partial(card):
+    """#38b1: 与 kit.js isPartialProgressCard 对齐，判断卡是否标为「部分完成」
+    （data-done-state="partial" / .done-state.ds-partial / 非空 data-left）。
+    部分完成回答卡单纯通过仅收卡保留未完行；部分完成纯验收卡严禁自动结案。"""
+    if not card:
+        return False
+    open_tag = card.split(">", 1)[0]
+    ds = (_card_attr(open_tag, "data-done-state") or "").strip()
+    if ds == "partial":
+        return True
+    if ds in ("done", "na"):
+        return False
+    if "done-state ds-partial" in card:
+        return True
+    return bool((_card_attr(open_tag, "data-left") or "").strip())
+
+
 def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=None):
     """他选通过时走与 answer --done 相同的收卡写行路径;失败则让叫醒入口照常通知。
     wake-lines 遇到板的写锁返回 None,保留回答待下一轮。
-    1115 sw-drop:「不做了,同意吗」卡上点「同意不做」走同一条路,只是结论写成「不做了」并引用他那次点击。"""
+    1115 sw-drop:「不做了,同意吗」卡上点「同意不做」走同一条路,只是结论写成「不做了」并引用他那次点击。
+    #38b1: 有补充一律交负责人;部分完成纯验收卡不自动收;部分完成回答卡单纯通过只收卡、保留原行及剩余工作。"""
     if choice not in _ACCEPT_YES:
+        return False
+    if str(note or '').strip():
         return False
     src = _read_board_path(board_path)
     card = _accept_card(src, card_ack)
@@ -13209,12 +13761,17 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
         return False
     if not card or rec.get('choice') != choice or str(rec.get('note') or '') != str(note or ''):
         return False
-    _drop = bool(re.search(r'\bdata-drop="1"', card.split('>', 1)[0]))
+    _open_tag = card.split('>', 1)[0]
+    _drop = bool(re.search(r'\bdata-drop="1"', _open_tag))
     if _drop != (choice == '同意不做'):          # 选项和卡对不上(通过点在不做卡上 / 反过来)⇒ 不收,照普通回答叫醒
         return False
-    _asked = bool(re.search(r'\bdata-asked="1"', card.split('>', 1)[0]))      # 1117 提问行的回答卡:收法同验收通过,结论 / 知会写「看过了」
-    _small = bool(re.search(r'\bdata-small="', card.split('>', 1)[0]))      # 1116 小修卡:只认「都通过」;普通卡不认「都通过」
+    _asked = bool(re.search(r'\bdata-asked="1"', _open_tag))      # 1117 提问行的回答卡:收法同验收通过,结论 / 知会写「看过了」
+    _small = bool(re.search(r'\bdata-small="', _open_tag))        # 1116 小修卡:只认「都通过」;普通卡不认「都通过」
     if _small != (choice == '都通过'):
+        return False
+    _partial = _card_is_partial(card)
+    if _partial and not _asked:
+        _accept_log('✗ 纯验收部分完成不自动收 board=%s 卡=%s: 该验收卡标为部分完成，未完不准自动结案' % (os.path.basename(board_path), card_ack))
         return False
     if _small:
         _bk = _small_backs(rec, _accept_batch_rows(src, card_ack))
@@ -13230,25 +13787,45 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
         return False
     a, b, z = _row_span(src, row)
     import html as _html
-    title = _html.unescape(_row_facts(src[a:b], src[b:z]).get('title') or '交代的事项')
-    summary = (('不做了: ' if _drop else '看过了回答: ' if _asked else '验收通过: ') + re.sub(r'[^\u4e00-\u9fff\w ]', ' ', title)).strip()[:60]
-    if _sum_problem(summary):
-        summary = '交代的这件事项商定不做了' if _drop else '看过了回答: 你问的这件事' if _asked else '验收通过: 你交代的这件事'
-    if _drop:
-        _cq = re.search(r'<h2 class="q">(.*?)</h2>', card, re.S)
-        result = '不做了:你 %s 在「%s」点了「同意不做」' % (_ans_when(rec.get('ts')), _html.unescape(_cq.group(1)).strip() if _cq else title)
+    _rf = _row_facts(src[a:b], src[b:z])
+    title = _html.unescape(_rf.get('title') or '交代的事项')
+    if _partial and _asked:
+        # #38b1: 部分完成回答卡点【看过了】只收卡、保留原行(doing)和剩余工作，绝不自动结案。
+        _when = _ans_when(rec.get('ts'))
+        _left = _html.unescape((_card_attr(_open_tag, 'data-left') or '').strip())
+        if not _left:
+            _lm = re.search(r'done-state ds-partial[^>]*>.*?还差[：:]\s*([^<]+)', card, re.S)
+            if _lm:
+                _left = _html.unescape(_lm.group(1)).strip()
+        _old_why = _html.unescape(_rf.get('why') or '').strip()
+        result = '你 %s 看过了部分回答' % _when
+        if _left:
+            _partial_why = '你 %s 看过了部分回答；还差：%s' % (_when, _left)
+        elif _old_why and not _DONE_WAIT_ACCEPT_RE.search(_old_why):
+            _partial_why = '你 %s 看过了部分回答；%s' % (_when, _old_why)
+        else:
+            _partial_why = '你 %s 看过了部分回答，剩余工作仍在跟进中' % _when
+        args = argparse.Namespace(path=board_path, ack=card_ack, res=result, row=row, done=False, why=_partial_why,
+                                  why_replace=True, no_row=False, no_touch=True, sum=None, force=True,
+                                  _answer_page=os.path.basename(board_path), _auto_accept=True, _pass_receipt=False,
+                                  _wake_no_wait=deadline is not None)
     else:
-        result = ('你 %s 看过了回答' if _asked else '你 %s 验收通过') % _ans_when(rec.get('ts'))
-    if note:
-        result += '；' + str(note).strip()
-    _done_via = 'drop_pass' if _drop else ('asked_pass' if _asked else 'accept_pass')
-    _gate_err = _row_done_gate_problem(src[a:b], src[b:z], new_say=result, done_via=_done_via, path=board_path, ack=row)
-    if _gate_err:
-        _accept_log('✗ 未验收不自动结案 board=%s 卡=%s 行=%s: %s' % (os.path.basename(board_path), card_ack, row, _gate_err.splitlines()[0]))
-        return False
-    args = argparse.Namespace(path=board_path, ack=card_ack, res=result, row=row, done=True, why=None,
-                              no_row=False, no_touch=True, sum=summary, force=True, _answer_page=os.path.basename(board_path),
-                              _auto_accept=True, _pass_receipt=not (_drop or _asked), _wake_no_wait=deadline is not None)
+        summary = (('不做了: ' if _drop else '看过了回答: ' if _asked else '验收通过: ') + re.sub(r'[^\u4e00-\u9fff\w ]', ' ', title)).strip()[:60]
+        if _sum_problem(summary):
+            summary = '交代的这件事项商定不做了' if _drop else '看过了回答: 你问的这件事' if _asked else '验收通过: 你交代的这件事'
+        if _drop:
+            _cq = re.search(r'<h2 class="q">(.*?)</h2>', card, re.S)
+            result = '不做了:你 %s 在「%s」点了「同意不做」' % (_ans_when(rec.get('ts')), _html.unescape(_cq.group(1)).strip() if _cq else title)
+        else:
+            result = ('你 %s 看过了回答' if _asked else '你 %s 验收通过') % _ans_when(rec.get('ts'))
+        _done_via = 'drop_pass' if _drop else ('asked_pass' if _asked else 'accept_pass')
+        _gate_err = _row_done_gate_problem(src[a:b], src[b:z], new_say=result, done_via=_done_via, path=board_path, ack=row)
+        if _gate_err:
+            _accept_log('✗ 未验收不自动结案 board=%s 卡=%s 行=%s: %s' % (os.path.basename(board_path), card_ack, row, _gate_err.splitlines()[0]))
+            return False
+        args = argparse.Namespace(path=board_path, ack=card_ack, res=result, row=row, done=True, why=None,
+                                  no_row=False, no_touch=True, sum=summary, force=True, _answer_page=os.path.basename(board_path),
+                                  _auto_accept=True, _pass_receipt=not (_drop or _asked), _wake_no_wait=deadline is not None)
     try:
         cmd_answer(args)
     except BlockingIOError:
@@ -13258,7 +13835,11 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
     # 写入和消费已成功时,即使随后 touch 或通知报错也不能再次叫醒或重收。
     if _accept_card(_read_board_path(board_path), card_ack) is not None:
         return False
-    tail = '%s 他 %s %s' % (_accept_title(title), _ans_when(rec.get('ts')), '同意不做,已收成不做了' if _drop else '看过了' if _asked else '验收通过')   # 1113:原来按 30 字硬截,截出「(你 11-」半截括号
+    tail = '%s 他 %s %s' % (_accept_title(title), _ans_when(rec.get('ts')),
+                            '看过了部分回答,已收卡保留未完行' if (_partial and _asked)
+                            else '同意不做,已收成不做了' if _drop
+                            else '看过了' if _asked
+                            else '验收通过')   # 1113:原来按 30 字硬截,截出「(你 11-」半截括号
     if _small:                               # 1116 小修卡:一张卡几件 ⇒ 知会里列全
         _si = _small_items(card)
         tail = '他 %s 在今天的小修卡上点了「都通过」,%d 件都收了:%s' % (_ans_when(rec.get('ts')), len(_si), '、'.join(_clause(n, 20) for _k, n, _g, _s in _si))
@@ -13595,6 +14176,17 @@ _ROW_WAIT_CLOCK = re.compile(
     r"(?:定|前|后|再|看|核|上线|换版|部署|发版|切)")
 
 _WAIT_CARD_REF = re.compile(r"(?<![A-Za-z0-9_-])ask-[0-9a-f]{8}(?![A-Za-z0-9_-])", re.I)
+# #0b68: wait-for 中明确标注为被替换/历史旧卡的引用（如「换掉了 ask-b5139e74」「ask-xxxx 已替换」）
+_WAIT_CARD_SUPERSEDED_PRE = re.compile(
+    r"(?:换掉|替换掉?|取代|替掉|替代|顶掉|原卡|旧卡|前卡|原为|已换|已替换|已撤回|已作废|作废|重发自)"
+    r"(?:了|的|为)?\s*[:：]?\s*"
+    r"((?:ask-[0-9a-f]{8})(?:\s*[、,，/和与及]\s*ask-[0-9a-f]{8})*)",
+    re.I,
+)
+_WAIT_CARD_SUPERSEDED_POST = re.compile(
+    r"(ask-[0-9a-f]{8})\s*(?:已换|已被替换|已替换|被替换|被换掉|已撤回|已作废|换成了|替换为|改为)",
+    re.I,
+)
 _WAIT_CODEX = re.compile(r"\bCodex\b|codex-runs/", re.I)
 
 
@@ -13815,8 +14407,12 @@ def _row_alert_cards(boards, now, scan=None):
     scan = scan or _BoardScan(datetime.datetime.fromtimestamp(now).date())
     for e in _answers_consumed_tail(n=None):
         page, ack = e.get("page"), e.get("id")
-        if isinstance(ack, str) and isinstance(page, str) and _WAIT_CARD_REF.fullmatch(ack):
-            closed.setdefault(ack, set()).add(page)
+        if not (isinstance(ack, str) and isinstance(page, str) and _WAIT_CARD_REF.fullmatch(ack)):
+            continue
+        # #0b68: 「被新卡替换」消耗的旧卡没有收到真人答复，不能计入「等的卡已有答复」。
+        if e.get("reason") == "被新卡替换" or e.get("replaced_by"):
+            continue
+        closed.setdefault(ack, set()).add(page)
     for page, bp in pages.items():
         try:
             acks = scan.yours_acks(bp)
@@ -13904,6 +14500,43 @@ def _row_latest_peer_writes(facts, now):
     return sorted(writes, reverse=True)[:2]
 
 
+def _wait_alert_card_refs(f, wait, page, cards):
+    """#0b68: 提取行当前真正等待的卡号。
+    排除 wait-for 中明确标注为旧卡/被替换的引用；优先 data-you-card 及明确当前引用；保留真正多张并列等待。"""
+    superseded = set()
+    for m in _WAIT_CARD_SUPERSEDED_PRE.finditer(wait):
+        for ack in _WAIT_CARD_REF.findall(m.group(1)):
+            superseded.add(ack.lower())
+    for m in _WAIT_CARD_SUPERSEDED_POST.finditer(wait):
+        superseded.add(m.group(1).lower())
+
+    active_refs = []
+    seen = set()
+    for ack in _WAIT_CARD_REF.findall(wait):
+        low = ack.lower()
+        if low in superseded or low in seen:
+            continue
+        seen.add(low)
+        active_refs.append(ack)
+
+    you_card = (f.get("you_card") or "").strip() if isinstance(f, dict) else ""
+    if you_card and _WAIT_CARD_REF.fullmatch(you_card):
+        yc_low = you_card.lower()
+        if yc_low not in superseded:
+            closed, live = cards
+            yc_pending = page in live.get(you_card, ()) and page not in closed.get(you_card, ())
+            if not active_refs:
+                return [you_card]
+            if yc_low in seen:
+                return [you_card] + [a for a in active_refs if a.lower() != yc_low]
+            if yc_pending and len(active_refs) == 1:
+                named = _row_alert_card_pages(page, active_refs[0], wait, cards)
+                if len(named) == 1 and named <= closed.get(active_refs[0], set()):
+                    return [you_card]
+            return [you_card] + active_refs
+    return active_refs
+
+
 def _row_alert_due(bp, f, now, runs, cards, *, src=None, peer_writes=()):
     if not f.get("open") or not f.get("ack"):
         return None
@@ -13941,7 +14574,7 @@ def _row_alert_due(bp, f, now, runs, cards, *, src=None, peer_writes=()):
             if finish <= now and (folder.name in wait or finish >= moved.timestamp()):
                 return _ROW_ALERT_WHYS[1]
     closed, _ = cards
-    for ack in _WAIT_CARD_REF.findall(wait):
+    for ack in _wait_alert_card_refs(f, wait, page, cards):
         named = _row_alert_card_pages(page, ack, wait, cards)
         if len(named) == 1 and named <= closed.get(ack, set()):
             return _ROW_ALERT_WHYS[2]
@@ -14628,7 +15261,7 @@ def cmd_wake_lines(dry=False, sess_dir=None, now=None):
 
 def _wake_lines_src():
     """自检读 wake-lines 原文用:11-28 起拆成 cmd_wake_lines(外壳 + 到点该追)和 _wake_lines_answers(转回答)两段。"""
-    return inspect.getsource(cmd_wake_lines) + inspect.getsource(_wake_lines_answers) + inspect.getsource(_wake_maintenance)
+    return inspect.getsource(cmd_wake_lines) + inspect.getsource(_wake_lines_answers) + inspect.getsource(_wake_lines_answers_impl) + inspect.getsource(_wake_maintenance)
 
 
 # 依据: 伺服给 wake-lines 60 秒;过半就记一行分段耗时,留出排查余量。
@@ -14875,7 +15508,7 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
         except (OSError, UnicodeError):
             continue
         direct_proposals = dict.fromkeys([*_answers_proposal_pages(src),
-                                          *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)])
+                                          *_proposal_answer_refs(src), *_past_proposal_answer_refs(src, root=web)])
         direct_pages = {name, *direct_proposals}
         index_pages, failed = _proposal_index_children(direct_proposals, cache=index_cache, root=web)
         index_failed.update(failed)
@@ -15123,37 +15756,257 @@ def _reply_consumed_keys(adir):
     return keys
 
 
-def _reply_boundary_owner(bname, bpath, src, state, writes, live, sdir):
-    """动态核对当前归属完整会话名；双活冲突时不盲发，返回 (sid, target_title, conflict_reason)。"""
-    titles = _wake_live_titles(sdir, live)
-    sessions = _registry_sessions(include_archived=False)
-    owner_live = _wake_owner_live(live, titles, sessions)
+def _norm_boundary_line(name):
+    s = _TITLE_VER_RE.sub("", str(name or "")).strip()
+    s = re.sub(r"[-－—_\s]*状态板$", "", s).strip()
+    return re.sub(r"\s+", " ", s).lower()
+
+
+def _boundary_cached_titles(sdir, live):
+    cache = _LINE_REG_CACHE.get()
+    if cache is None:
+        return _wake_live_titles(sdir, live)
+    key = (str(sdir or ""), frozenset(live.keys()))
+    cached = cache.get("titles")
+    if cached and cached[0] == key:
+        return cached[1]
+    val = _wake_live_titles(sdir, live)
+    cache["titles"] = (key, val)
+    return val
+
+
+def _boundary_cached_sessions():
+    cache = _LINE_REG_CACHE.get()
+    if cache is None:
+        return _registry_sessions(include_archived=False)
+    if "sessions" not in cache:
+        cache["sessions"] = _registry_sessions(include_archived=False)
+    return cache["sessions"]
+
+
+def _line_registry_index(sdir):
+    """基于单次 line-registry.js list --json 快照建 board/line 索引，热路径零重复扫描。"""
+    cache = _LINE_REG_CACHE.get()
+    if cache is not None and "reg_index" in cache:
+        return cache["reg_index"]
+    reg_lines = _line_registry_lines(sdir)
+    if reg_lines is None:
+        if cache is not None:
+            cache["reg_index"] = None
+        return None
+    by_board = {}
+    by_line = {}
+    has_busy = False
+    for item in reg_lines:
+        if str(item.get("status") or "").strip().lower() == "busy":
+            has_busy = True
+        b = str(item.get("board") or "").strip()
+        if b and item.get("boardStatus") == "verified":
+            by_board.setdefault(b, []).append(item)
+        ln = _norm_boundary_line(item.get("line") or item.get("title") or "")
+        if ln and ln not in by_line:
+            by_line[ln] = item
+    idx = {"by_board": by_board, "by_line": by_line, "has_busy": has_busy}
+    if cache is not None:
+        cache["reg_index"] = idx
+    return idx
+
+
+def _line_registry_has_busy(sdir):
+    idx = _line_registry_index(sdir)
+    return bool(idx and idx.get("has_busy"))
+
+
+def _boundary_head_sessions():
+    cache = _LINE_REG_CACHE.get()
+    if cache is not None and "head_sessions" in cache:
+        return cache["head_sessions"]
+    data = {}
+    for cand in (BP.state("board-server", "head-sessions.json"), BP.state("head-sessions.json")):
+        try:
+            obj = json.loads(Path(cand).read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                data = obj
+                break
+        except (OSError, ValueError):
+            continue
+    if cache is not None:
+        cache["head_sessions"] = data
+    return data
+
+
+def _extract_ver_lower(title):
+    m = _TITLE_VER_RE.search(str(title or "").strip())
+    return m.group(0).strip().lower() if m else ""
+
+
+def _pick_signed_peer(peers, bname, src):
+    """按现行切换证据（head-sessions.json / 板头 data-head-ok 与棒次）在候选会话中选唯一签收主。"""
+    if not peers:
+        return None
+    stamp = str(_head_stamp(src) or "").strip().lower() if src else ""
+    baton = str(_board_baton(src) or "").strip().lower() if src else ""
+    if stamp and baton and stamp != baton:
+        return None
+    rec = _boundary_head_sessions().get(bname)
+    if isinstance(rec, dict):
+        rec_sid = str(rec.get("sessionId") or "").strip()
+        rec_title = str(rec.get("title") or "").strip()
+        rec_baton = str(rec.get("baton") or "").strip().lower()
+        hits = []
+        if rec_sid:
+            hits = [p for p in peers if rec_sid in (p.get("sid"), p.get("desktop_sid"))]
+        elif rec_title:
+            nt = re.sub(r"\s+", " ", rec_title).lower()
+            hits = [p for p in peers if re.sub(r"\s+", " ", str(p.get("title") or "")).lower() == nt]
+        if len(hits) == 1:
+            pver = _extract_ver_lower(hits[0].get("title"))
+            rtver = _extract_ver_lower(rec_title)
+            if ((not rtver or not pver or pver == rtver)
+                    and (not rec_baton or not pver or pver == rec_baton)
+                    and (not baton or not pver or pver == baton)
+                    and (not stamp or not pver or pver == stamp)):
+                return hits[0]
+    if stamp and (not baton or baton == stamp):
+        hits = [p for p in peers if _extract_ver_lower(p.get("title")) == stamp]
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
+def _reply_boundary_owner(bname, bpath, src, state, writes, live, sdir, *, reg_only=False):
+    """动态核对当前归属完整会话名：优先复用现行严格注册表与切换证据；双活未确认暂缓，已签新主绝不投旧。"""
     if _child_parent_of(bpath):
+        if reg_only:
+            return None, None, None
+        titles = _boundary_cached_titles(sdir, live)
+        sessions = _boundary_cached_sessions()
+        owner_live = _wake_owner_live(live, titles, sessions)
         sid, _cmode = _wake_pick_child(bname, _child_parent_of(bpath), state if isinstance(state, dict) else {}, writes, owner_live, titles)
         if not sid:
             return None, None, "no-active-owner"
         target = str(titles.get(sid) or "").strip() or Path(bname).stem
         return sid, target, None
+
+    idx = _line_registry_index(sdir)
+    reg_item = None
+    sessions = None
+    titles = None
+    owner_live = None
+    if idx is not None:
+        board_hits = idx["by_board"].get(bname) or []
+        if len(board_hits) > 1:
+            conflict_names = sorted(str(x.get("title") or x.get("line") or "") for x in board_hits)
+            return None, None, "dual-active-conflict:%s" % ",".join(conflict_names)
+        if len(board_hits) == 1:
+            reg_item = board_hits[0]
+        else:
+            stem_norm = _norm_boundary_line(Path(bname).stem)
+            reg_item = idx["by_line"].get(stem_norm)
+            if reg_item is None and not reg_only:
+                sessions = _boundary_cached_sessions()
+                accept_ln = _accept_owner(bpath, src, sessions)
+                if accept_ln:
+                    reg_item = idx["by_line"].get(_norm_boundary_line(accept_ln))
+
+    if reg_item is not None:
+        reg_sid = str(reg_item.get("sessionId") or "").strip()
+        reg_title = str(reg_item.get("title") or reg_item.get("line") or "").strip()
+        reg_line = str(reg_item.get("line") or "").strip()
+        dual_active = bool(reg_item.get("dualActive"))
+        handoff_confirmed = bool(reg_item.get("handoffConfirmed"))
+        conflict = bool(reg_item.get("conflict"))
+        active_engines = reg_item.get("activeEngines") if isinstance(reg_item.get("activeEngines"), list) else []
+
+        if (dual_active and not handoff_confirmed) or conflict:
+            peer_titles = [
+                str(ae.get("title") or ae.get("sessionId") or "")[:40].strip()
+                for ae in active_engines if isinstance(ae, dict)
+            ]
+            peer_titles = sorted({t for t in peer_titles if t}) or ([reg_title] if reg_title else [bname])
+            return None, None, "dual-active-conflict:%s" % ",".join(peer_titles)
+
+        if reg_sid:
+            if handoff_confirmed:
+                return reg_sid, reg_title or reg_line or Path(bname).stem, None
+            # 单活条目防御：仅当测试 stub 只提供单侧引擎或新会话尚未入库，且 owner_live 存在同线未归档其他会话时二次复核
+            if live and reg_line:
+                titles = _boundary_cached_titles(sdir, live)
+                norm_reg_line = _norm_boundary_line(reg_line)
+                other_live = []
+                for s in sorted(live):
+                    if s == reg_sid:
+                        continue
+                    t = str(titles.get(s) or "").strip()
+                    if t and not _scheduled_owner_title(t) and _norm_boundary_line(t) == norm_reg_line:
+                        other_live.append((s, t))
+                if other_live:
+                    sessions = _boundary_cached_sessions() if sessions is None else sessions
+                    unarchived_sids = set()
+                    for d in sessions:
+                        if d.get("isArchived") or _scheduled_session(d):
+                            continue
+                        for sv in (d.get("sessionId"), d.get("cliSessionId")):
+                            if sv:
+                                unarchived_sids.add(sv)
+                    live_conflicts = [(s, t) for s, t in other_live if (not unarchived_sids or s in unarchived_sids)]
+                    if live_conflicts:
+                        peers = [{"sid": reg_sid, "desktop_sid": reg_item.get("desktopSessionId"), "title": reg_title}]
+                        peers.extend({"sid": s, "desktop_sid": None, "title": t} for s, t in live_conflicts)
+                        signed = _pick_signed_peer(peers, bname, src)
+                        if signed:
+                            return signed["sid"], str(signed.get("title") or reg_line).strip(), None
+                        ctitles = sorted({reg_title, *(t for _, t in live_conflicts)})
+                        return None, None, "dual-active-conflict:%s" % ",".join(t for t in ctitles if t)
+            return reg_sid, reg_title or reg_line or Path(bname).stem, None
+
+    if reg_only:
+        return None, None, None
+
+    titles = _boundary_cached_titles(sdir, live) if titles is None else titles
+    sessions = _boundary_cached_sessions() if sessions is None else sessions
+    owner_live = _wake_owner_live(live, titles, sessions)
     line = _accept_owner(bpath, src, sessions) or _accept_owner_fallback(bname, state, writes, owner_live, sdir)
     if line:
         norm_line = _TITLE_VER_RE.sub("", str(line)).strip()
         active_sids = []
         active_titles = []
         reg_by_sid = {}
+        unarchived_peers = []
+        seen_peer_sids = set()
         for d in sessions:
             if d.get("isArchived") or _scheduled_session(d):
                 continue
             t = str(d.get("title") or "").strip()
             if _TITLE_VER_RE.sub("", t).strip() == norm_line:
+                primary_sid = str(d.get("cliSessionId") or d.get("sessionId") or "").strip()
+                if primary_sid and primary_sid not in seen_peer_sids:
+                    seen_peer_sids.add(primary_sid)
+                    unarchived_peers.append({
+                        "sid": primary_sid,
+                        "desktop_sid": str(d.get("sessionId") or "").strip() or None,
+                        "title": t,
+                    })
                 for s in (d.get("sessionId"), d.get("cliSessionId")):
                     if s:
                         reg_by_sid[s] = t
+        if len(unarchived_peers) > 1:
+            signed = _pick_signed_peer(unarchived_peers, bname, src)
+            if signed:
+                return signed["sid"], str(signed.get("title") or line).strip(), None
+            return None, None, "dual-active-conflict:%s" % ",".join(
+                sorted(str(p.get("title") or p["sid"][:8]) for p in unarchived_peers)
+            )
         for s in sorted(owner_live):
             t = str(titles.get(s) or reg_by_sid.get(s) or "").strip()
             base = _TITLE_VER_RE.sub("", t).strip()
             if base == norm_line or s in reg_by_sid:
                 active_sids.append(s)
                 active_titles.append(t or s[:8])
+        if len(unarchived_peers) == 1:
+            only = unarchived_peers[0]
+            if not active_sids or only["sid"] not in active_sids:
+                return only["sid"], str(only.get("title") or line).strip(), None
         if len(active_sids) > 1:
             return None, None, "dual-active-conflict:%s" % ",".join(sorted(active_titles))
         if len(active_sids) == 1:
@@ -15312,7 +16165,7 @@ def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_
             break
         batch_sig = "%s|%s|%s" % (bname, tag, ",".join(sorted("%s@%s" % (e["key"], e["ver"]) for e in batch)))
         last_fail = float(retry_state.get(batch_sig) or 0)
-        if last_fail and now - last_fail < retry_s:
+        if last_fail and (last_fail == now or now - last_fail < retry_s):
             continue
         text = _reply_boundary_text(bname, batch, unhandled_count, urgent=(level == 1))
         ok, err, rc = _reply_boundary_inbox_send(target, tag, level, text)
@@ -15337,6 +16190,14 @@ def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_
 
 
 def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
+    _reg_cache_tok = _LINE_REG_CACHE.set({})
+    try:
+        return _wake_lines_answers_impl(dry=dry, sess_dir=sess_dir, now=now, deadline=deadline)
+    finally:
+        _LINE_REG_CACHE.reset(_reg_cache_tok)
+
+
+def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=None):
     adir = BP.state("board-server", "answers")
     try:
         shown = json.load(open(_answers_shown_file(), encoding="utf-8"))
@@ -15483,7 +16344,7 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
                 bstate_dirty = True
             continue
         # 急停/打回优先走一档边界通知（仅在存在活跃 busy 会话时触发，空闲仍走既有叫醒路径且不额外查 _accept_owner）
-        if (not dry and any(v[2] == "busy" for v in live.values())
+        if (not dry and (any(v[2] == "busy" for v in live.values()) or _line_registry_has_busy(_sdir))
                 and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
                                                state, writes, live, _sdir, bstate, now, deadline=deadline, only_urgent=True)):
             bstate_dirty = True
@@ -15537,12 +16398,24 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
         via = None
         if _child_parent_of(bpath):           # 1110 子线投影:子板的回答 —— 子线在叫子线,不在叫父板主人(写明是谁的卡)
             sid, _cmode = _wake_pick_child(bname, _child_parent_of(bpath), state if isinstance(state, dict) else {}, writes, live,
-                                           _wake_live_titles(_sdir, live))
+                                           _boundary_cached_titles(_sdir, live))
             via = bname if _cmode == "parent" else None
-        if not sid and not via:
-            _osid, _otgt, _oconf = _reply_boundary_owner(bname, bpath, src, state, writes, live, _sdir)
-            if _osid and _osid in live:
-                sid = _osid
+        if not via:
+            _osid, _otgt, _oconf = _reply_boundary_owner(bname, bpath, src, state, writes, live, _sdir, reg_only=bool(sid))
+            if _oconf and _oconf.startswith("dual-active-conflict"):
+                if not dry:
+                    _wake_log("✗ 双活冲突不盲发 board=%s (%s)" % (bname, _oconf))
+                continue
+            if _osid:
+                if _osid in live:
+                    sid = _osid
+                else:
+                    # 严格注册表/切换证据已确认主会话但该主会话不在当前 live 中（含已签新主忙/闲且旧主唯一活动）：
+                    # 绝不投旧主，改走边界通知投给已签新主。
+                    if not dry and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
+                                                              state, writes, live, _sdir, bstate, now, deadline=deadline):
+                        bstate_dirty = True
+                    continue
         if sid and live[sid][2] == "busy":
             if not dry and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
                                                       state, writes, live, _sdir, bstate, now, deadline=deadline):
@@ -15551,11 +16424,24 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
                 print("%s → 先不叫:那条线正在跑(它这一轮收尾前自己会再查板)" % bname)
             continue
         if not dry:
-            if len(live) > 1:
+            if not via and len(live) > 1:
                 _bsid, _btgt, _bconf = _reply_boundary_owner(bname, bpath, src, state, writes, live, _sdir)
                 if _bconf and _bconf.startswith("dual-active-conflict"):
                     _wake_log("✗ 双活冲突不盲发 board=%s (%s)" % (bname, _bconf))
                     continue
+                if _bsid and _bsid != sid:
+                    if _bsid in live:
+                        sid = _bsid
+                        if live[sid][2] == "busy":
+                            if _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
+                                                          state, writes, live, _sdir, bstate, now, deadline=deadline):
+                                bstate_dirty = True
+                            continue
+                    else:
+                        if _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
+                                                      state, writes, live, _sdir, bstate, now, deadline=deadline):
+                            bstate_dirty = True
+                        continue
             # 同版本已通过边界通知送达当前归属会话的条目不重复叫醒（原回答仍保留直到 answer）
             _deduped = []
             for x in items:
@@ -16211,6 +17097,11 @@ _DONE_HIS_ORIGIN_RE = re.compile(r"你(?:说|问|交代|提|要)|他(?:说|问|�
 _DONE_ACTION_VERB_RE = re.compile(r"改|装|修|重设|补|做")
 _DONE_ASKED_QUOTED_RE = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"')
 _DONE_ASKED_INQUIRY_RE = re.compile(r"(?:要不要|是否(?:要|需要)?|需不需要|该不该|值不值得)\s*(?:改|装|修|重设|补|做)")
+_DONE_ASKED_DESCRIPTIVE_RE = re.compile(
+    r"(?:正?在|有没有|已经|是否已|是不是(?:正?在|已经)?)\s*(?:改|装|修|重设|补|做)(?:吗|了吗|完吗|着吗|着)?"
+    r"|(?:改|装|修|重设|补|做)(?:了吗|完没|完了吗|好了吗|过吗|吗)"
+    r"|(?:稍微|顺便|先|再)?补充(?:一下|一个|一点|一句|点|说明|信息|背景|细节|上下文)"
+)
 _DONE_WAIT_ACCEPT_RE = re.compile(r"等你验收|验收卡等你点|等[^。！？；;\n]{0,20}验收")
 
 
@@ -16371,6 +17262,7 @@ def _row_is_his_action(tag, title, ack=""):
         if unquoted.strip():
             scan_title = unquoted
         scan_title = _DONE_ASKED_INQUIRY_RE.sub("", scan_title)
+        scan_title = _DONE_ASKED_DESCRIPTIVE_RE.sub("", scan_title)
     m = _DONE_ACTION_VERB_RE.search(scan_title)
     return bool(m), (m.group(0) if m else "")
 
@@ -28810,12 +29702,15 @@ def cmd_ask(a):
                                    decided_src=_go_src, options=_rev_opts)
     if _deep and not local_deep and _deep_is_external(str(_deep).strip()):
         print("  ⚠ 入口指向本机之外(%s)⇒ 不盖戳。确认他**不登录**也打得开(GitHub 的 PR / 卡 / 私有仓文件不行)。" % str(_deep)[:80])
+    _reask_lines = _REASK_CHK.format_ask_reask_hint(p, BP.state("board-server", "answers"), row_ack=_row or "", q=a.q, card_id=card_id) if _REASK_CHK is not None else []
     if a.no_touch:
         print(zone_receipt)
         print(_ask_link_line(p))
         print("  ⚠ 没盖戳(--no-touch)⇒ 记得 `board.py touch` 一次,否则面板上还是旧的。")
         if _op_hint:
             print(_op_hint)
+        for _rl in _reask_lines:
+            print(_rl)
         print(receipt, flush=True)
         return history_rc
     rc = max(history_rc, _touch_child(p, "卡"))                                   # 1021 晚:失败原因摘进同一句(见 _touch_child)
@@ -28824,6 +29719,8 @@ def cmd_ask(a):
     print(_ask_link_line(p, brief=not rc and not _once_per_session("ask-link-hint")))
     if _op_hint:                                             # 1021 ①:只给一个 --opt ⇒ 排在最后提示
         print(_op_hint)
+    for _rl in _reask_lines:
+        print(_rl)
     print(receipt, flush=True)                               # #d4a1:成功回执固定放最后一行,避免 touch/lint 长输出截断后调用方误判重挂
     return rc
 
@@ -28859,17 +29756,34 @@ _HEAD_SHOW_MAX = 240
 
 def _session_ident(reg_root=None, sid=None):
     """本会话是谁:{state, sid, title, base, ver}。
-    state:noenv 不在桌面会话里(没有 CLAUDE_CODE_HOST_SESSION_ID)· noreg 注册表里读不到它 / 没标题 ·
+    state:noenv 不在桌面会话里(没有 CLAUDE_CODE_HOST_SESSION_ID / CODEX_THREAD_ID)· noreg 注册表里读不到它 / 没标题 ·
           nover 标题末尾没有 ` vX.Y` · ok(ver = 版本号,base = 标题去掉版本号)。
     ⚠ 同一会话在注册表里有多份副本 ⇒ 取未归档 + 最新那份(本会话认自己,同 `_session_home`)。
     ⛔ 读不到就如实返回状态,调用方一律按「不查」处理;selftest 把这个函数整个换掉,不读真的注册表。"""
-    sid = sid if sid is not None else os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "")
-    out = dict(state="noenv", sid=sid or "", title="", base="", ver=None)
-    if not sid or "/" in sid or ".." in sid:
+    raw_sid = sid if sid is not None else os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "")
+    out = dict(state="noenv", sid=raw_sid or "", title="", base="", ver=None)
+    if not raw_sid or "/" in raw_sid or ".." in raw_sid:
+        if sid is None and reg_root is None:
+            tid = _codex_thread_id()
+            if tid:
+                out["sid"] = tid
+                out["engine"] = "codex"
+                hit = next((r for r in _codex_threads_read() if r.get("id") == tid and not r.get("archived")), None)
+                title = str((hit or {}).get("title") or "").strip()
+                if not title:
+                    out["state"] = "noreg"
+                    return out
+                out["title"] = title
+                m = _TITLE_VER_RE.search(title)
+                if not m:
+                    out.update(state="nover", base=title)
+                    return out
+                out.update(state="ok", ver=m.group(1), base=title[:m.start()].strip())
+                return out
         return out
     root = reg_root or BP.claude_sessions_root()
     best = None
-    for f in glob.glob(os.path.join(glob.escape(root), "*", "*", glob.escape(sid) + ".json")):
+    for f in glob.glob(os.path.join(glob.escape(root), "*", "*", glob.escape(raw_sid) + ".json")):
         try:
             d = json.load(open(f, encoding="utf-8"))
             mt = os.path.getmtime(f)
@@ -28885,6 +29799,8 @@ def _session_ident(reg_root=None, sid=None):
         out["state"] = "noreg"
         return out
     out["title"] = title
+    out["engine"] = "claude"
+    out["cli_sid"] = str((best[1].get("cliSessionId") if best else "") or "").strip()
     m = _TITLE_VER_RE.search(title)
     if not m:
         out.update(state="nover", base=title)
@@ -29582,6 +30498,9 @@ def cmd_head(a):
     print(_head_first_screen_summary(src, page=os.path.basename(p)))
     for _l in _head_rows_hint(p, src):      # 1007 G:只是提示,不改退出码;印在最后免得被 touch 的输出淹掉
         print(_l)
+    if _REASK_CHK is not None:
+        for _rl in _REASK_CHK.format_handoff_reask_hint(p, BP.state("board-server", "answers"), src=src):
+            print(_rl)
     if a.dir_same:                                           # 1023 选品:主句写成进度、接班一句 --dir-same 放过 ⇒ 印在最后
         _pw = _dir_progress_warn(s, p)
         if _pw:

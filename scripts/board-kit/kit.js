@@ -1643,9 +1643,10 @@
           if (wasFocused) {
             try { sStart = noteEl.selectionStart; sEnd = noteEl.selectionEnd; } catch (_) {}
           }
-          if (oldRec.localEdit || wasFocused || (noteEl && noteEl.value.trim()) || oldRec.pick) {
+          if (oldRec.localEdit || wasFocused || (noteEl && noteEl.value.trim()) || oldRec.pick !== undefined) {
             saved = {
               pick: oldRec.pick,
+              autoOther: !!oldRec.autoOther,
               note: noteEl ? noteEl.value : '',
               localEdit: !!oldRec.localEdit,
               focused: wasFocused,
@@ -1719,6 +1720,7 @@
             if (restoreInputs[i].cd === cd) {
               var sv = restoreInputs[i].saved;
               if (sv.pick !== undefined) rec.pick = sv.pick;
+              rec.autoOther = !!sv.autoOther;
               if (rec.note && sv.note !== undefined) rec.note.value = sv.note;
               rec.localEdit = sv.localEdit;
               ansPaintOpts(rec);
@@ -3283,7 +3285,11 @@
   function draftSet(rec) {
     var o = draftAll(rec.page), v = rec.note.value;
     // 否过什么、为什么：只备份文字会漏掉尚在请求途中的选项，服务断连后也可能丢。
-    if (v.trim() || rec.pick) o[rec.id] = { note: v, choice: rec.pick || '', q: rec.q, t: Date.now() }; else delete o[rec.id];
+    if (v.trim() || rec.pick) {
+      var ent = { note: v, choice: rec.pick || '', q: rec.q, t: Date.now() };
+      if (rec.autoOther && rec.pick === '') ent.autoOther = 1;
+      o[rec.id] = ent;
+    } else delete o[rec.id];
     // 否过静默吞掉写错：12-06 大扫除复核发现页面在网络回执前重载时会丢字。
     var failed = !draftPut(o, rec.page);
     if (failed !== !!rec.draftStorageFailure) {
@@ -3325,8 +3331,10 @@
       if ((a && Date.parse(a.ts) > d.t) || ((!acc || ansSubbed(a)) && rec.note.value.trim() === d.note.trim() &&
            (d.choice === undefined || (rec.pick || '') === d.choice))) { delete o[id]; return; }
       if (d.choice !== undefined) rec.pick = d.choice;
+      rec.autoOther = !!(d.autoOther && rec.pick === '');
       rec.note.value = d.note;
       rec.localEdit = true;
+      if (typeof ansSyncAutoOther === 'function') ansSyncAutoOther(rec);
       ansPaintOpts(rec);
       // 否过恢复时沿用自动保存：12-06 大扫除复核发现验收卡会把未送达的意见直接交掉（6f4d697d）。
       rec.draftNeedsClick = true;
@@ -3397,6 +3405,7 @@
       rec.cd.classList.remove('ans-viaprop'); if (rec.undo) rec.undo.hidden = false; rec.cntd = cnt;
       if (!keepInput && !rec.conflict) {
         rec.pick = choice || (rec.opts.length ? '' : undefined);
+        if (cnt || kept || choice) rec.autoOther = false;
         rec.note.value = note;
         if (typeof ansBaseSync === 'function') ansBaseSync(rec, a);
       } else if (!rec.baseLoaded) {
@@ -3428,6 +3437,7 @@
       rec.cd.classList.remove('ans-done'); rec.cd.classList.remove('ans-viaprop'); if (rec.undo) rec.undo.hidden = false;
       if (!keepInput && !rec.conflict) {
         rec.pick = undefined;
+        rec.autoOther = false;
         rec.note.value = '';
         if (typeof ansBaseSync === 'function') ansBaseSync(rec, null);
       } else if (!rec.baseLoaded) {
@@ -3982,6 +3992,7 @@
       if (rec.saving === saving && (rec.pick || '') === choice && draft.trim() === note) {
         rec.localEdit = false;
         rec.draftStorageFailure = false;
+        if (keep || submit) rec.autoOther = false;
       }
       draftDrop(rec.id, note, rec.page, choice);                 // 服务端确认了同一份选项和文字才清本地备份
       if (rec.lq) {                                                // 1020:同一道题 ⇒ 方案页那一题也记成这一份
@@ -4032,6 +4043,7 @@
       ansAdopt(map, rec.page); ANS_JUST = null;   // 撤回之后剪贴板里那段已经不准了 ⇒ 板顶不再写「已复制 N 件」
       if (!rec.localEdit) draftDrop(rec.id, undefined, rec.page); // 清空请求在途时新打的字仍要留着
       var left = rec.note.value.trim();
+      if (!left) { rec.pick = undefined; rec.autoOther = false; }
       ansPaintCard(rec, true);
       ansHint(rec, left ? '已撤回(框里的字还留着,没记)' : '已撤回');
       ansRefresh();
@@ -4039,8 +4051,29 @@
     }).finally(function () { rec.clearDraft = null; });
     return rec.clearDraft;
   }
+  function ansSyncAutoOther(rec) {
+    if (!rec || !rec.other || !rec.opts || !rec.opts.length || ansIsAccept(rec)) return false;
+    var hasText = !!(rec.note && rec.note.value.trim());
+    if (hasText) {
+      if (rec.pick === undefined || rec.pick === null) {
+        rec.pick = '';
+        rec.autoOther = true;
+        ansPaintOpts(rec);
+        return true;
+      }
+      return false;
+    }
+    if (rec.autoOther && rec.pick === '') {
+      rec.pick = undefined;
+      rec.autoOther = false;
+      ansPaintOpts(rec);
+      return true;
+    }
+    return false;
+  }
   function ansPick(rec, title) {
     rec.localEdit = true;                                        // 否过只追踪文本输入：选项本身也是未交输入
+    rec.autoOther = false;
     rec.pick = title;
     draftSet(rec);
     ansPaintOpts(rec);
@@ -4253,7 +4286,7 @@
       qel.parentNode.insertBefore(badge, qel.parentNode.firstChild);
     }
     // 1113 晚负责人改主意:验收卡就是首屏那一行点进来看的「细节卡」⇒ 不再折成一行(原先 8aad25d0 折起来)
-    var rec = { cd: cd, id: cd.getAttribute('data-ack'), q: ansFlat(qel ? qel.textContent : '').slice(0, 400), opts: [], other: null, pick: undefined, sent: null, skip: null, tm: null,
+    var rec = { cd: cd, id: cd.getAttribute('data-ack'), q: ansFlat(qel ? qel.textContent : '').slice(0, 400), opts: [], other: null, pick: undefined, autoOther: false, sent: null, skip: null, tm: null,
                 lq: cd.getAttribute('data-deep-q') || '', lpage: cd.getAttribute('data-deep-page') || '' };
     // 卡头那枚标记:「你 MM-DD HH:MM 答了:…」+「撤回」;没答时整条藏着
     rec.head = ansEl('div'); rec.head.classList.add('ans-head'); rec.head.hidden = true;
@@ -4339,9 +4372,20 @@
         if (rec.cd.getAttribute('data-drop') === '1') { rec.pick = '接着做'; ansPaintOpts(rec); ansHint(rec, '写了字 ⇒ 记成「接着做」,写完停手就自己交,那条线一分半后接着做;同意不做就点「同意不做」'); }   // 1115 sw-drop
         else if (rec.lab && rec.lab['不通过']) { rec.pick = '不通过'; ansPaintOpts(rec); ansHint(rec, '写了还想知道什么 ⇒ 记成「' + rec.lab['不通过'] + '」,写完停手就自己交,那条线一分半后回来补答;看过了就点「' + (rec.lab['通过'] || '通过') + '」,这段补充照样一起送'); }   // 1117 回答卡
         else { rec.pick = '不通过'; ansPaintOpts(rec); ansHint(rec, '写了差什么 ⇒ 记成「不通过」,写完停手就自己交,那条线一分半后回去改;要通过就点「通过」,这段补充照样一起送'); }
+      } else {
+        // 1214 23:43 负责人:普通卡什么选项都没选直接写答复 ⇒ 自动选「其他(我自己写)」;空白不选;清空自动选复原;已选不抢
+        if (typeof ansSyncAutoOther === 'function') ansSyncAutoOther(rec);
       }
-      draftSet(rec);                                               // 验收卡推导出的选项也一同备份
+      draftSet(rec);                                               // 验收卡与普通卡自动推导出的选项一同备份
       ansTypeTick(rec, Date.now(), ansSave);
+    });
+    rec.note.addEventListener('compositionend', function () {
+      if (typeof ansSyncAutoOther === 'function' && ansSyncAutoOther(rec)) {
+        rec.localEdit = true;
+        rec.skip = null;
+        draftSet(rec);
+        ansTypeTick(rec, Date.now(), ansSave);
+      }
     });
     if (cd.getAttribute('data-small')) smallWire(rec);           // 1116 小修卡:每行「打回」、底部「都通过」
     if (typeof window !== 'undefined') ansSubmitState(rec, true);
