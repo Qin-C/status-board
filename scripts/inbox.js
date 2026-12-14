@@ -43,6 +43,8 @@ const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const lineRegistry = require('./line-registry');
 const lineAlias = require('./line-alias');
 const mailBoundary = require(process.env.INBOX_MAIL_BOUNDARY_MODULE || './mail-boundary');
+const claudeColdWake = require(process.env.INBOX_CLAUDE_COLD_WAKE_MODULE || './claude-cold-wake');
+const failNotice = require(process.env.INBOX_FAIL_NOTICE_MODULE || './fail-notice');
 const {
   RECEIPT_TAG,
   RECEIPT_HEAD,
@@ -89,7 +91,7 @@ function buildCodexBoundaryOps(resolved, snap, line) {
   const paths = snap?.codexPaths || lineRegistry.resolveCodexPaths();
   const socketPath = resolved?.wake?.socketPath ?? paths.socketPath ?? '';
   const remote = resolved?.wake?.remote || paths.remote;
-  const bin = resolved?.wake?.codexBin || paths.codexBin || 'codex';
+  const bin = process.env.INBOX_CODEX_CMD || resolved?.wake?.codexBin || paths.codexBin || findCodexBin();
   const sid = resolved?.sessionId || '';
   const qTimeout = Math.min(WAKE_TIMEOUT_MS, 5000);
   if (!sid) return null;
@@ -243,10 +245,10 @@ const MACHINE_FROM = /[（(]机器/;
 const isMachineFrom = (from) => MACHINE_FROM.test(String(from || ''));
 const isUrgent = (m) => /^急/.test(String(m.tag || ''));
 const isUrgentText = (text) => URGENT_TEXT_HEAD.test(String(text || ''));
-const isUrgentMessage = (m) => Boolean(m && (isUrgent(m) || m.steer || isUrgentText(m.text)));
+const isUrgentMessage = (m, ctx = {}) => Boolean(m && failNotice.isAuthorizedUrgent(m, ctx));
 const shouldSteerMessage = (tag, text, steerFlag = false) => Boolean(steerFlag || URGENT_TAG.test(String(tag || '')) || isUrgentText(text));
 const MACHINE_NOTICE_FROM = /机器|codex-run|gemini-app-run|持续故障看门/i;
-const isMachineNotice = (m) => !isAsk(m) && !isUrgent(m) && MACHINE_NOTICE_FROM.test(String(m.from || ''));
+const isMachineNotice = (m, ctx = {}) => !isAsk(m) && !isUrgent(m) && MACHINE_NOTICE_FROM.test(String(m.from || '')) && !failNotice.isTrustedFailureNotice(m, ctx);
 function fyiMaxChars(fallback = DEFAULT_FYI_MAX_CHARS) {
   const raw = process.env.INBOX_FYI_MAX_CHARS;
   if (raw != null && /^\d+$/.test(String(raw).trim())) {
@@ -912,9 +914,18 @@ function send() {
     }
   }
 
+  const sendOwnership = failNotice.verifyTargetOwnership(m, { line, sessionId: resolved.sessionId });
+  const failCls = failNotice.classifyMessage(m, { line, sessionId: resolved.sessionId });
+  if (failCls.isFailure || failCls.isResolution) {
+    try {
+      failNotice.syncBoxWithLedger({ line, sessionId: resolved.sessionId, box, now: t, inboxDir: DIR, persist: true });
+    } catch (_) { /* fail-open */ }
+  }
+  const authorizedUrgentText = Boolean(sendOwnership.ok && isUrgentText(text));
+
   let defaultLevel, defaultWhy;
   if (isReceipt) {
-    if (isUrgentText(text)) {
+    if (authorizedUrgentText) {
       defaultLevel = 1;
       defaultWhy = '【回执】正文带【急】默认 1 档';
     } else if (rcptPlan?.waiting) {
@@ -930,7 +941,7 @@ function send() {
             ? '【回执】--no-wake 默认 3 档'
             : '【回执】对方没在等默认 3 档';
     }
-  } else if (urgentTag || isUrgentText(text)) {
+  } else if ((urgentTag && sendOwnership.ok) || authorizedUrgentText) {
     defaultLevel = 1;
     defaultWhy = '【急】默认 1 档';
   } else if (askId) {
@@ -947,6 +958,10 @@ function send() {
   } else {
     defaultLevel = 3;
     defaultWhy = '【知会】默认 3 档';
+  }
+  if (failCls.isFailure && defaultLevel === 3 && !noWake) {
+    defaultLevel = 2;
+    defaultWhy = `【可信机器失败/待接手回执(${failCls.statusLabel})】默认 2 档(忙时下次工具边界独立可见)`;
   }
 
   const candidateLevel = requestedLevel ?? defaultLevel;
@@ -1185,8 +1200,62 @@ function send() {
     return;
   }
 
-  // === Codex 1 档(忙 turn/steer / 闲立即 resume)与 2 档(忙排轮末并合并排序 / 闲在 30m 缓存内立即 resume) ===
+  // === Codex 1 档(忙 turn/steer / 闲立即 resume)与 2 档(忙只保底单条短指针+中途边界送达 / 闲在 30m 缓存内立即 resume) ===
   if (resolved.engine === 'codex') {
+    if (effectiveLevel === 2 && codexBusy) {
+      const codexOps = buildCodexBoundaryOps(resolved, snap, line);
+      const enq = mailBoundary.enqueueTier2Busy({
+        line,
+        engine: 'codex',
+        sessionId: resolved.sessionId,
+        msg: m,
+        readBox,
+        writeBox,
+        deliveryLevel: 2,
+        now: t,
+        codexOps,
+      });
+      const patch = {
+        wakeAt: t,
+        wakeSid: resolved.sessionId,
+        wakeEngine: 'codex',
+        deliveryLevel: 2,
+        deliveryState: 'enqueued',
+        ...(enq.fallbackQueueItemId ? { codexQueueItemId: enq.fallbackQueueItemId } : {}),
+        ...(enq.fallbackErr ? { wakeErr: enq.fallbackErr } : {}),
+      };
+      Object.assign(m, patch);
+      box = updateBoxMessage(line, m.id, patch);
+      const unread = unreadOf(box);
+      const merged = enq.fallbackAction === 'updated-single-fallback' || enq.fallbackAction === 'kept-single-fallback' || enq.fallbackAction === 'kept-ambiguous-legacy-bundle';
+      const pointerOnly = enq.fallbackAction === 'kept-single-fallback' || enq.fallbackAction === 'kept-ambiguous-legacy-bundle';
+      log('woken', m, line, {
+        sid: resolved.sessionId,
+        engine: 'codex',
+        level: 2,
+        steered: false,
+        shortPointer: true,
+        ...(merged ? { merged: true, mergedCount: enq.pendingCount || unread.length, mergedPointerOnly: pointerOnly } : {}),
+        ...(enq.fallbackQueueItemId ? { queueItemId: enq.fallbackQueueItemId } : {}),
+        ...(m.by ? { lateMin: Math.round((t - m.by) / MINUTE_MS) } : {}),
+      });
+      tierWhy = pointerOnly
+        ? `${tierWhy}；对方在忙且已有待发条目，已复用单条短指针不重复排队(正文留信箱)`
+        : merged
+          ? `${tierWhy}；对方在忙，已更新单条短指针(待读 ${enq.pendingCount || unread.length} 封，正文留信箱不累计)`
+          : `${tierWhy}；对方在忙，已排入单条短指针保底并登记安全工具边界送达`;
+      console.log(`✓ 已投进「${line}」的信箱(剩余未读 ${unread.length} 条)，已为 Codex 线程 ${resolved.sessionId} ${merged ? '更新' : '排入'}单条短指针保底(待读 ${enq.pendingCount || unread.length} 封，正文留信箱)。`);
+      console.log(`  档位: 2 档(${tierWhy})`);
+      recordSend(merged ? 'codex-queued-merged' : 'codex-queued-turn-end', {
+        sid: resolved.sessionId,
+        merged,
+        mergedCount: enq.pendingCount || unread.length,
+        queueItemId: enq.fallbackQueueItemId || null,
+        shortPointer: true,
+      });
+      return;
+    }
+
     const steer = effectiveLevel === 1;
     const codexMsg = `【信箱投递】发给 ${line}:\n${rowOf(m, m.text)}`;
     const codexTargetKey = mailBoundary.targetKey(line, 'codex', resolved.sessionId);
@@ -1357,24 +1426,65 @@ function send() {
       console.log(`  档位: 1 档(${tierWhy})`);
       recordSend((wr.steered || claudeBusy) ? 'claude-steered' : 'claude-woken', { sid: wr.sid });
     } else {
-      const patch = { deliveryState: 'enqueued', deliveryLevel: 1, wakeSid: resolved.sessionId, wakeEngine: 'claude' };
+      const isCold = wr.status === 'dead';
+      const coldRes = isCold
+        ? claudeColdWake.deliverClaudeMessage({
+            target: {
+              engine: 'claude',
+              line,
+              title: resolved.title,
+              desktopSessionId: resolved.desktopSessionId || null,
+              cliSessionId: resolved.sessionId,
+              isArchived: false,
+              lastActivityAt: resolved.lastActivityAt || 0,
+            },
+            level: 1,
+            message: m,
+            now: t,
+            stateFile: path.join(DIR, '.claude-cold-wake.json'),
+            probeUds: () => ({ status: 'dead' }),
+            coldWakeTransport: null, // 当前本机无受支持的直接冷唤醒入口，不建第二写者
+          })
+        : null;
+      const patch = {
+        deliveryState: isCold ? (coldRes?.deliveryState || 'undelivered-cold-session') : 'enqueued',
+        deliveryLevel: 1,
+        wakeSid: resolved.sessionId,
+        ...(resolved.desktopSessionId ? { wakeDesktopSid: resolved.desktopSessionId } : {}),
+        wakeEngine: 'claude',
+        wakeErr: coldRes?.err || wr.err || wr.status,
+      };
       Object.assign(m, patch);
       box = updateBoxMessage(line, m.id, patch);
-      try {
-        mailBoundary.queueUrgentFallback({
-          line,
-          engine: 'claude',
-          sessionId: resolved.sessionId,
-          msg: m,
-          readBox,
-          writeBox,
-          now: t,
+      if (!isCold) {
+        try {
+          mailBoundary.queueUrgentFallback({
+            line,
+            engine: 'claude',
+            sessionId: resolved.sessionId,
+            msg: m,
+            readBox,
+            writeBox,
+            now: t,
+          });
+        } catch (_) { /* fail-open */ }
+        const unread = unreadOf(box);
+        console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)，1 档直发未送达(${wr.status}${wr.err ? ':' + wr.err : ''})，已留信箱并登记最近安全工具边界优先送达。`);
+        console.log(`  档位: 1 档(${tierWhy})`);
+        recordSend('claude-wake-undelivered', { status: wr.status, err: wr.err || null, boundaryPriority: true });
+      } else {
+        const unread = unreadOf(box);
+        console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。`);
+        console.log(`  档位: 1 档(${tierWhy})`);
+        console.error(`⛔ ${coldRes?.err || `1 档直发未送达(${wr.status}${wr.err ? ':' + wr.err : ''})`}`);
+        recordSend(coldRes?.outcome || 'claude-cold-wake-unavailable', {
+          status: wr.status,
+          err: coldRes?.err || wr.err || null,
+          desktopSessionId: resolved.desktopSessionId || null,
+          boundaryPriority: false,
         });
-      } catch (_) { /* fail-open */ }
-      const unread = unreadOf(box);
-      console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)，1 档直发未送达(${wr.status}${wr.err ? ':' + wr.err : ''})，已留信箱并登记最近安全工具边界优先送达。`);
-      console.log(`  档位: 1 档(${tierWhy})`);
-      recordSend('claude-wake-undelivered', { status: wr.status, err: wr.err || null, boundaryPriority: true });
+        process.exitCode = 1; // 休眠 dead 绝不假绿
+      }
     }
     return;
   }
@@ -1614,6 +1724,18 @@ function read(line, argv = process.argv.slice(3)) {
     console.log(`[${m.tag}] ${stamp(m.at)} 来自 ${m.from}${m.toTitle ? ` → ${m.toTitle}` : ''}${m.id ? ` (#${m.id})` : ''}${m.ask ? `(最晚 ${stamp(m.by)})` : ''}${m.withdrawnAt ? '(已作废)' : m.readAt ? '' : '(未读)'}\n${body}\n`);
   }
   if (hidden > 0) console.log(`另有 ${hidden} 条更早的:read ${lineArg} --all 或 --id <编号>`);
+  try {
+    const openTodos = mailBoundary.listOpenTodosForLine({
+      line: canonical,
+      sessionId: reader.sessionId || readerSid,
+      box,
+      now: t,
+    });
+    if (openTodos.open.length > 0) {
+      const todoText = mailBoundary.formatOpenTodosSummary(openTodos.open, canonical);
+      if (todoText) console.log(`\n${todoText}`);
+    }
+  } catch (_) { /* fail-open */ }
   // --peek:发信方替对方看原文,不算对方读了(11-07 查出:挂满 24 小时的提醒让发信方跑 read,会把对方的信悄悄标已读)
   if (!peek) {
     const unread = unreadOf(shown).filter(canReadMsg), observed = observeWake(box, t);
@@ -1635,7 +1757,15 @@ function read(line, argv = process.argv.slice(3)) {
         if (toMark.length || obs) writeBox(canonical, latest);
       });
       if (markedCount || unread.length) {
-        try { mailBoundary.acknowledgeLineDelivered({ line: canonical, readBox, deleteFallbackQueueItemForSession: deleteCodexFallbackForSession, now: t }); } catch (_) { /* fail-open */ }
+        try {
+          mailBoundary.acknowledgeLineDelivered({
+            line: canonical,
+            readBox,
+            deleteFallbackQueueItemForSession: deleteCodexFallbackForSession,
+            queueOpsForSession: (eng, sid) => (eng === 'codex' ? mailBoundary.createCodexQueueOps(sid) : null),
+            now: t,
+          });
+        } catch (_) { /* fail-open */ }
       }
     }
   }
@@ -1779,23 +1909,88 @@ function parseCodexQueueEntries(text, line) {
   });
 }
 
+function codexEntryIdentityKey(entry) {
+  if (!entry) return '';
+  if (entry.id) return `id:${entry.id}`;
+  const tag = String(entry.tag || '').trim();
+  const askM = ASK_TAG.exec(tag);
+  if (askM) return `ask:${askM[1].toLowerCase()}`;
+  const lineText = String(entry.textLine || '').trim();
+  const askLineM = /^-\s*\[要你做#([0-9a-f]{4})\]/i.exec(lineText);
+  if (askLineM) return `ask:${askLineM[1].toLowerCase()}`;
+  if (isReceiptTag(tag) || /^-\s*\[回执/.test(lineText)) {
+    const codes = hashIds(tag || lineText).sort();
+    const stampM = /\b(\d{2}-\d{2}\s+\d{2}:\d{2})\b/.exec(lineText);
+    if (codes.length) return `rcpt:${codes.join(',')}:${stampM ? stampM[1] : ''}`;
+  }
+  const headM = /^-\s*\[([^\]]+)\]\s+(\d{2}-\d{2}\s+\d{2}:\d{2})\s+来自\s+([^:(（\n]+)/.exec(lineText);
+  if (headM) return `msg:${headM[1].trim()}:${headM[2].trim()}:${canonicalLine(headM[3].trim())}`;
+  return `txt:${lineText}`;
+}
+
+function buildCodexShortPointer({ line, sessionId, box, newMsg, newLevel, now: nowOverride }) {
+  const t = Number.isFinite(nowOverride) ? nowOverride : now();
+  const canonLine = canonicalLine(line);
+  const safeBox = Array.isArray(box) ? box : [];
+  const unreadMap = new Map();
+  for (const m of safeBox) {
+    if (!m || !m.id || m.readAt || m.withdrawnAt) continue;
+    if (m.toSessionId && sessionId && m.toSessionId !== sessionId) continue;
+    if (m.deliveryLevel === 3) continue;
+    unreadMap.set(m.id, m);
+  }
+  if (newMsg && !newMsg.readAt && !newMsg.withdrawnAt) {
+    const copy = { ...newMsg, deliveryLevel: newLevel || newMsg.deliveryLevel || 2, steer: Boolean(newMsg.steer || newLevel === 1) };
+    unreadMap.set(copy.id || '__new__', copy);
+  }
+  const unreadMsgs = [...unreadMap.values()];
+  const summary = mailBoundary.summarizeMessagePriority(unreadMsgs, t);
+  const todos = sessionId
+    ? mailBoundary.listOpenTodos({ line: canonLine, engine: 'codex', sessionId, box: safeBox, sync: false, now: t })
+    : { open: [] };
+  const text = mailBoundary.buildFallbackWakeText({
+    line: canonLine,
+    engine: 'codex',
+    sessionId: sessionId || 'unknown',
+    unreadCount: Math.max(1, summary.total),
+    pendingCount: Math.max(1, summary.total),
+    urgentCount: summary.urgent,
+    starvingCount: summary.starving,
+    askCount: summary.ask,
+    receiptCodes: summary.receiptCodes,
+    openTodoCount: todos.open.length,
+  });
+  return {
+    text,
+    count: Math.max(1, summary.total),
+    hasUrgent: summary.urgent > 0 || newLevel === 1,
+    summary,
+    openTodoCount: todos.open.length,
+  };
+}
+
 function mergeCodexQueueBundle({ existingItem, line, newMsg, newLevel, newTextFallback, box }) {
   const existingId = existingItem?.id || null;
   const existingText = codexQueueItemText(existingItem);
   const entries = [];
   const seenText = new Set();
   const seenIds = new Set();
+  const seenIdentity = new Set();
   const pushEntry = (e) => {
     if (!e || !e.textLine) return;
     if (e.id && seenIds.has(e.id)) return;
+    const identity = codexEntryIdentityKey(e);
+    if (identity && seenIdentity.has(identity)) return;
     if (seenText.has(e.textLine)) return;
     if (e.id) seenIds.add(e.id);
+    if (identity) seenIdentity.add(identity);
     seenText.add(e.textLine);
     entries.push(e);
   };
   if (existingId && Array.isArray(box)) {
     for (const item of box) {
       if (!item || item.codexQueueItemId !== existingId) continue;
+      if (item.readAt || item.withdrawnAt) continue; // 已读/已作废的历史信件绝不再拖回队列
       if (newMsg && item.id === newMsg.id) continue;
       pushEntry({
         id: item.id,
@@ -1808,8 +2003,18 @@ function mergeCodexQueueBundle({ existingItem, line, newMsg, newLevel, newTextFa
       });
     }
   }
-  for (const parsed of parseCodexQueueEntries(existingText, line)) {
-    pushEntry(parsed);
+  // 仅当旧条目不是短指针时才解析其未读子项，并跳过 box 中已确认已读的条目
+  if (!/^【(?:信箱待读|信箱指路)】/.test(existingText)) {
+    const readAskCodes = new Set(
+      (Array.isArray(box) ? box : [])
+        .filter((x) => x && (x.readAt || x.withdrawnAt) && x.ask)
+        .map((x) => String(x.ask).toLowerCase())
+    );
+    for (const parsed of parseCodexQueueEntries(existingText, line)) {
+      const askM = ASK_TAG.exec(String(parsed.tag || ''));
+      if (askM && readAskCodes.has(askM[1].toLowerCase())) continue;
+      pushEntry(parsed);
+    }
   }
   if (newMsg) {
     pushEntry({
@@ -2188,23 +2393,18 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
           if (line) ownItem = existingItems.find((it) => isOwnCodexQueueItem(it, line)) || null;
         }
       }
-      // 队列里已有本程序排入的待发条目 ⇒ 直接合并且急件置顶，同时把该条移至队首，不新增第二条
+      // 队列里已有本程序排入的待发条目 ⇒ 更新为单条短指针(含实际未读数与急件优先级)，正文不再累计
       if (ownItem && socketOk) {
-        const merged = mergeCodexQueueBundle({
-          existingItem: ownItem,
-          line,
-          newMsg,
-          newLevel: 1,
-          newTextFallback: text,
-          box,
-        });
+        const ptr = line
+          ? buildCodexShortPointer({ line, sessionId: sid, box, newMsg, newLevel: 1 })
+          : mergeCodexQueueBundle({ existingItem: ownItem, line, newMsg, newLevel: 1, newTextFallback: text, box });
         const ur = runCodexSteer({
           socketPath,
           remote,
           threadId: sid,
           op: 'queue-update',
           queuedSubmissionId: ownItem.id,
-          text: merged.text,
+          text: ptr.text,
           moveToFront: true,
           timeoutMs: qTimeout,
         });
@@ -2221,19 +2421,22 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
             placedFirst,
             placedAfterHuman,
             merged: true,
-            mergedCount: merged.count,
+            mergedCount: ptr.count,
             queueItemId: ownItem.id,
             err: activeWriter
               ? (placedFirst
-                ? '对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条（已合并进队首待发条目且置顶，并登记最近安全工具边界优先送达）'
-                : '对方被桌面版占着,插不进当前回合,已保留人工排队首位(排在人工之后并登记最近工具边界优先送达，已合并置顶)')
+                ? '对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条（已更新单条短指针并置顶，并登记最近安全工具边界优先送达）'
+                : '对方被桌面版占着,插不进当前回合,已保留人工排队首位(排在人工之后并登记最近工具边界优先送达，已更新单条短指针置顶)')
               : (placedFirst
-                ? `插队失败,已排第一(${steerErr})；已合并进队首待发条目且置顶，只排队了,对方这一轮做完才看到（并登记最近安全工具边界优先送达）`
-                : `插队失败(${steerErr})；已保留人工排队首位(排在人工之后并登记最近工具边界优先送达，已合并置顶)`),
+                ? `插队失败,已排第一(${steerErr})；已更新单条短指针并置顶，只排队了,对方这一轮做完才看到（并登记最近安全工具边界优先送达）`
+                : `插队失败(${steerErr})；已保留人工排队首位(排在人工之后并登记最近工具边界优先送达，已更新单条短指针置顶)`),
           };
         }
       }
-      const fb = cp.spawnSync(bin, ['queue', '--thread', sid, '--message', text], {
+      const fallbackQueueText = line
+        ? buildCodexShortPointer({ line, sessionId: sid, box, newMsg, newLevel: 1 }).text
+        : text;
+      const fb = cp.spawnSync(bin, ['queue', '--thread', sid, '--message', fallbackQueueText], {
         encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL', env: spawnEnv,
       });
       if (fb.status === 0) {
@@ -2247,7 +2450,7 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
               remote,
               threadId: sid,
               op: 'queue-reorder-front',
-              matchText: text,
+              matchText: fallbackQueueText,
               timeoutMs: qTimeout,
             });
             placedFirst = Boolean(rr.ok && rr.front);
@@ -2295,20 +2498,19 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
     }
   }
 
-  // 2 档(非 steer): 对方忙或已有待发队列时，若队列中已有本程序排入的未处理条目，则合并并按急缓排序，不新排第二条
+  // 2 档(非 steer): 对方忙或已有待发队列时，保底只更新为单条短指针，正文不再累计
   const shouldCheckMerge = Boolean(!steer && line && socketOk && (busy || hasTrackedQueue));
   if (shouldCheckMerge) {
     const lr = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
     if (lr.ok && Array.isArray(lr.items)) {
       const ownItem = lr.items.find((it) => isOwnCodexQueueItem(it, line));
       if (ownItem) {
-        const merged = mergeCodexQueueBundle({
-          existingItem: ownItem,
+        const ptr = buildCodexShortPointer({
           line,
+          sessionId: sid,
+          box,
           newMsg,
           newLevel: opts.tier || 2,
-          newTextFallback: text,
-          box,
         });
         const ur = runCodexSteer({
           socketPath,
@@ -2316,8 +2518,8 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
           threadId: sid,
           op: 'queue-update',
           queuedSubmissionId: ownItem.id,
-          text: merged.text,
-          moveToFront: merged.hasUrgent,
+          text: ptr.text,
+          moveToFront: ptr.hasUrgent,
           timeoutMs: qTimeout,
         });
         if (ur.ok) {
@@ -2327,7 +2529,7 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
             engine: 'codex',
             queuedForTurnEnd: true,
             merged: true,
-            mergedCount: merged.count,
+            mergedCount: ptr.count,
             queueItemId: ownItem.id,
           };
         }
@@ -2339,7 +2541,7 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
           queuedForTurnEnd: true,
           merged: true,
           mergedPointerOnly: true,
-          mergedCount: merged.count,
+          mergedCount: ptr.count,
           queueItemId: ownItem.id,
         };
       }
@@ -2391,21 +2593,16 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
               ? items.find((it) => it && it.id !== newItem?.id && isOwnCodexQueueItem(it, line))
               : null;
             if (ownItem && newItem) {
-              const bundle = mergeCodexQueueBundle({
-                existingItem: ownItem,
-                line,
-                newMsg,
-                newLevel: 1,
-                newTextFallback: text,
-                box,
-              });
+              const ptr = line
+                ? buildCodexShortPointer({ line, sessionId: sid, box, newMsg, newLevel: 1 })
+                : mergeCodexQueueBundle({ existingItem: ownItem, line, newMsg, newLevel: 1, newTextFallback: text, box });
               const ur = runCodexSteer({
                 socketPath,
                 remote,
                 threadId: sid,
                 op: 'queue-update',
                 queuedSubmissionId: ownItem.id,
-                text: bundle.text,
+                text: ptr.text,
                 moveToFront: true,
                 timeoutMs: qTimeout,
               });
@@ -2420,14 +2617,31 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
                 });
                 if (dr.ok && dr.deleted) {
                   merged = true;
-                  mergedCount = bundle.count;
+                  mergedCount = ptr.count;
                   queueItemId = ownItem.id;
                   placedFirst = Boolean(ur.placedFirst);
                   placedAfterHuman = Boolean(ur.placedAfterHuman);
                 }
               }
+            } else if (newItem && line) {
+              const ptr = buildCodexShortPointer({ line, sessionId: sid, box, newMsg, newLevel: 1 });
+              const ur = runCodexSteer({
+                socketPath,
+                remote,
+                threadId: sid,
+                op: 'queue-update',
+                queuedSubmissionId: newItem.id,
+                text: ptr.text,
+                moveToFront: true,
+                timeoutMs: qTimeout,
+              });
+              if (ur.ok) {
+                placedFirst = Boolean(ur.placedFirst);
+                placedAfterHuman = Boolean(ur.placedAfterHuman);
+                queueItemId = newItem.id;
+              }
             }
-            if (!merged && !placedFirst) {
+            if (!merged && !placedFirst && !placedAfterHuman) {
               const rr = runCodexSteer({
                 socketPath,
                 remote,
@@ -3341,39 +3555,159 @@ function truncatedHint(line, truncatedIds) {
   return `\n(没贴全:node ~/.claude/scripts/inbox.js read "${line}"${idArg})`;
 }
 
-function pilotInbox(input, line, unread, t) {
+function buildMergedMachineRow(machineNotices) {
+  const displayed = [];
+  const snippets = [];
+  let joined = '';
+  let cutOff = false;
+  for (let i = 0; i < machineNotices.length; i += 1) {
+    if (displayed.length >= MERGED_MACHINE_MAX_ITEMS) {
+      cutOff = true;
+      break;
+    }
+    const r = machineNotices[i];
+    const snip = firstSentence(r.text, MERGED_ITEM_CAP).summary.replace(/…$/, '');
+    if (displayed.length === 0) {
+      joined = snip.length > MERGED_RECEIPT_CAP ? snip.slice(0, MERGED_RECEIPT_CAP) + '…' : snip;
+      snippets.push(snip);
+      displayed.push(r);
+      if (snip.length > MERGED_RECEIPT_CAP) {
+        cutOff = machineNotices.length > 1;
+        break;
+      }
+      continue;
+    }
+    const candidate = `${joined}；${snip}`;
+    if (candidate.length > MERGED_RECEIPT_CAP) {
+      cutOff = true;
+      break;
+    }
+    joined = candidate;
+    snippets.push(snip);
+    displayed.push(r);
+  }
+  if (cutOff && !joined.endsWith('…')) joined += '…';
+  const displayedSet = new Set(displayed);
+  const hidden = machineNotices.filter((r) => !displayedSet.has(r));
+  const row = `\n- ${machineNotices.length} 条机器回执:${joined}`;
+  return { row, displayed, hidden, cutOff: cutOff || hidden.length > 0 };
+}
+
+function prepareHookPartition(line, unread, t, opts = {}) {
+  const sessionId = opts.sessionId || '';
+  const ownCtx = { line, sessionId };
+  const ownedUnread = (Array.isArray(unread) ? unread : []).filter((m) => failNotice.verifyTargetOwnership(m, ownCtx).ok);
+  const ledgerSync = opts.ledgerSync || failNotice.syncBoxWithLedger({
+    line,
+    sessionId,
+    box: Array.isArray(opts.box) ? opts.box : ownedUnread,
+    now: t,
+    inboxDir: DIR,
+    persist: false,
+  });
+  const suppressedSeen = [];
+  const activeUnread = [];
+  for (const m of ownedUnread) {
+    if (m.id && ledgerSync.suppressedMsgIds.has(m.id)) {
+      suppressedSeen.push(m);
+      continue;
+    }
+    activeUnread.push(m);
+  }
+
+  const failureItems = [];
+  const dedupedFailSeen = [];
+  const normalUnread = [];
+  const seenFailTasks = new Set();
+  const unresolvedByTask = new Map((ledgerSync.unresolved || []).map((u) => [u.taskKey, u]));
+  for (const m of [...activeUnread].reverse()) {
+    const cls = failNotice.classifyMessage(m, ownCtx);
+    if (cls.isFailure && cls.taskKey) {
+      if (seenFailTasks.has(cls.taskKey)) {
+        dedupedFailSeen.push(m);
+        continue;
+      }
+      seenFailTasks.add(cls.taskKey);
+      const entry = unresolvedByTask.get(cls.taskKey) || {
+        taskKey: cls.taskKey,
+        statusLabel: cls.statusLabel,
+        takeoverOwner: cls.takeoverOwner,
+        deliveryVerifiedOnly: cls.deliveryVerifiedOnly,
+        summary: cls.summary,
+        lastFailureAt: m.at || t,
+        deliveryCount: 1,
+        latestMsgId: m.id || '',
+        remindedCount: 0,
+      };
+      failureItems.push({ msg: m, entry });
+    } else {
+      normalUnread.push(m);
+    }
+  }
+  failureItems.reverse();
+  normalUnread.reverse();
+  const unresolvedReminders = (ledgerSync.unresolved || []).filter((u) => !seenFailTasks.has(u.taskKey));
+  return { ownCtx, failureItems, unresolvedReminders, normalUnread, suppressedSeen, dedupedFailSeen };
+}
+
+function pilotInbox(input, line, unread, t, opts = {}) {
   const maxChars = fyiMaxChars(PILOT_FYI_MAX_CHARS);
-  const base = ordered(unread);
-  const isActionable = (m) => isAsk(m) || isUrgent(m) || (m.by && m.by <= t);
-  // 【要你做】【急】排在最前保持全文；其余【知会】【回执】按投递顺序截断且受 HOOK_CAP 约束，贴过即标已读
+  const { ownCtx, failureItems, unresolvedReminders, normalUnread, suppressedSeen, dedupedFailSeen } = prepareHookPartition(line, unread, t, opts);
+  const base = ordered(normalUnread);
+  const isActionable = (m) => isAsk(m) || isUrgentMessage(m, ownCtx) || (m.by && m.by <= t);
   const list = [...base.filter(isActionable), ...base.filter((m) => !isActionable(m))];
-  const hasAsk = list.some(isActionable);
+  const totalCount = failureItems.length + unresolvedReminders.length + list.length;
+  if (totalCount === 0) {
+    return { out: '', seen: [], suppressedSeen, dedupedFailSeen, shownFailureTaskKeys: [] };
+  }
+  const hasFailure = failureItems.length > 0 || unresolvedReminders.length > 0;
+  const hasAsk = list.some(isActionable) || hasFailure;
   let out = hasAsk
-    ? `📬 信箱 ${list.length} 条(【知会】【回执】读到即可;【要你做】要做,做完回执带编号):`
-    : `📬 信箱 ${list.length} 条(读到即可):`;
-  const machineNotices = list.filter((m) => !isActionable(m) && isMachineNotice(m));
-  const mergeMachine = machineNotices.length >= 2;  // 依据: 同一轮至少 2 条机器回执/知会合并为一行计数 + 最多 3 条首行
+    ? `📬 信箱 ${totalCount} 条(【知会】【回执】读到即可;【要你做】要做,做完回执带编号${hasFailure ? ';失败待接手须核验接手' : ''}):`
+    : `📬 信箱 ${totalCount} 条(读到即可):`;
+  const machineNotices = list.filter((m) => !isActionable(m) && isMachineNotice(m, ownCtx));
+  const mergeMachine = machineNotices.length >= 2;  // 依据: 同一轮至少 2 条普通成功机器回执/知会合并为一行计数 + 最多 3 条首行
   let mergedInserted = false;
   let anyTruncated = false;
   let shown = 0;  // 依据: 已展示条数初值为 0
   const seen = [];
+  const shownFailureTaskKeys = [];
   const truncatedIds = [];
+
+  for (const rem of unresolvedReminders) {
+    const row = '\n' + failNotice.formatFailureAlertLine(rem);
+    if (shown > 0 && out.length + row.length > HOOK_CAP) break;
+    out += row;
+    shown += 1;
+    if (rem.taskKey) shownFailureTaskKeys.push(rem.taskKey);
+  }
+  for (const { msg: fm, entry } of failureItems) {
+    const row = '\n' + failNotice.formatFailureAlertLine(entry);
+    if (shown > 0 && out.length + row.length > HOOK_CAP) {
+      if (fm.id) truncatedIds.push(fm.id);
+      continue;
+    }
+    out += row;
+    shown += 1;
+    seen.push(fm);
+    if (entry.taskKey) shownFailureTaskKeys.push(entry.taskKey);
+  }
+
   for (const m of list) {
-    if (mergeMachine && !isActionable(m) && isMachineNotice(m)) {
+    if (mergeMachine && !isActionable(m) && isMachineNotice(m, ownCtx)) {
       if (mergedInserted) continue;
-      const snippets = machineNotices
-        .slice(0, MERGED_MACHINE_MAX_ITEMS)
-        .map((r) => firstSentence(r.text, MERGED_ITEM_CAP).summary.replace(/…$/, ''));
-      let joined = snippets.join('；');
-      if (joined.length > MERGED_RECEIPT_CAP) joined = joined.slice(0, MERGED_RECEIPT_CAP) + '…';
-      const row = `\n- ${machineNotices.length} 条机器回执:${joined}`;
-      if (shown > 0 && out.length + row.length > HOOK_CAP) break;
-      out += row;
-      shown += machineNotices.length;
-      seen.push(...machineNotices);
+      const merged = buildMergedMachineRow(machineNotices);
+      if (shown > 0 && out.length + merged.row.length > HOOK_CAP) break;
+      out += merged.row;
+      shown += merged.displayed.length;
+      // 截断保留待读：仅把真实展示出的条目记入 seen，未展示的第 4..N 条保留未读
+      seen.push(...merged.displayed);
       mergedInserted = true;
       anyTruncated = true;
-      for (const r of machineNotices) if (r.id) truncatedIds.push(r.id);
+      for (const r of merged.hidden) if (r.id) truncatedIds.push(r.id);
+      if (!merged.hidden.length) {
+        for (const r of merged.displayed) if (r.id) truncatedIds.push(r.id);
+      }
       continue;
     }
     let body;
@@ -3395,47 +3729,76 @@ function pilotInbox(input, line, unread, t) {
       if (m.id) truncatedIds.push(m.id);
     }
   }
-  if (shown < list.length) {
+  if (shown < totalCount) {
     const seenSet = new Set(seen);
     for (const m of list) if (!seenSet.has(m) && m.id) truncatedIds.push(m.id);
   }
-  if (shown < list.length || anyTruncated) out += truncatedHint(line, truncatedIds);
-  return { out, seen };
+  if (shown < totalCount || anyTruncated) out += truncatedHint(line, truncatedIds);
+  return { out, seen, suppressedSeen, dedupedFailSeen, shownFailureTaskKeys: [...new Set(shownFailureTaskKeys)] };
 }
 
-function formatHookOutput(line, unread) {
+function formatHookOutput(line, unread, opts = {}) {
   const maxChars = fyiMaxChars();
-  const list = ordered(unread);
-  const hasAsk = list.some(isAsk);
+  const t = Number.isFinite(opts.now) ? opts.now : now();
+  const { ownCtx, failureItems, unresolvedReminders, normalUnread, suppressedSeen, dedupedFailSeen } = prepareHookPartition(line, unread, t, opts);
+  const list = ordered(normalUnread);
+  const totalCount = failureItems.length + unresolvedReminders.length + list.length;
+  if (totalCount === 0) {
+    return { out: '', seen: [], suppressedSeen, dedupedFailSeen, shownFailureTaskKeys: [] };
+  }
+  const hasFailure = failureItems.length > 0 || unresolvedReminders.length > 0;
+  const hasAsk = list.some(isAsk) || hasFailure;
   let out = hasAsk
-    ? `📬 信箱 ${unread.length} 条(【知会】【回执】读到即可;【要你做】要做,做完回执带编号):`
-    : `📬 信箱 ${unread.length} 条(读到即可):`;
-  const machineNotices = list.filter(isMachineNotice);
-  const mergeMachine = machineNotices.length >= 2;  // 依据: 同一轮至少 2 条机器回执/知会才合并为一行计数
+    ? `📬 信箱 ${totalCount} 条(【知会】【回执】读到即可;【要你做】要做,做完回执带编号${hasFailure ? ';失败待接手须核验接手' : ''}):`
+    : `📬 信箱 ${totalCount} 条(读到即可):`;
+  const machineNotices = list.filter((m) => isMachineNotice(m, ownCtx));
+  const mergeMachine = machineNotices.length >= 2;  // 依据: 同一轮至少 2 条普通成功机器回执/知会才合并为一行计数
   let mergedInserted = false;
   let anyTruncated = false;
   let shown = 0;  // 依据: 已展示条数初值为 0
   const seen = [];
+  const shownFailureTaskKeys = [];
   const truncatedIds = [];
+
+  for (const rem of unresolvedReminders) {
+    const row = '\n' + failNotice.formatFailureAlertLine(rem);
+    if (shown > 0 && out.length + row.length > HOOK_CAP) break;
+    out += row;
+    shown += 1;
+    if (rem.taskKey) shownFailureTaskKeys.push(rem.taskKey);
+  }
+  for (const { msg: fm, entry } of failureItems) {
+    const row = '\n' + failNotice.formatFailureAlertLine(entry);
+    if (shown > 0 && out.length + row.length > HOOK_CAP) {
+      if (fm.id) truncatedIds.push(fm.id);
+      continue;
+    }
+    out += row;
+    shown += 1;
+    seen.push(fm);
+    if (entry.taskKey) shownFailureTaskKeys.push(entry.taskKey);
+  }
+
   for (const m of list) {
-    if (mergeMachine && isMachineNotice(m)) {
+    if (mergeMachine && isMachineNotice(m, ownCtx)) {
       if (mergedInserted) continue;
-      const snippets = machineNotices.map((r) => firstSentence(r.text, MERGED_ITEM_CAP).summary.replace(/…$/, ''));
-      let joined = snippets.join('；');
-      if (joined.length > MERGED_RECEIPT_CAP) joined = joined.slice(0, MERGED_RECEIPT_CAP) + '…';
-      const row = `\n- ${machineNotices.length} 条机器回执:${joined}`;
-      if (shown > 0 && out.length + row.length > HOOK_CAP) break;
-      out += row;
-      shown += machineNotices.length;
-      seen.push(...machineNotices);
+      const merged = buildMergedMachineRow(machineNotices);
+      if (shown > 0 && out.length + merged.row.length > HOOK_CAP) break;
+      out += merged.row;
+      shown += merged.displayed.length;
+      // 截断保留待读：仅把真实展示出的条目记入 seen，未展示或被总长截断的条目保留未读
+      seen.push(...merged.displayed);
       mergedInserted = true;
       anyTruncated = true;
-      for (const r of machineNotices) if (r.id) truncatedIds.push(r.id);
+      for (const r of merged.hidden) if (r.id) truncatedIds.push(r.id);
+      if (!merged.hidden.length) {
+        for (const r of merged.displayed) if (r.id) truncatedIds.push(r.id);
+      }
       continue;
     }
     let body;
     let itemTruncated = false;
-    if (isAsk(m) || isUrgent(m)) {
+    if (isAsk(m) || isUrgentMessage(m, ownCtx)) {
       body = m.text.length > ITEM_CAP ? m.text.slice(0, ITEM_CAP) + '…' : m.text;
       if (m.text.length > ITEM_CAP) itemTruncated = true;
     } else {
@@ -3447,18 +3810,18 @@ function formatHookOutput(line, unread) {
     if (shown > 0 && out.length + row.length > HOOK_CAP) break;
     out += row;
     shown++;
-    seen.push(m);   // 11-02 复盘:原来截断的信永远不标已读、read 也不标 ⇒ 一封信每条消息重贴(最多 190 次,一周约 428K 字节);贴过一次就算读了
+    seen.push(m);
     if (itemTruncated) {
       anyTruncated = true;
       if (m.id) truncatedIds.push(m.id);
     }
   }
-  if (shown < unread.length) {
+  if (shown < totalCount) {
     const seenSet = new Set(seen);
     for (const m of list) if (!seenSet.has(m) && m.id) truncatedIds.push(m.id);
   }
-  if (shown < unread.length || anyTruncated) out += truncatedHint(line, truncatedIds);
-  return { out, seen };
+  if (shown < totalCount || anyTruncated) out += truncatedHint(line, truncatedIds);
+  return { out, seen, suppressedSeen, dedupedFailSeen, shownFailureTaskKeys: [...new Set(shownFailureTaskKeys)] };
 }
 
 function hook(input) {
@@ -3515,14 +3878,35 @@ function hook(input) {
   if (evName === 'UserPromptSubmit') {
     const line = canonicalLine(title);
     const box = readBox(line);
-    const unread = unreadOf(box).filter((m) => lineRegistry.isMessageForSession(m, { sessionId: sid, title }, snap));
+    const ledgerSync = failNotice.syncBoxWithLedger({
+      line,
+      sessionId: sid,
+      box,
+      now: t,
+      inboxDir: DIR,
+      persist: true,
+    });
+    const unread = unreadOf(box).filter((m) =>
+      lineRegistry.isMessageForSession(m, { sessionId: sid, title }, snap) &&
+      failNotice.verifyTargetOwnership(m, { line, sessionId: sid }).ok
+    );
     const observed = observeWake(box, t);
-    if (!unread.length) {
+    let openTodosBlock = '';
+    try {
+      const openTodos = mailBoundary.listOpenTodosForLine({ line, sessionId: sid, box, now: t });
+      if (openTodos.open.length > 0) {
+        openTodosBlock = mailBoundary.formatOpenTodosSummary(openTodos.open, line);
+      }
+    } catch (_) { /* fail-open */ }
+    if (!unread.length && !ledgerSync.unresolved.length) {
       if (observed) {
         withBoxLock(line, () => {
           const latest = readBox(line);
           if (observeWake(latest, t)) writeBox(line, latest);
         });
+      }
+      if (openTodosBlock) {
+        process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: openTodosBlock } }));
       }
       return;
     }
@@ -3545,23 +3929,43 @@ function hook(input) {
       });
       return marked;
     };
-    if (tokenPilotLine(input, 'TOKEN_PILOT_INBOX') === line) {
-      const { out, seen } = pilotInbox(input, line, unread, t);
-      if (seen.length || observed) {
-        commitHookSeen(seen);
-        if (seen.length) {
-          try { mailBoundary.acknowledgeLineDelivered({ line, readBox, deleteFallbackQueueItemForSession: deleteCodexFallbackForSession, now: t }); } catch (_) { /* fail-open */ }
-        }
+    const emitHookPayload = (outText) => {
+      if (!outText) return true;
+      const payload = JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: outText } });
+      if (process.env.INBOX_HOOK_SIMULATE_STDOUT_FAIL === '1') {
+        throw new Error('simulated-stdout-write-failure');
       }
-      if (out) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: out } }));
-      return;
+      fs.writeSync(1, payload);
+      return true;
+    };
+    const hookOpts = { sessionId: sid, box, ledgerSync, now: t };
+    const formatted = tokenPilotLine(input, 'TOKEN_PILOT_INBOX') === line
+      ? pilotInbox(input, line, unread, t, hookOpts)
+      : formatHookOutput(line, unread, hookOpts);
+    const { out, seen, suppressedSeen = [], dedupedFailSeen = [], shownFailureTaskKeys = [] } = formatted;
+    const combinedOut = out && openTodosBlock ? `${out}\n\n${openTodosBlock}` : (out || openTodosBlock);
+    if (combinedOut) {
+      // 两阶段送达：先确保 stdout 真正送达，传送失败绝不标 readAt
+      emitHookPayload(combinedOut);
     }
-    const { out, seen } = formatHookOutput(line, unread);
-    commitHookSeen(seen);
-    if (seen.length) {
-      try { mailBoundary.acknowledgeLineDelivered({ line, readBox, deleteFallbackQueueItemForSession: deleteCodexFallbackForSession, now: t }); } catch (_) { /* fail-open */ }
+    const toCommit = out ? [...seen, ...suppressedSeen, ...dedupedFailSeen] : [...suppressedSeen];
+    if (toCommit.length || observed) {
+      commitHookSeen(toCommit);
+      if (seen.length) {
+        try {
+          mailBoundary.acknowledgeLineDelivered({
+            line,
+            readBox,
+            deleteFallbackQueueItemForSession: deleteCodexFallbackForSession,
+            queueOpsForSession: (eng, s) => (eng === 'codex' ? mailBoundary.createCodexQueueOps(s) : null),
+            now: t,
+          });
+        } catch (_) { /* fail-open */ }
+      }
     }
-    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: out } }));
+    if (shownFailureTaskKeys.length > 0) {
+      try { failNotice.recordReminderShown({ line, taskKeys: shownFailureTaskKeys, now: t, inboxDir: DIR }); } catch (_) {}
+    }
     return;
   }
   if (evName === 'Stop' && !input.stop_hook_active) {
@@ -3644,6 +4048,27 @@ function main() {
   }
   else if (cmd === 'report') report();
   else if (cmd === 'receipt-dry') receiptReplay();
+  else if (cmd === 'ack-failure') {
+    const toLine = arg('--to') || arg('--line') || '';
+    const taskKey = arg('--task') || '';
+    const evidence = arg('--evidence') || '';
+    const actor = arg('--actor') || 'main-session';
+    const res = failNotice.markTakenOver({ line: toLine, taskKey, evidence, actor, now: now(), inboxDir: DIR });
+    if (!res.ok) {
+      console.error(`⛔ ${res.err}`);
+      process.exit(2);
+    }
+    console.log(`✓ 已登记接手有据: ${res.key} (${res.entry.resolutionEvidence})`);
+  }
+  else if (cmd === 'audit-failures') {
+    const toLine = canonicalLine(arg('--to') || arg('--line') || '');
+    if (!toLine) {
+      console.error('用法: inbox.js audit-failures --to <线名>');
+      process.exit(2);
+    }
+    const audit = failNotice.auditHistoricalFailures({ line: toLine, box: readBox(toLine), now: now() });
+    console.log(JSON.stringify(audit, null, 2));
+  }
   else if (cmd === 'hook') {
     let raw = '';
     process.stdin.on('data', (c) => (raw += c));
@@ -3668,4 +4093,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isMachineNotice, isReceiptTag, receiptIds, RECEIPT_HEAD, firstSentence, formatHookOutput, pilotInbox, parseSince, matchReadId, truncatedHint };
+module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isMachineNotice, isReceiptTag, receiptIds, RECEIPT_HEAD, firstSentence, formatHookOutput, pilotInbox, parseSince, matchReadId, truncatedHint, mergeCodexQueueBundle, buildCodexShortPointer };

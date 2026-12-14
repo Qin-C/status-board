@@ -382,10 +382,12 @@ function pickIncumbentSession(line, activePeers, opts = {}) {
       }
       if (hits.length === 1) {
         const peerVer = typeof extractVersion === 'function' ? String(extractVersion(hits[0].title) || '').toLowerCase() : '';
+        const recTitleVer = (recTitle && typeof extractVersion === 'function') ? String(extractVersion(recTitle) || '').toLowerCase() : '';
+        const titleVerOk = !recTitleVer || !peerVer || peerVer === recTitleVer;
         const batonOk = !recBaton || !peerVer || peerVer === recBaton;
         const boardBatonOk = !boardBaton || !peerVer || peerVer === boardBaton;
         const boardStampOk = !boardStamp || !peerVer || peerVer === boardStamp;
-        if (batonOk && boardBatonOk && boardStampOk) {
+        if (titleVerOk && batonOk && boardBatonOk && boardStampOk) {
           return { incumbent: hits[0], handoffConfirmed: true, reason: 'board-head-session' };
         }
       }
@@ -584,18 +586,37 @@ function buildCatalog(snapshot, opts = {}) {
     let handoffConfirmed = true;
     let dualMeta = null;
 
+    let normalizedConfirmedPrimary = opts.confirmedPrimary;
+    if (opts.confirmedPrimary && typeof opts.confirmedPrimary === 'object') {
+      normalizedConfirmedPrimary = { ...opts.confirmedPrimary };
+      for (const [k, v] of Object.entries(opts.confirmedPrimary)) {
+        const normK = helpers.normalizeTitle(helpers.lineOf(k) || k);
+        const aRule = aliasesMap.get(normK);
+        if (aRule && aRule.targetLine && !(aRule.targetLine in normalizedConfirmedPrimary)) {
+          normalizedConfirmedPrimary[aRule.targetLine] = v;
+        }
+      }
+    }
+
     if (item.dualActive) {
       const activePeers = (item.activeEngines || []).map((ae) => {
         const full = lineSessions.find((s) => s.sessionId === ae.sessionId) || ae;
         return full;
       });
-      const pick = pickIncumbentSession(item.line, activePeers, {
-        confirmedPrimary: opts.confirmedPrimary,
+      const pickOpts = {
+        confirmedPrimary: normalizedConfirmedPrimary,
         boardData,
         verifiedBoard: boardBind.boardStatus === 'verified' ? boardBind.board : null,
         extractVersion: helpers.extractVersion,
         normalizeTitle: helpers.normalizeTitle,
-      });
+      };
+      let pick = pickIncumbentSession(item.line, activePeers, pickOpts);
+      if (!pick.handoffConfirmed && lineSessions.length > activePeers.length) {
+        const fallbackPick = pickIncumbentSession(item.line, lineSessions, pickOpts);
+        if (fallbackPick.handoffConfirmed && fallbackPick.incumbent) {
+          pick = fallbackPick;
+        }
+      }
       handoffConfirmed = pick.handoffConfirmed;
       if (!handoffConfirmed) {
         addressState = 'conflict-dual-active';
@@ -638,6 +659,21 @@ function buildCatalog(snapshot, opts = {}) {
           };
         }),
       };
+    } else if (lineSessions.length >= 2) {
+      const dormantPick = pickIncumbentSession(item.line, lineSessions, {
+        confirmedPrimary: normalizedConfirmedPrimary,
+        boardData,
+        verifiedBoard: boardBind.boardStatus === 'verified' ? boardBind.board : null,
+        extractVersion: helpers.extractVersion,
+        normalizeTitle: helpers.normalizeTitle,
+      });
+      if (dormantPick.handoffConfirmed && dormantPick.incumbent && dormantPick.incumbent.sessionId !== item.sessionId) {
+        chosenTitle = dormantPick.incumbent.title;
+        chosenEngine = dormantPick.incumbent.engine;
+        chosenStatus = dormantPick.incumbent.status || item.status;
+        chosenAt = dormantPick.incumbent.lastActivityAt;
+        chosenLastActive = dormantPick.incumbent.lastActive || helpers.formatTime(dormantPick.incumbent.lastActivityAt);
+      }
     }
 
     if (aliasConflict && addressState === 'confirmed') {

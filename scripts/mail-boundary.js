@@ -23,6 +23,7 @@ const cp = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const receiptParse = require('./receipt-parse');
 const lineAlias = require('./line-alias');
+const failNotice = require(process.env.INBOX_FAIL_NOTICE_MODULE || './fail-notice');
 
 const MINUTE_MS = 60e3; // 依据: 标准时间单位 1 分钟 = 60000ms
 // 依据: 忙一小时场景下，等待超过 20 分钟的二档消息/回执应获得防饥饿提权，避免持续被新急件/新派活挤出展示预算。
@@ -186,6 +187,343 @@ function resolveBackupDir(opts = {}) {
   if (opts.backupDir) return opts.backupDir;
   if (env.INBOX_BOUNDARY_BACKUP_DIR) return env.INBOX_BOUNDARY_BACKUP_DIR;
   return path.join(resolveInboxDir(opts), '.mail-boundary-backups');
+}
+
+function resolveOpenTodosPath(opts = {}) {
+  const env = opts.env || process.env;
+  if (opts.openTodosPath) return opts.openTodosPath;
+  if (env.INBOX_OPEN_TODOS_PATH) return env.INBOX_OPEN_TODOS_PATH;
+  return path.join(resolveInboxDir(opts), '.mail-open-todos.json');
+}
+
+function loadOpenTodos(opts = {}) {
+  const file = resolveOpenTodosPath(opts);
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.targets !== 'object' || Array.isArray(parsed.targets)) {
+      throw new Error('已读待办台账结构损坏');
+    }
+    return { version: 1, targets: parsed.targets, recoveredFromCorrupt: false };
+  } catch (e) {
+    if (e.code === 'ENOENT') {
+      return { version: 1, targets: {}, recoveredFromCorrupt: false };
+    }
+    try {
+      if (fs.existsSync(file)) {
+        const bad = `${file}.${Date.now()}.bad`;
+        fs.renameSync(file, bad);
+      }
+    } catch (_) {}
+    return { version: 1, targets: {}, recoveredFromCorrupt: true };
+  }
+}
+
+function saveOpenTodos(store, opts = {}) {
+  const file = resolveOpenTodosPath(opts);
+  writeAtomic(file, JSON.stringify({ version: 1, targets: store.targets || {} }, null, 2) + '\n');
+}
+
+function ensureOpenTodoBucket(store, line, engine, sessionId) {
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, engine, sessionId);
+  if (!key) return null;
+  if (!store.targets[key] || typeof store.targets[key] !== 'object') {
+    store.targets[key] = {
+      line: canonLine,
+      engine: normalizeEngine(engine),
+      sessionId,
+      items: {},
+      updatedAt: 0,
+    };
+  }
+  const bucket = store.targets[key];
+  if (!bucket.items || typeof bucket.items !== 'object' || Array.isArray(bucket.items)) {
+    bucket.items = {};
+  }
+  return bucket;
+}
+
+function messagePriorityLabel(m, now, starveThresholdMs) {
+  if (!m) return 'notice';
+  if (isUrgentMsg(m)) return 'urgent';
+  const age = Math.max(0, now - Number(m.at || now));
+  if (starveThresholdMs > 0 && age >= starveThresholdMs) return 'starving';
+  if (isAskMsg(m)) return 'ask';
+  if (isReceiptMsg(m)) return 'receipt';
+  return 'notice';
+}
+
+function summarizeMessagePriority(msgs, now, starveThresholdMs = DEFAULT_STARVE_MS) {
+  const list = Array.isArray(msgs) ? msgs.filter(Boolean) : [];
+  const summary = {
+    total: list.length,
+    urgent: 0,
+    starving: 0,
+    ask: 0,
+    receipt: 0,
+    notice: 0,
+    codes: [],
+    receiptCodes: [],
+    askCodes: [],
+  };
+  const codeSet = new Set();
+  const rcptCodeSet = new Set();
+  const askCodeSet = new Set();
+  for (const m of list) {
+    const label = messagePriorityLabel(m, now, starveThresholdMs);
+    summary[label] += 1;
+    if (m.ask) {
+      const c = String(m.ask).toLowerCase();
+      codeSet.add(c);
+      askCodeSet.add(c);
+    }
+    if (isReceiptMsg(m)) {
+      for (const c of extractReceiptCodes(m)) {
+        codeSet.add(c);
+        rcptCodeSet.add(c);
+      }
+    }
+  }
+  summary.codes = [...codeSet];
+  summary.receiptCodes = [...rcptCodeSet];
+  summary.askCodes = [...askCodeSet];
+  return summary;
+}
+
+function upsertOpenTodos({
+  line,
+  engine = 'codex',
+  sessionId,
+  entries = [],
+  migrationMeta = null,
+  now: nowOverride,
+  env = process.env,
+  statePath,
+  inboxDir,
+  openTodosPath,
+}) {
+  const eng = normalizeEngine(engine);
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, eng, sessionId);
+  if (!key) return { ok: false, migratedCount: 0, openCount: 0, items: [] };
+  const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
+  const starve = starveMs(env);
+  const store = loadOpenTodos({ env, statePath, inboxDir, openTodosPath });
+  const bucket = ensureOpenTodoBucket(store, canonLine, eng, sessionId);
+  let migratedCount = 0;
+  const touched = [];
+
+  for (const sub of Array.isArray(entries) ? entries : []) {
+    const m = sub?.msg || sub;
+    if (!m || !m.id) continue;
+    const codes = [];
+    if (m.ask) codes.push(String(m.ask).toLowerCase());
+    if (isReceiptMsg(m)) {
+      for (const c of extractReceiptCodes(m)) {
+        if (!codes.includes(c)) codes.push(c);
+      }
+    }
+    const existing = bucket.items[m.id];
+    const nextItem = {
+      msgId: m.id,
+      line: canonLine,
+      code: sub?.code || codes[0] || null,
+      codes,
+      tag: String(m.tag || ''),
+      from: String(m.from || ''),
+      at: Number(m.at || 0) || null,
+      by: Number.isFinite(m.by) ? m.by : null,
+      readAt: Number(m.readAt || 0) || null,
+      priority: messagePriorityLabel(m, t, starve),
+      status: 'open',
+      sourceRef: `${canonLine}.jsonl:${m.id}`,
+      migratedFrom: migrationMeta
+        ? {
+          ...(existing?.migratedFrom || {}),
+          ...migrationMeta,
+          migratedAt: migrationMeta.migratedAt || t,
+        }
+        : (existing?.migratedFrom || null),
+      firstTrackedAt: existing?.firstTrackedAt || t,
+      updatedAt: t,
+    };
+    if (!existing || existing.status !== 'open') migratedCount += 1;
+    bucket.items[m.id] = nextItem;
+    touched.push(nextItem);
+  }
+
+  bucket.updatedAt = t;
+  saveOpenTodos(store, { env, statePath, inboxDir, openTodosPath });
+  const openItems = Object.values(bucket.items).filter((x) => x && x.status === 'open');
+  return {
+    ok: true,
+    path: resolveOpenTodosPath({ env, statePath, inboxDir, openTodosPath }),
+    migratedCount,
+    touchedCount: touched.length,
+    openCount: openItems.length,
+    items: touched,
+  };
+}
+
+function listOpenTodos({
+  line,
+  engine = 'codex',
+  sessionId,
+  box = null,
+  readSiblingBox = null,
+  boardsDir = '',
+  evidenceChecker = null,
+  sync = false,
+  now: nowOverride,
+  env = process.env,
+  statePath,
+  inboxDir,
+  openTodosPath,
+}) {
+  const eng = normalizeEngine(engine);
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, eng, sessionId);
+  if (!key) return { open: [], closed: [], summary: summarizeMessagePriority([], Date.now()) };
+  const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
+  const starve = starveMs(env);
+  const store = loadOpenTodos({ env, statePath, inboxDir, openTodosPath });
+  const bucket = store.targets[key];
+  if (!bucket || !bucket.items) {
+    return { open: [], closed: [], summary: summarizeMessagePriority([], t, starve) };
+  }
+  const byId = new Map((Array.isArray(box) ? box : []).filter((m) => m && m.id).map((m) => [m.id, m]));
+  let dirty = false;
+  if (sync && byId.size > 0) {
+    const resolvedInboxDir = resolveInboxDir({ env, statePath, inboxDir });
+    const siblingCache = new Map();
+    const readSibling = typeof readSiblingBox === 'function'
+      ? readSiblingBox
+      : (otherLine) => {
+        const canonOther = canonicalLine(otherLine);
+        if (!canonOther) return [];
+        if (canonOther === canonLine) return Array.isArray(box) ? box : [];
+        if (!siblingCache.has(canonOther)) {
+          const f = path.join(resolvedInboxDir, `${String(canonOther).replace(/[\/\\:]/g, '_')}.jsonl`);
+          siblingCache.set(canonOther, readJsonlReadOnly(f));
+        }
+        return siblingCache.get(canonOther);
+      };
+    for (const item of Object.values(bucket.items)) {
+      if (!item || item.status !== 'open') continue;
+      const m = byId.get(item.msgId);
+      if (!m) continue;
+      const v = verifyEntryProcessed({ msg: m, code: item.code }, {
+        line: canonLine,
+        inboxDir: resolvedInboxDir,
+        boardsDir: boardsDir || env.INBOX_BOARDS_DIR || '',
+        readSiblingBox: readSibling,
+        evidenceChecker,
+      });
+      if (v.processed) {
+        item.status = 'closed';
+        item.closedAt = t;
+        item.closeEvidence = v.evidence;
+        item.updatedAt = t;
+        dirty = true;
+      } else {
+        const nextPri = messagePriorityLabel(m, t, starve);
+        if (item.priority !== nextPri) {
+          item.priority = nextPri;
+          item.updatedAt = t;
+          dirty = true;
+        }
+      }
+    }
+    if (dirty) {
+      bucket.updatedAt = t;
+      saveOpenTodos(store, { env, statePath, inboxDir, openTodosPath });
+    }
+  }
+  const all = Object.values(bucket.items).filter(Boolean);
+  const open = all.filter((x) => x.status === 'open');
+  const closed = all.filter((x) => x.status !== 'open');
+  const openMsgs = open.map((x) => byId.get(x.msgId) || {
+    id: x.msgId,
+    tag: x.tag,
+    ask: x.priority === 'ask' ? x.code : undefined,
+    at: x.at,
+    by: x.by,
+    steer: x.priority === 'urgent',
+  });
+  return {
+    open,
+    closed,
+    summary: summarizeMessagePriority(openMsgs, t, starve),
+  };
+}
+
+/**
+ * 按收件线（可选按 sessionId 过滤）列出所有已读未办项，供 inbox.js read / UserPromptSubmit 钩子直接可见展示，
+ * 避免待办台账沦为无人读取的 sidecar。
+ */
+function listOpenTodosForLine({
+  line,
+  sessionId = '',
+  box = null,
+  now: nowOverride,
+  env = process.env,
+  statePath,
+  inboxDir,
+  openTodosPath,
+}) {
+  const canonLine = canonicalLine(line);
+  const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
+  const starve = starveMs(env);
+  if (!canonLine) return { open: [], closed: [], summary: summarizeMessagePriority([], t, starve) };
+  const store = loadOpenTodos({ env, statePath, inboxDir, openTodosPath });
+  const byId = new Map((Array.isArray(box) ? box : []).filter((m) => m && m.id).map((m) => [m.id, m]));
+  const openByMsgId = new Map();
+  const closed = [];
+  for (const bucket of Object.values(store.targets || {})) {
+    if (!bucket || !bucket.items) continue;
+    if (canonicalLine(bucket.line) !== canonLine) continue;
+    if (sessionId && bucket.sessionId && bucket.sessionId !== sessionId) continue;
+    for (const item of Object.values(bucket.items)) {
+      if (!item || !item.msgId) continue;
+      if (item.status === 'open') {
+        if (!openByMsgId.has(item.msgId)) openByMsgId.set(item.msgId, item);
+      } else {
+        closed.push(item);
+      }
+    }
+  }
+  const open = [...openByMsgId.values()];
+  const openMsgs = open.map((x) => byId.get(x.msgId) || {
+    id: x.msgId,
+    tag: x.tag,
+    ask: x.priority === 'ask' ? x.code : undefined,
+    at: x.at,
+    by: x.by,
+    steer: x.priority === 'urgent',
+  });
+  return {
+    open,
+    closed,
+    summary: summarizeMessagePriority(openMsgs, t, starve),
+  };
+}
+
+function formatOpenTodosSummary(openItems, line) {
+  const list = Array.isArray(openItems) ? openItems.filter(Boolean) : [];
+  if (!list.length) return '';
+  const canon = canonicalLine(line) || String(line || '');
+  const lines = [`【已读未办台账】(共 ${list.length} 项，原件保留在信箱，未凭已读自动销项):`];
+  for (const item of list.slice(0, 8)) {
+    const codePart = item.code ? `#${item.code}` : `#${item.msgId}`;
+    const fromPart = item.from ? ` 来自 ${item.from}` : '';
+    const refPart = item.sourceRef ? ` (${item.sourceRef})` : '';
+    lines.push(`- [${item.tag || '信箱'}] ${codePart}${fromPart}${refPart}`);
+  }
+  if (list.length > 8) {
+    lines.push(`... 其余 ${list.length - 8} 项见 node ~/.claude/scripts/queue-bundle-cli.js todos --line "${canon}" --session <sid>`);
+  }
+  return lines.join('\n');
 }
 
 function writeAtomic(file, content) {
@@ -452,9 +790,9 @@ function isSafeToolBoundary(input) {
   return { safe: true, eventName };
 }
 
-function isUrgentMsg(m) {
+function isUrgentMsg(m, ctx = {}) {
   if (!m) return false;
-  return Boolean(m.steer || m.deliveryLevel === 1 || URGENT_TAG.test(String(m.tag || '')) || URGENT_TEXT_HEAD.test(String(m.text || '')));
+  return failNotice.isAuthorizedUrgent(m, ctx);
 }
 
 function isReceiptMsg(m) {
@@ -581,12 +919,31 @@ function isOwnFallbackQueueItem(item, line, engine, sessionId, trackedQueueItemI
   });
 }
 
-function buildFallbackWakeText({ line, engine, sessionId, pendingCount, receiptCodes = [], urgentCount = 0 }) {
-  const prefix = fallbackMarker(line, engine, sessionId);
-  const parts = [`忙时有 ${pendingCount} 条二档新信/回执待读`];
-  if (urgentCount > 0) parts.push(`含 ${urgentCount} 条急件`);
-  if (receiptCodes.length > 0) parts.push(`含回执 ${receiptCodes.map((c) => `#${c}`).join(' ')}`);
-  return `${prefix}: ${parts.join('，')}。若当前轮工具边界已读完请直接忽略；否则请按本轮信箱钩子或 node ~/.claude/scripts/inbox.js read "${line}" 处理。`;
+function buildFallbackWakeText({
+  line,
+  engine,
+  sessionId,
+  pendingCount,
+  unreadCount,
+  receiptCodes = [],
+  urgentCount = 0,
+  askCount = 0,
+  starvingCount = 0,
+  openTodoCount = 0,
+}) {
+  const canonLine = canonicalLine(line) || String(line || '');
+  const prefix = fallbackMarker(canonLine, engine, sessionId);
+  const effectiveUnread = Number.isFinite(unreadCount) ? Math.max(0, Math.floor(unreadCount)) : Math.max(0, Math.floor(Number(pendingCount || 0)));
+  const cleanReceipts = [...new Set((Array.isArray(receiptCodes) ? receiptCodes : []).map((c) => String(c || '').replace(/^#/, '').toLowerCase()).filter(Boolean))];
+  const priorityParts = [];
+  if (urgentCount > 0) priorityParts.push(`含 ${urgentCount} 条急件`);
+  if (starvingCount > 0) priorityParts.push(`含 ${starvingCount} 条久等提权`);
+  if (askCount > 0) priorityParts.push(`含 ${askCount} 条要你做`);
+  if (cleanReceipts.length > 0) priorityParts.push(`含回执 ${cleanReceipts.slice(0, 6).map((c) => `#${c}`).join(' ')}${cleanReceipts.length > 6 ? ` 等${cleanReceipts.length}条` : ''}`);
+  const parts = [`忙时有 ${effectiveUnread} 条二档新信/回执待读`];
+  if (priorityParts.length > 0) parts.push(...priorityParts);
+  const todoSuffix = openTodoCount > 0 ? `；另有 ${openTodoCount} 项已读待办` : '';
+  return `${prefix}: ${parts.join('，')}${todoSuffix}。若当前轮工具边界已读完请直接忽略；否则请按本轮信箱钩子或 node ~/.claude/scripts/inbox.js read "${canonLine}" 处理。`;
 }
 
 /**
@@ -629,7 +986,7 @@ function classifyCodexMachineReminder(item, { line, engine = 'codex', sessionId 
   } else if ((m = REMINDER_INBOX_FALLBACK_RE.exec(txt))) {
     kind = 'inbox-fallback';
     targetLine = m[1].trim();
-    const cm = /忙时有\s*(\d+)\s*条/.exec(txt);
+    const cm = /(?:忙时有|待读)\s*(\d+)\s*条/.exec(txt);
     if (cm) declaredCount = Number(cm[1]);
   } else {
     return { id, isMachine: false, belongsToTarget: false, kind: 'human-or-unknown', redacted: true, keepReason: 'human-or-unknown' };
@@ -690,20 +1047,48 @@ function parseInboxBlockHeader(block) {
   };
 }
 
+function narrowBlockCandidates(candidates, parsedBlock, queueItemId) {
+  if (!candidates.length) return { msg: null, ambiguous: false };
+  if (candidates.length === 1) return { msg: candidates[0], ambiguous: false };
+
+  let pool = candidates;
+  const bySlot = pool.filter((m) => m.codexQueueItemId === queueItemId);
+  if (bySlot.length === 1) return { msg: bySlot[0], ambiguous: false };
+  if (bySlot.length > 1) pool = bySlot;
+
+  if (parsedBlock.sentStamp) {
+    const byStamp = pool.filter((m) => stamp(m.at) === parsedBlock.sentStamp);
+    if (byStamp.length === 1) return { msg: byStamp[0], ambiguous: false };
+    if (byStamp.length > 1) pool = byStamp;
+  }
+
+  if (parsedBlock.from) {
+    const byFrom = pool.filter((m) => m.from === parsedBlock.from || canonicalLine(m.from) === canonicalLine(parsedBlock.from));
+    if (byFrom.length === 1) return { msg: byFrom[0], ambiguous: false };
+    if (byFrom.length > 1) pool = byFrom;
+  }
+
+  if (parsedBlock.bodyHead) {
+    const head = parsedBlock.bodyHead.replace(/…$/, '');
+    if (head) {
+      const byBody = pool.filter((m) => String(m.text || '').trim().startsWith(head.slice(0, 24)));
+      if (byBody.length === 1) return { msg: byBody[0], ambiguous: false };
+      if (byBody.length > 1) pool = byBody;
+    }
+  }
+
+  const uniqueIds = [...new Set(pool.map((m) => m.id).filter(Boolean))];
+  if (uniqueIds.length === 1) return { msg: pool[pool.length - 1], ambiguous: false };
+  return { msg: null, ambiguous: true, candidates: pool };
+}
+
 function matchInboxBlockToMessage(parsedBlock, box, queueItemId) {
   const tag = parsedBlock.tag;
   const askMatch = ASK_TAG.exec(tag);
   if (askMatch) {
     const code = askMatch[1].toLowerCase();
     const candidates = box.filter((m) => m && String(m.ask || '').toLowerCase() === code);
-    if (!candidates.length) return null;
-    const bySlot = candidates.filter((m) => m.codexQueueItemId === queueItemId);
-    if (bySlot.length) return bySlot[bySlot.length - 1];
-    if (parsedBlock.sentStamp) {
-      const byStamp = candidates.filter((m) => stamp(m.at) === parsedBlock.sentStamp);
-      if (byStamp.length) return byStamp[byStamp.length - 1];
-    }
-    return candidates[candidates.length - 1];
+    return narrowBlockCandidates(candidates, parsedBlock, queueItemId);
   }
 
   if (RECEIPT_TAG.test(tag)) {
@@ -716,24 +1101,14 @@ function matchInboxBlockToMessage(parsedBlock, box, queueItemId) {
       }
       return true;
     });
-    if (!candidates.length) return null;
-    const bySlot = candidates.filter((m) => m.codexQueueItemId === queueItemId);
-    if (bySlot.length) return bySlot[bySlot.length - 1];
-    if (parsedBlock.sentStamp || parsedBlock.from) {
-      const narrowed = candidates.filter((m) =>
-        (!parsedBlock.sentStamp || stamp(m.at) === parsedBlock.sentStamp) &&
-        (!parsedBlock.from || m.from === parsedBlock.from || lineOf(m.from) === lineOf(parsedBlock.from))
-      );
-      if (narrowed.length) return narrowed[narrowed.length - 1];
-    }
-    return candidates[candidates.length - 1];
+    return narrowBlockCandidates(candidates, parsedBlock, queueItemId);
   }
 
   // 知会 / 急 等普通信件
   const candidates = box.filter((m) => {
     if (!m) return false;
     if (tag && String(m.tag || '') !== tag) return false;
-    if (parsedBlock.from && m.from !== parsedBlock.from && lineOf(m.from) !== lineOf(parsedBlock.from)) return false;
+    if (parsedBlock.from && m.from !== parsedBlock.from && canonicalLine(m.from) !== canonicalLine(parsedBlock.from)) return false;
     if (parsedBlock.sentStamp && stamp(m.at) !== parsedBlock.sentStamp) return false;
     if (parsedBlock.bodyHead) {
       const head = parsedBlock.bodyHead.replace(/…$/, '');
@@ -741,24 +1116,36 @@ function matchInboxBlockToMessage(parsedBlock, box, queueItemId) {
     }
     return true;
   });
-  if (!candidates.length) return null;
-  const bySlot = candidates.filter((m) => m.codexQueueItemId === queueItemId);
-  return (bySlot.length ? bySlot : candidates)[(bySlot.length ? bySlot : candidates).length - 1];
+  return narrowBlockCandidates(candidates, parsedBlock, queueItemId);
 }
 
 /**
- * 将单条机器提醒拆解并逐个关联到信箱记录；只要有任何未知/未关联/被外部更新的子项即返回 ok:false。
+ * 将单条机器提醒拆解并逐个关联到信箱记录；只要有任何未知/未关联/歧义/声明数矛盾/被外部更新的子项即返回 ok:false。
+ * 同时精确记录重复子项（duplicateEntries）与合并编号，供只读诊断与可控迁移使用。
  */
 function linkReminderEntries(classified, { line, box, entry } = {}) {
   const safeBox = Array.isArray(box) ? box : [];
   const txt = classified.exactText || '';
   const linked = [];
+  const duplicateEntries = [];
   const seenMsgIds = new Set();
-  const addLinked = (subKind, code, msg) => {
-    if (!msg || !msg.id) return;
-    if (seenMsgIds.has(msg.id)) return;
+  const addLinked = (subKind, code, msg, dupMeta = null) => {
+    if (!msg || !msg.id) return false;
+    const resolvedCode = code || msg.ask || extractReceiptCodes(msg)[0] || null;
+    if (seenMsgIds.has(msg.id)) {
+      if (dupMeta) {
+        duplicateEntries.push({
+          msgId: msg.id,
+          code: resolvedCode,
+          tag: dupMeta.tag || msg.tag || '',
+          blockIndex: dupMeta.blockIndex,
+        });
+      }
+      return false;
+    }
     seenMsgIds.add(msg.id);
-    linked.push({ kind: subKind, code: code || msg.ask || extractReceiptCodes(msg)[0] || null, msg });
+    linked.push({ kind: subKind, code: resolvedCode, msg });
+    return true;
   };
 
   if (classified.kind === 'receipt-wake') {
@@ -767,27 +1154,34 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
     const wakePart = afterHead.split('到了')[0] || afterHead;
     const codes = extractHashCodes(wakePart);
     if (!codes.length) {
-      return { ok: false, keepReason: 'unknown-entries', entries: [], codes: [] };
+      return { ok: false, keepReason: 'unknown-entries', entries: [], codes: [], duplicateEntries: [] };
     }
     for (const code of codes) {
       const matches = safeBox.filter((m) => m && isReceiptMsg(m) && extractReceiptCodes(m).includes(code));
       if (!matches.length) {
-        return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes };
+        return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes, duplicateEntries };
       }
       // 若同号存在任一未读回执，绝不消除
       const unreadMatch = matches.find((m) => !m.readAt && !m.withdrawnAt);
       if (unreadMatch) {
-        return { ok: false, keepReason: 'unread-entry', detail: `#${code}`, entries: linked, codes };
+        return { ok: false, keepReason: 'unread-entry', detail: `#${code}`, entries: linked, codes, duplicateEntries };
       }
       addLinked('receipt', code, matches[matches.length - 1]);
     }
-    return { ok: true, entries: linked, codes };
+    return {
+      ok: true,
+      entries: linked,
+      codes,
+      duplicateEntries,
+      declaredCount: codes.length,
+      uniqueCount: linked.length,
+    };
   }
 
   if (classified.kind === 'inbox-fallback') {
     const fw = entry?.fallbackWake;
     if (fw && fw.queueItemId === classified.id && fw.textSha256 && fw.textSha256 !== classified.textSha256) {
-      return { ok: false, keepReason: 'updated-since-armed', entries: [], codes: extractHashCodes(txt) };
+      return { ok: false, keepReason: 'updated-since-armed', entries: [], codes: extractHashCodes(txt), duplicateEntries: [] };
     }
     const codes = extractHashCodes(txt);
     const byId = new Map(safeBox.filter((m) => m && m.id).map((m) => [m.id, m]));
@@ -795,7 +1189,7 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
       for (const id of fw.msgIds) {
         const m = byId.get(id);
         if (!m) {
-          return { ok: false, keepReason: 'unlinked-entry', detail: id, entries: linked, codes };
+          return { ok: false, keepReason: 'unlinked-entry', detail: id, entries: linked, codes, duplicateEntries };
         }
         addLinked(isAskMsg(m) ? 'ask' : isReceiptMsg(m) ? 'receipt' : 'notice', null, m);
       }
@@ -810,17 +1204,24 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
         m && (String(m.ask || '').toLowerCase() === code || (isReceiptMsg(m) && extractReceiptCodes(m).includes(code)))
       );
       if (!matched.length) {
-        return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes };
+        return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes, duplicateEntries };
       }
       addLinked(isAskMsg(matched[matched.length - 1]) ? 'ask' : 'receipt', code, matched[matched.length - 1]);
     }
     if (!linked.length) {
-      return { ok: false, keepReason: 'unlinked-entries', entries: [], codes };
+      return { ok: false, keepReason: 'unlinked-entries', entries: [], codes, duplicateEntries };
     }
     if (Number.isFinite(classified.declaredCount) && classified.declaredCount > 0 && linked.length < classified.declaredCount) {
-      return { ok: false, keepReason: 'unlinked-entries', detail: `${linked.length}/${classified.declaredCount}`, entries: linked, codes };
+      return { ok: false, keepReason: 'unlinked-entries', detail: `${linked.length}/${classified.declaredCount}`, entries: linked, codes, duplicateEntries };
     }
-    return { ok: true, entries: linked, codes };
+    return {
+      ok: true,
+      entries: linked,
+      codes,
+      duplicateEntries,
+      declaredCount: classified.declaredCount,
+      uniqueCount: linked.length,
+    };
   }
 
   // inbox-bundle / inbox-single / inbox-due
@@ -844,40 +1245,82 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
   for (const tl of trailingLines) {
     const pm = REMINDER_INBOX_FALLBACK_RE.exec(tl);
     if (!pm || canonicalLine(pm[1].trim()) !== canonLine) {
-      return { ok: false, keepReason: 'unknown-entries', entries: [], codes: extractHashCodes(txt) };
+      return { ok: false, keepReason: 'unknown-entries', entries: [], codes: extractHashCodes(txt), duplicateEntries: [] };
     }
     recognizedPointers.push(tl);
   }
 
   if (!blocks.length) {
-    return { ok: false, keepReason: 'unknown-entries', entries: [], codes: extractHashCodes(txt) };
+    return { ok: false, keepReason: 'unknown-entries', entries: [], codes: extractHashCodes(txt), duplicateEntries: [] };
   }
+  const parsedSlotCount = blocks.length + recognizedPointers.length;
   if (classified.kind === 'inbox-bundle' && Number.isFinite(classified.declaredCount) && classified.declaredCount > 0) {
-    if (blocks.length + recognizedPointers.length < classified.declaredCount) {
-      return { ok: false, keepReason: 'unparseable-bundle', entries: [], codes: extractHashCodes(txt) };
+    if (parsedSlotCount < classified.declaredCount) {
+      return {
+        ok: false,
+        keepReason: 'unparseable-bundle',
+        detail: `${parsedSlotCount}/${classified.declaredCount}`,
+        entries: [],
+        codes: extractHashCodes(txt),
+        duplicateEntries: [],
+      };
+    }
+    if (parsedSlotCount > classified.declaredCount) {
+      return {
+        ok: false,
+        keepReason: 'declared-count-mismatch',
+        detail: `${parsedSlotCount}/${classified.declaredCount}`,
+        entries: [],
+        codes: extractHashCodes(txt),
+        duplicateEntries: [],
+      };
     }
   }
 
   const allCodes = new Set();
-  for (const block of blocks) {
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
     const parsed = parseInboxBlockHeader(block);
-    const matched = matchInboxBlockToMessage(parsed, safeBox, classified.id);
+    const matchRes = matchInboxBlockToMessage(parsed, safeBox, classified.id);
+    if (matchRes.ambiguous) {
+      return {
+        ok: false,
+        keepReason: 'ambiguous-match',
+        detail: `${parsed.tag || 'block'}(${matchRes.candidates.length} candidates)`,
+        entries: linked,
+        codes: [...allCodes],
+        duplicateEntries,
+      };
+    }
+    const matched = matchRes.msg;
     if (!matched) {
-      return { ok: false, keepReason: 'unlinked-entry', detail: parsed.tag || 'block', entries: linked, codes: [...allCodes] };
+      return { ok: false, keepReason: 'unlinked-entry', detail: parsed.tag || 'block', entries: linked, codes: [...allCodes], duplicateEntries };
     }
     const subKind = isAskMsg(matched) ? 'ask' : isReceiptMsg(matched) ? 'receipt' : 'notice';
-    const subCode = matched.ask || extractReceiptCodes(matched)[0] || null;
-    if (subCode) allCodes.add(subCode);
-    addLinked(subKind, subCode, matched);
+    const subCodes = [];
+    if (matched.ask) subCodes.push(String(matched.ask).toLowerCase());
+    if (isReceiptMsg(matched)) {
+      for (const rc of extractReceiptCodes(matched)) {
+        if (!subCodes.includes(rc)) subCodes.push(rc);
+      }
+    }
+    for (const sc of subCodes) allCodes.add(sc);
+    addLinked(subKind, subCodes[0] || null, matched, { tag: parsed.tag, blockIndex: i });
   }
 
   // 合并进来的所有 codexQueueItemId 引用记录也必须全部关联并核验，杜绝半批误删
   for (const m of safeBox) {
     if (m && m.codexQueueItemId === classified.id) {
       const subKind = isAskMsg(m) ? 'ask' : isReceiptMsg(m) ? 'receipt' : 'notice';
-      const subCode = m.ask || extractReceiptCodes(m)[0] || null;
-      if (subCode) allCodes.add(subCode);
-      addLinked(subKind, subCode, m);
+      const subCodes = [];
+      if (m.ask) subCodes.push(String(m.ask).toLowerCase());
+      if (isReceiptMsg(m)) {
+        for (const rc of extractReceiptCodes(m)) {
+          if (!subCodes.includes(rc)) subCodes.push(rc);
+        }
+      }
+      for (const sc of subCodes) allCodes.add(sc);
+      addLinked(subKind, subCodes[0] || null, m);
     }
   }
 
@@ -888,13 +1331,22 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
         m && (String(m.ask || '').toLowerCase() === code || (isReceiptMsg(m) && extractReceiptCodes(m).includes(code)))
       );
       if (!matched.length) {
-        return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes: [...allCodes] };
+        return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes: [...allCodes], duplicateEntries };
       }
       addLinked(isAskMsg(matched[matched.length - 1]) ? 'ask' : 'receipt', code, matched[matched.length - 1]);
     }
   }
 
-  return { ok: true, entries: linked, codes: [...allCodes] };
+  return {
+    ok: true,
+    entries: linked,
+    codes: [...allCodes],
+    duplicateEntries,
+    declaredCount: classified.declaredCount,
+    uniqueCount: linked.length,
+    rawBlockCount: blocks.length,
+    pointerCount: recognizedPointers.length,
+  };
 }
 
 function readJsonlReadOnly(filePath) {
@@ -1074,7 +1526,863 @@ function createCodexQueueOps(sessionId, opts = {}) {
   return {
     list: () => callRpc('queue-list'),
     delete: (queuedSubmissionId) => callRpc('queue-delete', { queuedSubmissionId }),
+    update: (queuedSubmissionId, text, moveToFront = false) =>
+      callRpc('queue-update', { queuedSubmissionId, text, moveToFront: Boolean(moveToFront) }),
+    enqueue: (text) => {
+      const bin = env.INBOX_CODEX_CMD || 'codex';
+      const args = ['queue', '--thread', sessionId, '--message', text, '--remote', remote];
+      const p = cp.spawnSync(bin, args, {
+        encoding: 'utf8',
+        timeout: timeoutMs + 1500,
+        killSignal: 'SIGKILL',
+        env,
+      });
+      if (p.status !== 0) {
+        return { ok: false, err: String(p.stderr || p.stdout || p.error || `exit ${p.status}`).trim() };
+      }
+      const lr = callRpc('queue-list');
+      const items = lr && lr.ok && Array.isArray(lr.items) ? lr.items : [];
+      const matched = [...items].reverse().find((it) => codexItemText(it) === String(text || '').trim());
+      return { ok: true, queueItemId: matched?.id || null };
+    },
   };
+}
+
+/**
+ * 计算队列身份与快照哈希：
+ * - 人工/非机器/含疑似凭据条目仅纳入脱敏占位（id + NON_MACHINE），绝不哈希或暴露人工正文；
+ * - 机器条目纳入 (id, kind, belongsToTarget, textSha256)，用于可控原位修正前的原子身份核验。
+ */
+function computeQueueIdentityHash(items, { line, engine = 'codex', sessionId = '' } = {}) {
+  const safeItems = Array.isArray(items) ? items : [];
+  const eng = normalizeEngine(engine);
+  const canonLine = canonicalLine(line);
+  const descriptors = safeItems.map((raw, index) => {
+    const c = classifyCodexMachineReminder(raw, { line: canonLine, engine: eng, sessionId });
+    if (!c.isMachine) {
+      return `${index}:${c.id || ''}:NON_MACHINE:${c.kind}`;
+    }
+    return `${index}:${c.id}:${c.kind}:${c.belongsToTarget ? '1' : '0'}:${c.textSha256}`;
+  });
+  return sha256(JSON.stringify({ line: String(canonLine || ''), engine: eng, sessionId: String(sessionId || ''), descriptors }));
+}
+
+function evaluateCodexQueueItems(items, {
+  line,
+  engine = 'codex',
+  sessionId = '',
+  box = [],
+  entry = null,
+  resolvedInboxDir = '',
+  resolvedBoardsDir = '',
+  readSiblingBox = () => [],
+  evidenceChecker = null,
+  openTodoCount = 0,
+  existingOpenTodoIds = null,
+  now = Date.now(),
+  env = process.env,
+} = {}) {
+  const eng = normalizeEngine(engine);
+  const canonLine = canonicalLine(line);
+  const starve = starveMs(env);
+  const trackedTodoIdSet = existingOpenTodoIds instanceof Set ? existingOpenTodoIds : new Set();
+  const plan = [];
+  const humanRedactedIds = [];
+
+  for (const rawItem of Array.isArray(items) ? items : []) {
+    const c = classifyCodexMachineReminder(rawItem, { line: canonLine, engine: eng, sessionId });
+    if (!c.isMachine) {
+      humanRedactedIds.push(c.id);
+      plan.push({
+        id: c.id,
+        isMachine: false,
+        belongsToTarget: false,
+        kind: c.kind,
+        action: 'keep',
+        keepReason: c.keepReason,
+        redacted: true,
+      });
+      continue;
+    }
+    if (!c.belongsToTarget) {
+      plan.push({
+        id: c.id,
+        isMachine: true,
+        belongsToTarget: false,
+        kind: c.kind,
+        targetLine: c.targetLine,
+        action: 'keep',
+        keepReason: c.keepReason || 'other-thread',
+        textSha256: c.textSha256,
+      });
+      continue;
+    }
+
+    const linked = linkReminderEntries(c, { line: canonLine, box, entry });
+    if (!linked.ok) {
+      plan.push({
+        id: c.id,
+        isMachine: true,
+        belongsToTarget: true,
+        kind: c.kind,
+        declaredCount: c.declaredCount,
+        codes: linked.codes || [],
+        action: 'keep',
+        keepReason: linked.keepReason,
+        ...(linked.detail ? { detail: linked.detail } : {}),
+        textSha256: c.textSha256,
+      });
+      continue;
+    }
+
+    const processedEntries = [];
+    const unreadEntries = [];
+    const readUnprocessedEntries = [];
+
+    for (const sub of linked.entries) {
+      const m = sub.msg;
+      const v = verifyEntryProcessed(sub, {
+        line: canonLine,
+        inboxDir: resolvedInboxDir,
+        boardsDir: resolvedBoardsDir,
+        readSiblingBox,
+        evidenceChecker,
+      });
+      if (v.processed) {
+        processedEntries.push({ ...sub, evidence: v.evidence });
+      } else if (!m.readAt && !m.deliveredAt && !m.withdrawnAt) {
+        unreadEntries.push({ ...sub, reason: v.reason });
+      } else {
+        readUnprocessedEntries.push({ ...sub, reason: v.reason });
+      }
+    }
+
+    const unreadSummary = summarizeMessagePriority(unreadEntries.map((x) => x.msg), now, starve);
+    const readUnprocessedSummary = summarizeMessagePriority(readUnprocessedEntries.map((x) => x.msg), now, starve);
+    const unmigratedReadOnlyEntries = readUnprocessedEntries.filter((x) => !trackedTodoIdSet.has(x.msg.id));
+
+    let action = 'keep';
+    let keepReason = null;
+    let replacementText = null;
+
+    if (unreadEntries.length === 0 && readUnprocessedEntries.length === 0) {
+      action = 'delete-processed';
+    } else if (unreadEntries.length === 0 && readUnprocessedEntries.length > 0) {
+      action = 'migrate-to-open-todos-and-clear-queue';
+    } else if (unreadEntries.length > 0) {
+      const nextOpenTodos = Math.max(openTodoCount, trackedTodoIdSet.size) + unmigratedReadOnlyEntries.length;
+      const pointerText = buildFallbackWakeText({
+        line: canonLine,
+        engine: eng,
+        sessionId,
+        unreadCount: unreadSummary.total,
+        urgentCount: unreadSummary.urgent,
+        starvingCount: unreadSummary.starving,
+        askCount: unreadSummary.ask,
+        receiptCodes: unreadSummary.receiptCodes,
+        openTodoCount: nextOpenTodos,
+      });
+      if (
+        c.kind === 'inbox-fallback' &&
+        unmigratedReadOnlyEntries.length === 0 &&
+        linked.duplicateEntries.length === 0 &&
+        c.exactText === pointerText
+      ) {
+        action = 'keep';
+        keepReason = 'already-compact-pointer';
+      } else {
+        action = 'migrate-to-open-todos-and-replace-pointer';
+        replacementText = pointerText;
+      }
+    }
+
+    plan.push({
+      id: c.id,
+      isMachine: true,
+      belongsToTarget: true,
+      kind: c.kind,
+      declaredCount: c.declaredCount,
+      uniqueCount: linked.entries.length,
+      duplicateEntries: linked.duplicateEntries || [],
+      codes: linked.codes || [],
+      textSha256: c.textSha256,
+      exactText: c.exactText,
+      action,
+      keepReason,
+      replacementText,
+      hasUrgentUnread: unreadSummary.urgent > 0,
+      counts: {
+        processed: processedEntries.length,
+        unread: unreadEntries.length,
+        readUnprocessed: readUnprocessedEntries.length,
+        duplicates: (linked.duplicateEntries || []).length,
+      },
+      unreadSummary,
+      readUnprocessedSummary,
+      evidences: [...new Set(processedEntries.map((x) => x.evidence))],
+      processedMsgIds: processedEntries.map((x) => x.msg.id),
+      unreadMsgIds: unreadEntries.map((x) => x.msg.id),
+      readUnprocessedEntries,
+      readUnprocessedMsgIds: readUnprocessedEntries.map((x) => x.msg.id),
+      allMsgIds: linked.entries.map((x) => x.msg.id),
+      restoreRefs: linked.entries.map((x) => `${canonLine}.jsonl:${x.msg.id}`),
+    });
+  }
+
+  return { plan, humanRedactedIds };
+}
+
+function publicPlanItem(it) {
+  const { exactText, readUnprocessedEntries, ...pub } = it;
+  return pub;
+}
+
+/**
+ * 纯只读诊断入口：检查 Codex 队列中的机器提醒、重复子项、已读未办、未读新信、人工与错线程。
+ * 绝不写入队列、信箱、状态文件或待办台账。
+ */
+function diagnoseCodexQueue({
+  line,
+  engine = 'codex',
+  sessionId,
+  readBox,
+  queueOps = null,
+  now: nowOverride,
+  env = process.env,
+  statePath,
+  inboxDir,
+  boardsDir = '',
+  openTodosPath,
+  evidenceChecker = null,
+}) {
+  const eng = normalizeEngine(engine);
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, eng, sessionId);
+  if (eng !== 'codex' || !key) {
+    return { ok: false, mode: 'read-only', reason: 'unsupported-target', items: [] };
+  }
+  line = canonLine;
+  const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
+  const ops = queueOps || createCodexQueueOps(sessionId, { env });
+  if (!ops || typeof ops.list !== 'function') {
+    return { ok: false, mode: 'read-only', reason: 'no-safe-queue-interface', items: [] };
+  }
+  let listRes;
+  try {
+    listRes = ops.list();
+  } catch (e) {
+    return { ok: false, mode: 'read-only', reason: 'queue-list-error', err: e.message, items: [] };
+  }
+  if (!listRes || !listRes.ok || !Array.isArray(listRes.items)) {
+    return { ok: false, mode: 'read-only', reason: 'queue-list-failed', err: listRes?.err || 'queue-list-failed', items: [] };
+  }
+
+  const state = loadBoundaryState({ env, statePath, inboxDir });
+  const entry = state.targets[key] || null;
+  const box = typeof readBox === 'function' ? readBox(line) : [];
+  const resolvedInboxDir = resolveInboxDir({ env, statePath, inboxDir });
+  const resolvedBoardsDir = boardsDir || env.INBOX_BOARDS_DIR || '';
+  const siblingCache = new Map();
+  const readSiblingBox = (otherLine) => {
+    const canonOther = canonicalLine(otherLine);
+    if (!canonOther) return [];
+    if (canonOther === line) return box;
+    if (!siblingCache.has(canonOther)) {
+      const f = path.join(resolvedInboxDir, `${String(canonOther).replace(/[\/\\:]/g, '_')}.jsonl`);
+      siblingCache.set(canonOther, readJsonlReadOnly(f));
+    }
+    return siblingCache.get(canonOther);
+  };
+  const existingTodos = listOpenTodos({
+    line,
+    engine: eng,
+    sessionId,
+    box,
+    sync: false,
+    now: t,
+    env,
+    statePath,
+    inboxDir,
+    openTodosPath,
+  });
+
+  const queueIdentityHash = computeQueueIdentityHash(listRes.items, { line, engine: eng, sessionId });
+  const { plan, humanRedactedIds } = evaluateCodexQueueItems(listRes.items, {
+    line,
+    engine: eng,
+    sessionId,
+    box,
+    entry,
+    resolvedInboxDir,
+    resolvedBoardsDir,
+    readSiblingBox,
+    evidenceChecker,
+    openTodoCount: existingTodos.open.length,
+    existingOpenTodoIds: new Set(existingTodos.open.map((x) => x.msgId).filter(Boolean)),
+    now: t,
+    env,
+  });
+
+  const boxUnread = box.filter((m) => m && !m.readAt && !m.withdrawnAt && (!m.toSessionId || m.toSessionId === sessionId));
+  const boxUnreadSummary = summarizeMessagePriority(boxUnread, t, starveMs(env));
+
+  return {
+    ok: true,
+    mode: 'read-only',
+    targetKey: key,
+    line,
+    engine: eng,
+    sessionId,
+    queueIdentityHash,
+    queueCount: listRes.items.length,
+    humanRedactedCount: humanRedactedIds.length,
+    existingOpenTodoCount: existingTodos.open.length,
+    existingOpenTodoSummary: existingTodos.summary,
+    boxUnreadSummary,
+    summary: {
+      totalQueueItems: plan.length,
+      keep: plan.filter((x) => x.action === 'keep').length,
+      deleteProcessed: plan.filter((x) => x.action === 'delete-processed').length,
+      migrateAndClear: plan.filter((x) => x.action === 'migrate-to-open-todos-and-clear-queue').length,
+      migrateAndReplacePointer: plan.filter((x) => x.action === 'migrate-to-open-todos-and-replace-pointer').length,
+      duplicateSubItemCount: plan.reduce((acc, x) => acc + (x.counts?.duplicates || 0), 0),
+    },
+    items: plan.map(publicPlanItem),
+  };
+}
+
+/**
+ * 可控原位修正入口：
+ * - 默认 apply=false（只读 dry-run）；
+ * - apply=true 时：校验队列身份与 expectedQueueHash（若提供）→ 写 0o600 原子可恢复备份（含待办/状态快照与仅机器正文）
+ *   → 逐条实时重读 queue-list 与 box 原子复核（id、kind、SHA-256、逐字正文未变、无并发新信）
+ *   → 先原子迁移已读未办项至 .mail-open-todos.json（保留完整来源，不改原信，不标已处理）
+ *   → 再安全删除过时整包或原位替换为单条短指针（绝不 reorder，人工与歧义条目原样保留）。
+ */
+function repairCodexQueueInPlace({
+  line,
+  engine = 'codex',
+  sessionId,
+  readBox,
+  queueOps = null,
+  apply = false,
+  expectedQueueHash = null,
+  expectedItemHashes = null,
+  onlyItemIds = null,
+  alreadyLocked = false,
+  now: nowOverride,
+  env = process.env,
+  statePath,
+  inboxDir,
+  boardsDir = '',
+  backupDir = '',
+  openTodosPath,
+  evidenceChecker = null,
+}) {
+  const eng = normalizeEngine(engine);
+  const canonLine = canonicalLine(line);
+  const key = targetKey(canonLine, eng, sessionId);
+  if (eng !== 'codex' || !key) {
+    return { ok: false, mode: 'read-only', reason: 'unsupported-target', applied: [], kept: [], skipped: [] };
+  }
+  line = canonLine;
+
+  const run = () => {
+    const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
+    const ops = queueOps || createCodexQueueOps(sessionId, { env });
+    if (!ops || typeof ops.list !== 'function') {
+      return { ok: false, mode: 'read-only', reason: 'no-safe-queue-interface', applied: [], kept: [], skipped: [] };
+    }
+
+    let initialList;
+    try {
+      initialList = ops.list();
+    } catch (e) {
+      return { ok: false, mode: 'read-only', reason: 'queue-list-error', err: e.message, applied: [], kept: [], skipped: [] };
+    }
+    if (!initialList || !initialList.ok || !Array.isArray(initialList.items)) {
+      return {
+        ok: false,
+        mode: 'read-only',
+        reason: 'queue-list-failed',
+        err: initialList?.err || 'queue-list-failed',
+        applied: [],
+        kept: [],
+        skipped: [],
+      };
+    }
+
+    const liveQueueHash = computeQueueIdentityHash(initialList.items, { line, engine: eng, sessionId });
+    if (expectedQueueHash && expectedQueueHash !== liveQueueHash) {
+      return {
+        ok: false,
+        mode: 'read-only',
+        reason: 'queue-hash-mismatch',
+        expectedQueueHash,
+        actualQueueHash: liveQueueHash,
+        applied: [],
+        kept: [],
+        skipped: [],
+      };
+    }
+
+    const state = loadBoundaryState({ env, statePath, inboxDir });
+    const entry = state.targets[key] || null;
+    const box = typeof readBox === 'function' ? readBox(line) : [];
+    const resolvedInboxDir = resolveInboxDir({ env, statePath, inboxDir });
+    const resolvedBoardsDir = boardsDir || env.INBOX_BOARDS_DIR || '';
+    const siblingCache = new Map();
+    const readSiblingBox = (otherLine) => {
+      const canonOther = canonicalLine(otherLine);
+      if (!canonOther) return [];
+      if (canonOther === line) return box;
+      if (!siblingCache.has(canonOther)) {
+        const f = path.join(resolvedInboxDir, `${String(canonOther).replace(/[\/\\:]/g, '_')}.jsonl`);
+        siblingCache.set(canonOther, readJsonlReadOnly(f));
+      }
+      return siblingCache.get(canonOther);
+    };
+    const todosBefore = loadOpenTodos({ env, statePath, inboxDir, openTodosPath });
+    const existingOpenItems = Object.values(todosBefore.targets?.[key]?.items || {}).filter((x) => x && x.status === 'open');
+    const existingOpenCount = existingOpenItems.length;
+    const existingOpenTodoIds = new Set(existingOpenItems.map((x) => x.msgId).filter(Boolean));
+
+    const { plan, humanRedactedIds } = evaluateCodexQueueItems(initialList.items, {
+      line,
+      engine: eng,
+      sessionId,
+      box,
+      entry,
+      resolvedInboxDir,
+      resolvedBoardsDir,
+      readSiblingBox,
+      evidenceChecker,
+      openTodoCount: existingOpenCount,
+      existingOpenTodoIds,
+      now: t,
+      env,
+    });
+
+    const onlyIdSet = Array.isArray(onlyItemIds) && onlyItemIds.length ? new Set(onlyItemIds) : null;
+    const actionable = [];
+    const kept = [];
+    for (const item of plan) {
+      if (item.action === 'keep') {
+        kept.push(publicPlanItem(item));
+      } else if (onlyIdSet && !onlyIdSet.has(item.id)) {
+        kept.push({ ...publicPlanItem(item), action: 'keep', keepReason: 'excluded-by-filter' });
+      } else {
+        actionable.push(item);
+      }
+    }
+
+    if (!apply) {
+      return {
+        ok: true,
+        mode: 'dry-run',
+        targetKey: key,
+        queueIdentityHash: liveQueueHash,
+        plannedCount: actionable.length,
+        planned: actionable.map(publicPlanItem),
+        kept,
+        applied: [],
+        skipped: [],
+      };
+    }
+
+    if (actionable.length === 0) {
+      return {
+        ok: true,
+        mode: 'noop',
+        targetKey: key,
+        queueIdentityHash: liveQueueHash,
+        applied: [],
+        kept,
+        skipped: [],
+      };
+    }
+
+    const needsDelete = actionable.some((x) => x.action === 'delete-processed' || x.action === 'migrate-to-open-todos-and-clear-queue');
+    const needsUpdate = actionable.some((x) => x.action === 'migrate-to-open-todos-and-replace-pointer');
+    if ((needsDelete && typeof ops.delete !== 'function') || (needsUpdate && typeof ops.update !== 'function')) {
+      return {
+        ok: false,
+        mode: 'read-only',
+        reason: 'no-safe-queue-interface',
+        applied: [],
+        kept,
+        skipped: [],
+      };
+    }
+
+    const opId = `repair-${keyHash(key)}-${t}-${randomUUID().slice(0, 8)}`;
+    const bDir = resolveBackupDir({ env, statePath, inboxDir, backupDir });
+    const backupFile = path.join(bDir, `${opId}.json`);
+    const beforeOrder = initialList.items.map((x) => x?.id || '');
+    const backupPayload = {
+      version: 2,
+      kind: 'codex-queue-repair',
+      opId,
+      createdAt: new Date(t).toISOString(),
+      line,
+      engine: eng,
+      sessionId,
+      targetKey: key,
+      queueIdentityHash: liveQueueHash,
+      beforeOrder,
+      humanRedactedIds,
+      stateBefore: state,
+      openTodosBefore: todosBefore,
+      candidates: actionable.map((x) => ({
+        id: x.id,
+        kind: x.kind,
+        action: x.action,
+        declaredCount: x.declaredCount,
+        uniqueCount: x.uniqueCount,
+        codes: x.codes,
+        textSha256: x.textSha256,
+        exactText: x.exactText,
+        replacementText: x.replacementText || null,
+        restoreRefs: x.restoreRefs,
+        allMsgIds: x.allMsgIds,
+        readUnprocessedMsgIds: x.readUnprocessedMsgIds,
+        evidences: x.evidences,
+      })),
+    };
+
+    try {
+      writeAtomic(backupFile, JSON.stringify(backupPayload, null, 2) + '\n');
+    } catch (e) {
+      return {
+        ok: false,
+        mode: 'read-only',
+        reason: 'backup-failed',
+        err: e.message,
+        applied: [],
+        kept,
+        skipped: [],
+      };
+    }
+
+    const applied = [];
+    const skipped = [];
+    const deletedOrGoneIds = new Set();
+    let migratedTodoCount = 0;
+
+    for (const cand of actionable) {
+      if (expectedItemHashes && expectedItemHashes[cand.id] && expectedItemHashes[cand.id] !== cand.textSha256) {
+        skipped.push({ id: cand.id, action: cand.action, status: 'skipped-expected-hash-mismatch' });
+        continue;
+      }
+
+      // 逐条操作前实时重读 queue-list 原子核对 id / kind / SHA-256 / 逐字正文
+      let liveList;
+      try {
+        liveList = ops.list();
+      } catch (e) {
+        skipped.push({ id: cand.id, action: cand.action, status: 'skipped-list-error', err: e.message });
+        continue;
+      }
+      if (!liveList || !liveList.ok || !Array.isArray(liveList.items)) {
+        skipped.push({ id: cand.id, action: cand.action, status: 'skipped-list-error', err: liveList?.err || 'list-failed' });
+        continue;
+      }
+      const liveItem = liveList.items.find((x) => x && x.id === cand.id);
+      if (!liveItem) {
+        skipped.push({ id: cand.id, action: cand.action, status: 'already-gone' });
+        deletedOrGoneIds.add(cand.id);
+        continue;
+      }
+      const liveClassified = classifyCodexMachineReminder(liveItem, { line, engine: eng, sessionId });
+      if (
+        !liveClassified.isMachine ||
+        !liveClassified.belongsToTarget ||
+        liveClassified.kind !== cand.kind ||
+        liveClassified.textSha256 !== cand.textSha256 ||
+        liveClassified.exactText !== cand.exactText
+      ) {
+        skipped.push({ id: cand.id, action: cand.action, status: 'skipped-mutated' });
+        continue;
+      }
+
+      // 实时重读信箱，检查是否有并发新到达未读信件引用该槽位或同号编号
+      const latestBox = typeof readBox === 'function' ? readBox(line) : box;
+      const candMsgIdSet = new Set(cand.allMsgIds || []);
+      const concurrentSlotMsg = latestBox.find((m) => m && m.codexQueueItemId === cand.id && !candMsgIdSet.has(m.id));
+      const concurrentUnreadCode = (cand.codes || []).some((code) =>
+        latestBox.some((m) =>
+          m &&
+          !candMsgIdSet.has(m.id) &&
+          !m.readAt &&
+          !m.withdrawnAt &&
+          (String(m.ask || '').toLowerCase() === code || (isReceiptMsg(m) && extractReceiptCodes(m).includes(code)))
+        )
+      );
+      if (concurrentSlotMsg || concurrentUnreadCode) {
+        skipped.push({ id: cand.id, action: cand.action, status: 'skipped-concurrent-new-mail' });
+        continue;
+      }
+
+      // 若需要迁移已读未办项，先原子落盘至 .mail-open-todos.json，失败则绝不动队列
+      let todoRes = null;
+      if (cand.readUnprocessedEntries && cand.readUnprocessedEntries.length > 0) {
+        try {
+          todoRes = upsertOpenTodos({
+            line,
+            engine: eng,
+            sessionId,
+            entries: cand.readUnprocessedEntries,
+            migrationMeta: {
+              opId,
+              queueItemId: cand.id,
+              queueKind: cand.kind,
+              queueTextSha256: cand.textSha256,
+              declaredCount: cand.declaredCount,
+              uniqueCount: cand.uniqueCount,
+              migratedAt: t,
+              backupPath: backupFile,
+            },
+            now: t,
+            env,
+            statePath,
+            inboxDir,
+            openTodosPath,
+          });
+          if (!todoRes || !todoRes.ok) {
+            skipped.push({ id: cand.id, action: cand.action, status: 'todo-migration-failed' });
+            continue;
+          }
+          migratedTodoCount += cand.readUnprocessedEntries.length;
+        } catch (e) {
+          skipped.push({ id: cand.id, action: cand.action, status: 'todo-migration-failed', err: e.message });
+          continue;
+        }
+      }
+
+      if (cand.action === 'delete-processed' || cand.action === 'migrate-to-open-todos-and-clear-queue') {
+        let delRes;
+        try {
+          delRes = ops.delete(cand.id);
+        } catch (e) {
+          skipped.push({ id: cand.id, action: cand.action, status: 'delete-failed', err: e.message });
+          continue;
+        }
+        if (delRes && delRes.ok && delRes.deleted !== false) {
+          applied.push({
+            id: cand.id,
+            kind: cand.kind,
+            action: cand.action,
+            codes: cand.codes,
+            migratedTodoIds: cand.readUnprocessedMsgIds,
+            evidences: cand.evidences,
+            backupPath: backupFile,
+          });
+          deletedOrGoneIds.add(cand.id);
+        } else {
+          skipped.push({ id: cand.id, action: cand.action, status: 'delete-failed', err: delRes?.err || 'deleted=false' });
+        }
+      } else if (cand.action === 'migrate-to-open-todos-and-replace-pointer') {
+        let updRes;
+        try {
+          updRes = ops.update(cand.id, cand.replacementText, cand.hasUrgentUnread);
+        } catch (e) {
+          skipped.push({ id: cand.id, action: cand.action, status: 'update-failed', err: e.message });
+          continue;
+        }
+        if (updRes && updRes.ok) {
+          const nextEntry = ensureTargetEntry(state, line, eng, sessionId);
+          nextEntry.pendingMsgIds = [...cand.unreadMsgIds];
+          nextEntry.fallbackWake.armed = true;
+          nextEntry.fallbackWake.queueItemId = cand.id;
+          nextEntry.fallbackWake.msgIds = [...cand.unreadMsgIds];
+          nextEntry.fallbackWake.textSha256 = sha256(cand.replacementText);
+          nextEntry.fallbackWake.lastErr = null;
+          nextEntry.updatedAt = t;
+          saveBoundaryState(state, { env, statePath, inboxDir });
+          applied.push({
+            id: cand.id,
+            kind: cand.kind,
+            action: cand.action,
+            codes: cand.codes,
+            unreadMsgIds: cand.unreadMsgIds,
+            migratedTodoIds: cand.readUnprocessedMsgIds,
+            replacementSha256: sha256(cand.replacementText),
+            backupPath: backupFile,
+          });
+        } else {
+          skipped.push({ id: cand.id, action: cand.action, status: 'update-failed', err: updRes?.err || 'update-failed' });
+        }
+      }
+    }
+
+    if (entry && entry.fallbackWake?.queueItemId && deletedOrGoneIds.has(entry.fallbackWake.queueItemId)) {
+      entry.fallbackWake.queueItemId = null;
+      entry.fallbackWake.textSha256 = null;
+      entry.fallbackWake.msgIds = [];
+      if (!entry.pendingMsgIds.length) {
+        entry.fallbackWake.armed = false;
+      }
+      entry.updatedAt = t;
+      saveBoundaryState(state, { env, statePath, inboxDir });
+    }
+
+    let afterOrder = null;
+    try {
+      const afterList = ops.list();
+      if (afterList && afterList.ok && Array.isArray(afterList.items)) {
+        afterOrder = afterList.items.map((x) => x?.id || '');
+      }
+    } catch (_) {}
+
+    // 更新备份文件记录实际 applied 明细，供回滚精确还原
+    try {
+      writeAtomic(backupFile, JSON.stringify({
+        ...backupPayload,
+        applied,
+        skipped,
+        afterOrder,
+      }, null, 2) + '\n');
+    } catch (_) {}
+
+    return {
+      ok: true,
+      mode: 'applied',
+      opId,
+      targetKey: key,
+      queueIdentityHash: liveQueueHash,
+      backupPath: backupFile,
+      appliedCount: applied.length,
+      migratedTodoCount,
+      applied,
+      kept,
+      skipped,
+      beforeOrder,
+      afterOrder,
+    };
+  };
+
+  return alreadyLocked ? run() : withTargetLock(key, run, { env, statePath, inboxDir });
+}
+
+/**
+ * 可恢复回滚入口：从 repairCodexQueueInPlace 生成的 0o600 备份文件还原待办台账、边界状态与被改/删的机器队列条目。
+ * 严禁触碰任何人工条目；同一备份仅允许回滚一次（幂等防重）。
+ */
+function rollbackCodexQueueRepair({
+  backupPath,
+  queueOps = null,
+  expectedLine = null,
+  expectedSessionId = null,
+  now: nowOverride,
+  env = process.env,
+  statePath,
+  inboxDir,
+  openTodosPath,
+}) {
+  if (!backupPath || !fs.existsSync(backupPath)) {
+    return { ok: false, reason: 'backup-not-found' };
+  }
+  let backup;
+  try {
+    backup = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+  } catch (e) {
+    return { ok: false, reason: 'backup-corrupt', err: e.message };
+  }
+  if (!backup || backup.kind !== 'codex-queue-repair' || !backup.line || !backup.sessionId) {
+    return { ok: false, reason: 'invalid-backup-format' };
+  }
+  if (expectedLine && canonicalLine(backup.line) !== canonicalLine(expectedLine)) {
+    return { ok: false, reason: 'identity-mismatch', detail: `line ${backup.line} != ${expectedLine}` };
+  }
+  if (expectedSessionId && backup.sessionId !== expectedSessionId) {
+    return { ok: false, reason: 'identity-mismatch', detail: `sessionId mismatch` };
+  }
+  if (backup.rolledBackAt) {
+    return { ok: false, reason: 'already-rolled-back', rolledBackAt: backup.rolledBackAt };
+  }
+
+  const key = targetKey(backup.line, backup.engine || 'codex', backup.sessionId);
+  return withTargetLock(key, () => {
+    const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
+    const ops = queueOps || createCodexQueueOps(backup.sessionId, { env });
+    if (!ops || typeof ops.list !== 'function') {
+      return { ok: false, reason: 'no-safe-queue-interface' };
+    }
+    const candById = new Map((backup.candidates || []).map((c) => [c.id, c]));
+    const appliedList = Array.isArray(backup.applied) ? backup.applied : [];
+    const restored = [];
+    const errors = [];
+
+    let liveItems = [];
+    try {
+      const lr = ops.list();
+      if (!lr || !lr.ok || !Array.isArray(lr.items)) {
+        return { ok: false, reason: 'queue-list-failed', err: lr?.err || 'list-failed' };
+      }
+      liveItems = lr.items;
+    } catch (e) {
+      return { ok: false, reason: 'queue-list-error', err: e.message };
+    }
+
+    for (const act of appliedList) {
+      const orig = candById.get(act.id);
+      if (!orig || !orig.exactText) continue;
+      if (act.action === 'migrate-to-open-todos-and-replace-pointer') {
+        const cur = liveItems.find((x) => x && x.id === act.id);
+        if (cur && typeof ops.update === 'function') {
+          const ur = ops.update(act.id, orig.exactText, false);
+          if (ur && ur.ok) {
+            restored.push({ id: act.id, mode: 'updated-original' });
+          } else {
+            errors.push({ id: act.id, err: ur?.err || 'update-restore-failed' });
+          }
+        } else if (typeof ops.enqueue === 'function') {
+          const eq = ops.enqueue(orig.exactText);
+          if (eq && eq.ok) {
+            restored.push({ id: act.id, newQueueItemId: eq.queueItemId || null, mode: 're-enqueued' });
+          } else {
+            errors.push({ id: act.id, err: eq?.err || 'enqueue-restore-failed' });
+          }
+        } else {
+          errors.push({ id: act.id, err: 'no-restore-op' });
+        }
+      } else if (act.action === 'delete-processed' || act.action === 'migrate-to-open-todos-and-clear-queue') {
+        const alreadyPresent = liveItems.find((x) => x && x.id === act.id);
+        if (alreadyPresent) {
+          restored.push({ id: act.id, mode: 'already-present' });
+        } else if (typeof ops.enqueue === 'function') {
+          const eq = ops.enqueue(orig.exactText);
+          if (eq && eq.ok) {
+            restored.push({ id: act.id, newQueueItemId: eq.queueItemId || null, mode: 're-enqueued' });
+          } else {
+            errors.push({ id: act.id, err: eq?.err || 'enqueue-restore-failed' });
+          }
+        } else {
+          errors.push({ id: act.id, err: 'no-enqueue-op' });
+        }
+      }
+    }
+
+    // 恢复 .mail-open-todos.json 与 .mail-boundary-state.json 到修复前快照
+    if (backup.openTodosBefore && typeof backup.openTodosBefore === 'object') {
+      saveOpenTodos(backup.openTodosBefore, { env, statePath, inboxDir, openTodosPath });
+    }
+    if (backup.stateBefore && typeof backup.stateBefore === 'object') {
+      saveBoundaryState(backup.stateBefore, { env, statePath, inboxDir });
+    }
+
+    if (errors.length === 0) {
+      writeAtomic(backupPath, JSON.stringify({ ...backup, rolledBackAt: new Date(t).toISOString(), restored }, null, 2) + '\n');
+    }
+
+    return {
+      ok: errors.length === 0,
+      opId: backup.opId,
+      restoredCount: restored.length,
+      restored,
+      errors,
+    };
+  }, { env, statePath, inboxDir });
 }
 
 /**
@@ -1376,8 +2684,9 @@ function reconcileCodexQueueResiduals({
   return alreadyLocked ? run() : withTargetLock(key, run, { env, statePath, inboxDir });
 }
 
-function priorityRank(m, now, starveThresholdMs) {
-  if (isUrgentMsg(m)) return 0;
+function priorityRank(m, now, starveThresholdMs, ctx = {}) {
+  if (isUrgentMsg(m, ctx)) return 0;
+  if (failNotice.isTrustedFailureNotice(m, ctx)) return 0.5;
   const age = Math.max(0, now - Number(m.at || now));
   if (starveThresholdMs > 0 && age >= starveThresholdMs) return 1;
   if (isAskMsg(m)) return 2;
@@ -1385,10 +2694,10 @@ function priorityRank(m, now, starveThresholdMs) {
   return 4;
 }
 
-function sortBoundaryMessages(list, now, starveThresholdMs) {
+function sortBoundaryMessages(list, now, starveThresholdMs, ctx = {}) {
   return [...list].sort((a, b) => {
-    const ra = priorityRank(a, now, starveThresholdMs);
-    const rb = priorityRank(b, now, starveThresholdMs);
+    const ra = priorityRank(a, now, starveThresholdMs, ctx);
+    const rb = priorityRank(b, now, starveThresholdMs, ctx);
     if (ra !== rb) return ra - rb;
     if (ra === 1) {
       // 防饥饿提权：等待最久的排最前
@@ -1403,11 +2712,33 @@ function sortBoundaryMessages(list, now, starveThresholdMs) {
   });
 }
 
-function rowText(m, now, starveThresholdMs) {
-  const aged = !isUrgentMsg(m) && starveThresholdMs > 0 && (now - Number(m.at || now) >= starveThresholdMs);
+function rowText(m, now, starveThresholdMs, ctx = {}) {
+  const failureEntry = ctx.failureLedgerByMsgId?.get(m.id) || null;
+  if (failureEntry) {
+    return { line: failNotice.formatFailureAlertLine(failureEntry), truncated: false, isFailure: true };
+  }
+  const cls = failNotice.classifyMessage(m, ctx);
+  if (cls.isFailure) {
+    return {
+      line: failNotice.formatFailureAlertLine({
+        taskKey: cls.taskKey,
+        statusLabel: cls.statusLabel,
+        takeoverOwner: cls.takeoverOwner,
+        deliveryVerifiedOnly: cls.deliveryVerifiedOnly,
+        summary: cls.summary,
+        lastFailureAt: m.at || now,
+        deliveryCount: 1,
+        latestMsgId: m.id || '',
+        remindedCount: 0,
+      }),
+      truncated: false,
+      isFailure: true,
+    };
+  }
+  const aged = !isUrgentMsg(m, ctx) && starveThresholdMs > 0 && (now - Number(m.at || now) >= starveThresholdMs);
   const agedPrefix = aged ? '[久等提权] ' : '';
   const rawText = String(m.text || '').trim();
-  const cap = (isAskMsg(m) || isUrgentMsg(m)) ? DEFAULT_ITEM_CAP : DEFAULT_FYI_CAP;
+  const cap = (isAskMsg(m) || isUrgentMsg(m, ctx)) ? DEFAULT_ITEM_CAP : DEFAULT_FYI_CAP;
   const body = rawText.length > cap ? `${rawText.slice(0, cap)}…` : rawText;
   const truncated = rawText.length > cap;
   let line;
@@ -1416,21 +2747,26 @@ function rowText(m, now, starveThresholdMs) {
   } else {
     line = `- ${agedPrefix}[${m.tag}] ${stamp(m.at)} 来自 ${m.from}:${body}`;
   }
-  return { line, truncated };
+  return { line, truncated, isFailure: false };
 }
 
 function formatBoundaryBatch(line, orderedMsgs, now, opts = {}) {
   const cap = boundaryCap(opts.env || process.env);
   const starve = starveMs(opts.env || process.env);
   const isFallback = opts.mode === 'fallback';
+  const ctx = { line, sessionId: opts.sessionId || '', failureLedgerByMsgId: opts.failureLedgerByMsgId || null };
+  const unresolvedReminders = Array.isArray(opts.unresolvedReminders) ? opts.unresolvedReminders : [];
   const receipts = orderedMsgs.filter(isReceiptMsg).length;
   const asks = orderedMsgs.filter(isAskMsg).length;
-  const urgents = orderedMsgs.filter(isUrgentMsg).length;
+  const urgents = orderedMsgs.filter((m) => isUrgentMsg(m, ctx)).length;
+  const failures = orderedMsgs.filter((m) => failNotice.isTrustedFailureNotice(m, ctx)).length + unresolvedReminders.length;
+  const totalCount = orderedMsgs.length + unresolvedReminders.length;
   const headerParts = [isFallback
-    ? `【信箱待处理】发给 ${line} 的合并汇总 ${orderedMsgs.length} 条`
-    : `📬 [中途安全边界] 信箱合并送达 ${orderedMsgs.length} 条`];
+    ? `【信箱待处理】发给 ${line} 的合并汇总 ${totalCount} 条`
+    : `📬 [中途安全边界] 信箱合并送达 ${totalCount} 条`];
   const breakdown = [];
   if (urgents) breakdown.push(`急 ${urgents}`);
+  if (failures) breakdown.push(`失败待接手 ${failures}`);
   if (asks) breakdown.push(`要你做 ${asks}`);
   if (receipts) breakdown.push(`回执 ${receipts}`);
   if (breakdown.length) headerParts.push(`(${breakdown.join(' / ')})`);
@@ -1439,17 +2775,39 @@ function formatBoundaryBatch(line, orderedMsgs, now, opts = {}) {
     : '，当前轮可直接消化，无需另开新轮:');
   let out = headerParts.join('');
   const seen = [];
+  const markReadSeen = [];
+  const shownFailureTaskKeys = [];
   const truncatedIds = [];
   let anyTruncated = false;
+  let renderedRows = 0;
 
-  for (const m of orderedMsgs) {
-    const { line: rLine, truncated } = rowText(m, now, starve);
-    const nextRow = `\n${rLine}`;
-    if (seen.length > 0 && out.length + nextRow.length > cap) {
+  for (const rem of unresolvedReminders) {
+    const nextRow = `\n${failNotice.formatFailureAlertLine(rem)}`;
+    if (renderedRows > 0 && out.length + nextRow.length > cap) {
       break;
     }
     out += nextRow;
+    renderedRows += 1;
+    if (rem.taskKey) shownFailureTaskKeys.push(rem.taskKey);
+  }
+
+  for (const m of orderedMsgs) {
+    const { line: rLine, truncated, isFailure } = rowText(m, now, starve, ctx);
+    const nextRow = `\n${rLine}`;
+    if (renderedRows > 0 && out.length + nextRow.length > cap) {
+      break;
+    }
+    out += nextRow;
+    renderedRows += 1;
     seen.push(m);
+    if (isFailure) {
+      const fEntry = ctx.failureLedgerByMsgId?.get(m.id);
+      const tk = fEntry?.taskKey || failNotice.extractTaskKey(m);
+      if (tk) shownFailureTaskKeys.push(tk);
+    }
+    if (!truncated || !isFailure) {
+      markReadSeen.push(m);
+    }
     if (truncated) {
       anyTruncated = true;
       if (m.id) truncatedIds.push(m.id);
@@ -1470,7 +2828,7 @@ function formatBoundaryBatch(line, orderedMsgs, now, opts = {}) {
       ? `\n(另有 ${remaining} 条或正文已截断: node ~/.claude/scripts/inbox.js read "${line}"${idArg})`
       : `\n(另有 ${remaining} 条待下一安全边界送达或正文已截断: node ~/.claude/scripts/inbox.js read "${line}"${idArg})`;
   }
-  return { out, seen, remaining };
+  return { out, seen, markReadSeen, shownFailureTaskKeys: [...new Set(shownFailureTaskKeys)], remaining };
 }
 
 /**
@@ -1554,8 +2912,19 @@ function enqueueTier2Busy({
     entry.pendingReceipts = sanitizePendingReceipts(entry.pendingReceipts, unreadMap);
 
     const pendingMsgs = entry.pendingMsgIds.map((id) => unreadMap.get(id)).filter(Boolean);
-    const receiptCodes = [...new Set(entry.pendingReceipts.map((r) => r.code))];
-    const urgentCount = pendingMsgs.filter(isUrgentMsg).length;
+    const pendingSummary = summarizeMessagePriority(pendingMsgs, t, starveMs(env));
+    const receiptCodes = [...new Set([...entry.pendingReceipts.map((r) => r.code), ...pendingSummary.receiptCodes])];
+    const urgentCount = pendingSummary.urgent;
+    const existingTodos = listOpenTodos({
+      line,
+      engine: eng,
+      sessionId,
+      box,
+      sync: false,
+      now: t,
+      env,
+      statePath,
+    });
 
     let fallbackAction = 'already-armed';
     let fallbackErr = null;
@@ -1566,9 +2935,13 @@ function enqueueTier2Busy({
         line,
         engine: eng,
         sessionId,
+        unreadCount: pendingMsgs.length,
         pendingCount: pendingMsgs.length,
         receiptCodes,
         urgentCount,
+        starvingCount: pendingSummary.starving,
+        askCount: pendingSummary.ask,
+        openTodoCount: existingTodos.open.length,
       });
 
       let liveItems = null;
@@ -1586,16 +2959,122 @@ function enqueueTier2Busy({
         fw.queueItemId = ownItem.id;
         fw.lastErr = null;
         fw.msgIds = [...entry.pendingMsgIds];
-        if (typeof codexOps.update === 'function') {
-          const ur = codexOps.update(ownItem.id, wakeText, urgentCount > 0);
+
+        // 若已有队列条目是旧格式正文大包(inbox-bundle/single/due)，先严格核验：
+        // 无歧义时先安全迁移其中的只读未办项至待办台账并写备份，再原位替换为短指针；任何歧义则保留原状绝不覆盖。
+        const ownClassified = classifyCodexMachineReminder(ownItem, { line, engine: eng, sessionId });
+        let allowUpdateOwn = true;
+        if (ownClassified.isMachine && ownClassified.belongsToTarget && ownClassified.kind !== 'inbox-fallback') {
+          const linkedOld = linkReminderEntries(ownClassified, { line, box, entry });
+          if (!linkedOld.ok) {
+            allowUpdateOwn = false;
+            fw.textSha256 = ownClassified.textSha256;
+            fallbackAction = 'kept-ambiguous-legacy-bundle';
+          } else {
+            const resolvedInboxDir = resolveInboxDir({ env, statePath });
+            const resolvedBoardsDir = env.INBOX_BOARDS_DIR || '';
+            const siblingCache = new Map();
+            const readSiblingBox = (otherLine) => {
+              const canonOther = canonicalLine(otherLine);
+              if (!canonOther) return [];
+              if (canonOther === line) return box;
+              if (!siblingCache.has(canonOther)) {
+                const f = path.join(resolvedInboxDir, `${String(canonOther).replace(/[\/\\:]/g, '_')}.jsonl`);
+                siblingCache.set(canonOther, readJsonlReadOnly(f));
+              }
+              return siblingCache.get(canonOther);
+            };
+            const oldReadOnly = [];
+            const oldUnreadMsgs = [];
+            for (const sub of linkedOld.entries) {
+              const v = verifyEntryProcessed(sub, { line, inboxDir: resolvedInboxDir, boardsDir: resolvedBoardsDir, readSiblingBox });
+              if (!v.processed) {
+                if (!sub.msg.readAt && !sub.msg.deliveredAt && !sub.msg.withdrawnAt) {
+                  oldUnreadMsgs.push(sub.msg);
+                  if (!entry.pendingMsgIds.includes(sub.msg.id)) entry.pendingMsgIds.push(sub.msg.id);
+                } else {
+                  oldReadOnly.push(sub);
+                }
+              }
+            }
+            if (oldReadOnly.length > 0) {
+              try {
+                const bDir = resolveBackupDir({ env, statePath });
+                const bFile = path.join(bDir, `migrate-${keyHash(key)}-${t}-${randomUUID().slice(0, 8)}.json`);
+                writeAtomic(bFile, JSON.stringify({
+                  version: 2,
+                  kind: 'codex-queue-repair',
+                  opId: `auto-migrate-${t}`,
+                  createdAt: new Date(t).toISOString(),
+                  line,
+                  engine: eng,
+                  sessionId,
+                  targetKey: key,
+                  candidates: [{
+                    id: ownItem.id,
+                    kind: ownClassified.kind,
+                    action: 'migrate-to-open-todos-and-replace-pointer',
+                    textSha256: ownClassified.textSha256,
+                    exactText: ownClassified.exactText,
+                  }],
+                  openTodosBefore: loadOpenTodos({ env, statePath }),
+                  stateBefore: state,
+                }, null, 2) + '\n');
+                upsertOpenTodos({
+                  line,
+                  engine: eng,
+                  sessionId,
+                  entries: oldReadOnly,
+                  migrationMeta: {
+                    queueItemId: ownItem.id,
+                    queueKind: ownClassified.kind,
+                    queueTextSha256: ownClassified.textSha256,
+                    declaredCount: ownClassified.declaredCount,
+                    uniqueCount: linkedOld.entries.length,
+                    migratedAt: t,
+                    backupPath: bFile,
+                  },
+                  now: t,
+                  env,
+                  statePath,
+                });
+              } catch (_) {
+                allowUpdateOwn = false;
+                fw.textSha256 = ownClassified.textSha256;
+                fallbackAction = 'kept-legacy-backup-failed';
+              }
+            }
+            if (allowUpdateOwn && oldUnreadMsgs.length > 0) {
+              fw.msgIds = [...entry.pendingMsgIds];
+            }
+          }
+        }
+
+        if (allowUpdateOwn && typeof codexOps.update === 'function') {
+          const refreshedMsgs = entry.pendingMsgIds.map((id) => unreadMap.get(id)).filter(Boolean);
+          const refreshedSummary = summarizeMessagePriority(refreshedMsgs, t, starveMs(env));
+          const refreshedTodos = listOpenTodos({ line, engine: eng, sessionId, box, sync: false, now: t, env, statePath });
+          const finalWakeText = buildFallbackWakeText({
+            line,
+            engine: eng,
+            sessionId,
+            unreadCount: refreshedMsgs.length,
+            pendingCount: refreshedMsgs.length,
+            receiptCodes: [...new Set([...receiptCodes, ...refreshedSummary.receiptCodes])],
+            urgentCount: refreshedSummary.urgent,
+            starvingCount: refreshedSummary.starving,
+            askCount: refreshedSummary.ask,
+            openTodoCount: refreshedTodos.open.length,
+          });
+          const ur = codexOps.update(ownItem.id, finalWakeText, refreshedSummary.urgent > 0);
           if (ur && ur.ok) {
-            fw.textSha256 = sha256(wakeText);
+            fw.textSha256 = sha256(finalWakeText);
             fallbackAction = 'updated-single-fallback';
           } else {
             fw.textSha256 = sha256(codexItemText(ownItem));
             fallbackAction = 'kept-single-fallback';
           }
-        } else {
+        } else if (allowUpdateOwn) {
           fw.textSha256 = sha256(codexItemText(ownItem));
           fallbackAction = 'kept-single-fallback';
         }
@@ -1670,12 +3149,19 @@ function queueUrgentFallback(opts) {
  * 收集某 targetKey 下所有未读的待边界送达消息（1档 steer 失败回落 + 2档忙时积压；支持状态文件损坏后从 box 自愈）。
  * 严守三档隔离：纯三档消息绝不触发中途边界送达。
  */
-function collectPendingTier2(box, entry, key, sessionId = '') {
+function collectPendingTier2(box, entry, key, sessionId = '', ctx = {}) {
   const pendingSet = new Set(entry?.pendingMsgIds || []);
   const unreadById = new Map(box.filter((m) => m && !m.readAt && !m.withdrawnAt).map((m) => [m.id, m]));
   const pendingRcptMsgSet = new Set(sanitizePendingReceipts(entry?.pendingReceipts || [], unreadById).map((r) => r.msgId));
+  const ownCtx = { line: ctx.line || entry?.line || '', sessionId };
+  const suppressed = ctx.suppressedMsgIds instanceof Set ? ctx.suppressedMsgIds : new Set();
   return box.filter((m) => {
     if (!m || m.readAt || m.withdrawnAt) return false;
+    if (suppressed.has(m.id)) return false;
+    const own = failNotice.verifyTargetOwnership(m, ownCtx);
+    if (!own.ok) return false;
+    // 可信机器失败/未完成/失联/确认待接手回执不受 3 档埋没，下次安全工具边界即可见
+    if (failNotice.isTrustedFailureNotice(m, ownCtx)) return true;
     if (m.deliveryLevel === 3) return false;
     if (m.toSessionId && sessionId && m.toSessionId !== sessionId) return false;
     if (pendingSet.has(m.id) || pendingRcptMsgSet.has(m.id)) return true;
@@ -1730,9 +3216,52 @@ function deliverAtBoundary({
     const state = loadBoundaryState({ env, statePath, inboxDir });
     const entry = state.targets[key] || ensureTargetEntry(state, line, eng, sessionId);
     const box = withBoxLock(line, () => readBox(line), { env, statePath, inboxDir });
-    const pending = collectPendingTier2(box, entry, key, sessionId);
+    const resolvedInboxDir = resolveInboxDir({ env, statePath, inboxDir });
+    const ledgerSync = failNotice.syncBoxWithLedger({
+      line,
+      sessionId,
+      box,
+      now: t,
+      env,
+      inboxDir: resolvedInboxDir,
+      persist: true,
+    });
+    const rawPending = collectPendingTier2(box, entry, key, sessionId, {
+      line,
+      suppressedMsgIds: ledgerSync.suppressedMsgIds,
+    });
+    // 同 taskKey 重投的未读失败回执去重：仅保留最新一条渲染，旧重投副本随同闭环
+    const dedupedPending = [];
+    const seenFailureTaskKeys = new Set();
+    const dedupedExtraFailIds = new Set();
+    const failureLedgerByMsgId = new Map();
+    const unresolvedByTask = new Map(ledgerSync.unresolved.map((u) => [u.taskKey, u]));
+    for (const m of [...rawPending].reverse()) {
+      const fMeta = ledgerSync.failureMetaByMsgId.get(m.id);
+      if (fMeta && fMeta.isFailure && fMeta.taskKey) {
+        if (seenFailureTaskKeys.has(fMeta.taskKey)) {
+          if (m.id) dedupedExtraFailIds.add(m.id);
+          continue;
+        }
+        seenFailureTaskKeys.add(fMeta.taskKey);
+        const uEntry = unresolvedByTask.get(fMeta.taskKey);
+        if (uEntry) failureLedgerByMsgId.set(m.id, uEntry);
+      }
+      dedupedPending.push(m);
+    }
+    dedupedPending.reverse();
+    const pending = dedupedPending;
+    // 未处理失败仅在「有新未读信」或「出现实质变化（首次未提醒 / 有更新的失败重投）」时于工具边界提醒，
+    // 绝不每条工具调用重复刷屏；轮首 UserPromptSubmit 仍保持可见直至接手有据。
+    const unresolvedCandidates = ledgerSync.unresolved.filter((u) => !seenFailureTaskKeys.has(u.taskKey));
+    const unresolvedReminders = unresolvedCandidates.filter((u) =>
+      pending.length > 0 ||
+      Number(u.remindedCount || 0) === 0 ||
+      (u.latestMsgId && u.latestMsgId !== u.lastRemindedLatestMsgId) ||
+      Number(u.deliveryCount || 0) > Number(u.lastRemindedDeliveryCount || 0)
+    );
 
-    if (!pending.length) {
+    if (!pending.length && !unresolvedReminders.length) {
       let cleanedFallback = false;
       let reconcile = null;
       const hadState = Boolean(entry.fallbackWake?.armed || entry.pendingMsgIds.length || entry.pendingReceipts.length);
@@ -1744,6 +3273,8 @@ function deliverAtBoundary({
         saveBoundaryState(state, { env, statePath, inboxDir });
       }
       if (eng === 'codex' && (hadState || entry.fallbackWake?.queueItemId || box.length > 0)) {
+        const resolvedBoardsDir = boardsDir || env.INBOX_BOARDS_DIR || '';
+        const resolvedBackupDir = backupDir || env.INBOX_BOUNDARY_BACKUP_DIR || '';
         try {
           reconcile = reconcileCodexQueueResiduals({
             line,
@@ -1758,8 +3289,8 @@ function deliverAtBoundary({
             env,
             statePath,
             inboxDir,
-            boardsDir,
-            backupDir,
+            boardsDir: resolvedBoardsDir,
+            backupDir: resolvedBackupDir,
             evidenceChecker,
           });
           cleanedFallback = Boolean(reconcile && reconcile.deletedCount > 0);
@@ -1772,17 +3303,46 @@ function deliverAtBoundary({
 
     const starve = starveMs(env);
     const cd = cooldownMs(env);
+    const ownCtx = { line, sessionId };
     const hasStarving = pending.some((m) => (t - Number(m.at || t)) >= starve);
-    const hasUrgent = pending.some(isUrgentMsg);
-    if (cd > 0 && !hasStarving && !hasUrgent && entry.lastBoundaryDeliverAt > 0 && (t - entry.lastBoundaryDeliverAt) < cd) {
+    const hasUrgent = pending.some((m) => isUrgentMsg(m, ownCtx));
+    const hasFailure = pending.some((m) => failNotice.isTrustedFailureNotice(m, ownCtx)) || unresolvedReminders.length > 0;
+    if (cd > 0 && !hasStarving && !hasUrgent && !hasFailure && entry.lastBoundaryDeliverAt > 0 && (t - entry.lastBoundaryDeliverAt) < cd) {
       return { delivered: false, reason: 'cooldown', pendingCount: pending.length };
     }
 
-    const ordered = sortBoundaryMessages(pending, t, starve);
-    const { out, seen, remaining } = formatBoundaryBatch(line, ordered, t, { env });
-    if (!seen.length) {
+    const ordered = sortBoundaryMessages(pending, t, starve, ownCtx);
+    const { out: batchOut, seen, markReadSeen, shownFailureTaskKeys, remaining } = formatBoundaryBatch(line, ordered, t, {
+      env,
+      sessionId,
+      failureLedgerByMsgId,
+      unresolvedReminders,
+    });
+    if (!seen.length && !shownFailureTaskKeys.length) {
       return { delivered: false, reason: 'empty-batch' };
     }
+    const resolvedBoardsDir = boardsDir || env.INBOX_BOARDS_DIR || '';
+    const resolvedBackupDir = backupDir || env.INBOX_BOUNDARY_BACKUP_DIR || '';
+    let out = batchOut;
+    try {
+      const openTodos = listOpenTodos({
+        line,
+        engine: eng,
+        sessionId,
+        box,
+        boardsDir: resolvedBoardsDir,
+        evidenceChecker,
+        sync: true,
+        now: t,
+        env,
+        statePath,
+        inboxDir,
+      });
+      if (openTodos.open.length > 0) {
+        const todoBlock = formatOpenTodosSummary(openTodos.open, line);
+        if (todoBlock) out = `${out}\n\n${todoBlock}`;
+      }
+    } catch (_) {}
 
     const payload = JSON.stringify({
       hookSpecificOutput: {
@@ -1800,21 +3360,28 @@ function deliverAtBoundary({
     }
 
     const batchId = randomUUID();
-    const seenIds = new Set(seen.map((m) => m.id));
-    withBoxLock(line, () => {
-      const latestBox = readBox(line);
-      let dirty = false;
-      for (const m of latestBox) {
-        if (!m || m.withdrawnAt || !seenIds.has(m.id)) continue;
-        if (!m.readAt) m.readAt = t;
-        m.deliveredAt = m.deliveredAt || t;
-        m.deliveryState = 'delivered';
-        m.deliveredVia = safety.eventName;
-        m.deliveryBatchId = batchId;
-        dirty = true;
-      }
-      if (dirty) writeBox(line, latestBox);
-    }, { env, statePath, inboxDir });
+    const seenIds = new Set([...(markReadSeen || seen).map((m) => m.id), ...dedupedExtraFailIds].filter(Boolean));
+    if (seenIds.size > 0) {
+      withBoxLock(line, () => {
+        const latestBox = readBox(line);
+        let dirty = false;
+        for (const m of latestBox) {
+          if (!m || m.withdrawnAt || !seenIds.has(m.id)) continue;
+          if (!m.readAt) m.readAt = t;
+          m.deliveredAt = m.deliveredAt || t;
+          m.deliveryState = 'delivered';
+          m.deliveredVia = safety.eventName;
+          m.deliveryBatchId = batchId;
+          dirty = true;
+        }
+        if (dirty) writeBox(line, latestBox);
+      }, { env, statePath, inboxDir });
+    }
+    if (shownFailureTaskKeys.length > 0) {
+      try {
+        failNotice.recordReminderShown({ line, taskKeys: shownFailureTaskKeys, now: t, env, inboxDir: resolvedInboxDir });
+      } catch (_) {}
+    }
 
     // 同步清理 rw.pending 中已随本批送达的回执，防止 due 事后重复叫醒（并过滤旧状态里误提取的错误编号）
     const boxMap = new Map(box.filter((m) => m && m.id).map((m) => [m.id, m]));
@@ -1855,6 +3422,21 @@ function deliverAtBoundary({
     let reconcile = null;
     if (eng === 'codex') {
       try {
+        listOpenTodos({
+          line,
+          engine: eng,
+          sessionId,
+          box,
+          boardsDir: resolvedBoardsDir,
+          evidenceChecker,
+          sync: true,
+          now: t,
+          env,
+          statePath,
+          inboxDir,
+        });
+      } catch (_) {}
+      try {
         reconcile = reconcileCodexQueueResiduals({
           line,
           engine: eng,
@@ -1868,8 +3450,8 @@ function deliverAtBoundary({
           env,
           statePath,
           inboxDir,
-          boardsDir,
-          backupDir,
+          boardsDir: resolvedBoardsDir,
+          backupDir: resolvedBackupDir,
           evidenceChecker,
         });
         cleanedFallback = Boolean(reconcile && reconcile.deletedCount > 0);
@@ -1939,6 +3521,23 @@ function acknowledgeDelivered({
     let cleanedFallback = false;
     let reconcile = null;
     if (eng === 'codex') {
+      const resolvedBoardsDir = boardsDir || env.INBOX_BOARDS_DIR || '';
+      const resolvedBackupDir = backupDir || env.INBOX_BOUNDARY_BACKUP_DIR || '';
+      try {
+        listOpenTodos({
+          line,
+          engine: eng,
+          sessionId,
+          box,
+          boardsDir: resolvedBoardsDir,
+          evidenceChecker,
+          sync: true,
+          now: t,
+          env,
+          statePath,
+          inboxDir,
+        });
+      } catch (_) {}
       try {
         reconcile = reconcileCodexQueueResiduals({
           line,
@@ -1953,8 +3552,8 @@ function acknowledgeDelivered({
           env,
           statePath,
           inboxDir,
-          boardsDir,
-          backupDir,
+          boardsDir: resolvedBoardsDir,
+          backupDir: resolvedBackupDir,
           evidenceChecker,
         });
         cleanedFallback = Boolean(reconcile && reconcile.deletedCount > 0);
@@ -2166,6 +3765,14 @@ module.exports = {
   normalizeEngine,
   resolveStatePath,
   resolveBackupDir,
+  resolveOpenTodosPath,
+  loadOpenTodos,
+  saveOpenTodos,
+  summarizeMessagePriority,
+  upsertOpenTodos,
+  listOpenTodos,
+  listOpenTodosForLine,
+  formatOpenTodosSummary,
   withTargetLock,
   withBoxLock,
   detectBoundaryEngine,
@@ -2184,6 +3791,10 @@ module.exports = {
   linkReminderEntries,
   verifyEntryProcessed,
   createCodexQueueOps,
+  computeQueueIdentityHash,
+  diagnoseCodexQueue,
+  repairCodexQueueInPlace,
+  rollbackCodexQueueRepair,
   reconcileCodexQueueResiduals,
   sortBoundaryMessages,
   formatBoundaryBatch,

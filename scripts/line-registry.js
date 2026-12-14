@@ -728,15 +728,14 @@ function queryCodexThreadsReadOnly(dbPath) {
           : (cols.has('updated_at') ? '(updated_at * 1000) AS at_ms' : '0 AS at_ms'),
         cols.has('attached_thread_parent_id') ? 'attached_thread_parent_id' : 'NULL AS attached_thread_parent_id',
       ];
-      const where = cols.has('archived') ? 'WHERE archived = 0' : '';
-      return db.prepare(`SELECT ${selectCols.join(', ')} FROM threads ${where} ORDER BY at_ms DESC, id DESC`).all();
+      return db.prepare(`SELECT ${selectCols.join(', ')} FROM threads ORDER BY at_ms DESC, id DESC`).all();
     } finally {
       db.close();
     }
   }
   const p = cp.spawnSync('sqlite3', [
     '-readonly', '-json', dbPath,
-    'SELECT id, name, title, cwd, source, archived, updated_at, COALESCE(updated_at_ms, updated_at * 1000) AS at_ms, attached_thread_parent_id FROM threads WHERE archived = 0 ORDER BY at_ms DESC, id DESC;',
+    'SELECT id, name, title, cwd, source, archived, updated_at, COALESCE(updated_at_ms, updated_at * 1000) AS at_ms, attached_thread_parent_id FROM threads ORDER BY at_ms DESC, id DESC;',
   ], { encoding: 'utf8', timeout: SQLITE_CLI_TIMEOUT_MS, killSignal: 'SIGKILL' });
   if (p.status !== 0) throw new Error((p.stderr || 'sqlite3 查询失败').trim());
   return JSON.parse(p.stdout || '[]');
@@ -759,7 +758,6 @@ function scanCodex(opts = {}) {
   const raw = [];
   const active = [];
   for (const row of rows) {
-    if (Number(row.archived || 0) !== 0) continue;
     if (row.attached_thread_parent_id) continue;
     const source = String(row.source || '');
     if (source.startsWith('{"subagent"')) continue;
@@ -775,8 +773,10 @@ function scanCodex(opts = {}) {
     } else {
       continue;
     }
+    const archived = Number(row.archived || 0) !== 0;
     const at = Number(row.at_ms || (row.updated_at ? Number(row.updated_at) * 1000 : 0) || 0);
-    raw.push({ id, cli: id, title: displayTitle, archived: false, at, cwd: row.cwd || '', engine: 'codex' });
+    raw.push({ id, cli: id, title: displayTitle, archived, at, cwd: row.cwd || '', engine: 'codex' });
+    if (archived) continue;
     const line = lineOf(displayTitle);
     if (!line) continue;
     const busy = fs.existsSync(path.join(locksDir, id)) || fs.existsSync(path.join(locksDir, `${id}.lock`));
@@ -934,19 +934,18 @@ function loadRegistry(opts = {}) {
     const candidatesByEngine = {};
     for (const [engine, entries] of group.byEngine.entries()) {
       entries.sort((a, b) => (b.lastActivityAt - a.lastActivityAt) || (statusRank(b.status) - statusRank(a.status)));
-      candidatesByEngine[engine] = [...new Set(entries.map((e) => e.sessionId))];
-      const byRawLine = new Map();
+      const seenSid = new Set();
+      const uniqueEntries = [];
       for (const e of entries) {
-        const rawKey = normalizeTitle(e.rawLine || e.line);
-        if (!byRawLine.has(rawKey)) byRawLine.set(rawKey, e);
+        if (seenSid.has(e.sessionId)) continue;
+        seenSid.add(e.sessionId);
+        uniqueEntries.push(e);
       }
-      if (byRawLine.size >= 2) {
-        for (const rep of byRawLine.values()) reps.push(rep);
-      } else {
-        reps.push(entries[0]);
-      }
+      candidatesByEngine[engine] = uniqueEntries.map((e) => e.sessionId);
+      // 保留同引擎内所有独立活跃会话（含跨版本、别名重叠与重复同版本），避免按引擎只取最近一条把已签收者丢掉
+      reps.push(...uniqueEntries);
     }
-    // 跨引擎或同引擎别名迁移选主条目:最近活跃时间最新者优先(同时间按在线状态优先)
+    // 跨引擎、同引擎跨版本或别名迁移选默认主条目:最近活跃时间最新者优先(同时间按在线状态优先)
     reps.sort((a, b) => (b.lastActivityAt - a.lastActivityAt) || (statusRank(b.status) - statusRank(a.status)));
     const primary = reps[0];
     const activePeers = reps.filter((r) => Math.abs((primary.lastActivityAt || 0) - (r.lastActivityAt || 0)) <= winMs);
@@ -1059,6 +1058,43 @@ function enrichRegistryScopes(snap, opts = {}) {
     item.scopeReason = duty.scopeReason;
     item.board = duty.board;
     item.boardStatus = duty.boardStatus;
+    const lineSessions = collectLineSessions(item.line, snap);
+    if (duty.boardStatus === 'verified' && duty.board && (item.dualActive || lineSessions.length >= 2)) {
+      const activePeers = item.activeEngines
+        ? item.activeEngines.map((ae) => lineSessions.find((s) => s.sessionId === ae.sessionId) || ae)
+        : lineSessions;
+      const pickOpts = {
+        confirmedPrimary: opts.confirmedPrimary,
+        boardData: dutyMap.boardData,
+        verifiedBoard: duty.board,
+        extractVersion,
+        normalizeTitle,
+      };
+      let pick = lineCatalog.pickIncumbentSession(item.line, item.dualActive ? activePeers : lineSessions, pickOpts);
+      if (item.dualActive && !pick.handoffConfirmed && lineSessions.length > activePeers.length) {
+        const fallbackPick = lineCatalog.pickIncumbentSession(item.line, lineSessions, pickOpts);
+        if (fallbackPick.handoffConfirmed && fallbackPick.incumbent) pick = fallbackPick;
+      }
+      if (pick.handoffConfirmed && pick.incumbent) {
+        const inc = pick.incumbent;
+        if (item.warning && Array.isArray(snap.warnings)) {
+          const idx = snap.warnings.indexOf(item.warning);
+          if (idx >= 0) snap.warnings.splice(idx, 1);
+        }
+        item.engine = inc.engine;
+        item.sessionId = inc.sessionId;
+        item.title = inc.title;
+        item.status = inc.status || item.status;
+        item.lastActivityAt = inc.lastActivityAt;
+        item.lastActive = inc.lastActive || formatTime(inc.lastActivityAt);
+        if (inc.wake) item.wake = inc.wake;
+        if (item.dualActive) {
+          item.conflict = false;
+          item.handoffConfirmed = true;
+          item.warning = null;
+        }
+      }
+    }
   }
   if (snap.sources) snap.sources.boards = dutyMap.boardsStatus;
   snap._dutyMap = dutyMap;
@@ -1102,7 +1138,7 @@ function buildResolvedEntry(entry, lineSummary, lineSessions, matchedBy) {
       handoffConfirmed: confirmedHandoff,
       activeEngines,
       ...(warning ? { warning } : {}),
-    } : {}),
+    } : (confirmedHandoff ? { handoffConfirmed: true } : {})),
     candidates: baseCandidates,
     matchedBy,
   };
@@ -1197,31 +1233,49 @@ function resolveTarget(query, snapshot = null, opts = {}) {
 
   if (matchedList.length) {
     let pool = matchedList;
-    if (pool.length > 1 && senderSid && !allowSelf) {
-      const others = pool.filter((s) => s.sessionId !== senderSid);
-      if (others.length === 1) {
-        pool = others;
-      } else if (others.length > 1) {
+    const winMs = dualActiveWindowMs(opts);
+    const activePool = pool.filter((s) => Math.abs((pool[0].lastActivityAt || 0) - (s.lastActivityAt || 0)) <= winMs);
+    if (activePool.length > 0 && activePool.length < pool.length) {
+      pool = activePool;
+    }
+    if (pool.length > 1) {
+      if (senderSid && !allowSelf) {
+        const others = pool.filter((s) => s.sessionId !== senderSid);
+        if (others.length === 1) {
+          pool = others;
+        } else if (others.length > 1) {
+          return {
+            ok: false,
+            target: null,
+            errorCode: 'AMBIGUOUS_TARGET',
+            query: rawQuery,
+            line: targetLine,
+            error: `⛔ 目标「${rawQuery}」匹配到多个活跃会话，存在歧义：${formatCandidateDesc(others)}`,
+            candidates: makeCandidates(others),
+            near: [],
+          };
+        } else {
+          const otherPeers = lineSessions.filter((s) => s.sessionId !== senderSid);
+          return {
+            ok: false,
+            target: null,
+            errorCode: 'SELF_TARGET',
+            query: rawQuery,
+            line: targetLine,
+            error: `⛔ 目标「${rawQuery}」指向当前会话自己(${senderSid.slice(0, 8)})，禁止自投${otherPeers.length ? `；同线其他活跃会话：${formatCandidateDesc(otherPeers)}` : ''}`,
+            candidates: makeCandidates(otherPeers),
+            near: [],
+          };
+        }
+      } else {
         return {
           ok: false,
           target: null,
           errorCode: 'AMBIGUOUS_TARGET',
           query: rawQuery,
           line: targetLine,
-          error: `⛔ 目标「${rawQuery}」匹配到多个活跃会话，存在歧义：${formatCandidateDesc(others)}`,
-          candidates: makeCandidates(others),
-          near: [],
-        };
-      } else {
-        const otherPeers = lineSessions.filter((s) => s.sessionId !== senderSid);
-        return {
-          ok: false,
-          target: null,
-          errorCode: 'SELF_TARGET',
-          query: rawQuery,
-          line: targetLine,
-          error: `⛔ 目标「${rawQuery}」指向当前会话自己(${senderSid.slice(0, 8)})，禁止自投${otherPeers.length ? `；同线其他活跃会话：${formatCandidateDesc(otherPeers)}` : ''}`,
-          candidates: makeCandidates(otherPeers),
+          error: `⛔ 目标「${rawQuery}」匹配到多个活跃会话，存在歧义：${formatCandidateDesc(pool)}`,
+          candidates: makeCandidates(pool),
           near: [],
         };
       }
@@ -1312,7 +1366,8 @@ function resolveTarget(query, snapshot = null, opts = {}) {
       };
     }
     const isDualActive = Boolean(lineSummary?.dualActive);
-    if (isDualActive) {
+    const shouldCheckHandoff = isDualActive || !opts.disableBoardHandoff;
+    if (shouldCheckHandoff) {
       // 无论严格还是默认模式，先核对已确认交接证据：已确认交班时与目录保持一致，防止旧棒收尾刷新 lastActivityAt 导致路由反跳
       const activePeers = lineSummary?.activeEngines
         ? lineSummary.activeEngines.map((ae) => lineSessions.find((s) => s.sessionId === ae.sessionId) || ae)
@@ -1337,24 +1392,33 @@ function resolveTarget(query, snapshot = null, opts = {}) {
           if (ck && !(ck in normalizedConfirmedPrimary)) normalizedConfirmedPrimary[ck] = v;
         }
       }
-      const pick = lineCatalog.pickIncumbentSession(canonicalLine, activePeers, {
+      const pickOpts = {
         confirmedPrimary: normalizedConfirmedPrimary,
         boardData,
         verifiedBoard: verifiedBoard || null,
         extractVersion,
         normalizeTitle,
-      });
+      };
+      let pick = lineCatalog.pickIncumbentSession(canonicalLine, isDualActive ? activePeers : lineSessions, pickOpts);
+      if (isDualActive && !pick.handoffConfirmed && lineSessions.length > activePeers.length) {
+        const fallbackPick = lineCatalog.pickIncumbentSession(canonicalLine, lineSessions, pickOpts);
+        if (fallbackPick.handoffConfirmed && fallbackPick.incumbent) {
+          pick = fallbackPick;
+        }
+      }
       if (pick.handoffConfirmed && pick.incumbent) {
+        const useConfirmedMatch = isDualActive || pick.incumbent.sessionId !== lineSummary?.sessionId;
+        const mBy = useConfirmedMatch ? 'dual-confirmed-primary' : (explicitSpec ? 'line-fallback' : 'line');
         return withAliasMeta({
           ok: true,
-          target: buildResolvedEntry(pick.incumbent, lineSummary, lineSessions, 'dual-confirmed-primary'),
-          matchedBy: 'dual-confirmed-primary',
+          target: buildResolvedEntry(pick.incumbent, lineSummary, lineSessions, mBy),
+          matchedBy: mBy,
           handoffReason: pick.reason,
           ambiguous: false,
           selfBlocked: false,
         });
       }
-      if (opts.strictDualActive || opts.holdPrimaryOnDualActive) {
+      if (isDualActive && (opts.strictDualActive || opts.holdPrimaryOnDualActive)) {
         const isAliasConflict = Boolean(usedAlias && lineSummary?.hasAliasOverlap);
         return {
           ok: false,
@@ -1726,6 +1790,13 @@ function whoHandles(query, snapshot = null, opts = {}) {
   const routing = opts.routing || snap.routing || loadRoutingTable(opts);
   const includeBoardScope = opts.includeBoardScope !== false;
   let dutyMapCache = snap._dutyMap || null;
+  if (includeBoardScope && !opts.boardData && !snap._boardData && !opts.disableBoardHandoff) {
+    snap._boardData = (dutyMapCache && dutyMapCache.boardData) || lineCatalog.loadBoardBindings(opts);
+  }
+  const sharedResolveOpts = {
+    ...opts,
+    boardData: opts.boardData || snap._boardData || (dutyMapCache && dutyMapCache.boardData),
+  };
   const lookupDuty = (lineName) => {
     if (!includeBoardScope || !lineName) return null;
     if (!dutyMapCache || !dutyMapCache.byLine.has(lineName)) {
@@ -1771,7 +1842,13 @@ function whoHandles(query, snapshot = null, opts = {}) {
       };
     }
     const duty = lookupDuty(entry.line);
-    const reg = resolveLine(entry.line, snap, { ...opts, boardData: opts.boardData || snap._boardData });
+    const queryBaseLine = lineOf(rawQuery);
+    const queryCanonLine = lineAlias.canonicalizeLine(queryBaseLine, routing) || queryBaseLine;
+    const explicitQueryForEntry = hasExplicitTargetSpec(rawQuery)
+      && Boolean(queryCanonLine)
+      && normalizeTitle(queryCanonLine) === normalizeTitle(entry.line);
+    const resolveQuery = explicitQueryForEntry ? rawQuery : entry.line;
+    const reg = resolveLine(resolveQuery, snap, { ...opts, boardData: opts.boardData || snap._boardData });
     const routingHint = entry.summary || (reg ? reg.routingHint : '') || '';
     return {
       rank,
@@ -1853,7 +1930,7 @@ function whoHandles(query, snapshot = null, opts = {}) {
       excludedLines.add(entry.line);
       const existing = redirectScored.find((r) => normalizeTitle(r.entry.line) === normalizeTitle(redir.targetLine));
       if (!existing) {
-        const reg = resolveLine(redir.targetLine, snap, opts);
+        const reg = resolveLine(redir.targetLine, snap, sharedResolveOpts);
         const targetMeta = routing.byLine.get(redir.targetLine);
         redirectScored.push({
           entry: {
@@ -1878,7 +1955,7 @@ function whoHandles(query, snapshot = null, opts = {}) {
     if (isBlockedByCompoundBoundary(rawQuery, entry, routing)) continue;
     const { score, matchedTerms, coverage } = scoreRoutingEntry(entry, rawQuery);
     if (score > 0) {
-      const reg = resolveLine(entry.line, snap, opts);
+      const reg = resolveLine(entry.line, snap, sharedResolveOpts);
       tableScored.push({ entry, score, matchedTerms, coverage, registered: !!reg });
     }
   }
@@ -1894,7 +1971,7 @@ function whoHandles(query, snapshot = null, opts = {}) {
     if (entry.line && isBlockedByCompoundBoundary(rawQuery, entry, routing)) continue;
     const { score, matchedTerms, coverage } = scoreRoutingEntry(entry, rawQuery);
     if (score > 0) {
-      const reg = entry.repoGuide ? null : resolveLine(entry.line, snap, opts);
+      const reg = entry.repoGuide ? null : resolveLine(entry.line, snap, sharedResolveOpts);
       pointerScored.push({ entry, score, matchedTerms, coverage, registered: !!reg });
     }
   }

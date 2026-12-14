@@ -9,6 +9,7 @@
   var KEY = 'status-board-board:' + SLUG, ACK = KEY + ':ack';
   var PAUSE_D = 14;
   var loadedRows = rowSnapshot(document);
+  var loadedCardsSig = rawCardsSnapshot(document, true);
   Array.from(document.querySelectorAll('[data-codex-owner]')).forEach(function (hint) {
     hint.style.color = 'var(--red,#b42318)';
     hint.style.fontWeight = '700';
@@ -1391,6 +1392,68 @@
     var sc = (doc || document).querySelector('script[data-board-kit]');
     return sc ? String(sc.getAttribute('data-board-kit') || '') : '';
   }
+  function findYoursZone(doc) {
+    if (!doc || !doc.querySelector) return null;
+    var z = doc.getElementById(['zone-', '要你的'].join(''));
+    if (z) return z;
+    var zones = doc.querySelectorAll('.zone');
+    for (var i = 0; i < zones.length; i++) {
+      var h = zones[i].querySelector('h2');
+      if (h && (h.textContent || '').indexOf('要你的') >= 0) return zones[i];
+    }
+    return null;
+  }
+  function isYoursSourceCard(cd) {
+    if (!cd || !cd.getAttribute) return false;
+    var ack = cd.getAttribute('data-ack') || '';
+    if (!ack) return false;
+    if (cd.parentNode && cd.parentNode.closest && cd.parentNode.closest('.card')) return false;
+    if (cd.hasAttribute('data-proj-from') || cd.hasAttribute('data-proj-page')) return false;
+    if (/^(stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-)/.test(ack)) return false;
+    if (/^(yours-empty|queue-generated)/.test(ack)) return false;
+    var machine = false;
+    Array.prototype.forEach.call(cd.querySelectorAll('.chips .chip'), function (c) {
+      if (/机器生成/.test(c.textContent || '')) machine = true;
+    });
+    if (machine) return false;
+    if (typeof isYoursPlaceholder === 'function' && isYoursPlaceholder(cd)) return false;
+    return true;
+  }
+  function collectYoursSourceCards(doc) {
+    var zy = findYoursZone(doc);
+    if (!zy || !zy.parentNode) return [];
+    var out = [];
+    for (var el = zy.nextElementSibling; el; el = el.nextElementSibling) {
+      if (el.classList && (el.classList.contains('zone') || el.classList.contains('foot') || el.classList.contains('northstar'))) break;
+      if (el.id === 'peers' || el.id === 'refresh-badge' || el.id === 'board-toc' || el.id === 'doing-top') break;
+      if (el.tagName === 'ARTICLE' && el.classList.contains('card')) {
+        if (isYoursSourceCard(el)) out.push(el);
+      } else if (el.classList && el.classList.contains('acc-grp')) {
+        Array.prototype.forEach.call(el.querySelectorAll('article.card[data-ack]'), function (cd) {
+          if (isYoursSourceCard(cd)) out.push(cd);
+        });
+      }
+    }
+    return out;
+  }
+  function cardRawFp(cd) {
+    if (!cd) return '';
+    var attrs = ['data-ack', 'data-since', 'data-accept', 'data-done-state', 'data-left', 'data-asked', 'data-drop', 'data-small', 'data-accept-rows', 'data-accept-url', 'data-accept-check', 'data-accept-fmt']
+      .map(function (k) { return k + '=' + (cd.getAttribute(k) || ''); }).join('|');
+    return attrs + '::' + (cd.innerHTML || '').replace(/\s+/g, ' ').trim();
+  }
+  function rawCardsSnapshot(doc, markEl) {
+    if (!doc || !doc.querySelector) return '';
+    var parts = collectYoursSourceCards(doc).map(function (cd) {
+      var fp = cardRawFp(cd);
+      if (markEl && !cd.hasAttribute('data-live-raw-fp')) cd.setAttribute('data-live-raw-fp', fp);
+      return (cd.getAttribute('data-ack') || '') + ':' + fp;
+    });
+    var passed = Array.prototype.map.call(doc.querySelectorAll('[data-passed-at]'), function (el) {
+      return 'p:' + (el.getAttribute('data-passed-at') || '') + ':' + (el.textContent || '').replace(/\s+/g, ' ').trim();
+    });
+    return parts.concat(passed).join('\n');
+  }
   function rowSnapshot(doc) {
     var rows = Array.from(doc.querySelectorAll('.crow[data-status], [data-row-alerts], [data-codex-owner], [data-first-screen-waits], [data-chat-watch-health]'), function (r) { return r.outerHTML; }).join('\n');
     var head = headSnapshot(doc);
@@ -1426,8 +1489,7 @@
   // 提示后的重试也得检查滚动位置。面板隐藏仍可能留着草稿，后台路径也共用答卡闸。
   function answeringNow() {
     return (ANS_CARDS || []).some(function (rec) {
-      if (rec.saving || rec.appending || rec.clearDraft || rec.submitting || rec.submitError || rec.linkDraft) return true;
-      if (rec.appendInput && rec.appendInput.value.trim()) return true;
+      if (rec.saving || rec.clearDraft || rec.submitting || rec.submitError || rec.linkDraft || rec.conflict) return true;
       var choice = rec.pick || '', note = rec.note.value.trim();
       if (ansSig(choice, note) === rec.skip) return false;
       // ⭐ 1212 负责人原话「这个状态板老是不刷新…你那个自动刷新到底在干什么」:原来判 !ansSubbed —— 只点选项、靠停手到点自动交的卡
@@ -1488,6 +1550,216 @@
   // mode: 'auto'       定时 + 页面可见 + 他闲着 —— 照旧,按位置分流
   //       'hint-only'  他刚展开面板 —— 绝不打断,只亮提示(理论上已无内容可提示)
   //       'background' 面板收起,**他看不见** —— 直接换掉,没有观众就没有打断
+  function syncYoursCards(newDoc, activeEl) {
+    var zyLive = findYoursZone(document);
+    var zyNew = findYoursZone(newDoc);
+    if (!zyLive || !zyLive.parentNode || !zyNew) return { ok: false, changed: false, restoreFocus: null };
+    var zh = zyLive.querySelector('h2');
+    var zoneName = (zh && zh.textContent) || '要你的';
+    var newCards = collectYoursSourceCards(newDoc);
+    var curCards = collectYoursSourceCards(document);
+    var newMap = Object.create(null);
+    newCards.forEach(function (nc) {
+      var ack = nc.getAttribute('data-ack');
+      if (ack) newMap[ack] = nc;
+    });
+    var curMap = Object.create(null);
+    curCards.forEach(function (cc) {
+      var ack = cc.getAttribute('data-ack');
+      if (ack) curMap[ack] = cc;
+    });
+    var recByCard = new Map();
+    (ANS_CARDS || []).forEach(function (r) { if (r && r.cd) recByCard.set(r.cd, r); });
+
+    var changed = false;
+    var addedRecs = [];
+    var restoreInputs = [];
+    var restoreFocus = null;
+
+    var initStatusGlyphs = function (cd) {
+      cd.querySelectorAll('.crow[data-status] > .mk').forEach(function (mk) {
+        var st = mk.parentNode.getAttribute('data-status');
+        if (st === 'blocked') st = 'doing';
+        if (typeof GLYPH_ALL === 'object' && GLYPH_ALL[st]) {
+          mk.textContent = GLYPH_ALL[st];
+          if (typeof MKCLS === 'object' && MKCLS[st]) mk.classList.add(MKCLS[st]);
+        }
+      });
+    };
+
+    // 1. 撤卡：当前有但新版已撤走/处理完的卡
+    curCards.forEach(function (cc) {
+      var ack = cc.getAttribute('data-ack');
+      if (!ack || newMap[ack]) return;
+      var rec = recByCard.get(cc);
+      if (rec) {
+        try { if (rec.tm) clearTimeout(rec.tm); } catch (_) {}
+        try {
+          if (!rec.cntd && ((rec.note && rec.note.value.trim()) || rec.pick)) draftSet(rec);
+        } catch (_) {}
+        var idx = ANS_CARDS.indexOf(rec);
+        if (idx >= 0) ANS_CARDS.splice(idx, 1);
+      }
+      zoneOf.delete(cc);
+      cc.remove();
+      changed = true;
+    });
+
+    // 2. 既有卡更新 / 换内容 / partial 升级 + 新增卡插入
+    var insertAnchor = zyLive;
+    newCards.forEach(function (nc) {
+      var ack = nc.getAttribute('data-ack');
+      if (!ack) return;
+      var newFp = cardRawFp(nc);
+      var cc = curMap[ack];
+      if (cc) {
+        var oldFp = cc.getAttribute('data-live-raw-fp') || '';
+        if (oldFp && oldFp === newFp) {
+          if (cc.parentNode === zyLive.parentNode) insertAnchor = cc;
+          return;
+        }
+        // 新旧均为 partial 卡：原位更新属性和正文
+        if (isPartialProgressInDoc(nc) && cc.classList.contains('partial-src-card')) {
+          Array.prototype.slice.call(cc.attributes).forEach(function (a) {
+            if (/^data-/.test(a.name) && a.name !== 'data-partial-moved' && a.name !== 'data-live-raw-fp' && !nc.hasAttribute(a.name)) cc.removeAttribute(a.name);
+          });
+          Array.prototype.slice.call(nc.attributes).forEach(function (a) {
+            if (/^data-/.test(a.name)) cc.setAttribute(a.name, a.value);
+          });
+          var nb = nc.querySelector('.body'), cb = cc.querySelector('.body');
+          if (nb && cb && cb.innerHTML !== nb.innerHTML) cb.innerHTML = nb.innerHTML;
+          cc.setAttribute('data-live-raw-fp', newFp);
+          if (cc.parentNode === zyLive.parentNode) insertAnchor = cc;
+          changed = true;
+          return;
+        }
+        // 卡结构/类型/正文有实质变化（含 partial 升级为正式验收卡或同 ack 卡更新）
+        var oldRec = recByCard.get(cc);
+        var saved = null;
+        if (oldRec) {
+          var noteEl = oldRec.note;
+          var wasFocused = !!(noteEl && activeEl === noteEl);
+          var sStart = null, sEnd = null;
+          if (wasFocused) {
+            try { sStart = noteEl.selectionStart; sEnd = noteEl.selectionEnd; } catch (_) {}
+          }
+          if (oldRec.localEdit || wasFocused || (noteEl && noteEl.value.trim()) || oldRec.pick) {
+            saved = {
+              pick: oldRec.pick,
+              note: noteEl ? noteEl.value : '',
+              localEdit: !!oldRec.localEdit,
+              focused: wasFocused,
+              selStart: sStart,
+              selEnd: sEnd,
+            };
+          }
+          try { if (oldRec.tm) clearTimeout(oldRec.tm); } catch (_) {}
+          var rIdx = ANS_CARDS.indexOf(oldRec);
+          if (rIdx >= 0) ANS_CARDS.splice(rIdx, 1);
+        }
+        var replaced = document.importNode(nc, true);
+        if (!replaced.id) replaced.id = 'ack-' + ack;
+        replaced.setAttribute('data-live-raw-fp', newFp);
+        if (cc.parentNode === zyLive.parentNode) {
+          zyLive.parentNode.replaceChild(replaced, cc);
+          insertAnchor = replaced;
+        } else {
+          cc.remove();
+          zyLive.parentNode.insertBefore(replaced, insertAnchor.nextSibling);
+          insertAnchor = replaced;
+        }
+        zoneOf.delete(cc);
+        zoneOf.set(replaced, zoneName);
+        initStatusGlyphs(replaced);
+        if (saved) restoreInputs.push({ cd: replaced, saved: saved });
+        changed = true;
+      } else {
+        // 新增卡（空->3、2->3、换卡中的新卡、新增 partial 卡）
+        var imported = document.importNode(nc, true);
+        if (!imported.id) imported.id = 'ack-' + ack;
+        imported.setAttribute('data-live-raw-fp', newFp);
+        if (typeof LIVE_ARRIVAL_SEQ !== 'undefined' && LIVE_ARRIVAL_SEQ) LIVE_ARRIVAL_SEQ.set(imported, ++LIVE_CARD_SEQ);
+        zyLive.parentNode.insertBefore(imported, insertAnchor.nextSibling);
+        insertAnchor = imported;
+        zoneOf.set(imported, zoneName);
+        initStatusGlyphs(imported);
+        changed = true;
+      }
+    });
+
+    // 3. 同步「刚通过」痕迹节点 [data-passed-at]
+    var curPassed = Array.prototype.slice.call(document.querySelectorAll('[data-passed-at]'));
+    var newPassed = Array.prototype.slice.call(newDoc.querySelectorAll('[data-passed-at]'));
+    var passedSig = function (list) {
+      return list.map(function (el) { return (el.getAttribute('data-passed-at') || '') + ':' + (el.textContent || '').trim(); }).join('\n');
+    };
+    if (passedSig(curPassed) !== passedSig(newPassed)) {
+      curPassed.forEach(function (el) { el.remove(); });
+      newPassed.forEach(function (el) {
+        zyLive.parentNode.insertBefore(document.importNode(el, true), insertAnchor.nextSibling);
+      });
+      changed = true;
+    }
+
+    if (changed) {
+      // 4. 新插/替换卡走完整幂等增强与事件绑定管线
+      try { wrapLongFirstCells(); } catch (_) {}
+      try { vzAsks(); } catch (_) {}
+      try { vzDropDates(); } catch (_) {}
+      try { tameAll(); } catch (_) {}
+      try { wireOtextCopy(); } catch (_) {}
+
+      collectYoursSourceCards(document).forEach(function (cd) {
+        if (!cd.hasAttribute('data-ans') && ansIsAuthorCard(cd)) {
+          cd.setAttribute('data-ans', '1');
+          var rec = ansBuild(cd);
+          ANS_CARDS.push(rec);
+          addedRecs.push(rec);
+          for (var i = 0; i < restoreInputs.length; i++) {
+            if (restoreInputs[i].cd === cd) {
+              var sv = restoreInputs[i].saved;
+              if (sv.pick !== undefined) rec.pick = sv.pick;
+              if (rec.note && sv.note !== undefined) rec.note.value = sv.note;
+              rec.localEdit = sv.localEdit;
+              ansPaintOpts(rec);
+              if (sv.focused && rec.note) {
+                restoreFocus = { el: rec.note, selStart: sv.selStart, selEnd: sv.selEnd };
+              }
+              break;
+            }
+          }
+        }
+      });
+
+      // 5. 机器生成的 rows-on-you 随正式卡变化重算，避免已覆盖行残留计数
+      try { paintRowYou(true); } catch (_) {}
+      try { orderYours(); } catch (_) {}
+      try { paintRecentPasses(); } catch (_) {}
+      try { paintBlocked(); } catch (_) {}
+
+      if (addedRecs.length) {
+        addedRecs.forEach(function (rec) {
+          try { ansPaintCard(rec, !!rec.localEdit); } catch (_) {}
+        });
+        try { ensureAnswerRuntime(); } catch (_) {}
+      }
+      try { ansDraftRestore(); } catch (_) {}
+      try { ansRefresh(); } catch (_) {}
+
+      if (HTTP) {
+        fetch('/_answers?page=' + encodeURIComponent(ANS_PAGE), { cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (j) {
+            if (!j || !j.answers || typeof j.answers !== 'object' || Array.isArray(j.answers)) return;
+            ansApplyRemoteMap(j.answers);
+            try { ansDraftRestore(); } catch (_) {}
+            ansRefresh();
+          })
+          .catch(function () {});
+      }
+    }
+    return { ok: true, changed: changed, restoreFocus: restoreFocus };
+  }
   function applyLiveUpdate(newDoc, newGen, newNoteGen) {
     try {
       if (!newDoc || !document.body) return false;
@@ -1497,6 +1769,8 @@
         try { selStart = active.selectionStart; selEnd = active.selectionEnd; } catch (e) {}
       }
       var prevY = window.scrollY;
+      var anchorCard = active && active.closest ? active.closest('article.card') : null;
+      var prevAnchorTop = (prevY > 2 && anchorCard && anchorCard.getBoundingClientRect) ? anchorCard.getBoundingClientRect().top : null;
       var syncAttrs = function (dst, src) {
         Array.prototype.slice.call(dst.attributes).forEach(function (a) {
           if (/^data-/.test(a.name) && !src.hasAttribute(a.name)) dst.removeAttribute(a.name);
@@ -1505,6 +1779,9 @@
           if (/^data-/.test(a.name)) dst.setAttribute(a.name, a.value);
         });
       };
+      // 先同步「要你的」卡片区：若结构异常无法安全挂载，提前返回 false，绝不覆写 data-gen
+      var cardSync = syncYoursCards(newDoc, active);
+      if (!cardSync.ok) return false;
       var newFresh = newDoc.querySelector('#freshness') || newDoc.querySelector('[data-gen]');
       var genEl = document.querySelector('#freshness') || document.querySelector('[data-gen]');
       if (genEl) {
@@ -1572,86 +1849,42 @@
         }
       });
       loadedRows = rowSnapshot(document);
+      loadedCardsSig = rawCardsSnapshot(newDoc);
       loadedAt = Date.now();
       updPending = false;
       var rt = document.getElementById('refresh-text');
       if (rt) {
-        rt.textContent = '自动刷新中 · 刚刚更新';
+        rt.textContent = kitUpdatePending ? '自动刷新中 · 刚刚更新(新脚本待闲时切换)' : '自动刷新中 · 刚刚更新';
         var rb = rt.closest ? rt.closest('#refresh-badge') : null;
         if (rb) rb.classList.remove('upd-pending');
       }
-      try {
-        var zyLive = document.getElementById(['zone-', '要你的'].join(''));
-        if (zyLive && zyLive.parentNode) {
-          var newPartials = Object.create(null);
-          Array.prototype.forEach.call(newDoc.querySelectorAll('article.card[data-ack]'), function (nc) {
-            var ack = nc.getAttribute('data-ack');
-            if (!ack) return;
-            if (isPartialProgressInDoc(nc)) newPartials[ack] = nc;
-          });
-          var curPartials = Object.create(null);
-          Array.prototype.forEach.call(document.querySelectorAll('article.card.partial-src-card[data-ack]'), function (cc) {
-            var ack = cc.getAttribute('data-ack');
-            if (!ack || cc.getAttribute('data-proj-from')) return;
-            curPartials[ack] = cc;
-            if (!newPartials[ack]) {
-              // 检查是否已升级为全量完成验收卡，若是则恢复为正式卡；否则已关闭直接移除
-              var upgraded = newDoc.querySelector('article.card[data-ack="' + ack.replace(/"/g, '') + '"]');
-              if (upgraded && !isPartialProgressInDoc(upgraded)) {
-                Array.prototype.slice.call(cc.attributes).forEach(function (a) {
-                  if (/^data-/.test(a.name) && !upgraded.hasAttribute(a.name)) cc.removeAttribute(a.name);
-                });
-                Array.prototype.slice.call(upgraded.attributes).forEach(function (a) {
-                  if (/^data-/.test(a.name)) cc.setAttribute(a.name, a.value);
-                });
-                var nb = upgraded.querySelector('.body'), cb = cc.querySelector('.body');
-                if (nb && cb) cb.innerHTML = nb.innerHTML;
-                cc.classList.remove('partial-src-card');
-                cc.removeAttribute('data-partial-moved');
-                if (!cc.hasAttribute('data-ans') && ansIsAuthorCard(cc)) {
-                  cc.setAttribute('data-ans', '1');
-                  try { ANS_CARDS.push(ansBuild(cc)); } catch (_) {}
-                }
-              } else {
-                cc.remove();
-              }
-            }
-          });
-          Object.keys(newPartials).forEach(function (ack) {
-            var nc = newPartials[ack], cc = curPartials[ack];
-            if (cc) {
-              Array.prototype.slice.call(cc.attributes).forEach(function (a) {
-                if (/^data-/.test(a.name) && a.name !== 'data-partial-moved' && !nc.hasAttribute(a.name)) cc.removeAttribute(a.name);
-              });
-              Array.prototype.slice.call(nc.attributes).forEach(function (a) {
-                if (/^data-/.test(a.name)) cc.setAttribute(a.name, a.value);
-              });
-              var nb = nc.querySelector('.body'), cb = cc.querySelector('.body');
-              if (nb && cb && cb.innerHTML !== nb.innerHTML) cb.innerHTML = nb.innerHTML;
-            } else if (!document.querySelector('article.card[data-ack="' + ack.replace(/"/g, '') + '"]')) {
-              var imported = document.importNode(nc, true);
-              zyLive.parentNode.insertBefore(imported, zyLive.nextSibling);
-              zoneOf.set(imported, '要你的');
-            }
-          });
-          orderYours();
-          ansZoneHead();
-        }
-      } catch (_) {}
       clearDead();
       paintAge();
       if (typeof ansZoneHead === 'function') { try { ansZoneHead(); } catch (_) {} }
       if (typeof paintFirstScreen === 'function') paintFirstScreen();
       if (typeof window.__formatNumberedLists === 'function') window.__formatNumberedLists(document);
       if (typeof window.__hbarRefresh === 'function') { try { window.__hbarRefresh(); } catch (_) {} }
-      if (active && document.contains(active) && document.activeElement !== active) {
-        try { active.focus({ preventScroll: true }); } catch (e) { try { active.focus(); } catch (_) {} }
-        if (selStart !== null && typeof active.setSelectionRange === 'function') {
-          try { active.setSelectionRange(selStart, selEnd); } catch (e) {}
+      var focusTarget = cardSync.restoreFocus ? cardSync.restoreFocus.el : active;
+      var focusStart = cardSync.restoreFocus ? cardSync.restoreFocus.selStart : selStart;
+      var focusEnd = cardSync.restoreFocus ? cardSync.restoreFocus.selEnd : selEnd;
+      if (focusTarget && document.contains(focusTarget) && document.activeElement !== focusTarget) {
+        try { focusTarget.focus({ preventScroll: true }); } catch (e) { try { focusTarget.focus(); } catch (_) {} }
+        if (focusStart !== null && typeof focusTarget.setSelectionRange === 'function') {
+          try { focusTarget.setSelectionRange(focusStart, focusEnd); } catch (e) {}
         }
       }
-      if (Math.abs(window.scrollY - prevY) > 2) {
-        try { window.scrollTo(0, prevY); } catch (e) {}
+      if (prevY > 2) {
+        if (prevAnchorTop !== null && anchorCard && document.contains(anchorCard)) {
+          var newTop = anchorCard.getBoundingClientRect().top;
+          var delta = newTop - prevAnchorTop;
+          if (Math.abs(delta) > 2) {
+            try { window.scrollTo(0, Math.max(0, window.scrollY + delta)); } catch (e) {}
+          }
+        } else if (Math.abs(window.scrollY - prevY) > 2) {
+          try { window.scrollTo(0, prevY); } catch (e) {}
+        }
+      } else if (window.scrollY > 2) {
+        try { window.scrollTo(0, 0); } catch (e) {}
       }
       return true;
     } catch (e) {
@@ -1677,10 +1910,11 @@
         var km = t.match(/data-board-kit="([^"]+)"/);
         var newKit = km ? km[1] : '';
         var kitChanged = !!(curKit && newKit && curKit !== newKit);
-        if (m[1] + ':' + (notes ? notes[1] : '') === currentGen() &&
-            rowSnapshot(new DOMParser().parseFromString(t, 'text/html')) === loadedRows && !kitChanged) return;     // ⭐ 没变 ⇒ 不 reload,这是绝大多数情况
         var newDoc = new DOMParser().parseFromString(t, 'text/html');
-        // ⭐ 1214 #cbea / #41ce:已打开的可见页原位刷新板顶(生成时间/来源/大方向副句)、台账行与首屏进展,保留未提交输入、焦点与阅读位置,绝不因没焦点或滚动全量重载
+        if (m[1] + ':' + (notes ? notes[1] : '') === currentGen() &&
+            rowSnapshot(newDoc) === loadedRows &&
+            rawCardsSnapshot(newDoc) === loadedCardsSig && !kitChanged) return;     // ⭐ 没变 ⇒ 不 reload,这是绝大多数情况
+        // ⭐ 1214 #cbea / #41ce / #b192:已打开的可见页原位刷新板顶、台账行与「要你的」正式/部分卡片,保留未提交输入、焦点与阅读位置,绝不因没焦点或滚动全量重载
         if (!document.hidden && applyLiveUpdate(newDoc, m[1], notes ? notes[1] : '')) {
           if (kitChanged) {
             kitUpdatePending = true;
@@ -1744,8 +1978,9 @@
     }); });
   }
   document.addEventListener('visibilitychange', function(){
-    // ⛔ 第二个参数 = **绝不 reload**。他刚回到这一页,下一个动作就是往下拉。
-    if (!document.hidden) afterReflow(function(){ reloadIfChanged(15000, 'hint-only'); });
+    // ⛔ 第二个参数 = **绝不 reload**。他刚回到这一页,下一个动作就是往下拉;
+    //   1214 #b192: 已支持无打断原位同步(含卡区/板顶/台账),切回前台立即同步(ms=0)不跳过。
+    if (!document.hidden) afterReflow(function(){ reloadIfChanged(0, 'hint-only'); });
   });
   setInterval(function(){
     if (document.hidden) {
@@ -1863,9 +2098,14 @@
   //     「要你的」里已经在讲的不重复列(链到那一行 / 指着那行 data-ref 的卡号)。挑不挑跟日子无关 ⇒ touch 写进文件的那份在就用它;
   //     没有(板还没被新版 touch 过)才现画。⚠ 规则改一边必须改另一边(selftest 核)。
   var ROW_YOU_MINE = { decide: '要你拍', 'do': '要你动手', nudge: '要你去催' };
-  function paintRowYou() {
+  function paintRowYou(forceRefresh) {
     var zy = document.getElementById(['zone-', '要你的'].join(''));
     if (!zy || !zy.parentNode) return;
+    if (forceRefresh) {
+      document.querySelectorAll('.card[data-ack="rows-on-you"][data-row-you-gen="1"]').forEach(function (cd) {
+        if (inYours(cd)) { zoneOf.delete(cd); cd.remove(); }
+      });
+    }
     var have = false;
     document.querySelectorAll('.card[data-ack="rows-on-you"]').forEach(function (cd) { if (inYours(cd)) have = true; });
     if (have) return;
@@ -1930,7 +2170,7 @@
     }
     body.appendChild(checks);
     var card = document.createElement('article'); card.classList.add('card');
-    card.setAttribute('data-ack', 'rows-on-you'); card.id = 'ack-rows-on-you';
+    card.setAttribute('data-ack', 'rows-on-you'); card.setAttribute('data-row-you-gen', '1'); card.id = 'ack-rows-on-you';
     var sp = document.createElement('div'); sp.classList.add('stripe'); sp.classList.add('s-warn'); card.appendChild(sp); card.appendChild(body);
     var firstYours = null;
     document.querySelectorAll('.card').forEach(function (cd) { if (!firstYours && inYours(cd)) firstYours = cd; });
@@ -1957,6 +2197,31 @@
     return isNaN(t) ? null : t;
   }
   var YOURS_ORDER = [];
+  var LIVE_CARD_SEQ = 0, LIVE_ARRIVAL_SEQ = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function yoursUrgent(cd) {
+    if (!cd || !cd.getAttribute) return false;
+    if (cd.getAttribute('data-urgent') === '1' || cd.getAttribute('data-fault') === '1') return true;
+    var pri = (cd.getAttribute('data-priority') || '').trim();
+    if (/^(?:urgent|p0|crit|critical|high|emergency)$/i.test(pri)) return true;
+    var sev = (cd.getAttribute('data-severity') || '').trim();
+    if (/^(?:crit|critical|urgent|fault|error|sev0|sev1)$/i.test(sev)) return true;
+    if (cd.querySelector && cd.querySelector('.stripe.s-crit, .chip.crit, .chip.urgent, .chip.fault')) return true;
+    var q = cd.querySelector ? cd.querySelector('h2.q') : null;
+    var chips = cd.querySelector ? cd.querySelector('.chips') : null;
+    var headText = ((q ? q.textContent : '') + ' ' + (chips ? chips.textContent : '')).trim();
+    return /(?:【\s*急\s*】|\[急\]|紧急|故障|失败|告警|报错|崩溃|宕机|中断|红牌|\bP0\b|\bSEV[01]\b)/i.test(headText);
+  }
+  function yoursTime(cd) {
+    if (!cd || !cd.getAttribute) return null;
+    var attrs = ['data-since', 'data-updated', 'data-upd', 'data-created', 'data-ts', 'data-at'];
+    for (var i = 0; i < attrs.length; i++) {
+      var v = (cd.getAttribute(attrs[i]) || '').trim();
+      if (!v) continue;
+      var t = (typeof stampMs === 'function') ? stampMs(v) : Date.parse(v);
+      if (t !== null && !isNaN(t)) return t;
+    }
+    return yoursSince(cd);
+  }
   // ⭐ 1214 负责人(ask-3ad69bf6 19:02):「不是应该都是彻底完成了以后让我验收吗」「就类似中间的这个进度汇报给我一下」
   //   只把真正的部分完成验收卡（data-accept=1 且 partial，排除问答/停做/小修/需动手）放到「要你的」附近独立无按钮进展区，不算待处理。
   function isPartialProgressCard(cd) {
@@ -2312,24 +2577,70 @@
       if (isYoursPlaceholder(cd) || (typeof isPartialProgressCard === 'function' && isPartialProgressCard(cd))) return;
       cards.push(cd);
     });
+    // 1214 #b192:按明确紧急/故障优先,再按卡片现有真实时间新在前,无明确时间/新动态插入卡优先,避免最新/失败卡淹没在旧 6 张之后
     var key = cards.map(function (cd, i) {
       var r = YOURS_RANK[cd.getAttribute('data-ack') || ''];
-      var t = yoursSince(cd);
-      return { cd: cd, i: i, r: (r === undefined ? 2 : r), t: (t === null ? 9e15 : t), acc: cd.getAttribute('data-accept') === '1' ? 1 : 0 };
+      if (r === undefined) r = yoursUrgent(cd) ? 0 : 2;
+      var t = yoursTime(cd);
+      var seq = (typeof LIVE_ARRIVAL_SEQ !== 'undefined' && LIVE_ARRIVAL_SEQ) ? (LIVE_ARRIVAL_SEQ.get(cd) || 0) : 0;
+      return { cd: cd, i: i, r: r, t: (t === null ? 9e15 : t), seq: seq, acc: cd.getAttribute('data-accept') === '1' ? 1 : 0 };
     });
-    // 1114 第 3 步(首屏验收并进「要你做的」):挂的时间一样(含都还没记)⇒ 普通卡在前、验收卡在后;其余照旧
-    key.sort(function (a, b) { return (a.r - b.r) || (a.t - b.t) || (a.acc - b.acc) || (a.i - b.i); });
+    key.sort(function (a, b) { return (a.r - b.r) || (b.t - a.t) || (b.seq - a.seq) || (a.acc - b.acc) || (a.i - b.i); });
     YOURS_ORDER = key.map(function (k) { return k.cd; });
     if (cards.length < 2) return;
-    var p = cards[0].parentNode;
-    for (var i = 0; i < cards.length; i++) if (cards[i].parentNode !== p) return;
+    var orderIdx = new Map();
+    YOURS_ORDER.forEach(function (cd, idx) { orderIdx.set(cd, idx); });
+    var zy = document.getElementById(['zone-', '要你的'].join(''));
+    var p = (zy && zy.parentNode) ? zy.parentNode : cards[0].parentNode;
+    if (!p) return;
+    var topUnits = [];
+    var seenUnits = new Set();
+    cards.forEach(function (cd) {
+      var u = cd;
+      if (cd.parentNode !== p) {
+        var grp = cd.closest ? cd.closest('section.acc-grp') : null;
+        if (grp && grp.parentNode === p) u = grp;
+        else return;
+      }
+      if (!seenUnits.has(u)) { seenUnits.add(u); topUnits.push(u); }
+    });
+    if (topUnits.length < 2) return;
+    var curTop = Array.prototype.filter.call(p.children, function (el) { return seenUnits.has(el); });
+    if (curTop.length < 2) return;
+    var desiredTop = curTop.slice().sort(function (a, b) {
+      var rankOf = function (u) {
+        if (orderIdx.has(u)) return orderIdx.get(u);
+        var best = 9e15;
+        if (u.querySelectorAll) {
+          u.querySelectorAll('.card').forEach(function (c) {
+            if (orderIdx.has(c) && orderIdx.get(c) < best) best = orderIdx.get(c);
+          });
+        }
+        return best;
+      };
+      return rankOf(a) - rankOf(b);
+    });
     var same = true;
-    for (var j = 0; j < cards.length; j++) if (YOURS_ORDER[j] !== cards[j]) { same = false; break; }
+    for (var j = 0; j < curTop.length; j++) if (desiredTop[j] !== curTop[j]) { same = false; break; }
     if (same) return;
-    // 每张卡原位留一个记号,再把排好的卡按顺序放回这些记号前 —— 卡之间夹着的注释 / 生成区标记原样不动
-    var slots = cards.map(function (cd) { var m = document.createComment('yours-slot'); p.insertBefore(m, cd); return m; });
-    YOURS_ORDER.forEach(function (cd, k) { p.insertBefore(cd, slots[k]); });
+    var active = document.activeElement, s0 = null, s1 = null, prevY = window.scrollY;
+    var keepFocus = !!(active && curTop.some(function (u) { return u.contains && u.contains(active); }));
+    if (keepFocus && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
+      try { s0 = active.selectionStart; s1 = active.selectionEnd; } catch (e) {}
+    }
+    // 每张卡/组卡原位留一个记号,再按排好顺序放回 —— 注释与生成区标记不动,同时保住焦点与滚动
+    var slots = curTop.map(function (u) { var m = document.createComment('yours-slot'); p.insertBefore(m, u); return m; });
+    desiredTop.forEach(function (u, k) { p.insertBefore(u, slots[k]); });
     slots.forEach(function (m) { p.removeChild(m); });
+    if (keepFocus && document.contains(active) && document.activeElement !== active) {
+      try { active.focus({ preventScroll: true }); } catch (e) { try { active.focus(); } catch (_) {} }
+      if (s0 !== null && typeof active.setSelectionRange === 'function') {
+        try { active.setSelectionRange(s0, s1); } catch (e) {}
+      }
+    }
+    if (Math.abs(window.scrollY - prevY) > 2) {
+      try { window.scrollTo(0, prevY); } catch (e) {}
+    }
   }
 
   // ⭐⭐ 「卡着的」——板顶那一块,一行一句话。
@@ -2915,8 +3226,10 @@
     return el;
   }
   function ansFlat(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
-  function ansNow() {   // 本地时间 + 时区,例 2026-10-06T15:20:31+08:00(给 AI 读的那份里时间不该要人换算)
-    var d = new Date(), p = function (n) { return ('0' + n).slice(-2); }, o = -d.getTimezoneOffset(), a = Math.abs(o);
+  function ansNow(minMs) {   // 本地时间 + 时区,例 2026-10-06T15:20:31+08:00(给 AI 读的那份里时间不该要人换算)
+    var ms = Date.now();
+    if (typeof minMs === 'number' && !isNaN(minMs) && minMs > ms) ms = minMs;
+    var d = new Date(ms), p = function (n) { return ('0' + n).slice(-2); }, o = -d.getTimezoneOffset(), a = Math.abs(o);
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds())
       + (o >= 0 ? '+' : '-') + p(Math.floor(a / 60)) + ':' + p(a % 60);
   }
@@ -3074,16 +3387,16 @@
       var kept = !cnt && !ef.via && !!a.keep && Date.parse(a.keep) >= Date.parse(a.ts);   // = board.py _ans_kept:点过「记下」⇒ answers 已列给这条线看,只是不为它叫醒
       // 1026 晚:没交的(卡上「记下」了、或在方案页答了还没交)不算已答 —— 「要你的」照数、右下角按钮替他交(见 ansUnsub)
       if (cnt) rec.cd.classList.add('ans-done'); else rec.cd.classList.remove('ans-done');
-      // 1208 盲读 ③:已交给这条线的普通卡,框下按钮写「补一句」(改了再点 = 新的一版,照旧先算草稿);验收卡一存就交,不改字
-      if (rec.saveBtn && !ansIsAccept(rec)) rec.saveBtn.textContent = cnt ? '补一句' : '记下';
-      if (rec.appendBox) {
-        var showAppend = !!(cnt && !ef.via && !rec.small);
-        rec.appendBox.hidden = !showAppend;
-        rec.appendBox.style.display = showAppend ? '' : 'none';
-      }
+      // 1214 单框交互(负责人 21:54 原话):已提交/未提交都保留唯一原补充框与「记下」,可在原文后续写、原地更正、清空或撤回
+      if (rec.saveBtn && !ansIsAccept(rec)) rec.saveBtn.textContent = '记下';
       rec.cd.classList.remove('ans-viaprop'); if (rec.undo) rec.undo.hidden = false; rec.cntd = cnt;
-      rec.pick = choice || (rec.opts.length ? '' : undefined);
-      if (!keepInput) rec.note.value = note;
+      if (!keepInput && !rec.conflict) {
+        rec.pick = choice || (rec.opts.length ? '' : undefined);
+        rec.note.value = note;
+        if (typeof ansBaseSync === 'function') ansBaseSync(rec, a);
+      } else if (!rec.baseLoaded) {
+        if (typeof ansBaseSync === 'function') ansBaseSync(rec, a);
+      }
       rec.sent = ansSig(choice, note) + (rec.small ? smallPaint(rec, a, keepInput) : ''); rec.skip = null; rec.subSig = (!ef.via && ansSubbed(a)) ? rec.sent : null;
       rec.keepSig = (!ef.via && a.keep && Date.parse(a.keep) >= Date.parse(a.ts)) ? rec.sent : null;
       var said = choice ? ((rec.lab && rec.lab[choice]) || choice) + (note ? '(另有补充)' : '') : (note.length > 20 ? note.slice(0, 20) + '…' : note);
@@ -3105,13 +3418,16 @@
         + (pn ? '(' + pn + ' 题还没发给 AI —— 点右下角「交给这条线」)' : ',等这条线处理');
       rec.copied.textContent = ''; rec.copied.hidden = true;
       if (rec.undo) rec.undo.hidden = true;
-      if (rec.appendBox) { rec.appendBox.hidden = true; rec.appendBox.style.display = 'none'; }
       rec.head.hidden = false;
     } else {
       rec.cd.classList.remove('ans-done'); rec.cd.classList.remove('ans-viaprop'); if (rec.undo) rec.undo.hidden = false;
-      if (rec.appendBox) { rec.appendBox.hidden = true; rec.appendBox.style.display = 'none'; }
-      rec.pick = undefined;
-      if (!keepInput) rec.note.value = '';
+      if (!keepInput && !rec.conflict) {
+        rec.pick = undefined;
+        rec.note.value = '';
+        if (typeof ansBaseSync === 'function') ansBaseSync(rec, null);
+      } else if (!rec.baseLoaded) {
+        if (typeof ansBaseSync === 'function') ansBaseSync(rec, null);
+      }
       if (rec.small) smallPaint(rec, null, keepInput);             // 1116 小修卡:撤回 ⇒ 打回的框一起清
       rec.sent = null;
       if (!localEdit) rec.skip = ansSig('', rec.note.value.trim()); // 撤回留下的字不自动再记；正在编辑时收到空映射也不能跳过新字
@@ -3124,6 +3440,9 @@
     if (rec.submitError) {
       rec.cd.classList.remove('ans-done'); rec.cntd = false;
       rec.mark.textContent = '还有回答没交上'; rec.head.hidden = false;
+    }
+    if (rec.conflict) {
+      ansHint(rec, typeof ansConflictMsg === 'function' ? ansConflictMsg(rec, rec.conflict.srv) : '', true);
     }
     ansPaintOpts(rec);
   }
@@ -3300,17 +3619,35 @@
       ANS_FAB.addEventListener('mousedown', function (e) { e.preventDefault(); });   // 别抢走框里的焦点(否则失焦重排,按钮在点下去那一刻可能挪走)
       ANS_FAB.addEventListener('click', ansSubmitAll);
       document.body.appendChild(ANS_FAB);
-      setInterval(function () {   // 停手到点自动算交的 / 方案页那边刚交的 ⇒ 卡和按钮 30 秒内跟上
+      setInterval(function () {   // 停手到点自动算交的 / 方案页那边刚交的 / 并发新回复 ⇒ 卡和按钮 30 秒内跟上
         try {
           ansPropFetch();
           var ch = false;
           ANS_CARDS.forEach(function (rec) { var ef = ansEff(rec); if (ef && ef.a && rec.cntd === false && ansCounted(ef.a)) { ansPaintCard(rec, true); ch = true; } });   // 1208 ④:普通卡停手到点也跟上
           if (ch) ansRefresh(); else ansFab();
+          if (HTTP && !document.hidden) {
+            fetch('/_answers?page=' + encodeURIComponent(ANS_PAGE), { cache: 'no-store' })
+              .then(function (r) { return r.ok ? r.json() : null; })
+              .then(function (j) {
+                if (!j || !j.answers || typeof j.answers !== 'object' || Array.isArray(j.answers)) return;
+                ansApplyRemoteMap(j.answers);
+                ansRefresh();
+              })
+              .catch(function () {});
+          }
         } catch (e) {}
       }, 30000);
     }
-    if (ANS_FAB.busy) return;
     var n = ansUnsub().length;
+    if (ANS_FAB.busy) {
+      if (ANS_FAB.doneBanner && n > 0) {
+        if (ANS_FAB.doneTm) { clearTimeout(ANS_FAB.doneTm); ANS_FAB.doneTm = null; }
+        ANS_FAB.busy = false;
+        ANS_FAB.doneBanner = false;
+      } else {
+        return;
+      }
+    }
     ANS_FAB.hidden = !n;
     ANS_FAB.textContent = (ANS_CARDS.some(function (rec) { return rec.submitError || rec.linkDraft; }) ? '重交给这条线' : '交给这条线')
       + (n > 1 ? '(' + n + ' 条)' : '');
@@ -3367,14 +3704,17 @@
       clearTimeout(rec.tm);
       rec.submitting = true;
       return Promise.resolve(rec.pick || rec.note.value.trim() || rec.localEdit ? ansSave(rec, rec.draftNeedsClick) : rec.clearDraft || rec.saving).then(function (saved) {
-        if (saved === false) {
+        if (saved === 'conflict') {
+          saveFailures.add(rec);
+          fail(rec, boardLabel(rec) + '（有并发新回复，未自动覆盖）');
+        } else if (saved === false) {
           saveFailures.add(rec);
           fail(rec, boardLabel(rec) + '（没存上新回答）');
         } else rec.retryInput = null;
         return Promise.resolve(rec.linkDraft ? ansSaveLink(rec) : true).then(function (linked) {
           if (!linked) fail(rec, '方案页 ' + rec.lpage + '（没存上新回答）');
           var pg = rec.page || ANS_PAGE, a = ANS[rec.id], b = ANS_LINK[rec.id];
-          if (saved !== false && a && (a.choice || a.note) && !ansSubbed(a)) add(rec, pg, rec.id, false);
+          if (saved !== false && saved !== 'conflict' && !rec.conflict && a && (a.choice || a.note) && !ansSubbed(a)) add(rec, pg, rec.id, false);
           if (linked && b && rec.lq && rec.lpage && !ansSubbed(b)) add(rec, rec.lpage, rec.lq, true);
           var pending = ANS_PROP_PEND[rec.id] || {};
           Object.keys(pending).forEach(function (page) {
@@ -3425,8 +3765,11 @@
       try { ansPropFetch(); } catch (e) {}
       ANS_FAB.busy = !errors.size;
       if (!errors.size) {
-        ANS_FAB.hidden = false; ANS_FAB.textContent = '已交 ✓ 不用再说一句';
-        setTimeout(function () { ANS_FAB.busy = false; ansRefresh(); }, 6000);
+        ANS_FAB.hidden = false; ANS_FAB.doneBanner = true; ANS_FAB.textContent = '已交 ✓ 不用再说一句';
+        if (ANS_FAB.doneTm) clearTimeout(ANS_FAB.doneTm);
+        ANS_FAB.doneTm = setTimeout(function () { ANS_FAB.doneTm = null; ANS_FAB.doneBanner = false; ANS_FAB.busy = false; ansRefresh(); }, 6000);
+      } else {
+        ANS_FAB.doneBanner = false;
       }
       ansRefresh();                                   // 1109:点完当场刷新件数和首屏
     }).catch(function (err) {
@@ -3507,6 +3850,58 @@
     rec.linkSaving = { body: body, result: result };
     return result;
   }
+  function ansStampMs(a) {
+    if (!a || typeof a !== 'object') return 0;
+    return Math.max(Date.parse(a.ts) || 0, Date.parse(a.sub) || 0, Date.parse(a.keep) || 0, 0);
+  }
+  function ansBaseSync(rec, a) {
+    rec.baseLoaded = true;
+    rec.baseTs = ansStampMs(a);
+    rec.baseSig = (a && typeof a === 'object') ? ansSig(String(a.choice || ''), String(a.note || '').trim()) : '';
+  }
+  function ansIsRemoteConflict(rec, srv) {
+    if (!srv || typeof srv !== 'object') return false;
+    var srvChoice = String(srv.choice || ''), srvNote = String(srv.note || '').trim();
+    var srvSig = ansSig(srvChoice, srvNote);
+    var curSig = ansSig(rec.pick || '', rec.note.value.trim());
+    if (srvSig === curSig) return false;
+    if (srvSig === (rec.baseSig || '')) return false;
+    var srvTs = ansStampMs(srv);
+    if (rec.baseTs > 0) return srvTs > rec.baseTs;
+    return !!rec.baseLoaded && srvTs > 0 && !!(srvChoice || srvNote);
+  }
+  function ansConflictMsg(rec, srv) {
+    var choice = String((srv && srv.choice) || ''), note = String((srv && srv.note) || '').trim();
+    var preview = (choice ? ((rec.lab && rec.lab[choice]) || choice) + (note ? ' · ' : '') : '') + (note.length > 24 ? note.slice(0, 24) + '…' : note);
+    var when = srv && (srv.sub || srv.ts) ? ansWhen(srv.sub || srv.ts, true) : '刚才';
+    return '检测到其他地方刚更新了这条回复（' + when + (preview ? '：' + preview : '') + '），已保留你的输入，未自动覆盖。核对后再点一次「记下」确认用当前内容覆盖，或点「撤回」重来';
+  }
+  function ansMarkConflict(rec, srv, fromExplicit) {
+    var srvChoice = String((srv && srv.choice) || ''), srvNote = String((srv && srv.note) || '').trim();
+    var prev = rec.conflict;
+    var srvTs = ansStampMs(srv);
+    var warnedAt = (prev && prev.srvTs === srvTs && prev.warnedAt) ? prev.warnedAt : Date.now();
+    rec.conflict = { srv: srv, srvTs: srvTs, srvSig: ansSig(srvChoice, srvNote), warnedAt: warnedAt, fromExplicit: !!(fromExplicit || (prev && prev.srvTs === srvTs && prev.fromExplicit)) };
+    ansHint(rec, ansConflictMsg(rec, srv), true);
+  }
+  function ansApplyRemoteMap(map, page) {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+    ansAdopt(map, page);
+    (ANS_CARDS || []).forEach(function (rec) {
+      if ((page && rec.page !== page) || (!page && rec.page)) return;
+      var srv = ANS[rec.id];
+      var editing = !!rec.localEdit || (document.activeElement === rec.note && rec.note.value.trim() !== String((srv && srv.note) || '').trim());
+      if (editing && ansIsRemoteConflict(rec, srv)) {
+        ansMarkConflict(rec, srv);
+        return;
+      }
+      if (!editing) {
+        rec.conflict = null;
+        ansBaseSync(rec, srv);
+      }
+      ansPaintCard(rec, editing);
+    });
+  }
   function ansSave(rec, explicit, submit, keep) {   // keep = 「记下」; submit = 交; explicit = 他亲手点的
     rec.dirtyAt = 0;                                               // 1115 C8:任何一次存都重新起算持续输入的保存时限
     if (rec.draftNeedsClick && !explicit) return;
@@ -3531,12 +3926,37 @@
       if (!rec.saving) { rec.localEdit = false; draftDrop(rec.id, note, rec.page, choice); }
       return rec.saving;
     }
-    rec.sent = sig; rec.skip = null;
-    var ts = ansNow(), body = { id: rec.id, q: rec.q, choice: choice, note: note, ts: ts };
-    if (exc) body.except = exc;                                    // 1116 小修卡:每次都带(空的也带 —— 伺服没带就留上次的,撤掉的打回会复活)
-    if (submit) { body.sub = ts; rec.subSig = sig; } else if (rec.subSig !== sig) rec.subSig = null;
-    if (keep) { body.keep = ts; rec.keepSig = sig; } else if (rec.keepSig !== sig) rec.keepSig = null;
-    var saving = ansPost(body, rec.page).then(function (map) {   // 1110 子线投影:投影卡记在子板名下(rec.page);本板的卡 rec.page 为空 = 本板
+    if (rec.conflict && !explicit) {
+      ansHint(rec, ansConflictMsg(rec, rec.conflict.srv), true);
+      return Promise.resolve('conflict');
+    }
+    var preflight = (typeof HTTP !== 'undefined' && HTTP && typeof ansIsRemoteConflict === 'function' && (typeof document === 'undefined' || !document.hidden))
+      ? fetch('/_answers?page=' + encodeURIComponent(rec.page || ANS_PAGE), { cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .catch(function () { return null; })
+      : Promise.resolve(null);
+    var saving = preflight.then(function (j) {
+      var srv = (j && j.answers && typeof j.answers === 'object' && !Array.isArray(j.answers)) ? j.answers[rec.id] : null;
+      var minTsMs = 0;
+      if (srv && typeof ansIsRemoteConflict === 'function' && ansIsRemoteConflict(rec, srv)) {
+        var srvTs = typeof ansStampMs === 'function' ? ansStampMs(srv) : 0;
+        var canConfirm = !!(explicit && rec.conflict && rec.conflict.srvTs === srvTs && (rec.conflict.fromExplicit || (Date.now() - (rec.conflict.warnedAt || 0) >= 600)));
+        if (!canConfirm) {
+          ansAdopt(j.answers, rec.page);
+          if (typeof ansMarkConflict === 'function') ansMarkConflict(rec, srv, !!explicit);
+          rec.sent = null;
+          ansRefresh();
+          return 'conflict';
+        }
+        minTsMs = srvTs + 1000;
+      }
+      rec.conflict = null;
+      rec.sent = sig; rec.skip = null;
+      var ts = ansNow(minTsMs), body = { id: rec.id, q: rec.q, choice: choice, note: note, ts: ts };
+      if (exc) body.except = exc;                                    // 1116 小修卡:每次都带(空的也带 —— 伺服没带就留上次的,撤掉的打回会复活)
+      if (submit) { body.sub = ts; rec.subSig = sig; } else if (rec.subSig !== sig) rec.subSig = null;
+      if (keep) { body.keep = ts; rec.keepSig = sig; } else if (rec.keepSig !== sig) rec.keepSig = null;
+      return ansPost(body, rec.page).then(function (map) {   // 1110 子线投影:投影卡记在子板名下(rec.page);本板的卡 rec.page 为空 = 本板
       var typing = (document.activeElement === rec.note), draft = rec.note.value;
       var answer = map && map[rec.id];
       if (!answer || (acc && (!ansSubbed(answer) || answer.choice !== choice || answer.note !== note))) {
@@ -3551,6 +3971,8 @@
         return false;
       }
       rec.retryInput = null;
+      rec.conflict = null;
+      if (typeof ansBaseSync === 'function') ansBaseSync(rec, answer);
       ansAdopt(map, rec.page); ANS_JUST = null;
       if (rec.saving === saving && (rec.pick || '') === choice && draft.trim() === note) {
         rec.localEdit = false;
@@ -3582,6 +4004,7 @@
       }
       ansRefresh();
       return true;
+      });
     }).finally(function () { if (rec.saving === saving) rec.saving = null; });
     rec.saving = saving;
     return saving;
@@ -3598,60 +4021,18 @@
     }
     rec.clearDraft = ansPost({ id: rec.id, clear: true }, rec.page).then(function (map) {
       if (!map) { rec.localEdit = true; ansHint(rec, ANS_FAIL, true); return false; }
-      rec.linkDraft = null; rec.submitError = ''; rec.submitRetry = null; rec.retryInput = null;
+      rec.linkDraft = null; rec.submitError = ''; rec.submitRetry = null; rec.retryInput = null; rec.conflict = null;
+      if (typeof ansBaseSync === 'function') ansBaseSync(rec, null);
       if (typeof window !== 'undefined') ansSubmitState(rec, false);
       ansAdopt(map, rec.page); ANS_JUST = null;   // 撤回之后剪贴板里那段已经不准了 ⇒ 板顶不再写「已复制 N 件」
       if (!rec.localEdit) draftDrop(rec.id, undefined, rec.page); // 清空请求在途时新打的字仍要留着
       var left = rec.note.value.trim();
-      if (rec.appendInput) rec.appendInput.value = '';
       ansPaintCard(rec, true);
       ansHint(rec, left ? '已撤回(框里的字还留着,没记)' : '已撤回');
       ansRefresh();
       return true;
     }).finally(function () { rec.clearDraft = null; });
     return rec.clearDraft;
-  }
-  function ansAppend(rec) {
-    if (!rec.appendInput || rec.appending) return Promise.resolve(false);
-    var delta = rec.appendInput.value.trim();
-    if (!delta) {
-      ansHint(rec, '先在下面「再补一句」框里写一句补充');
-      try { rec.appendInput.focus(); } catch (e) {}
-      return Promise.resolve(false);
-    }
-    var cur = ANS[rec.id] || {};
-    var choice = (rec.pick !== undefined && rec.pick !== null) ? rec.pick : String(cur.choice || '');
-    var ts = ansNow();
-    var body = { id: rec.id, q: rec.q, choice: choice, note: delta, ts: ts, sub: ts, append: true };
-    if (rec.small) body.except = smallExcept(rec);
-    rec.appending = true;
-    return ansPost(body, rec.page).then(function (map) {
-      var answer = map && map[rec.id];
-      if (!answer || !ansSubbed(answer)) {
-        ansHint(rec, ANS_FAIL, true);
-        return false;
-      }
-      rec.appendInput.value = '';
-      rec.localEdit = false;
-      rec.retryInput = null;
-      ansAdopt(map, rec.page); ANS_JUST = null;
-      draftDrop(rec.id, String(answer.note || ''), rec.page, choice);
-      if (rec.lq) {
-        rec.linkDraft = { id: rec.lq, choice: choice || LINK_OTHER, note: String(answer.note || ''), ts: answer.ts || ts };
-        if (typeof window !== 'undefined') ansSubmitState(rec, false);
-        if (!rec.submitting) ansSaveLink(rec).then(function (ok) {
-          if (!ok) ansHint(rec, '方案页 ' + rec.lpage + ' 没存上 · 点右下角重交', true);
-          if (typeof window !== 'undefined') ansSubmitState(rec, false);
-          ansRefresh();
-        });
-      }
-      ansPaintCard(rec, false);
-      var hlen = Array.isArray(answer.history) ? answer.history.length : 0;
-      var handoffTail = (typeof PANE_HANDOFF !== 'undefined' && PANE_HANDOFF && PANE_HANDOFF.to_title) ? ' · 答复已送到这块板,由 ' + PANE_HANDOFF.to_title + ' 处理' : '';
-      ansHint(rec, '已追加提交 ' + ansWhen(answer.sub || ts, true) + (hlen ? ' · 共 ' + hlen + ' 次提交' : '') + handoffTail);
-      ansRefresh();
-      return true;
-    }).finally(function () { rec.appending = false; });
   }
   function ansPick(rec, title) {
     rec.localEdit = true;                                        // 否过只追踪文本输入：选项本身也是未交输入
@@ -3914,32 +4295,8 @@
     foot.appendChild(saveBtn);
     rec.hint = ansEl('span'); rec.hint.classList.add('ans-hint'); rec.hint.setAttribute('aria-live', 'polite'); foot.appendChild(rec.hint);
     box.appendChild(foot);
-    var appendBox = ansEl('div');
-    appendBox.classList.add('ans-followup-box');
-    appendBox.setAttribute('data-ans-followup-box', '1');
-    appendBox.hidden = true;
-    appendBox.style.display = 'none';
-    rec.appendInput = ansEl('textarea');
-    rec.appendInput.classList.add('ans-followup-note');
-    rec.appendInput.rows = 1;
-    rec.appendInput.maxLength = 8000;
-    rec.appendInput.name = 'ans-followup';
-    rec.appendInput.setAttribute('data-ans-followup-input', '1');
-    rec.appendInput.placeholder = '再补一句（点「追加提交」逐条追加，不会覆盖上面全文）';
-    rec.appendInput.setAttribute('aria-label', rec.appendInput.placeholder);
-    appendBox.appendChild(rec.appendInput);
-    var appendFoot = ansEl('div'); appendFoot.classList.add('ans-followup-foot');
-    rec.appendBtn = ansEl('button', '追加提交');
-    rec.appendBtn.type = 'button';
-    rec.appendBtn.classList.add('ans-followup-btn');
-    rec.appendBtn.setAttribute('data-ans-followup-btn', '1');
-    appendFoot.appendChild(rec.appendBtn);
-    appendBox.appendChild(appendFoot);
-    rec.appendBox = appendBox;
-    box.appendChild(appendBox);
-    rec.appendBtn.addEventListener('click', function () { ansAppend(rec); });
-    rec.appendInput.addEventListener('keydown', function (ev) {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') { ev.preventDefault(); ansAppend(rec); }
+    rec.note.addEventListener('keydown', function (ev) {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') { ev.preventDefault(); saveBtn.click(); }
     });
     if (opts) {
       opts.setAttribute('role', 'radiogroup');
@@ -3959,6 +4316,7 @@
     } else {
       (cd.querySelector('.checks') || inner).appendChild(box);
     }
+    saveBtn.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
     saveBtn.addEventListener('click', function () {
       clearTimeout(rec.tm);
       if (!rec.pick && !rec.note.value.trim() && !ANS[rec.id]) { ansHint(rec, opts ? '先点一个选项,或在框里写一段' : '先在框里写一段'); return; }
@@ -4540,6 +4898,22 @@
       return { expected: expected };
     } catch (e) { return { expected: expected, renderError: e.message || String(e) }; }
   }
+  var ANS_VIS_BOUND = false;
+  function ensureAnswerRuntime() {
+    if (!ANS_CARDS.length) return;
+    if (!ANS_VIS_BOUND) {
+      ANS_VIS_BOUND = true;
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) ANS_CARDS.forEach(function (rec) { if (rec.page) return; try { clearTimeout(rec.tm); ansSave(rec); } catch (e) {} });   // 投影卡由 projApply 那份管
+      });
+    }
+    if (!HTTP) return;
+    try { ansPropFetch(); } catch (e) {}
+    if (!LINK_TICK && ANS_CARDS.some(function (rec) { return rec.lq; })) {   // 1020:他可能正开着方案页在答 ⇒ 板这边隔一会儿再取一次那一题
+      LINK_TICK = true; setInterval(ansLinkFetch, 20000);
+      document.addEventListener('visibilitychange', function () { if (!document.hidden) ansLinkFetch(); });
+    }
+  }
   function initAnswers() { try {
     if (ANS_CARDS.length) return;
     document.querySelectorAll('.card').forEach(function (cd) {
@@ -4552,26 +4926,19 @@
     });
     if (!ANS_CARDS.length) { try { ansDraftRestore(); } catch (e) {} return; }   // 1021 晚:卡全被收走了,写了没交出去的字照样要摆出来
     // 面板收起时也立刻发未保存的字，少等一轮浏览器后台定时器。
-    document.addEventListener('visibilitychange', function () {
-      if (document.hidden) ANS_CARDS.forEach(function (rec) { if (rec.page) return; try { clearTimeout(rec.tm); ansSave(rec); } catch (e) {} });   // 投影卡由 projApply 那份管
-    });
+    ensureAnswerRuntime();
     if (!HTTP) return;
     fetch('/_answers?page=' + encodeURIComponent(ANS_PAGE), { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (j) {
         if (!j || !j.answers || typeof j.answers !== 'object' || Array.isArray(j.answers)) return;   // 接口不在 / 回的不是那个形状 ⇒ 当没有答案,板照常
-        ansAdopt(j.answers);
-        ANS_CARDS.forEach(function (rec) { ansPaintCard(rec, document.activeElement === rec.note && !!rec.note.value); });
+        ansApplyRemoteMap(j.answers);
         ansOrder();
         try { ansDraftRestore(); } catch (e) {}                    // 1021 晚:上次写了没记上的字只回填;卡已不在的单列出来
         ansRefresh();
       })
       .catch(function () {});
     ansPropFetch();
-    if (ANS_CARDS.some(function (rec) { return rec.lq; })) {   // 1020:他可能正开着方案页在答 ⇒ 板这边隔一会儿再取一次那一题
-      LINK_TICK = true; setInterval(ansLinkFetch, 20000);
-      document.addEventListener('visibilitychange', function () { if (!document.hidden) ansLinkFetch(); });
-    }
   } catch (e) {} }
 
   // ⭐⭐ 同侪条:在**每一块板**上告诉他「别的线要不要你」(负责人 2026-08-28 拍)。
@@ -6986,7 +7353,7 @@
     var badge = b.closest('#refresh-badge');
     if (badge && badge.classList.contains('upd-pending')) return;
     var s = Math.round((Date.now()-loadedAt)/1000);
-    b.textContent = '自动刷新中 · ' + (s<60 ? s+'s' : Math.round(s/60)+' 分钟') + '前载入';
+    b.textContent = '自动刷新中 · ' + (s<60 ? s+'s' : Math.round(s/60)+' 分钟') + '前载入' + (kitUpdatePending ? '(新脚本待闲时切换)' : '');
   }, 5000);
 })();
 // 1113 负责人:「待你验收里那个打开看按钮没有反应」—— App 右侧面板不让开新窗口(window.open 回 null),

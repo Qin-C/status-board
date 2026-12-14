@@ -1885,7 +1885,7 @@ test('owe1208 普通卡停手到点显示已交、记下写明看得到;欠账�
   await page.waitForFunction(() => document.querySelectorAll('.ans-mark').length >= 3 && [...document.querySelectorAll('.ans-mark')].every(m => m.textContent));
   assert.match(await mark('ask-owe-idle').textContent(), /交给这条线了/, '写了字停手 10 分钟 = 伺服算交 ⇒ 页面也算交');
   assert.match(await mark('ask-owe-kept').textContent(), /记下了,这条线下次醒来会看到/);
-  assert.equal(await page.locator('article[data-ack="ask-owe-idle"] .ans-save').textContent(), '补一句', '已交的卡按钮写补一句');
+  assert.equal(await page.locator('article[data-ack="ask-owe-idle"] .ans-save').textContent(), '记下', '已交的卡同样只保留唯一「记下」按钮');
   assert.equal(await page.locator('article[data-ack="ask-owe-draft"] .ans-save').textContent(), '记下');
   assert.ok(Number(await page.locator('article[data-ack="ask-owe-idle"]').evaluate(el => getComputedStyle(el).opacity)) >= 0.9, '已交的卡别淡到读不清');
   assert.match(await mark('ask-owe-draft').textContent(), /已存,还没交/);
@@ -4199,4 +4199,395 @@ test('live-panel 1214 工作线目录入口：仅本机 8777 挂到页脚次要�
     await page.goto(url);
     assert.equal(await page.locator('.kit-dir-link').count(), 0, '非 8777 不应渲染目录链接: ' + url);
   }
+});
+
+test('insert-cards 1214 #b192 原位增量同步要你的卡区：空→3、2→3、撤卡、换卡、五类卡型、合批拆批、草稿焦点滚动保活、提交可读与tab回前台', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md } = s;
+  const http = require('http');
+  const now = Date.now();
+  const answersStore = {};
+
+  const makeDec = (ack, q) => `<article class="card" data-ack="${ack}" data-since="${stamp(now - 120000)}"><div class="body"><div class="top"><div class="chips"><span class="chip id">${ack}</span></div><h2 class="q">${q}</h2><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>我的建议</b>：选A</span></div><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt pick" data-val="方案A"><b>方案A</b></div><div class="opt" data-val="方案B"><b>方案B</b></div></div></span></div></div></div></div></article>`;
+  const makeDo = (ack, q) => `<article class="card" data-ack="${ack}" data-since="${stamp(now - 90000)}"><div class="body"><div class="top"><div class="chips"><span class="chip id">${ack}</span></div><h2 class="q">${q}</h2><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>要你做的步骤</b><ul class="sub"><li>执行检查</li><li>确认通过</li></ul></span></div></div><div class="otext ocopy"><div class="otext-h">命令</div><div class="otext-b ocode">echo ok</div></div></div></div></article>`;
+  const makeAcc = (ack, q, state = 'done') => `<article class="card" data-ack="${ack}" data-since="${stamp(now - 60000)}" data-accept="1" data-done-state="${state}" data-accept-fmt="2"><div class="body"><div class="top"><div class="chips"><span class="chip id">${ack}</span></div><h2 class="q">${q}</h2><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt pick" data-val="通过"><b>通过</b></div><div class="opt" data-val="不通过"><b>不通过</b></div></div></span></div></div></div></div></article>`;
+  const makeAsk = (ack, q) => `<article class="card" data-asked="1" data-ack="${ack}" data-since="${stamp(now - 30000)}" data-accept="1" data-accept-fmt="2"><div class="body"><div class="top"><div class="chips"><span class="chip id">${ack}</span></div><h2 class="q">${q}</h2><div class="accept-ans"><div class="accept-got-h">回答</div><p class="accept-ans-p">已核实根因。</p></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt pick" data-val="通过"><b>看过了</b></div><div class="opt" data-val="不通过"><b>没答到点上</b></div></div></span></div></div></div></div></article>`;
+  const makePartial = (ack, q, left) => `<article class="card" data-ack="${ack}" data-since="${stamp(now - 20000)}" data-accept="1" data-done-state="partial" data-left="${left}"><div class="body"><div class="top"><div class="chips"><span class="chip id">${ack}</span><span class="chip done-state ds-partial">部分完成</span></div><h2 class="q">${q}</h2><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>还差</b>：${left}</span></div></div></div></div></article>`;
+
+  const makePage = (gen, cardsHtml, kitHash = 'k1') => `<!doctype html><meta charset="utf-8"><title>测试状态板</title>
+<link rel="stylesheet" href="/kit.css">
+<div class="wrap">
+  <header class="head"><div class="eyebrow">测试线 · v1.0</div><h1>测试状态板</h1><p class="sub" id="freshness" data-gen="${gen}">生成于 <b>2026-12-14 21:18</b> · <span id="age"></span></p></header>
+  <div class="zone"><h2>你交代的</h2></div>
+  <article class="card" data-ack="ledger"><div class="body"><div class="checks"><div class="crow" id="row-r1" data-status="doing" data-ack="r1" data-eta="${md(now)}" data-created="${stamp(now - 60000)}" data-fp0="${stamp(now - 60000)}" data-upd="${stamp(now - 60000)}" data-txt-at="${stamp(now - 60000)}"><span class="mk"></span><span class="txt"><b>测试台账行</b></span></div></div></div></article>
+  <div class="zone"><h2>要你的</h2><span class="n">0 件</span></div>
+  ${cardsHtml || '<div class="empty"><b>✅ 此刻没有需要你的</b></div>'}
+  <div style="height:900px"></div>
+  <div class="zone"><h2>排队中的活</h2></div>
+  <div id="refresh-badge"><span id="refresh-text">自动刷新中</span></div>
+</div>
+<script src="/kit.js" data-board-kit="${kitHash}"></script>`;
+
+  let html = makePage('1797255300', '');
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/board.html') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(html); }
+    if (u.pathname === '/kit.js') { res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' }); return res.end(kit); }
+    if (u.pathname === '/kit.css') { res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' }); return res.end(css); }
+    if (u.pathname === '/_answers') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ answers: answersStore })); }
+    if (u.pathname === '/_answer' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        try {
+          const d = JSON.parse(body || '{}');
+          if (d.id && !d.clear) answersStore[d.id] = { q: d.q || '', choice: d.choice || '', note: d.note || '', ts: d.ts || new Date().toISOString(), sub: d.sub || undefined };
+          else if (d.id && d.clear) delete answersStore[d.id];
+          else if (Array.isArray(d.submit)) d.submit.forEach(id => { if (answersStore[id]) answersStore[id].sub = d.ts || new Date().toISOString(); });
+        } catch (_) {}
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, answers: answersStore }));
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const port = srv.address().port;
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+
+  await page.goto(`http://127.0.0.1:${port}/board.html`);
+  await page.waitForSelector('#zone-要你的');
+  await page.evaluate(() => { window.__icTok = 'alive'; });
+
+  // 1) 空 -> 3（决策 + 动手 + 验收）
+  html = makePage('1797255360', [makeDec('ask-d1', '决策一'), makeDo('ask-do1', '动手一'), makeAcc('ask-a1', '验收一')].join('\n'));
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForFunction(() => document.querySelectorAll('article.card[data-ack^="ask-"]').length === 3);
+  const s1 = await page.evaluate(() => ({
+    tok: window.__icTok,
+    n: document.querySelector('#zone-要你的 .n')?.textContent || '',
+    doDone: !!document.querySelector('article.card[data-ack="ask-do1"] .opt[data-vz-do="done"]'),
+    copyBtn: !!document.querySelector('article.card[data-ack="ask-do1"] .otext-copy'),
+    emptyVis: Array.from(document.querySelectorAll('div.empty')).some(e => e.style.display !== 'none' && /此刻没有/.test(e.textContent || '')),
+  }));
+  assert.equal(s1.tok, 'alive');
+  assert.match(s1.n, /3/);
+  assert.equal(s1.doDone, true);
+  assert.equal(s1.copyBtn, true);
+  assert.equal(s1.emptyVis, false);
+
+  // 2) 保旧草稿/焦点/选区/滚动 + 撤卡(ask-do1) + 新增回答卡(ask-q1)与部分卡(ask-p1)
+  await page.evaluate(() => {
+    const ta = document.querySelector('article.card[data-ack="ask-d1"] .ans-note');
+    ta.value = '草稿不丢b192';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    window.scrollTo(0, 220);
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(1, 5);
+  });
+  html = makePage('1797255420', [makeDec('ask-d1', '决策一'), makeAcc('ask-a1', '验收一'), makeAsk('ask-q1', '回答一'), makePartial('ask-p1', '部分一', '差收尾')].join('\n'));
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForFunction(() => !!document.querySelector('article.card[data-ack="ask-q1"]') && !document.querySelector('article.card[data-ack="ask-do1"]') && !!document.getElementById('partial-prog'));
+  const s2 = await page.evaluate(() => {
+    const ta = document.querySelector('article.card[data-ack="ask-d1"] .ans-note');
+    return {
+      val: ta?.value,
+      focused: document.activeElement === ta,
+      selStart: ta?.selectionStart,
+      selEnd: ta?.selectionEnd,
+      n: document.querySelector('#zone-要你的 .n')?.textContent || '',
+    };
+  });
+  assert.equal(s2.val, '草稿不丢b192');
+  assert.equal(s2.focused, true);
+  assert.equal(s2.selStart, 1);
+  assert.equal(s2.selEnd, 5);
+  assert.match(s2.n, /3/);
+
+  // 3) 动态卡按钮提交落临时服务端 + tab 回前台同步（合批 3 张验收卡 + 换卡 ask-d1->ask-d2 + 撤已处理 ask-q1）
+  await page.click('article.card[data-ack="ask-q1"] .opt[data-val="通过"]');
+  await page.waitForTimeout(300);
+  assert.equal(answersStore['ask-q1']?.choice, '通过');
+  await page.fill('article.card[data-ack="ask-d1"] .ans-note', '');
+
+  html = makePage('1797255480', [makeDec('ask-d2', '换卡决策二'), makeAcc('ask-a1', '验收一'), makeAcc('ask-a2', '验收二'), makeAcc('ask-p1', '部分一升级验收', 'done')].join('\n'));
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('section.acc-grp article.card').length === 3 && !!document.querySelector('article.card[data-ack="ask-d2"]') && !document.querySelector('article.card[data-ack="ask-q1"]') && !document.getElementById('partial-prog'));
+
+  // 4) 撤 1 张验收卡自动拆批
+  html = makePage('1797255540', [makeDec('ask-d2', '换卡决策二'), makeAcc('ask-a1', '验收一'), makeAcc('ask-a2', '验收二')].join('\n'));
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForFunction(() => !document.querySelector('section.acc-grp') && document.querySelectorAll('article.card[data-ack^="ask-"]').length === 3);
+  assert.equal(await page.evaluate(() => window.__icTok), 'alive');
+  assert.deepEqual(errors, []);
+});
+
+test('onebox 1214 正式卡单框交互：已提交/未提交唯一原框与记下、续写/更正/清空/撤回、并发冲突保输入提醒', async (t) => {
+  let playwright;
+  try { playwright = require('playwright'); } catch { t.skip('安装 Playwright 后运行浏览器用例'); return; }
+  const http = require('node:http');
+  const kitJs = fs.readFileSync(path.join(__dirname, 'kit.js'), 'utf8');
+  const kitCss = fs.readFileSync(path.join(__dirname, 'kit.css'), 'utf8');
+
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>单框验收</title>
+<style>${kitCss}</style></head><body><div class="wrap">
+<header class="head"><div class="eyebrow">状态板线 · 第 v1 棒</div><h1>单框验收</h1><div id="freshness" data-gen="1797255600"><span id="age"></span></div></header>
+<div class="northstar"><b>目标</b> 单框交互回归</div>
+<div class="zone" id="zone-要你的"><h2>要你的</h2><span class="n">1 件</span></div>
+<article class="card" data-ack="ask-ob1" data-since="2026-12-14T21:50:00+08:00"><div class="stripe s-you"></div><div class="body"><div class="top"><div class="chips"><span class="chip">要你拍</span></div><h2 class="q">单框交互测试卡</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><div class="opts"><div class="opt pick"><b>方案A</b></div><div class="opt"><b>方案B</b></div></div></span></div></div></div></article>
+<div class="zone" id="zone-你交代的"><h2>你交代的</h2><span class="n">0 件</span></div>
+</div><script data-board-kit="ob1">${kitJs}</script></body></html>`;
+
+  const answersStore = {};
+  const srv = http.createServer((req, res) => {
+    const u = req.url.split('?')[0];
+    if (u === '/board.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+    if (u === '/_answers') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ answers: answersStore }));
+      return;
+    }
+    if (u === '/_answer') {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        try {
+          const j = JSON.parse(body || '{}');
+          if (Array.isArray(j.submit)) {
+            const subTs = new Date().toISOString();
+            for (const id of j.submit) {
+              if (answersStore[id]) answersStore[id].sub = subTs;
+            }
+          } else if (j.id) {
+            if (j.clear) delete answersStore[j.id];
+            else answersStore[j.id] = { q: j.q || '', choice: j.choice || '', note: j.note || '', ts: j.ts || new Date().toISOString(), sub: j.sub || '', keep: j.keep || '' };
+          }
+        } catch (_) {}
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, answers: answersStore }));
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const port = srv.address().port;
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+
+  await page.goto(`http://127.0.0.1:${port}/board.html`);
+  await page.waitForSelector('article.card[data-ack="ask-ob1"] textarea.ans-note');
+
+  const card = page.locator('article.card[data-ack="ask-ob1"]');
+  const note = card.locator('textarea.ans-note');
+  const saveBtn = card.locator('button.ans-save');
+
+  // 1) 未提交：只有一个原框与「记下」，零追加控件
+  assert.equal(await card.locator('textarea').count(), 1);
+  assert.equal(await saveBtn.count(), 1);
+  assert.equal(await saveBtn.textContent(), '记下');
+  assert.equal(await card.locator('[data-ans-followup-box], .ans-followup-input, .ans-followup-btn').count(), 0);
+
+  // 2) 选方案A + 写第一句 + 记下 + 交给这条线
+  await card.locator('.opt', { hasText: '方案A' }).click();
+  await note.fill('第一句意见');
+  await saveBtn.click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已记下'));
+  await page.locator('button.ans-subfab').click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"]')?.classList.contains('ans-done'));
+
+  // 3) 已提交后仍只有一个原框与「记下」，零追加控件；原文后续写可立即重交
+  assert.equal(await card.locator('textarea').count(), 1);
+  assert.equal(await saveBtn.count(), 1);
+  assert.equal(await saveBtn.textContent(), '记下');
+  assert.equal(await card.locator('[data-ans-followup-box], .ans-followup-input, .ans-followup-btn').count(), 0);
+  await note.fill('第一句意见\n第二句续写');
+  await saveBtn.click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已记下'));
+  await page.locator('button.ans-subfab').click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"]')?.classList.contains('ans-done'));
+  assert.equal(answersStore['ask-ob1']?.note, '第一句意见\n第二句续写');
+
+  // 4) 并发冲突：另一端先更新，本地未存输入点「记下」必须保输入提醒、不静默覆盖，二次点才覆盖
+  await note.fill('第一句意见\n本地未存修改');
+  const remoteTs = new Date(Date.now() + 5000).toISOString();
+  answersStore['ask-ob1'] = { q: '单框交互测试卡', choice: '方案A', note: '第一句意见\n别人的并发回复', ts: remoteTs, sub: remoteTs };
+  await saveBtn.click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已保留你的输入'));
+  assert.equal(await note.inputValue(), '第一句意见\n本地未存修改');
+  assert.equal(answersStore['ask-ob1']?.note, '第一句意见\n别人的并发回复');
+  await saveBtn.click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已记下'));
+  assert.equal(answersStore['ask-ob1']?.note, '第一句意见\n本地未存修改');
+
+  // 5) 撤回清空
+  await card.locator('button.ans-undo').click();
+  await page.waitForFunction(() => !document.querySelector('article.card[data-ack="ask-ob1"]')?.classList.contains('ans-done'));
+  assert.equal(answersStore['ask-ob1'], undefined);
+  assert.deepEqual(errors, []);
+});
+
+test('order-latest 1214 #b192 首屏排序：紧急故障与最新时间优先、8张动态新增不淹没、合批与旧卡可达、已提交保留、草稿焦点滚动保活', async (t) => {
+  let playwright;
+  try { playwright = require('playwright'); } catch { t.skip('安装 Playwright 后运行浏览器用例'); return; }
+  const http = require('node:http');
+  const kitJs = fs.readFileSync(path.join(__dirname, 'kit.js'), 'utf8');
+  const kitCss = fs.readFileSync(path.join(__dirname, 'kit.css'), 'utf8');
+
+  const makeDec = (id, title, since, extra = '') =>
+    `<article class="card" data-ack="${id}"${since ? ` data-since="${since}"` : ''}${extra}><div class="stripe s-you"></div><div class="body"><div class="top"><div class="chips"><span class="chip">要你拍</span></div><h2 class="q">${title}</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><div class="opts"><div class="opt pick"><b>同意</b></div><div class="opt"><b>再改</b></div></div></span></div></div></div></article>`;
+  const makeAcc = (id, title, since) =>
+    `<article class="card" data-ack="${id}" data-accept="1" data-done-state="done" data-since="${since}"><div class="stripe s-you"></div><div class="body"><div class="top"><div class="chips"><span class="chip">验收</span></div><h2 class="q">${title}</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><div class="opts"><div class="opt pick" data-val="通过"><b>通过</b></div><div class="opt" data-val="不通过"><b>不通过</b></div></div></span></div></div></div></article>`;
+  const makePartial = (id, title, since) =>
+    `<article class="card" data-ack="${id}" data-accept="1" data-done-state="partial" data-left="还差收尾" data-since="${since}"><div class="stripe s-warn"></div><div class="body"><div class="top"><div class="chips"><span class="chip">进度</span></div><h2 class="q">${title}</h2></div><div class="checks"></div></div></article>`;
+
+  const makePage = (gen, cardsHtml) => `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>首屏排序验收</title>
+<style>${kitCss}</style></head><body><div class="wrap">
+<header class="head"><div class="eyebrow">状态板线 · 第 v1 棒</div><h1>首屏排序验收</h1><div id="freshness" data-gen="${gen}"><span id="age"></span></div></header>
+<div class="northstar"><b>目标</b> 首屏排序回归</div>
+<div class="zone" id="zone-要你的"><h2>要你的</h2><span class="n">0 件</span></div>
+${cardsHtml}
+<div class="zone" id="zone-你交代的"><h2>你交代的</h2><span class="n">0 件</span></div>
+</div><script data-board-kit="ord1">${kitJs}</script></body></html>`;
+
+  const old6 = [
+    makeDec('ask-o1', '旧卡1', '2026-12-14T10:00:00+08:00'),
+    makeDec('ask-o2', '旧卡2', '2026-12-14T11:00:00+08:00'),
+    makeDec('ask-o3', '旧卡3', '2026-12-14T12:00:00+08:00'),
+    makeDec('ask-o4', '旧卡4', '2026-12-14T13:00:00+08:00'),
+    makeDec('ask-o5', '旧卡5', '2026-12-14T14:00:00+08:00'),
+    makeDec('ask-o6', '旧卡6', '2026-12-14T15:00:00+08:00'),
+  ];
+  const newer7 = makeDec('ask-n7', '较新普通卡7', '2026-12-14T20:00:00+08:00');
+  const fail8 = makeDec('ask-f8', '最新故障失败卡8', '2026-12-14T21:50:00+08:00', ' data-fault="1"');
+  const partial1 = makePartial('ask-pp1', '部分完成卡不催验', '2026-12-14T21:55:00+08:00');
+
+  let html = makePage('1797256000', [...old6, newer7, fail8, partial1].join('\n'));
+  const answersStore = {
+    'ask-o6': { q: '旧卡6', choice: '同意', note: '已提交的旧卡保留', ts: '2026-12-14T15:30:00+08:00', sub: '2026-12-14T15:30:00+08:00' },
+  };
+  const srv = http.createServer((req, res) => {
+    const u = req.url.split('?')[0];
+    if (u === '/board.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+    if (u === '/_answers') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ answers: answersStore }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const port = srv.address().port;
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+
+  await page.goto(`http://127.0.0.1:${port}/board.html`);
+  await page.waitForSelector('article.card[data-ack="ask-f8"]');
+
+  // 1) 8张正式卡 + 1张部分完成：首屏前6不淹没最新故障卡8与较新卡7；旧卡通过「再看」可达；部分完成不催验
+  const initState = await page.evaluate(() => {
+    const domIds = Array.from(document.querySelectorAll('article.card[data-ack]'))
+      .filter(c => !c.classList.contains('partial-src-card'))
+      .map(c => c.getAttribute('data-ack'));
+    const fsRows = Array.from(document.querySelectorAll('#fsx-host-you .fsx-list > *')).map(r => r.textContent || '');
+    const fsVis = Array.from(document.querySelectorAll('#fsx-host-you .fsx-list > *:not(.fsx-over)')).map(r => r.textContent || '');
+    const fsMore = document.querySelector('#fsx-host-you .fsx-more')?.textContent || '';
+    const ppSec = !!document.getElementById('partial-prog');
+    const ppBtns = document.querySelectorAll('#partial-prog button, #partial-prog .opts').length;
+    const o6Done = document.querySelector('article.card[data-ack="ask-o6"]')?.classList.contains('ans-done');
+    const headN = document.querySelector('#zone-要你的 .n')?.textContent || '';
+    return { domIds, fsRows, fsVis, fsMore, ppSec, ppBtns, o6Done, headN };
+  });
+  assert.equal(initState.domIds[0], 'ask-f8');
+  assert.equal(initState.domIds[1], 'ask-n7');
+  assert.equal(initState.domIds.length, 8);
+  assert.equal(initState.o6Done, true);
+  assert.equal(initState.ppSec, true);
+  assert.equal(initState.ppBtns, 0);
+  assert.ok(initState.fsVis.some(t => t.includes('最新故障失败卡8')), '首屏必须直接露出第8张故障卡');
+  assert.ok(initState.fsVis.some(t => t.includes('较新普通卡7')), '首屏必须直接露出第7张较新卡');
+  assert.match(initState.fsMore, /再看/);
+  assert.match(initState.headN, /7.*已交 1 件/);
+
+  // 2) 在旧卡中写草稿保焦点滚动，动态新增第9张无时间戳新卡 + 3张合批验收卡
+  await page.evaluate(() => {
+    const ta = document.querySelector('article.card[data-ack="ask-n7"] textarea.ans-note');
+    ta.value = '正在编辑的草稿不丢';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    window.scrollTo(0, 260);
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(2, 6);
+  });
+  const dyn9 = makeDec('ask-d9', '动态新增无时间戳新卡9', '');
+  const batch3 = [
+    makeAcc('ask-b1', '合批验收1', '2026-12-14T21:10:00+08:00'),
+    makeAcc('ask-b2', '合批验收2', '2026-12-14T21:11:00+08:00'),
+    makeAcc('ask-b3', '合批验收3', '2026-12-14T21:12:00+08:00'),
+  ];
+  html = makePage('1797256060', [...old6, newer7, fail8, dyn9, ...batch3, partial1].join('\n'));
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForFunction(() => !!document.querySelector('article.card[data-ack="ask-d9"]') && document.querySelectorAll('section.acc-grp article.card').length === 3);
+
+  const afterDyn = await page.evaluate(() => {
+    const ta = document.querySelector('article.card[data-ack="ask-n7"] textarea.ans-note');
+    const domIds = Array.from(document.querySelectorAll('article.card[data-ack]'))
+      .filter(c => !c.classList.contains('partial-src-card'))
+      .map(c => c.getAttribute('data-ack'));
+    const fsVis = Array.from(document.querySelectorAll('#fsx-host-you .fsx-list > *:not(.fsx-over)')).map(r => r.textContent || '');
+    return {
+      val: ta?.value,
+      focused: document.activeElement === ta,
+      selStart: ta?.selectionStart,
+      selEnd: ta?.selectionEnd,
+      scrollY: window.scrollY,
+      domIds,
+      fsVis,
+      o6Done: document.querySelector('article.card[data-ack="ask-o6"]')?.classList.contains('ans-done'),
+      grpCount: document.querySelectorAll('section.acc-grp article.card').length,
+    };
+  });
+  assert.equal(afterDyn.val, '正在编辑的草稿不丢');
+  assert.equal(afterDyn.focused, true);
+  assert.equal(afterDyn.selStart, 2);
+  assert.equal(afterDyn.selEnd, 6);
+  assert.equal(afterDyn.o6Done, true);
+  assert.equal(afterDyn.grpCount, 3);
+  assert.equal(afterDyn.domIds[0], 'ask-f8', '明确故障卡仍排首位');
+  assert.equal(afterDyn.domIds[1], 'ask-d9', '无时间戳动态新卡优先于旧卡');
+  assert.ok(afterDyn.fsVis.some(t => t.includes('动态新增无时间戳新卡9')));
+  assert.ok(afterDyn.domIds.includes('ask-o1'), '旧卡1不丢');
+  assert.deepEqual(errors, []);
 });

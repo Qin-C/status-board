@@ -42995,9 +42995,9 @@ function click(rec, t) { rec.opts.filter(function (o) { return o.title === t; })
         import subprocess as _sp
         kj, css = _kit_js, _kit.get('kit.css', '')
         a = kj.index('  function paintFirstScreen() {'); b = kj.index('  // 台账收着的时候', a)
-        ra = re.search(r'  var YOURS_RANK = [^\n]*\n', kj); ys = re.search(r'  function yoursSince\(cd\) \{.*?\n  \}\n', kj, re.S); oy = re.search(r'  function orderYours\(\) \{.*?\n  \}\n', kj, re.S)
+        ra = re.search(r'  var YOURS_RANK = [^\n]*\n', kj); ys = re.search(r'  function yoursSince\(cd\) \{.*?\n  \}\n', kj, re.S); yu = re.search(r'  function yoursUrgent\(cd\) \{.*?\n  \}\n', kj, re.S); yt = re.search(r'  function yoursTime\(cd\) \{.*?\n  \}\n', kj, re.S); oy = re.search(r'  function orderYours\(\) \{.*?\n  \}\n', kj, re.S)
         pv = re.search(r'  var PIN_MS = [^\n]*\n', kj); pf = re.search(r'  function scrollPin\(el, block\) \{.*?\n  \}\n', kj, re.S)
-        if not (ra and ys and oy and pv and pf): return False, 'kit 里缺 YOURS_RANK / yoursSince / orderYours / scrollPin'
+        if not (ra and ys and yu and yt and oy and pv and pf): return False, 'kit 里缺 YOURS_RANK / yoursSince / yoursUrgent / yoursTime / orderYours / scrollPin'
         js = r"""
 var FS_SAID='', BALL_HIS={}, PROJ_ROWS={}, zoneOf=new Map(), location={pathname:'/x'}, window={console:console,scrollY:0,addEventListener:function(){},removeEventListener:function(){}}, localStorage={getItem:()=>null,setItem:()=>{},removeItem:()=>{}};
 function E(tag){var self=this;this.tagName=tag.toUpperCase();this.children=[];this.cls=[];this.attrs={};this.textContent='';this.classList={add:function(){for(var i=0;i<arguments.length;i++)self.cls.push(arguments[i])},remove:function(x){self.cls=self.cls.filter(y=>y!==x)},contains:function(x){return self.cls.includes(x)}};this.appendChild=function(x){self.children.push(x);x.parentNode=self;return x};this.insertBefore=function(x,y){var i=self.children.indexOf(y);if(i<0)i=y?self.children.length:0;self.children.splice(i,0,x);x.parentNode=self;return x};this.addEventListener=function(k,cb){self['on'+k]=cb};this.setAttribute=function(k,v){self.attrs[k]=v};this.getAttribute=function(k){return self.attrs[k]==null?'':self.attrs[k]};this.hasAttribute=function(k){return k in self.attrs};this.querySelector=function(){return null};this.querySelectorAll=function(){return []};this.remove=function(){};}
@@ -43009,7 +43009,7 @@ function mk(ack,q,accept,hAgo){var x=new E('article');x.attrs={'data-ack':ack};i
  var h=new E('h2');h.textContent=q;x.querySelector=(s)=>s==='h2.q'?h:null;x.parentNode={closest:()=>null};x.scrolled=0;x.scrollIntoView=function(){x.scrolled++};zoneOf.set(x,'要你的');return x}
 function find(n,id){if(n.id===id)return n;for(var c of n.children){var z=find(c,id);if(z)return z}return null}
 function all(n,f,out){out=out||[];if(f(n))out.push(n);for(var c of n.children)all(c,f,out);return out}
-""" + ra.group(0) + ys.group(0) + oy.group(0) + pv.group(0) + pf.group(0) + _kit_j_block(kj) + kj[a:b] + r"""
+""" + ra.group(0) + ys.group(0) + yu.group(0) + yt.group(0) + oy.group(0) + pv.group(0) + pf.group(0) + _kit_j_block(kj) + kj[a:b] + r"""
 CARDS=[mk('ask-p50','普通卡 A 挂了 50 小时?',false,50), mk('acc-25','验收甲 做好了,验收通过吗?',true,25), mk('acc-80','验收乙 做好了,验收通过吗?',true,80),
        mk('acc-new','验收丙 做好了,验收通过吗?',true,null), mk('ask-new','普通卡 B 刚挂?',false,null)];
 orderYours();paintFirstScreen();
@@ -43034,14 +43034,14 @@ console.log(JSON.stringify(o));
             o = json.loads(r.stdout.strip().splitlines()[-1])
         except Exception as e:
             return False, 'node: %s / %s' % (e, r.stderr[-400:] if 'r' in locals() else '')
-        exp = ['acc-80', 'ask-p50', 'acc-25', 'ask-new', 'acc-new']   # 依据: YOURS_ORDER 按挂的时间从久到新;都没记时间的平手 ⇒ 普通卡在前、验收卡在后
+        exp = ['ask-new', 'acc-new', 'acc-25', 'ask-p50', 'acc-80']   # 依据(#b192): YOURS_ORDER 按紧急/故障优先、时间新在前(无时间最新优先);平手普通卡在前、验收卡在后
         isacc = [x.startswith('acc') for x in exp]
         g = {}
         g['只有一块'] = o['nblk'] == 3 and 'fsx-host-you' in o['ids'] and 'fsx-host-accept' not in o['ids'] and not o['oldBlock'] and o['head'] == '要你做的' and o['cols'] == 2
-        g['排序'] = o['order0'] == exp and o['order'] == ['验收乙', '普通卡 A 挂了 50 小时?', '验收甲', '普通卡 B 刚挂?', '验收丙']
+        g['排序'] = o['order0'] == exp and o['order'] == ['普通卡 B 刚挂?', '验收丙', '验收甲', '普通卡 A 挂了 50 小时?', '验收乙']
         g['验收件带标签'] = all(o['tags'][i] == ['待验收'] and o['acc'][i] for i in range(5) if isacc[i])
         g['普通件不带'] = all(o['tags'][i] == [] and not o['acc'][i] and o['meta'][i] == '去回答 ↓' for i in range(5) if not isacc[i])
-        g['验收行照旧'] = '已等你 3 天' in o['meta'][0] and '去验收 ↓' in o['meta'][0] and '已等你 25 小时' in o['meta'][2] and '去验收 ↓' in o['meta'][4]
+        g['验收行照旧'] = '去验收 ↓' in o['meta'][1] and '已等你 25 小时' in o['meta'][2] and '去验收 ↓' in o['meta'][2] and '已等你 3 天' in o['meta'][4] and '去验收 ↓' in o['meta'][4]
         g['点击跳卡'] = o['jumped'] == 0 and all(o['clicks'][i] == [1 if k == i else 0 for k in range(5)] for i in range(5))
         g['件数一处'] = (o['num'] == 5 and kj.count('  function ansZoneHead() {') == 1 and kj.count("nb.textContent = itemCount == null ? lines.length : itemCount;") == 1
                         and "querySelector('.n')" not in kj[a:b] and "block('accept'" not in kj[a:b])
@@ -44911,7 +44911,7 @@ YOURS_ORDER.push(accept);
             return (not stuck and "任务板周报" not in rows
                     and "等同事甲在 34 张卡上回话" in row.get("m", "") and "上次动 12:01" in row.get("m", "")
                     and row.get("sub") == "12:01 现状：已催 34 张卡"
-                    and "rowSnapshot(new DOMParser()" in _kit_js), str(row)
+                    and ("rowSnapshot(new DOMParser()" in _kit_js or ("new DOMParser().parseFromString(" in _kit_js and "rowSnapshot(newDoc)" in _kit_js))), str(row)
         groups = {g["name"]: g for g in dd["groups"]}
         return (groups["等平台"]["n"] == 2 and groups["等人（可催）"]["n"] == 1
                 and {"两店预售权限", "三张价格豁免"}.issubset(rows)
