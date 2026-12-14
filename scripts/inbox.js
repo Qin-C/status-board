@@ -782,17 +782,31 @@ function send() {
     console.error(`⛔ 这条【知会】里有「${hit[0]}」,像在请对方做事 ⇒ 改投 --tag "要你做#编号" --by today|MM-DD(到点没读且收件线平时活跃才叫醒),急的 SendMessage 直发。\n   确实只是告知、对方读到即可不用做任何事 ⇒ 加 --fyi 再投。`);
     process.exit(2);
   }
-  const line = lineOf(to);
+  const rawLine = lineOf(to);
   const scanStart = performance.now();
   const snap = registrySnap({ includeLiveStatus: true });
   const registry = snap.allRaw;
-  const resolved = line ? lineRegistry.resolveLine(line, snap) : null;
+  const cli = process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '', explicitFrom = arg('--from');
+  const cliTitle = cli ? myTitle(cli, registry) : '';
+  const senderSid = cliTitle ? cli : '';
+  const from = cliTitle || explicitFrom || '(未知线)';
+  const fromLine = lineOf(from);
+  const allowSelf = Boolean(alertId || isMachineFrom(from) || lineRegistry.isMachineSender(from) || process.argv.includes('--allow-self'));
+  const targetRes = to
+    ? lineRegistry.resolveTarget(to, snap, { fromSessionId: senderSid, fromTitle: from, fromLine, allowSelf })
+    : { ok: false, target: null, errorCode: 'NOT_FOUND', near: [] };
+  const resolved = targetRes.ok ? targetRes.target : null;
   const recipientScanMs = performance.now() - scanStart;
-  if (!line || !resolved) {
-    const near = line ? lineRegistry.nearLines(line, snap) : [];
-    console.error(`⛔ 没有叫「${line}」的在用线(标题去掉末尾版本号和括注后比对)。${near.length ? '像的有:' + near.join(' / ') : ''}`);
+  if (!rawLine || !resolved) {
+    if (targetRes.errorCode && targetRes.errorCode !== 'NOT_FOUND') {
+      console.error(targetRes.error);
+      process.exit(2);
+    }
+    const near = rawLine ? lineRegistry.nearLines(rawLine, snap) : [];
+    console.error(`⛔ 没有叫「${rawLine}」的在用线(标题去掉末尾版本号和括注后比对)。${near.length ? '像的有:' + near.join(' / ') : ''}`);
     process.exit(2);
   }
+  const line = resolved.line || rawLine;
   if (urgentTag && resolved.engine !== 'codex' && requestedLevel !== 1) {
     console.error(`⛔ 信箱只收【知会】【回执】【要你做#编号】(后者要带 --by)。【急】或你要对方立刻回 / 立刻动手的 ⇒ 直接 SendMessage(跨引擎脚本直发加 --level 1)。`);
     process.exit(2);
@@ -804,14 +818,12 @@ function send() {
   if (resolved.dualActive && resolved.warning && !alertId) {
     console.error(`⚠ ${resolved.warning}`);
   }
-  const cli = process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '', explicitFrom = arg('--from');
-  const from = (cli || !explicitFrom ? myTitle(cli, registry) : '') || explicitFrom || '(未知线)';
-  const fromLine = lineOf(from);
   let box;
   let m;
   let writeStart = performance.now();
   let duplicateAlert = false;
   let duplicateAsk = false;
+  const isTargeted = Boolean(resolved.dualActive || resolved.matchedBy === 'exact-title' || resolved.matchedBy === 'normalized-title');
   withBoxLock(line, () => {
     box = readBox(line);
     if (alertId && box.some((x) => x.id === alertId)) {
@@ -825,6 +837,12 @@ function send() {
     m = { id: alertId || `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: t, from, tag, text };
     if (askId) Object.assign(m, { ask: askId, by });
     if (steerFlag || requestedLevel === 1) m.steer = true;
+    if (isTargeted && resolved.sessionId) {
+      m.toSessionId = resolved.sessionId;
+      m.toTitle = resolved.title;
+      m.toEngine = resolved.engine;
+      if (senderSid) m.fromSessionId = senderSid;
+    }
     box.push(m);
     writeStart = performance.now();
     writeBox(line, box);
@@ -846,14 +864,15 @@ function send() {
   }
   if (askId) log('sent', m, line);
 
+  const isSelfTarget = Boolean(senderSid ? (resolved.sessionId === senderSid) : (fromLine === line));
   const codes = inboxReceiptIds(tag, text);
   const isReceipt = isReceiptTag(tag) || codes.length > 0;
-  const hasReceiptCheck = Boolean(codes.length || (isReceiptTag(tag) && (wakeFlag || fromLine === line)));
+  const hasReceiptCheck = Boolean(codes.length || (isReceiptTag(tag) && (wakeFlag || isSelfTarget)));
   const receiptMode = wakeFlag ? 'wake' : noWake ? 'nowake' : 'auto';
   let rcptPlan = null;
   if (hasReceiptCheck) {
     try {
-      rcptPlan = planReceiptWake(line, m, codes, receiptMode, snap);
+      rcptPlan = planReceiptWake(line, m, codes, receiptMode, snap, { fromSessionId: senderSid, targetSessionId: resolved.sessionId });
     } catch (e) {
       rcptPlan = { kind: 'error', waiting: false, err: detail(e), latestAskAt: 0 };
     }
@@ -884,7 +903,7 @@ function send() {
     if (isByNow) {
       defaultLevel = 1;
       defaultWhy = `【要你做】--by ${byArg}(现在就要)默认 1 档`;
-    } else if (fromLine === line && requestedLevel == null) {
+    } else if (isSelfTarget && requestedLevel == null) {
       defaultLevel = 3;
       defaultWhy = '【要你做】自发自收留箱待到期看门默认 3 档';
     } else {
@@ -1031,6 +1050,7 @@ function send() {
         msg = executeReceiptWake(line, m, codes, receiptMode, snap, rcptPlan, {
           steer: effectiveLevel === 1,
           forceEligible: requestedLevel === 1 || requestedLevel === 2,
+          resolved,
         });
         if (effectiveLevel === 2 && resolved.engine !== 'codex' && (claudeBusy || /正在跑/.test(msg)) && rcptPlan?.kind !== 'self-receipt') {
           const eligible = rcptPlan?.eligible?.length
@@ -1224,7 +1244,7 @@ function send() {
   // === Claude 1 档(UDS 直发插进当前回合/立即叫醒) ===
   if (effectiveLevel === 1) {
     const claudeMsg = `【信箱直发】发给 ${line}:\n${rowOf(m, m.text)}`;
-    const wr = wake(line, claudeMsg, false, snap, { steer: true });
+    const wr = wake(line, claudeMsg, false, snap, { steer: true, resolved });
     if (wr.status === 'sent') {
       const patch = {
         readAt: t,
@@ -1276,9 +1296,9 @@ function send() {
 
   // === Claude 2 档: 忙时不打断留信箱；空闲且在 1h 缓存期内先探活再叫醒 ===
   if (!claudeBusy) {
-    const pr = wake(line, '', true, snap);
+    const pr = wake(line, '', true, snap, { resolved });
     if (pr.status === 'alive') {
-      const wr = wake(line, `【信箱投递】发给 ${line}:\n${rowOf(m, m.text)}`, false, snap);
+      const wr = wake(line, `【信箱投递】发给 ${line}:\n${rowOf(m, m.text)}`, false, snap, { resolved });
       if (wr.status === 'sent') {
         const patch = { readAt: t, wakeAt: t, wakeSid: wr.sid, wakeEngine: 'claude', deliveryLevel: 2, deliveryState: 'delivered' };
         Object.assign(m, patch);
@@ -1439,13 +1459,33 @@ function read(line, argv = process.argv.slice(3)) {
       positional = a;
     }
   }
-  const canonical = lineOf(positional || line || '');
+  const rawLineArg = positional || line || '';
+  const canonical = lineOf(rawLineArg);
   const box = readBox(canonical);
   const t = now();
   const lineArg = quoteLineArg(canonical);
+  const readerSid = String(process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '').trim();
+  const hasTargetedBox = box.some((m) => m && (m.toSessionId || m.toTitle));
+  let readSnap = null;
+  let reader = { sessionId: readerSid, title: '' };
+  if (hasTargetedBox) {
+    readSnap = registrySnap({ includeLiveStatus: false });
+    if (rawLineArg && lineRegistry.hasExplicitTargetSpec(rawLineArg)) {
+      const tRes = lineRegistry.resolveTarget(rawLineArg, readSnap, { allowSelf: true });
+      if (tRes.ok && tRes.target) {
+        reader = { sessionId: tRes.target.sessionId, title: tRes.target.title };
+      } else {
+        reader = { sessionId: '', title: rawLineArg };
+      }
+    } else if (readerSid) {
+      reader = { sessionId: readerSid, title: myTitle(readerSid, readSnap.allRaw) };
+    }
+  }
+  const canReadMsg = (m) => !hasTargetedBox || lineRegistry.isMessageForSession(m, reader, readSnap);
+  const visibleBox = (!peek && hasTargetedBox) ? box.filter(canReadMsg) : box;
   let shown, fullBody, hidden;
   if (ids.length) {
-    shown = matchReadId(box, ids);
+    shown = matchReadId(peek ? box : visibleBox, ids);
     if (!shown.length) {
       console.error(`未找到匹配 --id ${ids.join(',')} 的信件。`);
       process.exitCode = 1;
@@ -1454,7 +1494,7 @@ function read(line, argv = process.argv.slice(3)) {
     fullBody = true;
     hidden = 0;
   } else if (all) {
-    shown = box;
+    shown = peek ? box : visibleBox;
     fullBody = true;
     hidden = 0;
   } else if (sinceSpec !== undefined) {
@@ -1463,14 +1503,14 @@ function read(line, argv = process.argv.slice(3)) {
       console.error(`无法解析 --since: ${sinceSpec}（支持 MM-DD、YYYY-MM-DD 或 小时数h 如 24h）`);
       process.exit(2);
     }
-    shown = box.filter((m) => m.at >= cutoff);
+    shown = visibleBox.filter((m) => m.at >= cutoff);
     fullBody = false;
-    hidden = box.length - shown.length;
+    hidden = visibleBox.length - shown.length;
   } else {
-    const recent = box.filter((m) => !m.readAt || (t - m.at <= READ_WINDOW_MS) || (m.readAt && t - m.readAt <= READ_WINDOW_MS));
+    const recent = visibleBox.filter((m) => !m.readAt || (t - m.at <= READ_WINDOW_MS) || (m.readAt && t - m.readAt <= READ_WINDOW_MS));
     shown = recent.length > READ_MAX_ITEMS ? recent.slice(-READ_MAX_ITEMS) : recent;
     fullBody = false;
-    hidden = box.length - shown.length;
+    hidden = visibleBox.length - shown.length;
   }
   for (const m of shown) {
     const rawText = String(m.text || '');
@@ -1479,12 +1519,12 @@ function read(line, argv = process.argv.slice(3)) {
       const fullFlag = m.id ? `--id ${m.id}` : '--all';
       body = `${rawText.slice(0, READ_BODY_CAP)}…\n(正文超 ${READ_BODY_CAP} 字已截断,全文:node ~/.claude/scripts/inbox.js read ${lineArg} ${fullFlag})`;
     }
-    console.log(`[${m.tag}] ${stamp(m.at)} 来自 ${m.from}${m.id ? ` (#${m.id})` : ''}${m.ask ? `(最晚 ${stamp(m.by)})` : ''}${m.withdrawnAt ? '(已作废)' : m.readAt ? '' : '(未读)'}\n${body}\n`);
+    console.log(`[${m.tag}] ${stamp(m.at)} 来自 ${m.from}${m.toTitle ? ` → ${m.toTitle}` : ''}${m.id ? ` (#${m.id})` : ''}${m.ask ? `(最晚 ${stamp(m.by)})` : ''}${m.withdrawnAt ? '(已作废)' : m.readAt ? '' : '(未读)'}\n${body}\n`);
   }
   if (hidden > 0) console.log(`另有 ${hidden} 条更早的:read ${lineArg} --all 或 --id <编号>`);
   // --peek:发信方替对方看原文,不算对方读了(11-07 查出:挂满 24 小时的提醒让发信方跑 read,会把对方的信悄悄标已读)
   if (!peek) {
-    const unread = unreadOf(shown), observed = observeWake(box, t);
+    const unread = unreadOf(shown).filter(canReadMsg), observed = observeWake(box, t);
     if (unread.length || observed) {
       withBoxLock(canonical, () => {
         markRead(canonical, unread, t, 'read');
@@ -2361,16 +2401,23 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
 }
 function wake(line, text, probe, registry, opts = {}) {
   const steer = Boolean(opts.steer || isUrgentText(text));
+  const snap = (registry && !Array.isArray(registry) && Array.isArray(registry.lines)) ? registry : registrySnap();
+  const resolved = opts.resolved || lineRegistry.resolveLine(line, snap);
   if (!process.env.INBOX_WAKE_CMD) {
-    const snap = (registry && !Array.isArray(registry) && Array.isArray(registry.lines)) ? registry : registrySnap();
-    const resolved = lineRegistry.resolveLine(line, snap);
     if (resolved?.engine === 'codex') {
       return wakeCodex(resolved, text, !!probe, snap.codexPaths, { ...opts, steer });
     }
   }
+  const pinClaudeTarget = Boolean(
+    opts.resolved && resolved?.engine === 'claude' && resolved.sessionId
+    && (resolved.dualActive || resolved.matchedBy === 'exact-title' || resolved.matchedBy === 'normalized-title')
+  );
+  const candidates = pinClaudeTarget
+    ? [resolved.sessionId]
+    : clisOf(line, registry);
   const input = JSON.stringify({
     line,
-    candidates: clisOf(line, registry),
+    candidates,
     sessDir: SESS,
     boardDir: BOARD_DIR,
     text,
@@ -2626,9 +2673,12 @@ function receiptProblem(to, reason) {
   incident(`receipt-wake:${to}`, reason ? `${to} 回执叫醒: ${reason}` : null, { label: `${to} 回执叫醒` });
 }
 // 落信箱之后调;mode = auto|wake|nowake。叫醒失败与入箱结果分别记录。
-function planReceiptWake(to, m, codes, mode, registry) {
+function planReceiptWake(to, m, codes, mode, registry, opts = {}) {
   const fromLine = lineOf(m.from);
-  if (fromLine === to) return { kind: 'self-receipt', waiting: false, latestAskAt: 0 };
+  const isSelf = opts.targetSessionId && opts.fromSessionId
+    ? (opts.targetSessionId === opts.fromSessionId)
+    : (fromLine === to);
+  if (isSelf) return { kind: 'self-receipt', waiting: false, latestAskAt: 0 };
   if (mode === 'nowake') return { kind: 'no-wake', waiting: false, latestAskAt: 0 };
   const st = rwLoad();
   const entries = (codes.length ? codes : [m.id]).map((code) => {
@@ -2723,7 +2773,7 @@ function executeReceiptWake(to, m, codes, mode, registry, plan, opts = {}) {
     rwLog({ ...base, hits, why, result: 'merged' });
     return `对方在等(${why.join(';')}),但 ${stamp(st.last[to])} 刚因回执叫醒过它 ⇒ 合并:看门过了 10 分钟它还没读就一次叫醒。`;
   }
-  const r = wake(to, receiptWakeText(to, items), false, registry, { steer });
+  const r = wake(to, receiptWakeText(to, items), false, registry, { steer, ...(opts.resolved ? { resolved: opts.resolved } : {}) });
   if (r.status === 'sent') {
     for (const { wakeKey } of eligible) st.woken[wakeKey] = t;
     st.last[to] = t; rwSave(st);
@@ -3013,15 +3063,26 @@ function due() {
   if (!acted && dry) console.log('[dry] 没有到期未读的【要你做】。');
   if (!dry) {
     try {
+      const fbSnap = registrySnap({ includeLiveStatus: true });
       const fbRes = mailBoundary.flushFallbackWakes({
         now: t,
         readBox,
         writeBox,
         rwLoad,
         rwSave,
-        wakeTarget: ({ line: wLine, text: wText }) => wake(wLine, wText, false),
+        wakeTarget: ({ line: wLine, engine: wEngine, sessionId: wSid, text: wText }) => {
+          const matched = (fbSnap.lines || []).find((x) =>
+            x && x.sessionId === wSid && (!wEngine || x.engine === wEngine)
+          ) || lineRegistry.resolveLine(wLine, fbSnap);
+          if (!matched) return { status: 'dead', err: 'target-not-found' };
+          const isBusy = matched.engine === 'codex'
+            ? (matched.status === 'busy' || hasCodexWriterLock(matched, fbSnap.codexPaths))
+            : matched.status === 'busy';
+          if (isBusy) return { status: 'busy', sid: matched.sessionId };
+          return wake(wLine, wText, false, fbSnap, { resolved: matched });
+        },
       });
-      const wokenLines = (Array.isArray(fbRes) ? fbRes : (fbRes?.results || [])).filter((x) => x && (x.action === 'woken' || x.status === 'sent')).map((x) => x.line);
+      const wokenLines = (Array.isArray(fbRes) ? fbRes : (fbRes?.results || [])).filter((x) => x && (x.action === 'woken' || x.status === 'woken' || x.status === 'sent')).map((x) => x.line).filter(Boolean);
       if (wokenLines.length) {
         const st = rwLoad();
         for (const wl of wokenLines) {
@@ -3206,13 +3267,15 @@ function formatHookOutput(line, unread) {
 function hook(input) {
   const files = boxFiles();
   if (!files.length) return;                         // 绝大多数时候到这里就结束:零 token
-  const title = myTitle(String(input.session_id || ''));
+  const sid = String(input.session_id || '').trim();
+  const snap = registrySnap({ includeLiveStatus: false });
+  const title = myTitle(sid, snap.allRaw);
   if (!title) return;
   const t = now();
   if (input.hook_event_name === 'UserPromptSubmit') {
     const line = lineOf(title);
     const box = readBox(line);
-    const unread = unreadOf(box);
+    const unread = unreadOf(box).filter((m) => lineRegistry.isMessageForSession(m, { sessionId: sid, title }, snap));
     const observed = observeWake(box, t);
     if (!unread.length) { if (observed) writeBox(line, box); return; }
     if (tokenPilotLine(input, 'TOKEN_PILOT_INBOX') === line) {
@@ -3313,7 +3376,16 @@ function main() {
     const to = arg('--to'), text = arg('--text');
     if (!to || (!text && !process.argv.includes('--probe'))) { console.error('用法:inbox.js wake --to <线名> --text <文字> [--probe] [--steer]'); process.exit(2); }
     const steer = process.argv.includes('--steer') || isUrgentText(text);
-    console.log(JSON.stringify(wake(lineOf(to), text || '', process.argv.includes('--probe'), null, { steer })));
+    const snap = registrySnap({ includeLiveStatus: true });
+    const cli = process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '';
+    const from = cli ? myTitle(cli, snap.allRaw) : '';
+    const allowSelf = Boolean(lineRegistry.isMachineSender(from) || process.argv.includes('--allow-self'));
+    const tRes = lineRegistry.resolveTarget(to, snap, { fromSessionId: cli, fromTitle: from, allowSelf });
+    if (!tRes.ok || !tRes.target) {
+      console.log(JSON.stringify({ status: 'error', errorCode: tRes.errorCode, err: tRes.error }));
+      process.exit(1);
+    }
+    console.log(JSON.stringify(wake(tRes.target.line, text || '', process.argv.includes('--probe'), snap, { steer, resolved: tRes.target })));
   }
   else if (cmd === 'report') report();
   else if (cmd === 'receipt-dry') receiptReplay();

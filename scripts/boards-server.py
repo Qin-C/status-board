@@ -34,11 +34,11 @@ ANNO_ID = re.compile(r"anno-[0-9a-f]{8}\.[0-9]+\.[0-9]+")
 #   4. 否过异常回退 {tasks:[]} 或陈旧缓存 —— 超时/非零退出/坏 JSON 一律 503, 且只清该线缓存不波及别线;
 #   5. 否过另写目录扫描器 —— 直接复用 agent-run.sh ps --json --line, 与现役状态口径保持一致。
 _HARNESS_HELPERS_LINE = "AI Harness"
-_HARNESS_HELPERS_TTL = 3.0            # 依据: 多标签或轮询并发时 3 秒短缓存防重复拉起 ps 子进程, 同时保持近实时
-_HARNESS_HELPERS_TIMEOUT = 5.0        # 依据: 正常 ps --json 耗时 <0.5 秒, 5 秒兜底防止卡死伺服线程
+_HARNESS_HELPERS_TTL = 8.0            # 依据: 前端 5 秒轮询与多标签并发时 8 秒短缓存显著降低高负载下重复扫 5000+ runs 的磁盘 I/O, 同时保持近实时
+_HARNESS_HELPERS_TIMEOUT = 15.0       # 依据: 实测高负载(load 30-40)下 agent-run.sh ps --json 扫 5400+ summary.json 可超 5 秒, 15 秒兜底避免误报 503 超时
 _HARNESS_HELPERS_DONE_TTL = 180       # 依据: 已完成与失败任务在接口中保留 180 秒
-_BOARD_HELPERS_REGISTRY_TTL = 15.0    # 依据: line-registry 列表变化低频, 15 秒短缓存避免每次轮询起 node 子进程
-_BOARD_HELPERS_REGISTRY_TIMEOUT = 5.0 # 依据: 正常 line-registry list <0.5 秒, 5 秒兜底防止卡死伺服线程
+_BOARD_HELPERS_REGISTRY_TTL = 60.0    # 依据: line-registry 列表变化低频, 60 秒短缓存避免高频拉起 node 子进程
+_BOARD_HELPERS_REGISTRY_TIMEOUT = 15.0  # 依据: 实测高负载(load 40)下 node line-registry.js list --json 可超 5 秒, 15 秒兜底防误报超时
 _HARNESS_HELPERS_LOCK = threading.Lock()
 _HARNESS_HELPERS_CACHE = {"ts": None, "body": None, "body_with_line": None}
 _HELPERS_CACHE_GUARD = threading.Lock()
@@ -201,14 +201,27 @@ def _harness_safe_activity(row, engine_label, state, now):
     return "执行中"
 
 
+def _harness_origin_key(raw_dir):
+    """把真实运行目录归并到父件目录(如 .../run-id/rounds/2 -> .../run-id); 无目录返回 None, 不按标题猜。"""
+    s = str(raw_dir or "").strip()
+    if not s:
+        return None
+    norm = os.path.normpath(s)
+    parent = os.path.dirname(norm)
+    base = os.path.basename(norm)
+    if os.path.basename(parent) == "rounds" and base.isdigit():
+        return os.path.dirname(parent)
+    return norm
+
+
 def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE):
     if not isinstance(rows, list):
         raise ValueError("ps output must be a list")
     target_norm = _harness_norm_line(line)
     if not target_norm:
         raise ValueError("invalid target line")
-    tasks = []
-    for row in rows:
+    grouped = {}
+    for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
         if _harness_norm_line(row.get("line")) != target_norm:
@@ -242,6 +255,7 @@ def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE):
             started = float(row.get("started_epoch") or 0)
         except (ValueError, TypeError):
             started = 0.0
+        expired_done = False
         if state in ("done", "failed"):
             try:
                 finished = float(row.get("finished_epoch"))
@@ -249,18 +263,40 @@ def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE):
                 continue
             age = now - finished
             if not (0 <= age <= _HARNESS_HELPERS_DONE_TTL):
-                continue
+                expired_done = True
             elapsed = max(0, int(finished - started)) if started > 0 else 0
         else:
             elapsed = max(0, int(now - started)) if started > 0 else 0
-        tasks.append({
+        item = {
             "engine": engine_label,
             "state": state,
             "round": round_num,
             "name": _harness_safe_name(row.get("brief"), engine_label),
             "elapsed": elapsed,
             "activity": _harness_safe_activity(row, engine_label, state, now),
-        })
+        }
+        origin = _harness_origin_key(row.get("dir")) or f"__nodir_{idx}"
+        grouped.setdefault(origin, []).append((round_num, started, expired_done, item))
+
+    tasks = []
+    for members in grouped.values():
+        members.sort(key=lambda entry: (entry[0], entry[1]))
+        _, _, latest_expired, latest_item = members[-1]
+        if latest_expired:
+            continue
+        if len(members) > 1:
+            history = [
+                {
+                    "engine": m[3]["engine"],
+                    "state": m[3]["state"],
+                    "round": m[3]["round"],
+                    "elapsed": m[3]["elapsed"],
+                    "activity": m[3]["activity"],
+                }
+                for m in members[:-1]
+            ]
+            latest_item = dict(latest_item, history=history)
+        tasks.append(latest_item)
     tasks.sort(key=lambda item: (_HARNESS_STATE_ORDER.get(item["state"], 9), -item["elapsed"], item["engine"], item["name"], item["round"]))
     return {"tasks": tasks}
 
