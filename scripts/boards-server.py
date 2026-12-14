@@ -34,20 +34,47 @@ ANNO_ID = re.compile(r"anno-[0-9a-f]{8}\.[0-9]+\.[0-9]+")
 #   4. 否过异常回退 {tasks:[]} 或陈旧缓存 —— 超时/非零退出/坏 JSON 一律 503, 且只清该线缓存不波及别线;
 #   5. 否过另写目录扫描器 —— 直接复用 agent-run.sh ps --json --line, 与现役状态口径保持一致。
 _HARNESS_HELPERS_LINE = "AI Harness"
-_HARNESS_HELPERS_TTL = 8.0            # 依据: 前端 5 秒轮询与多标签并发时 8 秒短缓存显著降低高负载下重复扫 5000+ runs 的磁盘 I/O, 同时保持近实时
-_HARNESS_HELPERS_TIMEOUT = 15.0       # 依据: 实测高负载(load 30-40)下 agent-run.sh ps --json 扫 5400+ summary.json 可超 5 秒, 15 秒兜底避免误报 503 超时
-_HARNESS_HELPERS_DONE_TTL = 180       # 依据: 已完成与失败任务在接口中保留 180 秒
-_BOARD_HELPERS_REGISTRY_TTL = 60.0    # 依据: line-registry 列表变化低频, 60 秒短缓存避免高频拉起 node 子进程
-_BOARD_HELPERS_REGISTRY_TIMEOUT = 15.0  # 依据: 实测高负载(load 40)下 node line-registry.js list --json 可超 5 秒, 15 秒兜底防误报超时
+_HARNESS_HELPERS_TTL = 8.0            # 依据: 前端 5 秒轮询与多标签并发时 8 秒短缓存保持近实时且避免高频重复刷新
+_HARNESS_HELPERS_STALE_TTL = 45.0     # 依据: 高负载抖动期允许最多 45 秒短暂旧缓存(SWR非阻塞+后台刷新), 超时停用旧缓存转 503 绝不永久挂起
+_HARNESS_HELPERS_TIMEOUT = 15.0       # 依据: 高负载下子进程回退兜底超时 15 秒
+_HARNESS_HELPERS_DONE_TTL = 180       # 依据: 已完成与失败任务在接口中保留 180 秒, 旧缓存输出时亦实时剔除超时项
+_HARNESS_HELPERS_RETRY_BASE = 1.0     # 依据: 后台限时重试初始退避 1 秒
+_HARNESS_HELPERS_RETRY_MAX = 8.0      # 依据: 后台限时重试最大退避 8 秒
+_HARNESS_HELPERS_MAX_RETRIES = 3      # 依据: 单轮失败最多连续退避重试 3 次, 避免高负载重试风暴
+_HARNESS_HELPERS_COLD_RETRIES = 1     # 依据: 冷启动遇瞬时非超时错误有限重试 1 次
+_HARNESS_HELPERS_COLD_RETRY_DELAY = 0.15
+_BOARD_HELPERS_REGISTRY_TTL = 60.0    # 依据: line-registry 列表变化低频, 60 秒新鲜缓存
+_BOARD_HELPERS_REGISTRY_STALE_TTL = 600.0  # 依据: registry 偶发慢/超时时允许 10 分钟内非阻塞复用旧映射并后台刷新
+_BOARD_HELPERS_REGISTRY_TIMEOUT = 15.0  # 依据: 高负载下 node line-registry.js list --json 兜底超时 15 秒
+_HELPERS_FAST_SCAN_TTL = 2.0          # 依据: 多板并发切换/轮询时 2 秒共享快速采集去重, 避免多板重复读盘
+_HELPERS_FAST_SCAN_LOOKBACK_DAYS = 3  # 依据: 仅检视近 3 天或近 1 小时活跃目录, 绝不遍翻 5500+ 历史任务
 _HARNESS_HELPERS_LOCK = threading.Lock()
-_HARNESS_HELPERS_CACHE = {"ts": None, "body": None, "body_with_line": None, "board_name": None}
+_HARNESS_HELPERS_CACHE = {
+    "ts": None, "updated_epoch": None, "tasks": None, "finished_epochs": None,
+    "body": None, "body_with_line": None, "board_name": None, "line": None,
+    "refreshing": False, "retry_count": 0, "next_retry_ts": 0.0,
+    "last_error": None, "ever_succeeded": False,
+}
 _HELPERS_CACHE_GUARD = threading.Lock()
 _HELPERS_LINE_LOCKS = {_HARNESS_HELPERS_LINE: _HARNESS_HELPERS_LOCK}
+_HELPERS_LINE_CONDS = {_HARNESS_HELPERS_LINE: threading.Condition(_HARNESS_HELPERS_LOCK)}
 _HELPERS_LINE_CACHE = {_HARNESS_HELPERS_LINE: _HARNESS_HELPERS_CACHE}
+_HELPERS_FAST_SCAN_LOCK = threading.Lock()
+_HELPERS_FAST_SCAN_CACHE = {"ts": None, "rows": None}
 _BOARD_REGISTRY_LOCK = threading.Lock()
-_BOARD_REGISTRY_CACHE = {"ts": None, "data": None}
-_HARNESS_PS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-run.sh")
+_BOARD_REGISTRY_COND = threading.Condition(_BOARD_REGISTRY_LOCK)
+_BOARD_REGISTRY_CACHE = {
+    "ts": None, "data": None, "refreshing": False,
+    "retry_count": 0, "next_retry_ts": 0.0, "last_error": None,
+}
+_DEFAULT_HARNESS_PS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-run.sh")
+_HARNESS_PS_SCRIPT = _DEFAULT_HARNESS_PS_SCRIPT
 _BOARD_LINE_REGISTRY_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "line-registry.js")
+_HELPERS_RUNS_ROOT = os.path.expanduser("~/.status-board/codex-runs")
+_HELPERS_SLOTS_DIR = os.path.expanduser("~/.status-board/codex-run.slots")
+_HELPERS_LEGACY_LOCK = os.path.expanduser("~/.status-board/codex-run.lock")
+_HELPERS_WAIT_DIR = os.path.expanduser("~/.status-board/codex-wait")
+_HELPERS_WAIT_META_DIR = os.path.expanduser("~/.status-board/codex-wait-meta")
 _HARNESS_ENGINE_MAP = {"gemini-app": "Gemini App", "agy": "agy"}
 _HARNESS_SAFE_WORDS = {
     "gemini": "Gemini", "app": "App", "agy": "agy", "codex": "Codex",
@@ -86,34 +113,57 @@ def _harness_norm_line(value):
     return re.sub(r"\s*v[0-9]+(?:\.[0-9]+)*$", "", s, flags=re.I).rstrip()
 
 
+_HARNESS_WORK_NAME_KEYS = (
+    "work_name", "task_label", "work_label", "subtask_name",
+    "subtask_label", "display_name", "short_name", "task_name", "label",
+)
 _HARNESS_DISPATCH_CLAUSE_RE = re.compile(
-    r"^(?:只许碰|只许改|只碰|只改|仅许碰|仅许改|仅碰|仅改|仅授权|你独占|独占|"
-    r"禁改|禁止|勿动|勿改|不许|正本误报已修|立刻续|续本目录|续做|续跑|续接|"
-    r"先核|按本目录|前件已退|及相同验收|独立新任务|忽略此前|开始实施前|分批写)"
+    r"^(?:你?只许碰|你?只许改|你?只碰|你?只改|仅许碰|仅许改|仅碰|仅改|仅授权|授权只读|你?独占|"
+    r"禁改|禁止|禁普通|勿|不许|绝不|严禁|不可|无需|不要|不能|不得|不改变|不跳过|不直接|不重复|"
+    r"正本误报已修|立刻续|续本目录|续做|续跑|续接|"
+    r"先核|先读|按本目录|前件已退|及相同验收|独立新任务|忽略此前|开始实施前|分批写|"
+    r"第一批|第二批|验收|核日志|先交事实|核正本|若|如|如果|真实测试只在|问题以实测为准|"
+    r"有问题必须查实|成功后|缺失则|其他人负责|由别件负责|由另件负责|"
+    r"本机与|按实际结果|锁内耐心等|最后五段|五段交回|保留真实用户|写前重核|归属冲突|排除)"
+)
+_HARNESS_META_FILLER_RE = re.compile(
+    r"^(?:紧急|加急|重要|同件|同件新证据|新证据|同件.*实证核验|实证核验|查真实原因|找同类|"
+    r"目标|注意|说明|补充|背景|现状|样本|证据|附注)$"
+)
+_HARNESS_SUBORDINATE_START_RE = re.compile(
+    r"^(?:是|还是|是否|能否|且|或|但|但是|否则|并|而|以及|其中)"
+)
+_HARNESS_GOAL_VERB_RE = re.compile(
+    r"(?:修复|解决|支持|实现|区分|补齐|防止|避免|排查|优化|同步|恢复|统一|改造|新增|重构|处理)"
 )
 _HARNESS_META_MAX_BYTES = 65536       # 依据: 单次运行 meta.json / summary.json 仅数 KB, 64 KiB 上限防异常大文件
 _HARNESS_PRIOR_ROUND_CAP = 20         # 依据: 正常转派为 2-5 轮, 20 轮上限防伪造超大轮次号循环读盘
 
 
-def _harness_scrub_display_name(text, max_len=28):
-    """对单句任务名或本板行短事名执行路径/凭据/ID 白名单清洗; 不足 2 个汉字返回空串。"""
+def _harness_scrub_display_name(text, max_len=28, strip_quotes=False):
+    """对单句任务名或本板行短事名执行路径/凭据/ID/姓名白名单清洗; 不足 2 个汉字返回空串。"""
     scrub = str(text or "").strip()
     if not scrub:
         return ""
+    if strip_quotes:
+        scrub = re.sub(r"“[^”]*”|「[^」]*」|『[^』]*』|\"[^\"]*\"|'[^']*'", " ", scrub)
     scrub = re.sub(r"(?:https?|file)://\S+", " ", scrub, flags=re.I)
     scrub = re.sub(r"\S+@\S+", " ", scrub)
     scrub = re.sub(r"(?:~|\.\.?)/[^\s，,。；;：:（）()\[\]'\"`]+", " ", scrub)
     scrub = re.sub(r"(?<![A-Za-z0-9_])/(?:[^\s/，,。；;：:（）()\[\]'\"`]+/)+[^\s，,。；;：:（）()\[\]'\"`]*", " ", scrub)
     scrub = re.sub(r"\b[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+\b", " ", scrub)
     scrub = re.sub(r"[A-Za-z]:\\[^\s，,。；;：:（）()\[\]'\"`]+", " ", scrub)
-    scrub = re.sub(r"\b[A-Za-z0-9._-]+\.(?:py|sh|js|ts|tsx|json|md|html|css|yml|yaml|env|log|patch|diff|txt|db|sqlite|pem|key)\b", " ", scrub, flags=re.I)
+    scrub = re.sub(r"\b[A-Za-z0-9._-]+\.(?:py|sh|js|ts|tsx|json|jsonl|md|html|css|yml|yaml|env|log|patch|diff|txt|db|sqlite|pem|key)\b", " ", scrub, flags=re.I)
     scrub = re.sub(r"\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[baprs]|AKIA|AIza)[A-Za-z0-9_-]{6,}\b", " ", scrub)
-    scrub = re.sub(r"(?i)\b(?:bearer|token|secret|password|passwd|apikey|api_key|cookie|auth|authorization|credential)\b\s*[:=：]?\s*\S*", " ", scrub)
-    scrub = re.sub(r"(?:密码|密钥|凭据|口令|私钥)\s*[:=：是]?\s*\S*", " ", scrub)
+    scrub = re.sub(r"(?i)\b(?:bearer|token|secret|password|passwd|apikey|api_key|cookie|auth|authorization|credential|prompt)\b\s*[:=：]?\s*\S*", " ", scrub)
+    scrub = re.sub(r"(?:密码|密钥|凭据|口令|私钥|提示词|姓名|实名|联系人|用户名)\s*[:=：是]?\s*\S*", " ", scrub)
+    scrub = re.sub(r"[\u4e00-\u9fff]{2,3}\s*(?:\d{1,2}[-/月]\d{1,2}日?\s*)?\d{1,2}:\d{2}\s*(?:亲口|打回|明确授权|要求|反馈|提出|批示|拍板|说)?", " ", scrub)
+    scrub = re.sub(r"[\u4e00-\u9fff]{2,3}\s*\d{1,2}[-/月]\d{1,2}日?\s*(?:亲口|打回|明确授权|要求|反馈|提出|批示|拍板|说)", " ", scrub)
     scrub = re.sub(r"\b[A-Z][A-Z0-9_]{3,}=\S*", " ", scrub)
     scrub = re.sub(r"\b[A-Z][A-Z0-9_]{4,}\b", " ", scrub)
     scrub = re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", " ", scrub)
     scrub = re.sub(r"\b\d{8}-\d{6}(?:-[A-Za-z0-9_-]+)?\b", " ", scrub)
+    scrub = re.sub(r"\b[rR]\d{4}-[0-9a-fA-F]{4,}\b", " ", scrub)
     scrub = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", scrub)
     scrub = re.sub(r"#[A-Za-z0-9_-]+", " ", scrub)
     scrub = re.sub(r"(?i)\b(?:ask|card|row|task|conv|sess|session|run|pid|id)[-_:=]?[A-Za-z0-9]{4,}\b", " ", scrub)
@@ -168,7 +218,56 @@ def _harness_is_dispatch_clause(clause):
         return True
     if re.match(r"^续\s*(?:#[A-Za-z0-9_-]+|[0-9a-f]{6,})", head, flags=re.I):
         return True
+    if re.search(r"(?:由别件负责|由另件负责|其他人负责)$", head):
+        return True
     return False
+
+
+def _harness_safe_intent(brief, max_len=24):
+    """仅从 ps 自带 brief 文本提取安全分工短意图(绝不读原任务书文件), 提取不到返回空串。"""
+    raw = str(brief or "").strip()
+    if not raw:
+        return ""
+    text = "。".join(ln.strip() for ln in raw.splitlines()[:4] if ln.strip())[:700]
+    sentences = [s.strip() for s in re.split(r"[。！？；]", text) if s.strip()][:10]
+    best = None
+    for s_idx, sent in enumerate(sentences):
+        sent = re.sub(r"^\s*#+\s*", "", sent)
+        sent = re.sub(r"^(?:\[[^\]]{1,24}\]\s*)+", "", sent)
+        sent = re.sub(r"^(?:任务|Task)\s*[:：]\s*", "", sent, flags=re.I)
+        clauses = [c.strip() for c in re.split(r"[，,]", sent) if c.strip()]
+        for c_idx, clause in enumerate(clauses):
+            if _harness_is_dispatch_clause(clause):
+                continue
+            cand_raw = re.sub(r"^(?:[0-9a-f]{4}\s+|#[A-Za-z0-9_-]+\s+)+", "", clause).strip()
+            cand_raw = re.sub(r"^(?:可在本范围内对明确|可在本范围内对|可在本范围内|用户要|你负责|目标(?:是)?)", "", cand_raw).strip()
+            if not cand_raw or _harness_is_dispatch_clause(cand_raw) or _HARNESS_SUBORDINATE_START_RE.match(cand_raw):
+                continue
+            sub_raw = cand_raw.split("、")[0].strip() if len(cand_raw) > max_len else cand_raw
+            cleaned = _harness_scrub_display_name(sub_raw, max_len=max_len, strip_quotes=True)
+            if not cleaned or _HARNESS_META_FILLER_RE.match(cleaned) or _HARNESS_SUBORDINATE_START_RE.match(cleaned):
+                continue
+            if c_idx + 1 < len(clauses) and len(cleaned) <= 12:
+                nxt = clauses[c_idx + 1]
+                if (not _harness_is_dispatch_clause(nxt)
+                        and not _HARNESS_SUBORDINATE_START_RE.match(nxt)
+                        and not re.search(r"[\d:/\\.]|ask-|r\d{4}-|#", nxt)):
+                    nxt_clean = _harness_scrub_display_name(nxt, max_len=10, strip_quotes=True)
+                    if (nxt_clean and not _HARNESS_META_FILLER_RE.match(nxt_clean)
+                            and len(cleaned) + 1 + len(nxt_clean) <= max_len):
+                        cleaned = f"{cleaned}·{nxt_clean}"
+            if len(re.findall(r"[\u4e00-\u9fff]", cleaned)) < 4:
+                continue
+            score = 100 - s_idx * 4 - c_idx * 2
+            if _HARNESS_GOAL_VERB_RE.search(cleaned):
+                score += 40
+            if re.search(r"\b\d{1,2}:\d{2}\b|\bask-|\br\d{4}-|\.html\b|\.jsonl?\b|[“「]", clause):
+                score -= 50
+            if re.search(r"(?:~|\.\.?)/|/[A-Za-z]|\.(?:py|js|sh|md)\b", clause):
+                score -= 25
+            if best is None or score > best[0]:
+                best = (score, cleaned)
+    return best[1] if best else ""
 
 
 def _harness_safe_name(brief, engine_label):
@@ -181,15 +280,17 @@ def _harness_safe_name(brief, engine_label):
     first = re.sub(r"^(?:\[[^\]]{1,24}\]\s*)+", "", first)
     first = re.sub(r"^(?:任务|Task)\s*[:：]\s*", "", first, flags=re.I)
     sentence = re.split(r"[。！？；\n]", first, maxsplit=1)[0].strip()
-    if not sentence:
-        return fallback
-    for clause in re.split(r"[，,]", sentence):
-        clause = clause.strip()
-        if not clause or _harness_is_dispatch_clause(clause):
-            continue
-        cleaned = _harness_scrub_display_name(clause)
-        if cleaned:
-            return cleaned
+    if sentence:
+        for clause in re.split(r"[，,]", sentence):
+            clause = clause.strip()
+            if not clause or _harness_is_dispatch_clause(clause):
+                continue
+            cleaned = _harness_scrub_display_name(clause, strip_quotes=True)
+            if cleaned and not _HARNESS_META_FILLER_RE.match(cleaned):
+                return cleaned
+    intent = _harness_safe_intent(raw)
+    if intent:
+        return intent
     return fallback
 
 
@@ -401,13 +502,71 @@ def _harness_recover_prior_rounds(raw_dir, latest_round, existing_rounds, target
     return recovered
 
 
-def _harness_board_row_name(raw_dir, board_name, board_cache, target_norm=None, root=None):
-    """严格限定本板同源: 按运行元数据里的 board_row 读取本板对应行短事名, 绝不跨板/跨线或读软链。"""
-    if not board_name:
+def _harness_clean_work_label(value, max_len=28):
+    """校验并清洗结构化分工短名; 含指令前缀或清洗后为空/纯填充词则返回空串。"""
+    if not isinstance(value, str):
         return ""
+    raw = value.strip()
+    if not raw or _harness_is_dispatch_clause(raw):
+        return ""
+    cleaned = _harness_scrub_display_name(raw, max_len=max_len, strip_quotes=True)
+    if not cleaned or _HARNESS_META_FILLER_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
+def _harness_structured_work_name(row, raw_dir, target_norm=None):
+    """优先读取 ps 行或同线只读 meta 中的结构化安全分工短名, 拒软链与跨线。"""
+    if isinstance(row, dict):
+        for key in _HARNESS_WORK_NAME_KEYS:
+            cleaned = _harness_clean_work_label(row.get(key))
+            if cleaned:
+                return cleaned
     verified = _harness_verified_run_dir(raw_dir)
     if verified is None:
         return ""
+    origin, round_dir, _ = verified
+    cand_dirs = [round_dir] if origin == round_dir else [round_dir, origin]
+    for cdir in cand_dirs:
+        for fn in ("meta.json", "meta.pending.json"):
+            meta = _harness_read_json_nofollow(os.path.join(cdir, fn))
+            if not meta:
+                continue
+            if target_norm and meta.get("line") and _harness_norm_line(meta.get("line")) != target_norm:
+                continue
+            for key in _HARNESS_WORK_NAME_KEYS:
+                cleaned = _harness_clean_work_label(meta.get(key))
+                if cleaned:
+                    return cleaned
+    return ""
+
+
+def _harness_origin_sort_key(origin, earliest_started):
+    """仅作内部稳定排序键(绝不暴露给前端): 保证刷新和跨轮转派后并行编号稳定。"""
+    base = os.path.basename(str(origin or ""))
+    m = re.match(r"^(\d{8}-\d{6})", base)
+    ts_prefix = m.group(1) if m else ""
+    return (0 if ts_prefix else 1, ts_prefix, float(earliest_started or 0.0), str(origin or ""))
+
+
+def _harness_append_parallel_suffix(base_name, suffix, max_len=28):
+    base = str(base_name or "").strip()
+    if not base:
+        return suffix.lstrip("·")
+    if len(base) + len(suffix) <= max_len:
+        return base + suffix
+    keep = max(2, max_len - len(suffix) - 1)
+    trimmed = base.rstrip("…")[:keep].rstrip()
+    return f"{trimmed}…{suffix}"
+
+
+def _harness_board_row_info(raw_dir, board_name, board_cache, target_norm=None, root=None):
+    """严格限定本板同源: 按运行元数据里的 board_row 读取本板对应 (row_ack, 短事名), 绝不跨板/跨线或读软链。"""
+    if not board_name:
+        return "", ""
+    verified = _harness_verified_run_dir(raw_dir)
+    if verified is None:
+        return "", ""
     origin, round_dir, _ = verified
     cand_dirs = [round_dir] if origin == round_dir else [round_dir, origin]
     row_ack = ""
@@ -429,7 +588,7 @@ def _harness_board_row_name(raw_dir, board_name, board_cache, target_norm=None, 
         if row_ack:
             break
     if not row_ack:
-        return ""
+        return "", ""
     if board_name not in board_cache:
         src = None
         base_root = root or ROOT
@@ -444,7 +603,7 @@ def _harness_board_row_name(raw_dir, board_name, board_cache, target_norm=None, 
         board_cache[board_name] = src
     src = board_cache.get(board_name)
     if not src:
-        return ""
+        return row_ack, ""
     try:
         import board
         a, b, z = board._row_span(src, row_ack)
@@ -455,11 +614,15 @@ def _harness_board_row_name(raw_dir, board_name, board_cache, target_norm=None, 
             m = board._ROW_TITLE_SRC.match(t)
             t = (t[m.end():].strip() if m and t[m.end():].strip() else t)
     except (OSError, ValueError, KeyError, AttributeError, ImportError):
-        return ""
-    return _harness_scrub_display_name(t)
+        return row_ack, ""
+    return row_ack, _harness_scrub_display_name(t)
 
 
-def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE, board_name=None):
+def _harness_board_row_name(raw_dir, board_name, board_cache, target_norm=None, root=None):
+    return _harness_board_row_info(raw_dir, board_name, board_cache, target_norm=target_norm, root=root)[1]
+
+
+def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE, board_name=None, _meta_out=None):
     if not isinstance(rows, list):
         raise ValueError("ps output must be a list")
     target_norm = _harness_norm_line(line)
@@ -501,11 +664,13 @@ def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE, board_name=Non
         except (ValueError, TypeError):
             started = 0.0
         expired_done = False
+        finished_val = None
         if state in ("done", "failed"):
             try:
                 finished = float(row.get("finished_epoch"))
             except (ValueError, TypeError):
                 continue
+            finished_val = finished
             age = now - finished
             if not (0 <= age <= _HARNESS_HELPERS_DONE_TTL):
                 expired_done = True
@@ -522,19 +687,31 @@ def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE, board_name=Non
             "activity": _harness_safe_activity(row, engine_label, state, now),
         }
         origin = _harness_origin_key(raw_dir) or f"__nodir_{idx}"
-        grouped.setdefault(origin, []).append((round_num, started, expired_done, item, raw_dir))
+        grouped.setdefault(origin, []).append((round_num, started, expired_done, item, raw_dir, row, finished_val))
 
     board_cache = {}
-    tasks = []
-    for members in grouped.values():
+    records = []
+    row_ack_counts = {}
+    for origin, members in grouped.items():
         members.sort(key=lambda entry: (entry[0], entry[1]))
-        latest_round, _, latest_expired, latest_item, latest_dir = members[-1]
+        latest_round, _, latest_expired, latest_item, latest_dir, _, latest_finished = members[-1]
         if latest_expired:
             continue
+        structured_name = ""
+        for m in reversed(members):
+            structured_name = _harness_structured_work_name(m[5], m[4], target_norm=target_norm)
+            if structured_name:
+                break
+        row_ack, row_name = ("", "")
         if board_name:
-            row_name = _harness_board_row_name(latest_dir, board_name, board_cache, target_norm=target_norm)
-            if row_name:
-                latest_item = dict(latest_item, name=row_name)
+            row_ack, row_name = _harness_board_row_info(latest_dir, board_name, board_cache, target_norm=target_norm)
+            if row_ack:
+                row_ack_counts[row_ack] = row_ack_counts.get(row_ack, 0) + 1
+        brief_intent = ""
+        for m in reversed(members):
+            brief_intent = _harness_safe_intent(m[5].get("brief"))
+            if brief_intent:
+                break
         prior_entries = [
             (m[0], m[1], {
                 "engine": m[3]["engine"],
@@ -553,9 +730,89 @@ def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE, board_name=Non
         if prior_entries:
             prior_entries.sort(key=lambda entry: (entry[0], entry[1]))
             latest_item = dict(latest_item, history=[entry[2] for entry in prior_entries])
-        tasks.append(latest_item)
-    tasks.sort(key=lambda item: (_HARNESS_STATE_ORDER.get(item["state"], 9), -item["elapsed"], item["engine"], item["name"], item["round"]))
+        started_vals = [m[1] for m in members if m[1] > 0]
+        earliest_started = min(started_vals) if started_vals else 0.0
+        records.append({
+            "item": latest_item,
+            "finished_epoch": latest_finished,
+            "structured_name": structured_name,
+            "row_ack": row_ack,
+            "row_name": row_name,
+            "brief_intent": brief_intent,
+            "stable_key": _harness_origin_sort_key(origin, earliest_started),
+            "needs_same_item_parallel": False,
+        })
+
+    # 命名优先级: 1.结构化安全分工短名 -> 2.单件保留本板好读事名; 同事项多件并行用 ps 安全短意图 -> 3.无法区分则明确同事项并行并稳定编号
+    for rec in records:
+        item = rec["item"]
+        row_ack = rec["row_ack"]
+        row_name = rec["row_name"]
+        if rec["structured_name"]:
+            item["name"] = rec["structured_name"]
+        elif row_ack and row_ack_counts.get(row_ack, 0) == 1 and row_name:
+            item["name"] = row_name
+        elif row_ack and row_ack_counts.get(row_ack, 0) >= 2:
+            if rec["brief_intent"] and rec["brief_intent"] != row_name:
+                item["name"] = rec["brief_intent"]
+            else:
+                item["name"] = row_name or item["name"]
+                rec["needs_same_item_parallel"] = True
+
+    # 对同事项无法区分分工的并行任务按稳定父件顺序编号
+    same_item_unlabeled = {}
+    for rec in records:
+        if rec["needs_same_item_parallel"] and rec["row_ack"]:
+            same_item_unlabeled.setdefault(rec["row_ack"], []).append(rec)
+    for group in same_item_unlabeled.values():
+        group.sort(key=lambda r: r["stable_key"])
+        for seq, rec in enumerate(group, 1):
+            rec["item"]["name"] = _harness_append_parallel_suffix(rec["item"]["name"], f"·同事项并行{seq}")
+
+    # 兜底防重名: 任何不同父件仍出现相同显示名时, 按稳定父件顺序附加并行编号
+    by_name = {}
+    for rec in records:
+        by_name.setdefault(rec["item"]["name"], []).append(rec)
+    for dup_name, group in by_name.items():
+        if len(group) < 2:
+            continue
+        group.sort(key=lambda r: r["stable_key"])
+        acks = {r["row_ack"] for r in group}
+        same_item = len(acks) == 1 and next(iter(acks)) != ""
+        tag = "同事项并行" if same_item else "并行"
+        for seq, rec in enumerate(group, 1):
+            rec["item"]["name"] = _harness_append_parallel_suffix(dup_name, f"·{tag}{seq}")
+
+    records.sort(key=lambda rec: (
+        _HARNESS_STATE_ORDER.get(rec["item"]["state"], 9),
+        -rec["item"]["elapsed"],
+        rec["item"]["engine"],
+        rec["item"]["name"],
+        rec["item"]["round"],
+    ))
+    tasks = [rec["item"] for rec in records]
+    if isinstance(_meta_out, dict):
+        _meta_out["finished_epochs"] = [rec["finished_epoch"] for rec in records]
     return {"tasks": tasks}
+
+
+class _HelpersUnavailableError(RuntimeError):
+    def __init__(self, kind="unavailable", initial_load=True, last_updated_at=None, retrying=True):
+        super().__init__(kind)
+        self.kind = kind
+        self.initial_load = bool(initial_load)
+        self.last_updated_at = last_updated_at
+        self.retrying = bool(retrying)
+
+
+def _helpers_iso_ts(epoch):
+    import datetime as _dt
+    if epoch is None:
+        return None
+    try:
+        return _dt.datetime.fromtimestamp(float(epoch)).astimezone().isoformat(timespec="seconds")
+    except (OSError, OverflowError, ValueError, TypeError):
+        return None
 
 
 def _helpers_line_slot(line):
@@ -567,15 +824,368 @@ def _helpers_line_slot(line):
         if lock is None:
             lock = threading.Lock()
             _HELPERS_LINE_LOCKS[key] = lock
+        cond = _HELPERS_LINE_CONDS.get(key)
+        if cond is None:
+            cond = threading.Condition(lock)
+            _HELPERS_LINE_CONDS[key] = cond
         cache = _HELPERS_LINE_CACHE.get(key)
         if cache is None:
-            cache = {"ts": None, "body": None, "body_with_line": None, "board_name": None}
+            cache = {
+                "ts": None, "updated_epoch": None, "tasks": None, "finished_epochs": None,
+                "body": None, "body_with_line": None, "board_name": None, "line": None,
+                "refreshing": False, "retry_count": 0, "next_retry_ts": 0.0,
+                "last_error": None, "ever_succeeded": False,
+            }
             _HELPERS_LINE_CACHE[key] = cache
-        return lock, cache
+        return lock, cond, cache
+
+
+def _helpers_fast_read_small(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(4096).strip()
+    except OSError:
+        return ""
+
+
+def _helpers_fast_last_activity(run_dir):
+    import json
+    ev_path = os.path.join(run_dir, "events.jsonl")
+    try:
+        stamp = os.stat(ev_path).st_mtime
+        command = ""
+        scanned = 0
+        with open(ev_path, "rb") as fh:
+            fh.seek(0, 2)
+            pos = fh.tell()
+            buf = b""
+            while pos or buf:
+                if pos:
+                    size = min(pos, 65536)
+                    pos -= size
+                    fh.seek(pos)
+                    buf = fh.read(size) + buf
+                parts = buf.split(b"\n")
+                buf = parts.pop(0) if pos else b""
+                for raw in reversed(parts):
+                    if not raw:
+                        continue
+                    try:
+                        e = json.loads(raw)
+                        item = e.get("item") or {}
+                        if item.get("type") == "command_execution":
+                            command = command or str(item.get("command") or "")
+                            continue
+                        if item.get("type") != "agent_message":
+                            continue
+                        sentences = [
+                            x.strip()
+                            for x in re.split(r"(?<=[。！？；])|(?<=[.!?])\s+|\n+", str(item.get("text") or ""))
+                            if x.strip()
+                        ]
+                        if sentences:
+                            return stamp, re.sub(r"\s+", " ", sentences[0]).strip()[:80]
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                if scanned + 65536 > 262144:
+                    break
+                scanned += 65536
+        return stamp, re.sub(r"\s+", " ", command).strip()[:80]
+    except OSError:
+        return 0, ""
+
+
+def _helpers_fast_gapp_state(run_dir, engine, outcome=None):
+    import glob as _glob, json
+    app_state = ""
+    if engine != "gemini-app":
+        return app_state
+    state_tasks = os.path.join(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"), "tasks")
+    st = None
+    if os.path.isdir(state_tasks):
+        cands = []
+        gpid = _helpers_fast_read_small(os.path.join(run_dir, "gemini-app-pid"))
+        if gpid:
+            cands = sorted(
+                _glob.glob(os.path.join(state_tasks, f"*-{gpid}.json")),
+                key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
+                reverse=True,
+            )
+        if not cands:
+            tdir = _helpers_fast_read_small(os.path.join(run_dir, "gemini-task-dir"))
+            if tdir:
+                tname = os.path.basename(tdir.rstrip("/"))
+                if tname:
+                    cands = sorted(
+                        _glob.glob(os.path.join(state_tasks, f"{tname}-*.json")),
+                        key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
+                        reverse=True,
+                    )
+        for sf in cands[:4]:
+            try:
+                with open(sf, "r", encoding="utf-8") as fh:
+                    st = json.load(fh)
+                break
+            except (OSError, ValueError):
+                continue
+    if isinstance(st, dict):
+        app_state = str(st.get("app_state") or "")
+    if not app_state and outcome is not None:
+        app_state = "done" if outcome == "ok" else "failed"
+    return app_state
+
+
+def _helpers_fast_run_row(run_dir, meta, outcome=None):
+    parent = os.path.dirname(run_dir)
+    is_round = os.path.basename(parent) == "rounds"
+    origin = os.path.dirname(parent) if is_round else run_dir
+    brief = os.path.basename(origin)
+    try:
+        with open(os.path.join(origin, "brief.md"), "r", encoding="utf-8", errors="replace") as fh:
+            first_line = fh.readline()
+        if first_line:
+            brief = re.sub(r"^\s*#+\s*", "", first_line).strip() or brief
+    except OSError:
+        pass
+    line = _helpers_fast_read_small(os.path.join(run_dir, "line")) or str(meta.get("line") or "")
+    engine = _helpers_fast_read_small(os.path.join(run_dir, "engine")) or str(meta.get("engine") or "codex")
+    stamp, activity = _helpers_fast_last_activity(run_dir)
+    app_state = _helpers_fast_gapp_state(run_dir, engine, outcome=outcome)
+    started_raw = meta.get("started_epoch")
+    if started_raw is None:
+        pid_path = os.path.join(run_dir, "pid")
+        try:
+            started_val = os.stat(pid_path).st_mtime if os.path.exists(pid_path) else os.stat(run_dir).st_mtime
+        except OSError:
+            started_val = 0.0
+    else:
+        try:
+            started_val = float(started_raw)
+        except (ValueError, TypeError):
+            started_val = 0.0
+    round_raw = meta.get("round", os.path.basename(run_dir) if is_round else 1)
+    try:
+        round_val = int(round_raw)
+    except (ValueError, TypeError):
+        round_val = 1
+    row = {
+        "dir": run_dir,
+        "brief": brief,
+        "line": line,
+        "started_epoch": started_val,
+        "round": round_val,
+        "last_event_epoch": stamp,
+        "last_activity": activity,
+        "engine": engine,
+        "app_state": app_state,
+    }
+    for wk in _HARNESS_WORK_NAME_KEYS:
+        if meta.get(wk):
+            row[wk] = meta[wk]
+    return row
+
+
+def _harness_fast_scan_rows(now=None):
+    """快速原生采集(绝不遍翻 5500+ 历史 summary.json): 仅读活跃槽位、排队元数据与近 3 天/近期活跃运行目录, 多板共享单飞缓存。"""
+    import datetime as _dt, json, stat as _stat, time
+    with _HELPERS_FAST_SCAN_LOCK:
+        mono = time.monotonic()
+        cached_ts = _HELPERS_FAST_SCAN_CACHE.get("ts")
+        cached_rows = _HELPERS_FAST_SCAN_CACHE.get("rows")
+        if cached_ts is not None and cached_rows is not None and (mono - cached_ts) < _HELPERS_FAST_SCAN_TTL:
+            return cached_rows
+
+        cur_now = float(now) if now is not None else time.time()
+        rows = []
+        seen = set()
+        running_pids = set()
+        done_window = float(_HARNESS_HELPERS_DONE_TTL) + 60.0
+
+        # 1. 活跃运行槽位 (~/.status-board/codex-run.slots/*/ + ~/.status-board/codex-run.lock)
+        slot_dirs = []
+        if os.path.isdir(_HELPERS_SLOTS_DIR):
+            try:
+                with os.scandir(_HELPERS_SLOTS_DIR) as it:
+                    slot_dirs = sorted(e.path for e in it if e.is_dir(follow_symlinks=False))
+            except OSError:
+                slot_dirs = []
+        if os.path.isdir(_HELPERS_LEGACY_LOCK):
+            slot_dirs.append(_HELPERS_LEGACY_LOCK)
+        for slot in slot_dirs:
+            try:
+                run_dir = _helpers_fast_read_small(os.path.join(slot, "run"))
+                pid_str = _helpers_fast_read_small(os.path.join(slot, "pid"))
+                if not run_dir or not pid_str:
+                    continue
+                pid = int(pid_str)
+                os.kill(pid, 0)
+                running_pids.add(pid)
+                if run_dir in seen or os.path.exists(os.path.join(run_dir, "meta.json")):
+                    continue
+                seen.add(run_dir)
+                try:
+                    with open(os.path.join(run_dir, "meta.pending.json"), "r", encoding="utf-8") as fh:
+                        meta = json.load(fh)
+                    if not isinstance(meta, dict):
+                        meta = {}
+                except (OSError, ValueError):
+                    meta = {}
+                row = _helpers_fast_run_row(run_dir, meta)
+                row["state"] = "running"
+                if row["engine"] == "gemini-app":
+                    q_path = os.path.join(run_dir, "gemini-app-queue.json")
+                    started_flag = os.path.join(run_dir, "gemini-app-started")
+                    if os.path.isfile(q_path) and not os.path.exists(started_flag):
+                        try:
+                            with open(q_path, "r", encoding="utf-8") as fh:
+                                qinfo = json.load(fh)
+                        except (OSError, ValueError):
+                            qinfo = {}
+                        if isinstance(qinfo, dict) and qinfo.get("status", "queued") == "queued":
+                            wr = str(qinfo.get("wait_reason") or "")
+                            if wr == "dispatch_lock":
+                                qlabel = "等送活锁"
+                            elif wr == "user_idle_for_folder_menu":
+                                qlabel = "等用户空闲(连文件夹)"
+                            else:
+                                qlabel = "等并发位"
+                            qsince = qinfo.get("queued_at")
+                            if qsince:
+                                try:
+                                    row["started_epoch"] = float(qsince)
+                                except (ValueError, TypeError):
+                                    pass
+                            row["state"] = "queued"
+                            row["app_state"] = ""
+                            row["last_event_epoch"] = 0
+                            row["last_activity"] = qlabel
+                            row["queue_status"] = qlabel
+                            if qinfo.get("position"):
+                                row["queue_position"] = qinfo["position"]
+                    elif os.path.isfile(q_path):
+                        try:
+                            with open(q_path, "r", encoding="utf-8") as fh:
+                                qinfo = json.load(fh)
+                            if isinstance(qinfo, dict) and qinfo.get("dispatched_at"):
+                                row["started_epoch"] = float(qinfo["dispatched_at"])
+                        except (OSError, ValueError, TypeError):
+                            pass
+                rows.append(row)
+            except (OSError, ValueError, TypeError):
+                continue
+
+        # 2. 结构化排队元数据 (~/.status-board/codex-wait-meta/*/meta.json)
+        if os.path.isdir(_HELPERS_WAIT_META_DIR):
+            try:
+                with os.scandir(_HELPERS_WAIT_META_DIR) as it:
+                    wait_entries = sorted(e.path for e in it if e.is_dir(follow_symlinks=False))
+            except OSError:
+                wait_entries = []
+            for wdir in wait_entries:
+                try:
+                    pid = int(os.path.basename(wdir))
+                    if pid in running_pids or not os.path.isfile(os.path.join(_HELPERS_WAIT_DIR, str(pid))):
+                        continue
+                    os.kill(pid, 0)
+                    with open(os.path.join(wdir, "meta.json"), "r", encoding="utf-8") as fh:
+                        meta = json.load(fh)
+                    if not isinstance(meta, dict):
+                        continue
+                    qstatus = str(meta.get("queue_status") or "")
+                    qrow = {
+                        "dir": wdir,
+                        "brief": str(meta.get("brief") or ""),
+                        "line": str(meta.get("line") or ""),
+                        "started_epoch": float(meta.get("queued_at", meta.get("started_epoch", cur_now)) or cur_now),
+                        "round": int(meta.get("round", 1) or 1),
+                        "state": "queued",
+                        "last_event_epoch": 0,
+                        "last_activity": qstatus,
+                        "engine": str(meta.get("engine") or "codex"),
+                        "app_state": "",
+                    }
+                    if qstatus:
+                        qrow["queue_status"] = qstatus
+                    for wk in _HARNESS_WORK_NAME_KEYS:
+                        if meta.get(wk):
+                            qrow[wk] = meta[wk]
+                    rows.append(qrow)
+                except (OSError, ValueError, TypeError, KeyError):
+                    continue
+
+        # 3. 近期已完成/失败任务(仅按日期前缀近 N 天 + 近期 mtime 剪枝, 绝不遍翻 5500+ 历史目录)
+        if os.path.isdir(_HELPERS_RUNS_ROOT):
+            today = _dt.datetime.fromtimestamp(cur_now).date()
+            recent_prefixes = tuple(
+                (today - _dt.timedelta(days=d)).strftime("%Y%m%d-")
+                for d in range(max(1, int(_HELPERS_FAST_SCAN_LOOKBACK_DAYS)))
+            )
+
+            def _maybe_add_done(rdir):
+                if rdir in seen:
+                    return
+                s_path = os.path.join(rdir, "summary.json")
+                try:
+                    st = os.lstat(s_path)
+                    if not _stat.S_ISREG(st.st_mode):
+                        return
+                    if cur_now - st.st_mtime > max(done_window, 900.0):
+                        return
+                    with open(s_path, "r", encoding="utf-8") as fh:
+                        summary = json.load(fh)
+                    if not isinstance(summary, dict):
+                        return
+                    finished = float(summary.get("finished_epoch", st.st_mtime))
+                    if not (0 <= cur_now - finished <= done_window):
+                        return
+                    with open(os.path.join(rdir, "meta.json"), "r", encoding="utf-8") as fh:
+                        meta = json.load(fh)
+                    if not isinstance(meta, dict):
+                        return
+                    outcome = str(summary.get("outcome") or "")
+                    drow = _helpers_fast_run_row(rdir, meta, outcome=outcome)
+                    drow["state"] = "done"
+                    drow["outcome"] = outcome
+                    drow["finished_epoch"] = finished
+                    seen.add(rdir)
+                    rows.append(drow)
+                except (OSError, ValueError, TypeError, KeyError):
+                    return
+
+            try:
+                with os.scandir(_HELPERS_RUNS_ROOT) as it:
+                    for entry in it:
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            name = entry.name
+                            if not name.startswith(recent_prefixes):
+                                st = entry.stat(follow_symlinks=False)
+                                if cur_now - st.st_mtime > 3600.0:
+                                    continue
+                            _maybe_add_done(entry.path)
+                            rsub = os.path.join(entry.path, "rounds")
+                            if os.path.isdir(rsub) and not os.path.islink(rsub):
+                                with os.scandir(rsub) as rit:
+                                    for rentry in rit:
+                                        if rentry.is_dir(follow_symlinks=False):
+                                            _maybe_add_done(rentry.path)
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+
+        _HELPERS_FAST_SCAN_CACHE["ts"] = time.monotonic()
+        _HELPERS_FAST_SCAN_CACHE["rows"] = rows
+        return rows
 
 
 def _harness_run_ps(timeout, line=_HARNESS_HELPERS_LINE):
     import json, subprocess
+    if (_HARNESS_PS_SCRIPT == _DEFAULT_HARNESS_PS_SCRIPT
+            and os.environ.get("BOARDS_HELPERS_USE_PS_SCRIPT") != "1"
+            and os.path.isdir(_HELPERS_RUNS_ROOT)):
+        return _harness_fast_scan_rows()
     proc = subprocess.run(
         [_HARNESS_PS_SCRIPT, "ps", "--json", "--line", line],
         stdin=subprocess.DEVNULL,
@@ -588,97 +1198,284 @@ def _harness_run_ps(timeout, line=_HARNESS_HELPERS_LINE):
     return json.loads(proc.stdout)
 
 
+def _helpers_prune_expired_tasks(tasks, finished_epochs, now):
+    """在输出缓存或短暂旧缓存时实时剔除已超 180s 的完成/失败项, 绝不把已完成任务永久挂起。"""
+    if not tasks:
+        return []
+    if not finished_epochs or len(finished_epochs) != len(tasks):
+        return list(tasks)
+    kept = []
+    for task, fin in zip(tasks, finished_epochs):
+        if task.get("state") in ("done", "failed") and fin is not None:
+            age = now - fin
+            if not (0 <= age <= _HARNESS_HELPERS_DONE_TTL):
+                continue
+        kept.append(task)
+    return kept
+
+
+def _helpers_encode_response(line, tasks, include_line, updated_epoch, stale=False, stale_age=0, retrying=False):
+    import json
+    if not include_line:
+        return json.dumps({"tasks": tasks}, ensure_ascii=False).encode("utf-8")
+    payload = {
+        "line": line,
+        "tasks": tasks,
+        "status": "stale" if stale else "ok",
+        "stale": bool(stale),
+        "updated_at": _helpers_iso_ts(updated_epoch),
+        "retrying": bool(retrying),
+    }
+    if stale:
+        payload["stale_age"] = max(0, int(stale_age))
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _helpers_do_line_refresh(line, board_name, lock, cond, cache, is_background=False):
+    import subprocess, time
+    try:
+        rows = _harness_run_ps(_HARNESS_HELPERS_TIMEOUT, line=line)
+        wall_now = time.time()
+        meta_out = {}
+        payload = _harness_sanitize_rows(rows, wall_now, line=line, board_name=board_name, _meta_out=meta_out)
+        tasks = payload["tasks"]
+        fin_epochs = meta_out.get("finished_epochs")
+        mono_now = time.monotonic()
+        with lock:
+            cache["ts"] = mono_now
+            cache["updated_epoch"] = wall_now
+            cache["tasks"] = tasks
+            cache["finished_epochs"] = fin_epochs
+            cache["line"] = line
+            cache["board_name"] = board_name
+            cache["body"] = _helpers_encode_response(line, tasks, False, wall_now, stale=False, retrying=False)
+            cache["body_with_line"] = _helpers_encode_response(line, tasks, True, wall_now, stale=False, retrying=False)
+            cache["retry_count"] = 0
+            cache["next_retry_ts"] = 0.0
+            cache["last_error"] = None
+            cache["ever_succeeded"] = True
+            cache["refreshing"] = False
+            cond.notify_all()
+        return True, None
+    except subprocess.TimeoutExpired:
+        err_kind = "timeout"
+    except (OSError, ValueError, RuntimeError):
+        err_kind = "unavailable"
+    except Exception:
+        err_kind = "unavailable"
+
+    with lock:
+        cache["last_error"] = err_kind
+        cache["retry_count"] = int(cache.get("retry_count") or 0) + 1
+        backoff = min(_HARNESS_HELPERS_RETRY_MAX, _HARNESS_HELPERS_RETRY_BASE * (2 ** (cache["retry_count"] - 1)))
+        cache["next_retry_ts"] = time.monotonic() + backoff
+        cache["refreshing"] = False
+        cond.notify_all()
+    return False, err_kind
+
+
+def _helpers_spawn_bg_refresh(line, board_name, lock, cond, cache):
+    t = threading.Thread(
+        target=_helpers_do_line_refresh,
+        args=(line, board_name, lock, cond, cache, True),
+        daemon=True,
+    )
+    t.start()
+
+
 def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, board_name=None):
-    import json, time
-    lock, cache = _helpers_line_slot(line)
-    body_key = "body_with_line" if include_line else "body"
+    import time
+    lock, cond, cache = _helpers_line_slot(line)
     with lock:
         mono = time.monotonic()
+        wall_now = time.time()
         cached_ts = cache.get("ts")
-        cached_body = cache.get(body_key)
+        cached_tasks = cache.get("tasks")
         cached_board = cache.get("board_name")
-        if (cached_ts is not None and cached_body is not None
-                and (mono - cached_ts) < _HARNESS_HELPERS_TTL
-                and (board_name is None or cached_board == board_name)):
-            return cached_body
-        try:
-            rows = _harness_run_ps(_HARNESS_HELPERS_TIMEOUT, line=line)
-            payload = _harness_sanitize_rows(rows, time.time(), line=line, board_name=board_name)
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            body_with_line = json.dumps({"line": line, "tasks": payload["tasks"]}, ensure_ascii=False).encode("utf-8")
-        except Exception:
-            cache["ts"] = None
-            cache["body"] = None
-            cache["body_with_line"] = None
-            cache["board_name"] = None
-            raise
-        cache["ts"] = time.monotonic()
-        cache["body"] = body
-        cache["body_with_line"] = body_with_line
-        cache["board_name"] = board_name
-        return body_with_line if include_line else body
+        has_cache = (
+            cached_ts is not None
+            and cached_tasks is not None
+            and (board_name is None or cached_board == board_name)
+        )
+        if has_cache:
+            age = mono - cached_ts
+            if age < _HARNESS_HELPERS_TTL:
+                pruned = _helpers_prune_expired_tasks(cached_tasks, cache.get("finished_epochs"), wall_now)
+                return _helpers_encode_response(
+                    line, pruned, include_line, cache.get("updated_epoch"),
+                    stale=False, retrying=False,
+                )
+            if _HARNESS_HELPERS_STALE_TTL > 0 and age <= _HARNESS_HELPERS_STALE_TTL:
+                should_refresh = (
+                    not cache.get("refreshing")
+                    and mono >= float(cache.get("next_retry_ts") or 0.0)
+                    and int(cache.get("retry_count") or 0) <= _HARNESS_HELPERS_MAX_RETRIES
+                )
+                if should_refresh:
+                    cache["refreshing"] = True
+                    _helpers_spawn_bg_refresh(line, board_name, lock, cond, cache)
+                pruned = _helpers_prune_expired_tasks(cached_tasks, cache.get("finished_epochs"), wall_now)
+                return _helpers_encode_response(
+                    line, pruned, include_line, cache.get("updated_epoch"),
+                    stale=True, stale_age=age, retrying=True,
+                )
+
+        # 冷启动、换板或短暂旧缓存已过期: 单飞等待或同步刷新(限时重试, 绝不伪报 0)
+        if cache.get("refreshing"):
+            cond.wait(timeout=_HARNESS_HELPERS_TIMEOUT + 1.0)
+            mono2 = time.monotonic()
+            wall2 = time.time()
+            if (cache.get("ts") is not None and cache.get("tasks") is not None
+                    and (mono2 - cache["ts"]) < _HARNESS_HELPERS_TTL
+                    and (board_name is None or cache.get("board_name") == board_name)):
+                pruned = _helpers_prune_expired_tasks(cache["tasks"], cache.get("finished_epochs"), wall2)
+                return _helpers_encode_response(
+                    line, pruned, include_line, cache.get("updated_epoch"),
+                    stale=False, retrying=False,
+                )
+            err_kind = "loading" if cache.get("refreshing") and not cache.get("ever_succeeded") else (cache.get("last_error") or "unavailable")
+            raise _HelpersUnavailableError(
+                kind=err_kind,
+                initial_load=not cache.get("ever_succeeded"),
+                last_updated_at=_helpers_iso_ts(cache.get("updated_epoch")),
+                retrying=True,
+            )
+
+        cache["refreshing"] = True
+
+    # 释放锁执行 I/O, 不阻塞同线或别线读请求
+    attempts = 1 + max(0, int(_HARNESS_HELPERS_COLD_RETRIES))
+    err_kind = "unavailable"
+    for attempt in range(attempts):
+        ok, err_kind = _helpers_do_line_refresh(line, board_name, lock, cond, cache, is_background=False)
+        if ok:
+            with lock:
+                pruned = _helpers_prune_expired_tasks(cache["tasks"], cache.get("finished_epochs"), time.time())
+                return _helpers_encode_response(
+                    line, pruned, include_line, cache.get("updated_epoch"),
+                    stale=False, retrying=False,
+                )
+        if err_kind == "timeout" or attempt + 1 >= attempts:
+            break
+        if _HARNESS_HELPERS_COLD_RETRY_DELAY > 0:
+            time.sleep(_HARNESS_HELPERS_COLD_RETRY_DELAY)
+        with lock:
+            if cache.get("refreshing"):
+                break
+            cache["refreshing"] = True
+
+    with lock:
+        raise _HelpersUnavailableError(
+            kind=err_kind or "unavailable",
+            initial_load=not cache.get("ever_succeeded"),
+            last_updated_at=_helpers_iso_ts(cache.get("updated_epoch")),
+            retrying=True,
+        )
+
+
+def _board_registry_fetch_once():
+    import json, shlex, subprocess
+    override = (os.environ.get("BOARD_LINE_REGISTRY_CMD") or "").strip()
+    cmd = shlex.split(override) + ["list", "--json"] if override else ["node", _BOARD_LINE_REGISTRY_SCRIPT, "list", "--json"]
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_BOARD_HELPERS_REGISTRY_TIMEOUT,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("line-registry failed")
+    raw = json.loads(proc.stdout)
+    if not isinstance(raw, dict) or not isinstance(raw.get("lines"), list):
+        raise ValueError("invalid line-registry payload")
+    reg_lines = {}
+    sid_to_line = {}
+    for item in raw["lines"]:
+        if not isinstance(item, dict):
+            continue
+        canonical = str(item.get("line") or "").strip()
+        if not canonical or canonical.startswith("【"):
+            continue
+        norm_key = _harness_norm_line(canonical).lower()
+        if not norm_key:
+            continue
+        reg_lines.setdefault(norm_key, canonical)
+        sids = []
+        if item.get("sessionId"):
+            sids.append(item["sessionId"])
+        for ae in (item.get("activeEngines") or []):
+            if isinstance(ae, dict) and ae.get("sessionId"):
+                sids.append(ae["sessionId"])
+        cands = item.get("candidates")
+        if isinstance(cands, dict):
+            for group in cands.values():
+                if isinstance(group, list):
+                    for cand in group:
+                        if isinstance(cand, dict) and cand.get("sessionId"):
+                            sids.append(cand["sessionId"])
+        for sid in sids:
+            s = str(sid or "").strip()
+            if s:
+                sid_to_line.setdefault(s, canonical)
+    return (reg_lines, sid_to_line)
+
+
+def _board_registry_do_refresh():
+    import subprocess, time
+    try:
+        parsed = _board_registry_fetch_once()
+        with _BOARD_REGISTRY_LOCK:
+            _BOARD_REGISTRY_CACHE["ts"] = time.monotonic()
+            _BOARD_REGISTRY_CACHE["data"] = parsed
+            _BOARD_REGISTRY_CACHE["retry_count"] = 0
+            _BOARD_REGISTRY_CACHE["next_retry_ts"] = 0.0
+            _BOARD_REGISTRY_CACHE["last_error"] = None
+            _BOARD_REGISTRY_CACHE["refreshing"] = False
+            _BOARD_REGISTRY_COND.notify_all()
+        return parsed, None
+    except subprocess.TimeoutExpired as exc:
+        err = exc
+    except Exception as exc:
+        err = exc
+    with _BOARD_REGISTRY_LOCK:
+        _BOARD_REGISTRY_CACHE["retry_count"] = int(_BOARD_REGISTRY_CACHE.get("retry_count") or 0) + 1
+        backoff = min(30.0, 2.0 * (2 ** (_BOARD_REGISTRY_CACHE["retry_count"] - 1)))
+        _BOARD_REGISTRY_CACHE["next_retry_ts"] = time.monotonic() + backoff
+        _BOARD_REGISTRY_CACHE["last_error"] = err
+        _BOARD_REGISTRY_CACHE["refreshing"] = False
+        _BOARD_REGISTRY_COND.notify_all()
+    return None, err
 
 
 def _board_registry_load():
-    import json, shlex, subprocess, time
+    import time
     with _BOARD_REGISTRY_LOCK:
         mono = time.monotonic()
         cached_ts = _BOARD_REGISTRY_CACHE.get("ts")
         cached_data = _BOARD_REGISTRY_CACHE.get("data")
-        if cached_ts is not None and cached_data is not None and (mono - cached_ts) < _BOARD_HELPERS_REGISTRY_TTL:
-            return cached_data
-        try:
-            override = (os.environ.get("BOARD_LINE_REGISTRY_CMD") or "").strip()
-            cmd = shlex.split(override) + ["list", "--json"] if override else ["node", _BOARD_LINE_REGISTRY_SCRIPT, "list", "--json"]
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=_BOARD_HELPERS_REGISTRY_TIMEOUT,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError("line-registry failed")
-            raw = json.loads(proc.stdout)
-            if not isinstance(raw, dict) or not isinstance(raw.get("lines"), list):
-                raise ValueError("invalid line-registry payload")
-            reg_lines = {}
-            sid_to_line = {}
-            for item in raw["lines"]:
-                if not isinstance(item, dict):
-                    continue
-                canonical = str(item.get("line") or "").strip()
-                if not canonical or canonical.startswith("【"):
-                    continue
-                norm_key = _harness_norm_line(canonical).lower()
-                if not norm_key:
-                    continue
-                reg_lines.setdefault(norm_key, canonical)
-                sids = []
-                if item.get("sessionId"):
-                    sids.append(item["sessionId"])
-                for ae in (item.get("activeEngines") or []):
-                    if isinstance(ae, dict) and ae.get("sessionId"):
-                        sids.append(ae["sessionId"])
-                cands = item.get("candidates")
-                if isinstance(cands, dict):
-                    for group in cands.values():
-                        if isinstance(group, list):
-                            for cand in group:
-                                if isinstance(cand, dict) and cand.get("sessionId"):
-                                    sids.append(cand["sessionId"])
-                for sid in sids:
-                    s = str(sid or "").strip()
-                    if s:
-                        sid_to_line.setdefault(s, canonical)
-            parsed = (reg_lines, sid_to_line)
-        except Exception:
-            _BOARD_REGISTRY_CACHE["ts"] = None
-            _BOARD_REGISTRY_CACHE["data"] = None
-            raise
-        _BOARD_REGISTRY_CACHE["ts"] = time.monotonic()
-        _BOARD_REGISTRY_CACHE["data"] = parsed
+        if cached_ts is not None and cached_data is not None:
+            age = mono - cached_ts
+            if age < _BOARD_HELPERS_REGISTRY_TTL:
+                return cached_data
+            if _BOARD_HELPERS_REGISTRY_STALE_TTL > 0 and age <= _BOARD_HELPERS_REGISTRY_STALE_TTL:
+                if (not _BOARD_REGISTRY_CACHE.get("refreshing")
+                        and mono >= float(_BOARD_REGISTRY_CACHE.get("next_retry_ts") or 0.0)):
+                    _BOARD_REGISTRY_CACHE["refreshing"] = True
+                    threading.Thread(target=_board_registry_do_refresh, daemon=True).start()
+                return cached_data
+        if _BOARD_REGISTRY_CACHE.get("refreshing"):
+            _BOARD_REGISTRY_COND.wait(timeout=_BOARD_HELPERS_REGISTRY_TIMEOUT + 1.0)
+            if _BOARD_REGISTRY_CACHE.get("ts") is not None and _BOARD_REGISTRY_CACHE.get("data") is not None:
+                return _BOARD_REGISTRY_CACHE["data"]
+            err = _BOARD_REGISTRY_CACHE.get("last_error")
+            raise err if isinstance(err, Exception) else RuntimeError("line-registry unavailable")
+        _BOARD_REGISTRY_CACHE["refreshing"] = True
+
+    parsed, err = _board_registry_do_refresh()
+    if parsed is not None:
         return parsed
+    raise err if isinstance(err, Exception) else RuntimeError("line-registry unavailable")
 
 
 def _board_helpers_referer_board(referer, root=None):
@@ -932,6 +1729,132 @@ def _ans_split(ans, pm):
     return fresh, prev
 
 
+def _ans_is_submitted(rec, pm=None):
+    """记录是否已明确提交(sub >= ts)且不是方案页上一版旧答复。"""
+    if not isinstance(rec, dict) or _ans_is_prev(rec, pm):
+        return False
+    sub = _ans_ts_sec(rec.get("sub"))
+    if sub is None:
+        return False
+    ts = _ans_ts_sec(rec.get("ts"))
+    return ts is None or sub >= ts
+
+
+def _ans_history_entry(rec, *, raw_note=None, append=False):
+    """构造单次实际提交的可追溯历史项（仅存本次实际提交，不存嵌套全文快照）。"""
+    entry = {
+        "choice": str(rec.get("choice") or ""),
+        "note": str(rec.get("note") or "") if raw_note is None else str(raw_note),
+        "ts": str(rec.get("ts") or ""),
+        "sub": str(rec.get("sub") or ""),
+    }
+    if append:
+        entry["append"] = True
+    if isinstance(rec.get("except"), list):
+        entry["except"] = list(rec["except"])
+    if rec.get("source"):
+        entry["source"] = str(rec["source"])
+    return entry
+
+
+def _ans_clean_history_item(item):
+    """清洗历史项，确保不含嵌套 history 或全文快照字段。"""
+    entry = {
+        "choice": str(item.get("choice") or ""),
+        "note": str(item.get("note") or ""),
+        "ts": str(item.get("ts") or ""),
+        "sub": str(item.get("sub") or ""),
+    }
+    if item.get("append") is True:
+        entry["append"] = True
+    if isinstance(item.get("except"), list):
+        entry["except"] = list(item["except"])
+    if item.get("source"):
+        entry["source"] = str(item["source"])
+    return entry
+
+
+def _ans_prior_history(old, pm=None):
+    """取出旧记录中有效的已提交历史（方案页换版后的旧答复不继承；不设截断上限）。"""
+    if not isinstance(old, dict) or _ans_is_prev(old, pm):
+        return []
+    raw = old.get("history")
+    hist = [
+        _ans_clean_history_item(item)
+        for item in raw
+        if isinstance(item, dict) and not _ans_is_prev(item, pm)
+    ] if isinstance(raw, list) else []
+    if not hist and (_ans_is_submitted(old, pm) or bool(old.get("copied"))):
+        hist = [_ans_history_entry(old)]
+    return hist
+
+
+def _ans_effective_note_from_history(hist):
+    """由去重提交历史重建当前有效正文，不依赖嵌套全文快照。"""
+    eff = ""
+    prev_slot = None
+    for item in hist:
+        slot = (
+            str(item.get("choice") or "").strip(),
+            item.get("except") if isinstance(item.get("except"), list) else None,
+        )
+        note = str(item.get("note") or "")
+        if item.get("append") is True and prev_slot == slot:
+            if note.strip():
+                eff = (eff.strip() + "\n" + note.strip()) if eff.strip() else note.strip()
+        else:
+            eff = note
+        prev_slot = slot
+    return eff
+
+
+def _ans_commit_submission(rec, prior_hist, *, append=False):
+    """在明确提交时维护去重提交历史；仅当显式 append=True 时按换行追加，绝不凭猜测拼接更正。"""
+    raw_note = str(rec.get("note") or "")
+    choice = str(rec.get("choice") or "")
+    exc = rec.get("except") if isinstance(rec.get("except"), list) else None
+    ts = str(rec.get("ts") or "")
+    hist = [_ans_clean_history_item(item) for item in (prior_hist or []) if isinstance(item, dict)]
+
+    if hist:
+        last = hist[-1]
+        last_choice = str(last.get("choice") or "")
+        last_exc = last.get("except") if isinstance(last.get("except"), list) else None
+        last_note = str(last.get("note") or "")
+        prev_eff = _ans_effective_note_from_history(hist)
+        same_slot = (choice.strip() == last_choice.strip() and exc == last_exc)
+
+        matched_exact = bool(ts) and any(
+            str(h.get("ts") or "") == ts
+            and str(h.get("choice") or "").strip() == choice.strip()
+            and (h.get("except") if isinstance(h.get("except"), list) else None) == exc
+            and str(h.get("note") or "").strip() == raw_note.strip()
+            and (h.get("append") is True) == bool(append)
+            for h in hist
+        )
+        dup_last = same_slot and (
+            (append and (not raw_note.strip() or raw_note.strip() == last_note.strip()))
+            or (not append and raw_note.strip() == prev_eff.strip())
+        )
+        if matched_exact or dup_last:
+            rec["note"] = prev_eff
+            if last.get("ts") and last.get("sub"):
+                rec["ts"] = str(last["ts"])
+                rec["sub"] = str(last["sub"])
+            rec["history"] = hist
+            return
+
+        if append and same_slot:
+            delta = raw_note.strip()
+            rec["note"] = (prev_eff.strip() + "\n" + delta) if prev_eff.strip() else delta
+            hist.append(_ans_history_entry(rec, raw_note=delta, append=True))
+            rec["history"] = hist
+            return
+
+    hist.append(_ans_history_entry(rec, raw_note=raw_note, append=False))
+    rec["history"] = hist
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     # 实测: e7a632106 本线复现修复后5个半开连接不妨碍200响应，约11秒被主动断开；超时设10秒。
     timeout = 10   # 秒;半开连接 10 s 内不发完请求行就断,不占线程也不占别人
@@ -1051,6 +1974,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                                        ensure_ascii=False).encode("utf-8"))
         # 生产叫醒按单条答案的 source 排除测试，与 board.py _answers_save 一致。
         test_source = data.get("test_source") is True
+        pm = _page_mtime(data.get("page"))
         with _ACK_LOCK:
             try:
                 cur = self._ans_load(f, json)
@@ -1065,9 +1989,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 for k in data["submit"]:
                     if isinstance(cur.get(str(k)), dict):
                         if not ANNO_ID.fullmatch(str(k)):
-                            cur[str(k)]["sub"] = now
-                            if test_source:
-                                cur[str(k)]["source"] = "test"
+                            if _ans_is_submitted(cur[str(k)], pm):
+                                cur[str(k)].pop("append", None)
+                                if not cur[str(k)].get("history"):
+                                    cur[str(k)]["history"] = _ans_prior_history(cur[str(k)], pm)
+                                if test_source:
+                                    cur[str(k)]["source"] = "test"
+                            else:
+                                prior_hist = _ans_prior_history(cur[str(k)], pm)
+                                rec_append = cur[str(k)].pop("append", False) is True
+                                cur[str(k)]["sub"] = now
+                                if test_source:
+                                    cur[str(k)]["source"] = "test"
+                                _ans_commit_submission(cur[str(k)], prior_hist, append=rec_append)
                         n_sub += 1
             elif isinstance(data.get("copied"), list):
                 for k in data["copied"]:
@@ -1084,10 +2018,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 else:
                     old = cur.get(k)
                     annotation = ANNO_ID.fullmatch(k)
+                    is_append = (not annotation) and (data.get("append") is True)
                     if annotation:
                         quote = as_text(data.get("quote")).strip()
                         if not quote or not as_text(data.get("note")).strip():
                             return self._send_bytes(400, b'{"error":"missing quote or note"}')
+                    prior_hist = [] if annotation else _ans_prior_history(old, pm)
                     cur[k] = {"q": as_text(data.get("q")), "choice": as_text(data.get("choice")),
                               "note": as_text(data.get("note")), "ts": as_text(data.get("ts"))}
                     if test_source:
@@ -1107,10 +2043,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         cur[k]["sub"] = cut(data.get("sub"), 40)  # 依据: 入口已校验时间戳边界
                     if data.get("keep"):                   # 1027:他点了卡上「记下」= 这张写完了(board.py _ans_kept)
                         cur[k]["keep"] = cut(data.get("keep"), 40)  # 依据: 入口已校验时间戳边界
-                    elif (isinstance(old, dict) and old.get("sub") and old.get("choice") == cur[k]["choice"]
+                    elif (not is_append and isinstance(old, dict) and old.get("sub") and old.get("choice") == cur[k]["choice"]
                           and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, _page_mtime(data.get("page")))):
                         cur[k]["ts"], cur[k]["sub"] = old.get("ts") or cur[k]["ts"], old["sub"]   # 交了以后同一份内容重存(失焦 / 再点一下已选的项)不算又改了
-                    elif (not data.get("sub") and not annotation and _page_mtime(data.get("page")) is None
+                    elif (not is_append and not data.get("sub") and not annotation and pm is None
                           and cur[k]["choice"].strip() and cur[k]["choice"].strip() not in ("其他", "(未选)")
                           and not cur[k]["note"].strip()):
                         # ⭐ 1213(AI Harness 转述 ask-ab62ed27):板上卡点「做完了」或选项按钮这类一键动作(纯 choice、无 note、非方案页、非批注)
@@ -1121,12 +2057,20 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         cur[k]["sub"] = cut(cur[k]["ts"], 40) or (
                             datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
                         )
-                    if (isinstance(old, dict) and old.get("keep") and not data.get("keep") and old.get("choice") == cur[k]["choice"]
+                    if (not is_append and isinstance(old, dict) and old.get("keep") and not data.get("keep") and old.get("choice") == cur[k]["choice"]
                             and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, _page_mtime(data.get("page")))):
                         cur[k]["ts"], cur[k]["keep"] = old.get("ts") or cur[k]["ts"], old["keep"]   # 记下以后同一份内容重存,记下还算数
+                    if not annotation:
+                        if _ans_is_submitted(cur[k], pm):
+                            _ans_commit_submission(cur[k], prior_hist, append=is_append)
+                        else:
+                            if is_append:
+                                cur[k]["append"] = True
+                            if prior_hist:
+                                cur[k]["history"] = prior_hist
             try:
                 os.makedirs(self.ANS_DIR, exist_ok=True)
-                tmp = f + ".tmp"
+                tmp = f"{f}.{os.getpid()}.{threading.get_ident()}.tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:
                     json.dump(cur, fh, ensure_ascii=False)
                 os.replace(tmp, f)
@@ -1640,6 +2584,18 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
         except ValueError:
             return False
 
+    def _helpers_error_body(self, prefix, err):
+        import json
+        payload = {
+            "error": f"{prefix} {err.kind}",
+            "status": "loading" if err.kind == "loading" else "error",
+            "initial_load": err.initial_load,
+            "retrying": err.retrying,
+        }
+        if err.last_updated_at and not err.initial_load:
+            payload["last_updated_at"] = err.last_updated_at
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
     def _harness_helpers_get(self):
         import subprocess
         if not self._harness_helpers_local_ok():
@@ -1650,11 +2606,14 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
                                     extra_headers=_HARNESS_HELPERS_HEADERS)
         try:
             body = _harness_helpers_snapshot()
+        except _HelpersUnavailableError as err:
+            return self._send_bytes(503, self._helpers_error_body("harness helpers", err),
+                                    extra_headers=_HARNESS_HELPERS_HEADERS)
         except subprocess.TimeoutExpired:
-            return self._send_bytes(503, b'{"error":"harness helpers timeout"}',
+            return self._send_bytes(503, b'{"error":"harness helpers timeout","status":"error","retrying":true}',
                                     extra_headers=_HARNESS_HELPERS_HEADERS)
         except (OSError, ValueError, RuntimeError):
-            return self._send_bytes(503, b'{"error":"harness helpers unavailable"}',
+            return self._send_bytes(503, b'{"error":"harness helpers unavailable","status":"error","retrying":true}',
                                     extra_headers=_HARNESS_HELPERS_HEADERS)
         return self._send_bytes(200, body, extra_headers=_HARNESS_HELPERS_HEADERS)
 
@@ -1676,21 +2635,24 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
         try:
             line = _board_helpers_resolve_line(board_name)
         except subprocess.TimeoutExpired:
-            return self._send_bytes(503, b'{"error":"board line registry timeout"}',
+            return self._send_bytes(503, b'{"error":"board line registry timeout","status":"error","retrying":true}',
                                     extra_headers=_BOARD_HELPERS_HEADERS)
         except (OSError, ValueError, RuntimeError):
-            return self._send_bytes(503, b'{"error":"board line registry unavailable"}',
+            return self._send_bytes(503, b'{"error":"board line registry unavailable","status":"error","retrying":true}',
                                     extra_headers=_BOARD_HELPERS_HEADERS)
         if not line:
             return self._send_bytes(404, b'{"error":"unmapped board"}',
                                     extra_headers=_BOARD_HELPERS_HEADERS)
         try:
             body = _harness_helpers_snapshot(line=line, include_line=True, board_name=board_name)
+        except _HelpersUnavailableError as err:
+            return self._send_bytes(503, self._helpers_error_body("board helpers", err),
+                                    extra_headers=_BOARD_HELPERS_HEADERS)
         except subprocess.TimeoutExpired:
-            return self._send_bytes(503, b'{"error":"board helpers timeout"}',
+            return self._send_bytes(503, b'{"error":"board helpers timeout","status":"error","retrying":true}',
                                     extra_headers=_BOARD_HELPERS_HEADERS)
         except (OSError, ValueError, RuntimeError):
-            return self._send_bytes(503, b'{"error":"board helpers unavailable"}',
+            return self._send_bytes(503, b'{"error":"board helpers unavailable","status":"error","retrying":true}',
                                     extra_headers=_BOARD_HELPERS_HEADERS)
         return self._send_bytes(200, body, extra_headers=_BOARD_HELPERS_HEADERS)
 
@@ -1719,6 +2681,84 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
         self.end_headers()
         return True
 
+    @staticmethod
+    def _load_board_directory():
+        import importlib
+        try:
+            return importlib.import_module("board_directory")
+        except ImportError:
+            return None
+
+    def _line_directory_get(self):
+        import json, subprocess
+        from urllib.parse import parse_qs, urlsplit
+        if not self._harness_helpers_local_ok():
+            return self._send_bytes(
+                403,
+                b'{"error":"local same-origin request required"}',
+                extra_headers=_HARNESS_HELPERS_HEADERS,
+            )
+        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        if any(k != "refresh" for k in qs):
+            return self._send_bytes(
+                400,
+                b'{"error":"unsupported query parameter"}',
+                extra_headers=_HARNESS_HELPERS_HEADERS,
+            )
+        BD = self._load_board_directory()
+        if BD is None:
+            return self._send_bytes(
+                404,
+                b'{"error":"line directory not available"}',
+                extra_headers=_HARNESS_HELPERS_HEADERS,
+            )
+        try:
+            payload = BD.build_directory_payload(web_root=ROOT, use_cache=False, strict_sources=True)
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            return self._send_bytes(200, body, extra_headers=_HARNESS_HELPERS_HEADERS)
+        except (subprocess.TimeoutExpired, OSError, ValueError, RuntimeError):
+            return self._send_bytes(
+                503,
+                b'{"error":"line directory unavailable"}',
+                extra_headers=_HARNESS_HELPERS_HEADERS,
+            )
+
+    def _line_directory_html_get(self):
+        if not self._harness_helpers_local_ok():
+            return self._send_bytes(
+                403,
+                b"local same-origin request required",
+                "text/plain; charset=utf-8",
+                extra_headers=_HARNESS_HELPERS_HEADERS,
+            )
+        BD = self._load_board_directory()
+        if BD is None:
+            return self._send_bytes(
+                404,
+                b"line directory not available",
+                "text/plain; charset=utf-8",
+                extra_headers=_HARNESS_HELPERS_HEADERS,
+            )
+        try:
+            body = BD.render_html().encode("utf-8")
+            return self._send_bytes(
+                200,
+                body,
+                "text/html; charset=utf-8",
+                extra_headers=(
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("Cache-Control", "no-store"),
+                    ("Cross-Origin-Resource-Policy", "same-origin"),
+                ),
+            )
+        except Exception:
+            return self._send_bytes(
+                503,
+                b"directory unavailable",
+                "text/plain; charset=utf-8",
+                extra_headers=_HARNESS_HELPERS_HEADERS,
+            )
+
     def do_GET(self):
         if self._host_redirect():
             return
@@ -1729,6 +2769,19 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
             return self._harness_helpers_get()
         if self.path.split("?", 1)[0] == "/_board_helpers.json":
             return self._board_helpers_get()
+        path_only = self.path.split("?", 1)[0]
+        if path_only == "/_line_directory.json":
+            return self._line_directory_get()
+        if path_only == "/directory" or path_only.startswith("/directory/"):
+            if not self._harness_helpers_local_ok():
+                return self._send_bytes(
+                    403,
+                    b"local same-origin request required",
+                    "text/plain; charset=utf-8",
+                    extra_headers=_HARNESS_HELPERS_HEADERS,
+                )
+            if path_only in ("/directory", "/directory/", "/directory/index.html"):
+                return self._line_directory_html_get()
         if self.path.split("?", 1)[0] == "/_answers":
             return self._ans_get()
         if self.path.split("?", 1)[0] == "/_pane-handoff":
@@ -1869,6 +2922,9 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
         if self.path.split("?", 1)[0] == "/_board_helpers.json":
             return self._send_bytes(405, b'{"error":"method not allowed"}',
                                     extra_headers=_BOARD_HELPERS_HEADERS + (("Allow", "GET"),))
+        if self.path.split("?", 1)[0] == "/_line_directory.json":
+            return self._send_bytes(405, b'{"error":"method not allowed"}',
+                                    extra_headers=_HARNESS_HELPERS_HEADERS + (("Allow", "GET"),))
         if self.path.split("?", 1)[0] == "/_projection-issue":
             return self._projection_issue(json)
         if self.path.split("?", 1)[0] == "/_save-image":

@@ -1324,55 +1324,58 @@ function resolveTarget(query, snapshot = null, opts = {}) {
         near: [],
       };
     }
-    // 无论严格还是默认模式，先核对已确认交接证据：已确认交班时与目录保持一致，防止旧棒收尾刷新 lastActivityAt 导致路由反跳
-    const activePeers = lineSummary?.activeEngines
-      ? lineSummary.activeEngines.map((ae) => lineSessions.find((s) => s.sessionId === ae.sessionId) || ae)
-      : lineSessions;
-    const boardData = opts.boardData || snap._boardData || (opts.disableBoardHandoff ? null : lineCatalog.loadBoardBindings(opts));
-    let verifiedBoard = opts.verifiedBoard;
-    let boardStatus = 'unknown';
-    if (verifiedBoard === undefined && boardData && boardData.verifiedBoards && boardData.verifiedBoards.size > 0) {
-      const boundAll = (snap._dutyMap && snap._dutyMap.bound) || lineCatalog.bindBoardsForLines(snap, boardData, { lineOf, normalizeTitle, collectLineSessions });
-      const rec = boundAll.byLine.get(canonicalLine);
-      const bind = rec ? rec.boardBind : lineCatalog.bindBoardForLine(canonicalLine, lineSessions, boardData, { lineOf, normalizeTitle });
-      boardStatus = bind.boardStatus || 'unknown';
-      verifiedBoard = bind.boardStatus === 'verified' ? bind.board : null;
-    } else if (verifiedBoard) {
-      boardStatus = 'verified';
-    }
-    const pick = lineCatalog.pickIncumbentSession(canonicalLine, activePeers, {
-      confirmedPrimary: opts.confirmedPrimary,
-      boardData,
-      verifiedBoard: verifiedBoard || null,
-      extractVersion,
-      normalizeTitle,
-    });
-    if (pick.handoffConfirmed && pick.incumbent) {
-      return withAliasMeta({
-        ok: true,
-        target: buildResolvedEntry(pick.incumbent, lineSummary, lineSessions, 'dual-confirmed-primary'),
-        matchedBy: 'dual-confirmed-primary',
-        handoffReason: pick.reason,
-        ambiguous: false,
-        selfBlocked: false,
-      });
-    }
-    if (opts.strictDualActive || opts.holdPrimaryOnDualActive) {
-      return {
-        ok: false,
-        target: null,
-        errorCode: 'DUAL_ACTIVE_CONFLICT',
-        query: rawQuery,
-        line: canonicalLine,
-        handoffReason: pick.reason,
-        boardStatus,
+    const isDualActive = Boolean(lineSummary?.dualActive);
+    if (isDualActive) {
+      // 无论严格还是默认模式，先核对已确认交接证据：已确认交班时与目录保持一致，防止旧棒收尾刷新 lastActivityAt 导致路由反跳
+      const activePeers = lineSummary?.activeEngines
+        ? lineSummary.activeEngines.map((ae) => lineSessions.find((s) => s.sessionId === ae.sessionId) || ae)
+        : lineSessions;
+      const boardData = opts.boardData || snap._boardData || (opts.disableBoardHandoff ? null : lineCatalog.loadBoardBindings(opts));
+      let verifiedBoard = opts.verifiedBoard;
+      let boardStatus = 'unknown';
+      if (verifiedBoard === undefined && boardData && boardData.verifiedBoards && boardData.verifiedBoards.size > 0) {
+        const boundAll = (snap._dutyMap && snap._dutyMap.bound) || lineCatalog.bindBoardsForLines(snap, boardData, { lineOf, normalizeTitle, collectLineSessions });
+        const rec = boundAll.byLine.get(canonicalLine);
+        const bind = rec ? rec.boardBind : lineCatalog.bindBoardForLine(canonicalLine, lineSessions, boardData, { lineOf, normalizeTitle });
+        boardStatus = bind.boardStatus || 'unknown';
+        verifiedBoard = bind.boardStatus === 'verified' ? bind.board : null;
+      } else if (verifiedBoard) {
+        boardStatus = 'verified';
+      }
+      const pick = lineCatalog.pickIncumbentSession(canonicalLine, activePeers, {
+        confirmedPrimary: opts.confirmedPrimary,
+        boardData,
         verifiedBoard: verifiedBoard || null,
-        error: `⛔ 线「${canonicalLine}」当前双活且无明确交接证据(${pick.reason})，拒绝按低版本或最后活跃猜主；请用完整标题指定或确认交棒：${formatCandidateDesc(lineSessions)}`,
-        candidates: makeCandidates(lineSessions),
-        near: [],
-      };
+        extractVersion,
+        normalizeTitle,
+      });
+      if (pick.handoffConfirmed && pick.incumbent) {
+        return withAliasMeta({
+          ok: true,
+          target: buildResolvedEntry(pick.incumbent, lineSummary, lineSessions, 'dual-confirmed-primary'),
+          matchedBy: 'dual-confirmed-primary',
+          handoffReason: pick.reason,
+          ambiguous: false,
+          selfBlocked: false,
+        });
+      }
+      if (opts.strictDualActive || opts.holdPrimaryOnDualActive) {
+        return {
+          ok: false,
+          target: null,
+          errorCode: 'DUAL_ACTIVE_CONFLICT',
+          query: rawQuery,
+          line: canonicalLine,
+          handoffReason: pick.reason,
+          boardStatus,
+          verifiedBoard: verifiedBoard || null,
+          error: `⛔ 线「${canonicalLine}」当前双活且无明确交接证据(${pick.reason})，拒绝按低版本或最后活跃猜主；请用完整标题指定或确认交棒：${formatCandidateDesc(lineSessions)}`,
+          candidates: makeCandidates(lineSessions),
+          near: [],
+        };
+      }
     }
-    // 无明确交接证据时：第三方或明确机器自记发无版本双活线名保持原默认兼容行为（带双活告警），不更改真实派发
+    // 单引擎多副本或非严格模式：保持原默认快路径与兼容行为，不额外扫板
     const primary = (lineSummary && lineSessions.find((s) => s.sessionId === lineSummary.sessionId)) || lineSessions[0];
     return withAliasMeta({
       ok: true,

@@ -1094,8 +1094,10 @@
     if (!anchor) {
       anchor = document.getElementById(['zone-', '要你的'].join(''));
       document.querySelectorAll('.card').forEach(function (cd) {
-        if (inYours(cd) && !cd.closest('details')) anchor = cd;
+        if (inYours(cd) && !cd.closest('details') && !(typeof isPartialProgressCard === 'function' && isPartialProgressCard(cd))) anchor = cd;
       });
+      var ppSec = document.getElementById(['partial', 'prog'].join('-'));
+      if (ppSec && ppSec.parentNode && anchor && ppSec.parentNode === anchor.parentNode) anchor = ppSec;
     }
     var insertBeforeLed = null;
     var anc = anchor && anchor.parentElement;
@@ -1510,6 +1512,64 @@
         var rb = rt.closest ? rt.closest('#refresh-badge') : null;
         if (rb) rb.classList.remove('upd-pending');
       }
+      try {
+        var zyLive = document.getElementById(['zone-', '要你的'].join(''));
+        if (zyLive && zyLive.parentNode) {
+          var newPartials = Object.create(null);
+          Array.prototype.forEach.call(newDoc.querySelectorAll('article.card[data-ack]'), function (nc) {
+            var ack = nc.getAttribute('data-ack');
+            if (!ack) return;
+            if (isPartialProgressInDoc(nc)) newPartials[ack] = nc;
+          });
+          var curPartials = Object.create(null);
+          Array.prototype.forEach.call(document.querySelectorAll('article.card.partial-src-card[data-ack]'), function (cc) {
+            var ack = cc.getAttribute('data-ack');
+            if (!ack || cc.getAttribute('data-proj-from')) return;
+            curPartials[ack] = cc;
+            if (!newPartials[ack]) {
+              // 检查是否已升级为全量完成验收卡，若是则恢复为正式卡；否则已关闭直接移除
+              var upgraded = newDoc.querySelector('article.card[data-ack="' + ack.replace(/"/g, '') + '"]');
+              if (upgraded && !isPartialProgressInDoc(upgraded)) {
+                Array.prototype.slice.call(cc.attributes).forEach(function (a) {
+                  if (/^data-/.test(a.name) && !upgraded.hasAttribute(a.name)) cc.removeAttribute(a.name);
+                });
+                Array.prototype.slice.call(upgraded.attributes).forEach(function (a) {
+                  if (/^data-/.test(a.name)) cc.setAttribute(a.name, a.value);
+                });
+                var nb = upgraded.querySelector('.body'), cb = cc.querySelector('.body');
+                if (nb && cb) cb.innerHTML = nb.innerHTML;
+                cc.classList.remove('partial-src-card');
+                cc.removeAttribute('data-partial-moved');
+                if (!cc.hasAttribute('data-ans') && ansIsAuthorCard(cc)) {
+                  cc.setAttribute('data-ans', '1');
+                  try { ANS_CARDS.push(ansBuild(cc)); } catch (_) {}
+                }
+              } else {
+                cc.remove();
+              }
+            }
+          });
+          Object.keys(newPartials).forEach(function (ack) {
+            var nc = newPartials[ack], cc = curPartials[ack];
+            if (cc) {
+              Array.prototype.slice.call(cc.attributes).forEach(function (a) {
+                if (/^data-/.test(a.name) && a.name !== 'data-partial-moved' && !nc.hasAttribute(a.name)) cc.removeAttribute(a.name);
+              });
+              Array.prototype.slice.call(nc.attributes).forEach(function (a) {
+                if (/^data-/.test(a.name)) cc.setAttribute(a.name, a.value);
+              });
+              var nb = nc.querySelector('.body'), cb = cc.querySelector('.body');
+              if (nb && cb && cb.innerHTML !== nb.innerHTML) cb.innerHTML = nb.innerHTML;
+            } else if (!document.querySelector('article.card[data-ack="' + ack.replace(/"/g, '') + '"]')) {
+              var imported = document.importNode(nc, true);
+              zyLive.parentNode.insertBefore(imported, zyLive.nextSibling);
+              zoneOf.set(imported, '要你的');
+            }
+          });
+          orderYours();
+          ansZoneHead();
+        }
+      } catch (_) {}
       if (typeof paintFirstScreen === 'function') paintFirstScreen();
       if (typeof window.__formatNumberedLists === 'function') window.__formatNumberedLists(document);
       if (active && document.contains(active) && document.activeElement !== active) {
@@ -1806,12 +1866,359 @@
     return isNaN(t) ? null : t;
   }
   var YOURS_ORDER = [];
+  // ⭐ 1214 负责人(ask-3ad69bf6 19:02):「不是应该都是彻底完成了以后让我验收吗」「就类似中间的这个进度汇报给我一下」
+  //   只把真正的部分完成验收卡（data-accept=1 且 partial，排除问答/停做/小修/需动手）放到「要你的」附近独立无按钮进展区，不算待处理。
+  function isPartialProgressCard(cd) {
+    if (!cd || !cd.getAttribute) return false;
+    if (!inYours(cd) || isYoursPlaceholder(cd)) return false;
+    if (cd.parentNode && cd.parentNode.closest && cd.parentNode.closest('.card')) return false;
+    if (cd.getAttribute('data-accept') !== '1') return false;
+    if (cd.getAttribute('data-asked') === '1' || cd.getAttribute('data-drop') === '1' || cd.getAttribute('data-small')) return false;
+    if (cd.querySelector && cd.querySelector('.accept-todo')) return false;
+    var ds = (cd.getAttribute('data-done-state') || '').trim();
+    if (ds === 'partial') return true;
+    if (ds === 'done' || ds === 'na') return false;
+    if (cd.querySelector && cd.querySelector('.done-state.ds-partial')) return true;
+    return !!((cd.getAttribute('data-left') || '').trim());
+  }
+
+  function isPartialProgressInDoc(cd) {
+    if (!cd || !cd.getAttribute) return false;
+    if (cd.getAttribute('data-accept') !== '1') return false;
+    if (cd.getAttribute('data-asked') === '1' || cd.getAttribute('data-drop') === '1' || cd.getAttribute('data-small')) return false;
+    if (cd.querySelector && cd.querySelector('.accept-todo')) return false;
+    var ds = (cd.getAttribute('data-done-state') || '').trim();
+    if (ds === 'partial') return true;
+    if (ds === 'done' || ds === 'na') return false;
+    if (cd.querySelector && cd.querySelector('.done-state.ds-partial')) return true;
+    return !!((cd.getAttribute('data-left') || '').trim());
+  }
+
+  var PARTIAL_OPEN = new Set();
+
+  function ppFirstSentence(s) {
+    var t = String(s || '').replace(/\s+/g, ' ').trim();
+    if (!t) return '';
+    var m = /^(.{6,95}?[。！？!?])/.exec(t);
+    if (m) return m[1];
+    if (t.length > 96) {
+      var cut = t.lastIndexOf('；', 92);
+      if (cut < 12) cut = t.lastIndexOf(';', 92);
+      if (cut < 12) cut = t.lastIndexOf('，', 92);
+      return (cut >= 12 ? t.slice(0, cut) : t.slice(0, 90)) + '…';
+    }
+    return t;
+  }
+
+  function ppCleanQ(raw) {
+    return String(raw || '').replace(/\s+/g, ' ').trim()
+      .replace(/^部分完成\s*[·:：]\s*/, '')
+      .replace(/[，,。 ]*请验收[。！! ]*$/, '')
+      .trim();
+  }
+
+  function ppShortTime(since) {
+    var m = /(\d{2}-\d{2})[T ](\d{2}:\d{2})/.exec(String(since || ''));
+    return m ? (m[1] + ' ' + m[2]) : '';
+  }
+
+  function ppExtract(cd, idx) {
+    var ack = cd.getAttribute('data-ack') || '';
+    var since = cd.getAttribute('data-since') || '';
+    var sinceMs = stampMs(since);
+    var projFrom = cd.getAttribute('data-proj-from') || '';
+    var projPage = cd.getAttribute('data-proj-page') || '';
+    var rowIds = [];
+    var seenRows = Object.create(null);
+    function addRow(id) {
+      var v = String(id || '').replace(/^#?row-/, '').trim();
+      if (v && !seenRows[v]) { seenRows[v] = 1; rowIds.push(v); }
+    }
+    (cd.getAttribute('data-accept-rows') || '').split(/\s+/).forEach(addRow);
+    Array.prototype.forEach.call(cd.querySelectorAll('a[href^="#row-"]'), function (a) {
+      addRow(a.getAttribute('href').slice(5));
+    });
+    var primaryRowId = rowIds[0] || '';
+    var primaryRowEl = (!projPage && primaryRowId) ? document.getElementById('row-' + primaryRowId) : null;
+    var rawQ = (cd.querySelector('h2.q') ? cd.querySelector('h2.q').textContent : '').replace(/\s+/g, ' ').trim();
+    var cleanQ = ppCleanQ(rawQ);
+    var gotTitleEl = cd.querySelector('.accept-got-t');
+    var gotTitle = gotTitleEl ? (gotTitleEl.textContent || '').replace(/\s+/g, ' ').replace(/^[🔴🟡🟢⚪️\s]+/, '').trim() : '';
+    var gotVals = Array.prototype.map.call(cd.querySelectorAll('.accept-got-v'), function (el) {
+      return (el.textContent || '').replace(/\s+/g, ' ').trim();
+    }).filter(Boolean);
+    var rowName = primaryRowEl ? (primaryRowEl.getAttribute('data-name') || '').trim() : '';
+    var title = '', change = '';
+    if (rowName) {
+      title = rowName;
+      change = cleanQ || ppFirstSentence(gotVals[0] || '');
+    } else if (gotTitle && gotTitle.length <= 38 && cleanQ && cleanQ !== gotTitle) {
+      title = gotTitle;
+      change = cleanQ;
+    } else {
+      title = cleanQ || gotTitle || ack || '部分完成事项';
+      change = ppFirstSentence(gotVals[0] || '');
+    }
+    if (change === title) change = gotVals.length > 1 ? ppFirstSentence(gotVals[1]) : '';
+    var left = (cd.getAttribute('data-left') || '').replace(/\s+/g, ' ').trim();
+    if (!left) {
+      var dsEl = cd.querySelector('.done-state.ds-partial');
+      if (dsEl) left = (dsEl.textContent || '').replace(/\s+/g, ' ').trim().replace(/^没做完\s*(?:·\s*)?(?:还差\s*[:：]\s*)?/, '').trim();
+    }
+    if (!left) left = '待补齐后正式验收';
+    var keyPrefix = projPage ? (projPage + '#') : '';
+    var normTitle = title.replace(/[\s，,。：:·、()（）「」【】\-_]+/g, '').slice(0, 40);
+    var groupKey = primaryRowId ? (keyPrefix + 'row:' + primaryRowId) : (keyPrefix + 't:' + (normTitle || ack));
+    return {
+      cd: cd, idx: idx, ack: ack, since: since, sinceMs: sinceMs === null ? 0 : sinceMs,
+      projFrom: projFrom, projPage: projPage, rowIds: rowIds, primaryRowId: primaryRowId,
+      rawQ: rawQ, cleanQ: cleanQ, title: title, change: change, left: left, groupKey: groupKey
+    };
+  }
+
+  function ppCloneDetails(entry) {
+    var wrap = document.createElement('div');
+    wrap.classList.add('pp-entry');
+    var meta = document.createElement('div');
+    meta.classList.add('pp-entry-meta');
+    var parts = [];
+    var tm = ppShortTime(entry.since);
+    if (tm) parts.push(tm);
+    if (entry.projFrom) parts.push('来自 ' + entry.projFrom);
+    if (parts.length) {
+      var sp = document.createElement('span');
+      sp.classList.add('pp-time');
+      sp.textContent = parts.join(' · ');
+      meta.appendChild(sp);
+    }
+    if (entry.rawQ) {
+      var qEl = document.createElement('div');
+      qEl.classList.add('pp-entry-q');
+      qEl.textContent = entry.rawQ;
+      meta.appendChild(qEl);
+    }
+    wrap.appendChild(meta);
+
+    var selectors = ['.live-proof', '.accept-see', '.accept-how', '.accept-got', '.accept-entry', '.cimgs'];
+    selectors.forEach(function (sel) {
+      Array.prototype.forEach.call(entry.cd.querySelectorAll(sel), function (node) {
+        if (node.closest('.checks, .opts, .ans-box')) return;
+        var clone = node.cloneNode(true);
+        Array.prototype.forEach.call(clone.querySelectorAll('button, input, textarea, select, .opts, .ans-box'), function (ctrl) {
+          ctrl.remove();
+        });
+        Array.prototype.forEach.call(clone.querySelectorAll('a[href^="#row-"]'), function (a) {
+          var rid = a.getAttribute('href').slice(5);
+          if (entry.projPage) {
+            a.setAttribute('href', entry.projPage + '#row-' + rid);
+          } else {
+            a.addEventListener('click', function (ev) {
+              var tr = document.getElementById('row-' + rid);
+              if (tr && typeof jumpToRow === 'function') { ev.preventDefault(); jumpToRow(tr); }
+            });
+          }
+        });
+        wrap.appendChild(clone);
+      });
+    });
+
+    if (entry.rowIds.length) {
+      var links = document.createElement('div');
+      links.classList.add('pp-entry-links');
+      entry.rowIds.forEach(function (rid) {
+        var a = document.createElement('a');
+        a.classList.add('pp-jump');
+        if (entry.projPage) {
+          a.href = entry.projPage + '#row-' + rid;
+          a.textContent = '去原板看记录 →';
+        } else {
+          a.href = '#row-' + rid;
+          a.textContent = '看原记录 →';
+          a.addEventListener('click', function (ev) {
+            var tr = document.getElementById('row-' + rid);
+            if (tr && typeof jumpToRow === 'function') { ev.preventDefault(); jumpToRow(tr); }
+          });
+        }
+        links.appendChild(a);
+      });
+      wrap.appendChild(links);
+    }
+    return wrap;
+  }
+
+  function paintPartialProgress() { try {
+    var zy = document.getElementById(['zone-', '要你的'].join(''));
+    if (!zy || !zy.parentNode) return;
+    var oldSec = document.getElementById(['partial', 'prog'].join('-'));
+    if (oldSec) {
+      Array.prototype.forEach.call(oldSec.querySelectorAll('details.pp-item'), function (det) {
+        var k = det.getAttribute('data-pp-key');
+        if (!k) return;
+        if (det.open) PARTIAL_OPEN.add(k); else PARTIAL_OPEN.delete(k);
+      });
+    }
+
+    var partials = [];
+    var idx = 0;
+    document.querySelectorAll('.card').forEach(function (cd) {
+      if (isPartialProgressCard(cd)) {
+        cd.classList.add('partial-src-card');
+        cd.setAttribute('data-partial-moved', '1');
+        partials.push(ppExtract(cd, idx++));
+      } else if (cd.classList.contains('partial-src-card')) {
+        cd.classList.remove('partial-src-card');
+        cd.removeAttribute('data-partial-moved');
+      }
+    });
+
+    if (!partials.length) {
+      if (oldSec) oldSec.remove();
+      return;
+    }
+
+    var groupsMap = new Map();
+    var groups = [];
+    partials.forEach(function (it) {
+      var g = groupsMap.get(it.groupKey);
+      if (!g) {
+        g = { key: it.groupKey, entries: [] };
+        groupsMap.set(it.groupKey, g);
+        groups.push(g);
+      }
+      g.entries.push(it);
+    });
+    groups.forEach(function (g) {
+      g.entries.sort(function (a, b) { return (b.sinceMs - a.sinceMs) || (b.idx - a.idx); });
+      g.latest = g.entries[0];
+    });
+    groups.sort(function (a, b) { return (b.latest.sinceMs - a.latest.sinceMs) || (b.latest.idx - a.latest.idx); });
+
+    var sec = document.createElement('section');
+    sec.id = ['partial', 'prog'].join('-');
+    sec.classList.add('partial-prog');
+    sec.setAttribute('aria-label', '部分完成进展（不算待处理）');
+
+    var head = document.createElement('div');
+    head.classList.add('pp-head');
+    var hTitle = document.createElement('strong');
+    hTitle.classList.add('pp-title');
+    hTitle.textContent = '部分完成进展';
+    var hCount = document.createElement('span');
+    hCount.classList.add('pp-count');
+    hCount.textContent = groups.length + ' 件' + (partials.length > groups.length ? ' · 合并 ' + partials.length + ' 条' : '');
+    var hSub = document.createElement('span');
+    hSub.classList.add('pp-sub');
+    hSub.textContent = '不算待处理 · 全部交完并有证据后再请验收';
+    head.appendChild(hTitle);
+    head.appendChild(hCount);
+    head.appendChild(hSub);
+    sec.appendChild(head);
+
+    var list = document.createElement('div');
+    list.classList.add('pp-list');
+    groups.forEach(function (g) {
+      var it = g.latest;
+      var det = document.createElement('details');
+      det.classList.add('pp-item');
+      det.setAttribute('data-pp-key', g.key);
+      if (PARTIAL_OPEN.has(g.key)) det.open = true;
+      det.addEventListener('toggle', function () {
+        if (det.open) PARTIAL_OPEN.add(g.key); else PARTIAL_OPEN.delete(g.key);
+      });
+
+      var sum = document.createElement('summary');
+      sum.classList.add('pp-sum');
+
+      var top = document.createElement('div');
+      top.classList.add('pp-row-top');
+      var nm = document.createElement('span');
+      nm.classList.add('pp-name');
+      nm.textContent = it.title;
+      top.appendChild(nm);
+
+      if (g.entries.length > 1) {
+        var mb = document.createElement('span');
+        mb.classList.add('pp-badge');
+        mb.textContent = '合并 ' + g.entries.length + ' 条';
+        top.appendChild(mb);
+      }
+      if (it.projFrom) {
+        var pb = document.createElement('span');
+        pb.classList.add('pp-badge');
+        pb.textContent = '来自 ' + it.projFrom;
+        top.appendChild(pb);
+      }
+      var tm = ppShortTime(it.since);
+      if (tm) {
+        var ts = document.createElement('span');
+        ts.classList.add('pp-time');
+        ts.textContent = tm;
+        top.appendChild(ts);
+      }
+      sum.appendChild(top);
+
+      if (it.change) {
+        var ch = document.createElement('div');
+        ch.classList.add('pp-change');
+        ch.textContent = it.change;
+        sum.appendChild(ch);
+      }
+
+      var lf = document.createElement('div');
+      lf.classList.add('pp-left');
+      var lTag = document.createElement('span');
+      lTag.classList.add('pp-left-tag');
+      lTag.textContent = '还差';
+      var lTxt = document.createElement('span');
+      lTxt.classList.add('pp-left-txt');
+      lTxt.textContent = it.left;
+      lf.appendChild(lTag);
+      lf.appendChild(lTxt);
+      sum.appendChild(lf);
+
+      det.appendChild(sum);
+
+      var detail = document.createElement('div');
+      detail.classList.add('pp-detail');
+      g.entries.forEach(function (entry) {
+        detail.appendChild(ppCloneDetails(entry));
+      });
+      det.appendChild(detail);
+      list.appendChild(det);
+    });
+    sec.appendChild(list);
+
+    if (oldSec) oldSec.remove();
+
+    // 插入位置：紧跟「要你的」最后一个可见真卡或可见空态之后，位于 passed-sum / rselfclose / fsx-ledger 之前
+    var anchor = zy;
+    var parent = zy.parentNode;
+    var kids = Array.prototype.slice.call(parent.children);
+    var seenZy = false;
+    for (var i = 0; i < kids.length; i++) {
+      var el = kids[i];
+      if (el === zy) { seenZy = true; continue; }
+      if (!seenZy) continue;
+      if (el.classList.contains('passed-sum') || el.classList.contains('rselfclose') || el.classList.contains('fsx-ledger') || el.classList.contains('zone')) break;
+      if (el.classList.contains('acc-grp')) { anchor = el; continue; }
+      if (el.classList.contains('card') && inYours(el) && !el.classList.contains('partial-src-card')) {
+        if (el.style.display !== 'none') anchor = el;
+        continue;
+      }
+      if (el.classList.contains('empty') && inYours(el) && el.style.display !== 'none') {
+        anchor = el;
+        continue;
+      }
+    }
+    parent.insertBefore(sec, anchor.nextSibling);
+  } catch (e) { try { console.warn('paintPartialProgress', e); } catch (_) {} } }
+
   function orderYours() {
     var cards = [];
     document.querySelectorAll('.card').forEach(function (cd) {
       if ((zoneOf.get(cd) || '').indexOf('要你的') < 0) return;
       if (cd.parentNode && cd.parentNode.closest && cd.parentNode.closest('.card')) return;   // 卡里套的卡不算
-      if (isYoursPlaceholder(cd)) return;
+      if (isYoursPlaceholder(cd) || (typeof isPartialProgressCard === 'function' && isPartialProgressCard(cd))) return;
       cards.push(cd);
     });
     var key = cards.map(function (cd, i) {
@@ -2431,7 +2838,7 @@
   function ansIsAuthorCard(cd) {
     var id = cd.getAttribute('data-ack') || '';
     if (!id || !inYours(cd)) return false;                        // 没编号的卡记不了(答案按 data-ack 存);卡里套的卡不算
-    if (ANS_MACHINE.test(id) || isYoursPlaceholder(cd)) return false;
+    if (ANS_MACHINE.test(id) || isYoursPlaceholder(cd) || (typeof isPartialProgressCard === 'function' && isPartialProgressCard(cd))) return false;
     var machine = false;
     cd.querySelectorAll('.chips .chip').forEach(function (c) { if (/机器生成/.test(c.textContent || '')) machine = true; });
     return !machine;
@@ -2632,7 +3039,7 @@
   function yoursHeadCount() {
     var real = 0, done = 0;
     document.querySelectorAll('.card').forEach(function (cd) {
-      if (!inYours(cd) || isYoursPlaceholder(cd)) return;
+      if (!inYours(cd) || isYoursPlaceholder(cd) || (typeof isPartialProgressCard === 'function' && isPartialProgressCard(cd))) return;
       real++; if (cd.classList.contains('ans-done')) done++;
     });
     return { real: real, done: done };
@@ -2716,6 +3123,7 @@
       }
       zt.hidden = /卡标题|圆片|拍板\s*\+\s*动手|此刻没有/.test(zt.textContent || '');
     }
+    try { paintPartialProgress(); } catch (e) {}
     var zn = zy.querySelector('.n');
     if (!zn) return;
     zn.hidden = c.real === c.done && !c.done;
@@ -2763,7 +3171,9 @@
     live.slice().reverse().forEach(function (x) { var p = document.createElement('p'); p.textContent = x.name; box.appendChild(p); });
     // 放在本区最底下:紧跟本区最后一张卡;没卡就跟在区头后面(kit 会把台账、排队区挪到这一区后面,不能按「走到下一个区头」找)
     var anchor = document.getElementById(['zone-', '要你的'].join('')) || live[live.length - 1].el;
-    document.querySelectorAll('.card').forEach(function (cd) { if (inYours(cd) && !cd.closest('details')) anchor = cd; });
+    document.querySelectorAll('.card').forEach(function (cd) { if (inYours(cd) && !cd.closest('details') && !(typeof isPartialProgressCard === 'function' && isPartialProgressCard(cd))) anchor = cd; });
+    var ppSec = document.getElementById(['partial', 'prog'].join('-'));
+    if (ppSec && ppSec.parentNode && anchor && ppSec.parentNode === anchor.parentNode) anchor = ppSec;
     anchor.parentNode.insertBefore(box, anchor.nextSibling);
     setTimeout(paintRecentPasses, Math.max(1000, ttl - (now - live[0].at)));
   }
@@ -3933,6 +4343,7 @@
         try { vzAsks(); } catch (e) {}
         try { vzDropDates(); } catch (e) {}
         built.forEach(function (cd) {
+          if (typeof isPartialProgressCard === 'function' && isPartialProgressCard(cd)) return;
           cd.setAttribute('data-ans', '1');
           var rec = ansBuild(cd); rec.page = ent.file; ANS_CARDS.push(rec); PROJ_IDS[rec.id] = ent.file;
         });
@@ -6389,6 +6800,7 @@
   paneHandoffCheck();
   setInterval(paneHandoffCheck, 60000);
   paintPeers(); setInterval(paintPeers, 60000);
+  paintPartialProgress();
   paintRecentPasses();
   if (HTTP) {
     loadWakeHealth();

@@ -3692,3 +3692,182 @@ test('readable1214 #cbea r1214-3ce6 迁移结论直显、自动刷新保输入�
   assert.equal(await ta.inputValue(), '未提交草稿-不要丢');
   assert.deepEqual(errors, []);
 });
+
+
+test('partial-progress 1214 混合板：部分完成进独立无按钮进展区、同事合并、计数准确、真卡交互与刷新保草稿', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), ago = min => now - min * 60e3;
+  const row = (ack, { st = 'doing', name = '', title, why = '' }) =>
+    `<div class="crow" id="row-${ack}" data-status="${st}" data-ack="${ack}" data-eta="${md(now)}" data-created="${stamp(ago(60))}" data-fp0="${stamp(ago(60))}"
+    data-upd="${stamp(ago(5))}" data-txt-at="${stamp(ago(5))}" ${name ? `data-name="${name}"` : ''}><span class="mk"></span><span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
+
+  const makePage = (gen, p1Done = false, p2Left = '今晚首跑结果待核') => {
+    const rows = [
+      row('r1214-p1', { name: '日志自动上报', title: 'Gemini 失败自动上报', why: '现状:已接通一半。' }),
+      row('r1214-p2', { name: '次日对账防误报', title: '次日对账不误报旧链接', why: '现状:香港已上线，等今晚跑完。' }),
+      row('r1214-doing-only', { name: '普通进行中事项', title: '普通进行中的后台任务', why: '现状:正常推进中，不应塞进部分进展区。' }),
+    ];
+    const p1Card = p1Done
+      ? `<article class="card" data-ack="ask-pp-1b" data-since="${stamp(ago(2))}" data-accept="1" data-done-state="done"><div class="body"><div class="top"><span class="done-state ds-done">做完了</span><h2 class="q">日志自动上报全部跑通并有线上证据，请验收</h2></div><div class="accept-got"><div class="accept-got-i"><a class="accept-got-t" href="#row-r1214-p1">日志自动上报</a><span class="accept-got-a">→</span><span class="accept-got-v">线上已完整验证一次真实上报。</span></div></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt pick"><b>通过</b></div><div class="opt"><b>不通过</b></div></div></span></div></div></div></article>`
+      : `<article class="card" data-ack="ask-pp-1a" data-since="${stamp(ago(40))}" data-accept="1" data-done-state="partial" data-left="旧尾巴待补"><div class="body"><div class="top"><span class="done-state ds-partial">没做完 · 还差：旧尾巴待补</span><h2 class="q">部分完成 · 日志自动上报第一阶段已接通</h2></div><div class="accept-got"><div class="accept-got-i"><a class="accept-got-t" href="#row-r1214-p1">日志自动上报</a><span class="accept-got-a">→</span><span class="accept-got-v">第一阶段脚本已上线。</span></div></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt pick"><b>通过</b></div><div class="opt"><b>不通过</b></div></div></span></div></div></div></article>
+         <article class="card" data-ack="ask-pp-1b" data-since="${stamp(ago(10))}" data-accept="1" data-done-state="partial" data-left="还差线上首次失败样本核验"><div class="body"><div class="top"><span class="done-state ds-partial">没做完 · 还差：还差线上首次失败样本核验</span><h2 class="q">部分完成 · 日志自动上报已覆盖 5 类失败并推送样本</h2></div><small class="live-proof">线上读回 · 5 条样本已入库</small><div class="accept-see"><b>去哪看:</b><span class="accept-see-v">AI Harness 收件箱</span></div><div class="accept-got"><div class="accept-got-i"><a class="accept-got-t" href="#row-r1214-p1">日志自动上报</a><span class="accept-got-a">→</span><span class="accept-got-v">5 类失败已全部接通自动上报。</span></div></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt pick"><b>通过</b></div><div class="opt"><b>不通过</b></div></div></span></div></div></div></article>`;
+    const p2Card = `<article class="card" data-ack="ask-pp-2" data-since="${stamp(ago(15))}" data-accept="1" data-done-state="partial" data-left="${p2Left}"><div class="body"><div class="top"><span class="done-state ds-partial">没做完 · 还差：${p2Left}</span><h2 class="q">部分完成 · 汰换次日对账新代码已装到香港，请验收</h2></div><div class="accept-got"><div class="accept-got-i"><a class="accept-got-t" href="#row-r1214-p2">次日对账防误报</a><span class="accept-got-a">→</span><span class="accept-got-v">香港已装新版，等今晚 20:40 跑完对账。</span></div></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt pick"><b>通过</b></div><div class="opt"><b>不通过</b></div></div></span></div></div></div></article>`;
+    const realAccept = `<article class="card" data-ack="ask-real-acc" data-since="${stamp(ago(8))}" data-accept="1" data-done-state="done"><div class="body"><div class="top"><span class="done-state ds-done">做完了</span><h2 class="q">完整交付的功能已上线并自测，请验收</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt pick"><b>通过</b></div><div class="opt"><b>不通过</b></div></div></span></div></div></div></article>`;
+    const decisionCard = `<article class="card" data-ack="ask-real-dec" data-since="${stamp(ago(6))}"><div class="body"><div class="top"><h2 class="q">新方案走哪条路线？</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt" data-val="A"><b>走方案 A</b></div><div class="opt" data-val="B"><b>走方案 B</b></div></div></span></div></div></div></article>`;
+    const qaCard = `<article class="card" data-ack="ask-real-qa" data-since="${stamp(ago(5))}" data-accept="1" data-asked="1" data-done-state="partial" data-left="待确认"><div class="body"><div class="top"><span class="done-state ds-partial">没做完 · 还差：待确认</span><h2 class="q">回答你问的接口延迟原因</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt"><b>知道了</b></div><div class="opt"><b>继续查</b></div></div></span></div></div></div></article>`;
+    const todoCard = `<article class="card" data-ack="ask-real-todo" data-since="${stamp(ago(4))}" data-accept="1" data-done-state="partial" data-left="要你授权"><div class="body"><div class="top"><span class="done-state ds-partial">没做完 · 还差：要你授权</span><h2 class="q">权限申请已准备好，请你点一下授权</h2><div class="accept-todo">需要你登录后台点确认</div></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt"><b>已授权</b></div><div class="opt"><b>先不开</b></div></div></span></div></div></div></article>`;
+    const cards = [p1Card, p2Card, realAccept, decisionCard, qaCard, todoCard].join('\n');
+    return shell(cards, rows, now).replace(/data-gen="[^"]+"/, `data-gen="${gen}"`);
+  };
+
+  let htmlVer = 1;
+  const v1 = makePage('pp-v1', false, '今晚首跑结果待核');
+  const v2 = makePage('pp-v2', false, '明早对账单待核');
+  const v3 = makePage('pp-v3', true, '明早对账单待核');
+
+  const answerPosts = [];
+  const savedAnswers = {};
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+
+  await page.route('**/*', r => {
+    const u = new URL(r.request().url());
+    if (u.pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (u.pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (u.pathname === '/b.html') {
+      const body = htmlVer === 1 ? v1 : (htmlVer === 2 ? v2 : v3);
+      return r.fulfill({ contentType: 'text/html; charset=utf-8', body });
+    }
+    if (u.pathname === '/_answers') return r.fulfill({ json: { answers: savedAnswers } });
+    if (u.pathname === '/_answer') {
+      const data = JSON.parse(r.request().postData() || '{}');
+      answerPosts.push(data);
+      if (data.id) {
+        if (data.clear) delete savedAnswers[data.id];
+        else savedAnswers[data.id] = { choice: data.choice || '', note: data.note || '', ts: data.ts || new Date().toISOString(), ...(data.sub ? { sub: data.sub } : {}) };
+      }
+      return r.fulfill({ json: { ok: true, answers: savedAnswers } });
+    }
+    return r.fulfill({ json: {} });
+  });
+
+  await page.goto('https://pp1214.test/b.html');
+  await page.locator('#partial-prog').waitFor({ state: 'visible' });
+
+  // ① 计数正确：只算 4 张真待处理卡（全量验收 + 决策 + 问答 + 需动手），不算 3 张部分完成验收卡
+  const snap1 = await page.evaluate(() => ({
+    zoneN: document.querySelector('#zone-要你的 .n')?.textContent || '',
+    ppVisible: !document.querySelector('#partial-prog')?.closest('details'),
+    ppCount: document.querySelector('#partial-prog .pp-count')?.textContent || '',
+    ppItems: Array.from(document.querySelectorAll('#partial-prog details.pp-item')).map(d => ({
+      key: d.getAttribute('data-pp-key'),
+      name: d.querySelector('.pp-name')?.textContent || '',
+      badge: d.querySelector('.pp-badge')?.textContent || '',
+      change: d.querySelector('.pp-change')?.textContent || '',
+      left: d.querySelector('.pp-left-txt')?.textContent || '',
+      entries: d.querySelectorAll('.pp-entry').length,
+    })),
+    ppControls: document.querySelectorAll('#partial-prog button, #partial-prog input, #partial-prog textarea, #partial-prog .opt').length,
+    visibleCards: Array.from(document.querySelectorAll('article.card')).filter(c => getComputedStyle(c).display !== 'none' && !c.closest('#fsx-ledger')).map(c => c.getAttribute('data-ack')),
+    hasOrdinaryDoingInPP: /普通进行中/.test(document.querySelector('#partial-prog')?.textContent || ''),
+  }));
+  assert.match(snap1.zoneN, /4/, `区头应只数 4 张真待处理卡: ${snap1.zoneN}`);
+  assert.equal(snap1.ppVisible, true, '部分完成进展区独立可见、不藏在折叠里');
+  assert.equal(snap1.ppControls, 0, '部分完成进展区严格无按钮/输入框');
+  assert.equal(snap1.hasOrdinaryDoingInPP, false, '普通进行中事项不塞进部分完成进展区');
+  assert.equal(snap1.ppItems.length, 2, `同 row 的 2 张应合并，共 2 件: ${JSON.stringify(snap1.ppItems)}`);
+  const p1Item = snap1.ppItems.find(x => x.key === 'row:r1214-p1');
+  assert.ok(p1Item, '存在 r1214-p1 合并项');
+  assert.equal(p1Item.name, '日志自动上报');
+  assert.equal(p1Item.badge, '合并 2 条');
+  assert.equal(p1Item.entries, 2, '展开里保留 2 条完整原记录');
+  assert.match(p1Item.left, /还差线上首次失败样本核验/, '展示最新一条还差什么');
+  assert.deepEqual(snap1.visibleCards.sort(), ['ask-real-acc', 'ask-real-dec', 'ask-real-qa', 'ask-real-todo'].sort());
+
+  // ② 点开部分完成进展看完整原说明 + 跳原记录；绝不触发 /_answer
+  await page.locator('#partial-prog details.pp-item[data-pp-key="row:r1214-p1"] > summary').click();
+  const detailText = await page.locator('#partial-prog details.pp-item[data-pp-key="row:r1214-p1"] .pp-detail').textContent();
+  assert.match(detailText || '', /AI Harness 收件箱/, '点开可见完整原说明');
+  assert.match(detailText || '', /第一阶段脚本已上线/, '点开可见合并的较早记录');
+  assert.equal(answerPosts.length, 0, '点开阅读绝不发通过/已读结案请求');
+  await page.locator('#partial-prog details.pp-item[data-pp-key="row:r1214-p1"] a.pp-jump').first().click();
+  const ledgerOpen = await page.evaluate(() => !!document.querySelector('#fsx-ledger')?.open);
+  assert.equal(ledgerOpen, true, '点原记录链接会展开台账定位原行');
+
+  // ③ 真正验收卡打回与撤回恢复正常
+  const accCard = page.locator('article.card[data-ack="ask-real-acc"]');
+  await accCard.locator('.opt', { hasText: '不通过' }).click();
+  await page.waitForFunction(() => /3/.test(document.querySelector('#zone-要你的 .n')?.textContent || ''));
+  await accCard.locator('button', { hasText: '撤回' }).click();
+  await page.waitForFunction(() => /4/.test(document.querySelector('#zone-要你的 .n')?.textContent || ''));
+
+  // ④ 在决策卡输入草稿并保持焦点，触发原位刷新：草稿不丢、展开态不合、部分完成文案更新
+  const decTa = page.locator('article.card[data-ack="ask-real-dec"] textarea').first();
+  await decTa.fill('我的决策补充-刷新不能丢');
+  await decTa.focus();
+  htmlVer = 2;
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForFunction(() => /明早对账单待核/.test(document.querySelector('#partial-prog')?.textContent || ''));
+  const afterRefresh = await page.evaluate(() => ({
+    val: document.querySelector('article.card[data-ack="ask-real-dec"] textarea')?.value,
+    focused: document.activeElement === document.querySelector('article.card[data-ack="ask-real-dec"] textarea'),
+    p1Open: !!document.querySelector('#partial-prog details.pp-item[data-pp-key="row:r1214-p1"]')?.open,
+  }));
+  assert.equal(afterRefresh.val, '我的决策补充-刷新不能丢', '刷新保留旧输入');
+  assert.equal(afterRefresh.focused, true, '刷新保留焦点');
+  assert.equal(afterRefresh.p1Open, true, '刷新保留部分完成已展开项');
+
+  // ⑤ 全部交完升级为 done 后，自动进入「要你的」给验收并计数 +1（4 -> 5）
+  htmlVer = 3;
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForFunction(() => /5/.test(document.querySelector('#zone-要你的 .n')?.textContent || ''));
+  assert.equal(await page.locator('#partial-prog details.pp-item').count(), 1, '已升级为 done 的项移出部分进展区');
+  assert.equal(await page.locator('article.card[data-ack="ask-pp-1b"]').isVisible(), true, '升级为 done 后进入要你的给验收');
+  assert.deepEqual(errors, []);
+});
+
+test('partial-progress 1214 只有部分完成时：0 待处理仍清晰可读，1280/971/460 无溢出', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), ago = min => now - min * 60e3;
+  const rows = [
+    `<div class="crow" id="row-r1214-only" data-status="doing" data-ack="r1214-only" data-eta="${md(now)}" data-created="${stamp(ago(30))}" data-fp0="${stamp(ago(30))}" data-upd="${stamp(ago(5))}" data-txt-at="${stamp(ago(5))}" data-name="智枢全岗位巡检"><span class="mk"></span><span class="txt"><b>照着这页把智枢所有功能按岗位走一遍</b><span class="why">现状:先走完第一批。</span></span></div>`
+  ];
+  const cards = `<article class="card" data-ack="ask-only-pp" data-since="${stamp(ago(10))}" data-accept="1" data-done-state="partial" data-left="这次换版和第二批换版还没上，那20条要换上后才能测"><div class="body"><div class="top"><span class="done-state ds-partial">没做完 · 还差：这次换版和第二批换版还没上，那20条要换上后才能测</span><h2 class="q">部分完成 · 照着这页把智枢所有功能按岗位走一遍</h2></div><div class="accept-got"><div class="accept-got-i"><a class="accept-got-t" href="#row-r1214-only">智枢全岗位巡检</a><span class="accept-got-a">→</span><span class="accept-got-v">第一批 30 条已走完，第二批待换版。</span></div></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt pick"><b>通过</b></div><div class="opt"><b>不通过</b></div></div></span></div></div></div></article>`;
+  const html = shell(cards, rows, now);
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  for (const vp of [{ width: 1280, height: 800 }, { width: 971, height: 970 }, { width: 460, height: 800 }]) {
+    const page = await browser.newPage({ viewport: vp });
+    await page.route('**/*', r => {
+      const { pathname } = new URL(r.request().url());
+      if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+      if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+      if (pathname === '/b.html') return r.fulfill({ contentType: 'text/html; charset=utf-8', body: html });
+      return r.fulfill({ json: {} });
+    });
+    await page.goto('https://pponly.test/b.html');
+    await page.locator('#partial-prog').waitFor({ state: 'visible' });
+    const st = await page.evaluate(() => {
+      const pp = document.querySelector('#partial-prog');
+      const r = pp.getBoundingClientRect();
+      return {
+        emptyVisible: Array.from(document.querySelectorAll('div.empty')).some(e => getComputedStyle(e).display !== 'none'),
+        zoneNHidden: !!document.querySelector('#zone-要你的 .n')?.hidden,
+        ppText: pp.textContent || '',
+        ppRect: { l: r.left, r: r.right, w: r.width, h: r.height },
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    assert.equal(st.emptyVisible, true, `${vp.width}: 0待处理时显示空态`);
+    assert.equal(st.zoneNHidden, true, `${vp.width}: 0待处理时区头数字隐藏`);
+    assert.match(st.ppText, /智枢全岗位巡检/, `${vp.width}: 0待处理时部分完成进展仍清晰可读`);
+    assert.ok(st.ppRect.r <= vp.width + 2 && st.overflow <= 2, `${vp.width}: 无水平溢出 ${JSON.stringify(st)}`);
+    await page.close();
+  }
+});

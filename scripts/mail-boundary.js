@@ -326,8 +326,10 @@ function detectBoundaryEngine(input = {}, opts = {}) {
     } catch (_) {}
   }
 
-  if (codexEnvSid && !claudeEnvSid) return 'codex';
-  if (claudeEnvSid && !codexEnvSid) return 'claude';
+  if (!sid) {
+    if (codexEnvSid && !claudeEnvSid) return 'codex';
+    if (claudeEnvSid && !codexEnvSid) return 'claude';
+  }
 
   const tp = String(input?.transcript_path || input?.transcriptPath || '');
   if (tp.includes('/.claude/') || tp.includes('\\.claude\\')) return 'claude';
@@ -413,7 +415,7 @@ function isSafeToolBoundary(input) {
   if (!input || typeof input !== 'object') return { safe: false, reason: 'empty-input' };
   if (input.agent_id || input.is_subagent) return { safe: false, reason: 'subagent' };
   const eventName = String(input.hook_event_name || '');
-  if (eventName !== 'PostToolBatch' && eventName !== 'PostToolUse') {
+  if (eventName !== 'PostToolBatch' && eventName !== 'PostToolUse' && eventName !== 'PreToolUse') {
     return { safe: false, reason: 'unsupported-event' };
   }
   if (
@@ -939,12 +941,12 @@ function verifyEntryProcessed(subEntry, ctx = {}) {
       }
     } catch (_) {}
   }
-  // 经由安全工具步骤边界（PostToolUse / PostToolBatch）已确认吐出 stdout 并写齐 deliveryBatchId
+  // 经由安全工具步骤边界（PostToolUse / PreToolUse / PostToolBatch）已确认吐出 stdout 并写齐 deliveryBatchId
   if (
     m.deliveredAt &&
     m.deliveryState === 'delivered' &&
     m.deliveryBatchId &&
-    (m.deliveredVia === 'PostToolUse' || m.deliveredVia === 'PostToolBatch')
+    (m.deliveredVia === 'PostToolUse' || m.deliveredVia === 'PreToolUse' || m.deliveredVia === 'PostToolBatch')
   ) {
     return { processed: true, evidence: `boundary-delivered:${m.deliveredVia}:${m.deliveryBatchId}` };
   }
@@ -1484,10 +1486,11 @@ function enqueueTier2Busy({
   return withTargetLock(key, () => {
     const state = loadBoundaryState({ env, statePath });
     const entry = ensureTargetEntry(state, line, eng, sessionId);
-    let targetMsg = msg;
+    let targetMsg = null;
     const box = withBoxLock(line, () => {
       const latestBox = readBox(line);
-      targetMsg = latestBox.find((x) => x && x.id === msg.id) || msg;
+      targetMsg = (msg && msg.id) ? (latestBox.find((x) => x && x.id === msg.id) || null) : null;
+      if (!targetMsg) return null;
       // 若消息已被并发读走或作废，绝不删 readAt 复活已读消息
       if (!targetMsg.readAt && !targetMsg.withdrawnAt) {
         // 送达与入队严格分开：绝不提前写 readAt
@@ -1503,6 +1506,9 @@ function enqueueTier2Busy({
       }
       return latestBox;
     }, { env, statePath });
+    if (!box || !targetMsg) {
+      return { ok: false, err: '信箱中未找到原信，拒绝入队与武装保底' };
+    }
 
     if (!entry.pendingMsgIds.includes(targetMsg.id)) {
       entry.pendingMsgIds.push(targetMsg.id);
@@ -1700,7 +1706,7 @@ function deliverAtBoundary({
   return withTargetLock(key, () => {
     const state = loadBoundaryState({ env, statePath, inboxDir });
     const entry = state.targets[key] || ensureTargetEntry(state, line, eng, sessionId);
-    const box = readBox(line);
+    const box = withBoxLock(line, () => readBox(line), { env, statePath, inboxDir });
     const pending = collectPendingTier2(box, entry, key, sessionId);
 
     if (!pending.length) {
@@ -1776,7 +1782,7 @@ function deliverAtBoundary({
       const latestBox = readBox(line);
       let dirty = false;
       for (const m of latestBox) {
-        if (!m || !seenIds.has(m.id)) continue;
+        if (!m || m.withdrawnAt || !seenIds.has(m.id)) continue;
         if (!m.readAt) m.readAt = t;
         m.deliveredAt = m.deliveredAt || t;
         m.deliveryState = 'delivered';
@@ -1890,7 +1896,7 @@ function acknowledgeDelivered({
     const state = loadBoundaryState({ env, statePath, inboxDir });
     const entry = state.targets[key];
     if (!entry) return { cleaned: false };
-    const box = readBox(line);
+    const box = withBoxLock(line, () => readBox(line), { env, statePath, inboxDir });
     const pending = collectPendingTier2(box, entry, key, sessionId);
     const pendingIdSet = new Set(pending.map((m) => m.id));
     entry.pendingMsgIds = entry.pendingMsgIds.filter((id) => pendingIdSet.has(id));
@@ -2009,7 +2015,7 @@ function flushFallbackWakes({
       const entry = state.targets[key];
       if (!entry) return null;
       const { line, engine, sessionId } = entry;
-      const box = readBox(line);
+      const box = withBoxLock(line, () => readBox(line), { env, statePath, inboxDir });
       const pending = collectPendingTier2(box, entry, key, sessionId);
       if (!pending.length) {
         const hadArmed = Boolean(entry.fallbackWake?.armed || entry.pendingMsgIds.length || entry.pendingReceipts.length);
@@ -2076,7 +2082,7 @@ function flushFallbackWakes({
           const latestBox = readBox(line);
           let dirty = false;
           for (const m of latestBox) {
-            if (!m || !seenIds.has(m.id)) continue;
+            if (!m || m.withdrawnAt || !seenIds.has(m.id)) continue;
             if (!m.readAt) m.readAt = t;
             m.deliveredAt = m.deliveredAt || t;
             m.deliveryState = 'delivered';
