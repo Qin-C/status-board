@@ -12,12 +12,14 @@
  *    （含 #6b3c 类）合并成一批注入 additionalContext，当前轮可读、不等整轮结束、不另启模型轮次。
  * 4. 无合适边界时保底一次待处理唤醒：每个 targetKey 最多保留 1 条待处理保底唤醒；
  *    Codex 侧仅操作自身带 [target:<engine>:<sid>] 标记或登记 ID 的条目，绝不碰人工输入条目；
- *    若中途边界已送达，自动清理过时的保底唤醒与 rw.pending，避免已读再投和重复排多条。
+ *    机器提醒残留自动消除严格要求：全部子条目逐个关联确切已处理证据（不可只凭 readAt），
+ *    人工/未知/半批/更新过/别线程绝不碰，先写仅机器备份再逐条原子核对后删除，无安全接口降级只读。
  * 5. 三档不主动醒也不触发中途边界注入；急件可插队置顶；超饥饿阈值（默认 20m）自动提权防长期饥饿。
  */
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const cp = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 
 const MINUTE_MS = 60e3; // 依据: 标准时间单位 1 分钟 = 60000ms
@@ -37,6 +39,8 @@ const LOCK_WAIT_MS = 5000;
 const LOCK_STALE_MS = 15000;
 // 依据: 持锁退避步长 15ms，在 5s 预算内兼顾低 CPU 占用与低并发延迟。
 const LOCK_SLEEP_MS = 15;
+// 依据: Codex 队列 RPC 超时上限 2s，子进程总超时 3.5s，避免拖慢工具边界钩子。
+const DEFAULT_CODEX_QUEUE_RPC_TIMEOUT_MS = 2000;
 
 const UNSAFE_TOOL_NAMES = new Set([
   'AskUserQuestion',
@@ -54,6 +58,20 @@ const RECEIPT_TAG = /^回执(?:[ \t]*#[0-9a-f]{4})*$/i;
 const RECEIPT_HEAD = /【回执(?:[ \t]*#[0-9a-f]{4}\b[^】\r\n]*)?】/i;
 const URGENT_TAG = /^急(?:#[0-9a-f]{4})?$/i;
 const URGENT_TEXT_HEAD = /^\s*【急(?:[^】\r\n]*)】/;
+
+// 严格机器提醒头正则：仅匹配本系统标准机器提醒，人工输入与未知/直投条目一律归为非机器并立即脱敏。
+const REMINDER_RECEIPT_WAKE_RE = /^【回执到了】发给\s+([^:：\n]+)[:：]/;
+const REMINDER_INBOX_BUNDLE_RE = /^【信箱投递】发给\s+([^(\n:：]+)\(共\s*(\d+)\s*封[^)]*\)[:：]/;
+const REMINDER_INBOX_SINGLE_RE = /^【信箱投递】发给\s+([^(\n:：]+)[:：]/;
+const REMINDER_INBOX_DUE_RE = /^【信箱到点】发给\s+([^:：\n]+)[:：]/;
+const REMINDER_INBOX_FALLBACK_RE = /^【(?:信箱待读|信箱指路)】发给\s+([^:：\n\[]+)/;
+const TARGET_MARKER_RE = /\[target:([^:\]\s]+):([^\]\s]+)\]/g;
+const SECRET_PATTERNS = [
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+  /\bBearer\s+[A-Za-z0-9._-]{16,}\b/i,
+  /\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password)\s*[:=]\s*['"]?[A-Za-z0-9._-]{12,}/i,
+];
 
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 function sleepSync(ms) {
@@ -89,6 +107,33 @@ function normalizeEngine(engine) {
   return String(engine || 'claude').trim().toLowerCase() === 'codex' ? 'codex' : 'claude';
 }
 
+function lineOf(title) {
+  let line = String(title || '').trim();
+  const closers = [];
+  const pairs = { '(': ')', '（': '）' };
+  while (line) {
+    const version = /v[0-9]+(?:\.[0-9]+)*$/i.exec(line);
+    if (version) {
+      line = line.slice(0, version.index).trimEnd();
+      continue;
+    }
+    const end = line.at(-1);
+    if (end !== ')' && end !== '）') break;
+    let i = line.length;
+    do {
+      const ch = line[--i];
+      if (ch === ')' || ch === '）') closers.push(ch);
+      else if (pairs[ch]) {
+        if (pairs[ch] !== closers.at(-1)) break;
+        closers.pop();
+      }
+    } while (i > 0 && closers.length);
+    if (closers.length) break;
+    line = line.slice(0, i).trimEnd();
+  }
+  return line;
+}
+
 function targetKey(line, engine, sessionId) {
   const l = String(line || '').trim();
   const s = String(sessionId || '').trim();
@@ -96,8 +141,26 @@ function targetKey(line, engine, sessionId) {
   return `${l}::${normalizeEngine(engine)}:${s}`;
 }
 
+function sha256(str) {
+  return createHash('sha256').update(String(str || ''), 'utf8').digest('hex');
+}
+
 function keyHash(key) {
-  return createHash('sha256').update(String(key || '')).digest('hex').slice(0, 16);
+  return sha256(key).slice(0, 16);
+}
+
+function containsPotentialCredential(text) {
+  const s = String(text || '');
+  return SECRET_PATTERNS.some((re) => re.test(s));
+}
+
+function resolveInboxDir(opts = {}) {
+  const env = opts.env || process.env;
+  if (opts.inboxDir) return opts.inboxDir;
+  if (opts.statePath) return path.dirname(opts.statePath);
+  if (env.INBOX_DIR) return env.INBOX_DIR;
+  if (env.INBOX_BOUNDARY_STATE) return path.dirname(env.INBOX_BOUNDARY_STATE);
+  return path.join(os.homedir(), '.status-board', 'inbox');
 }
 
 function resolveStatePath(opts = {}) {
@@ -111,6 +174,13 @@ function resolveStatePath(opts = {}) {
 function resolveLockRoot(opts = {}) {
   const statePath = resolveStatePath(opts);
   return path.join(path.dirname(statePath), '.mail-boundary-locks');
+}
+
+function resolveBackupDir(opts = {}) {
+  const env = opts.env || process.env;
+  if (opts.backupDir) return opts.backupDir;
+  if (env.INBOX_BOUNDARY_BACKUP_DIR) return env.INBOX_BOUNDARY_BACKUP_DIR;
+  return path.join(resolveInboxDir(opts), '.mail-boundary-backups');
 }
 
 function writeAtomic(file, content) {
@@ -134,10 +204,21 @@ function isPidAlive(pid) {
   }
 }
 
+const heldLocks = new Map();
+
 function withTargetLock(key, fn, opts = {}) {
   const lockRoot = resolveLockRoot(opts);
   fs.mkdirSync(lockRoot, { recursive: true, mode: 0o700 });
   const lockDir = path.join(lockRoot, `${keyHash(key)}.lock`);
+  const held = heldLocks.get(lockDir) || 0;
+  if (held > 0) {
+    heldLocks.set(lockDir, held + 1);
+    try {
+      return fn();
+    } finally {
+      heldLocks.set(lockDir, held);
+    }
+  }
   const ownerFile = path.join(lockDir, 'owner.json');
   const deadline = Date.now() + (opts.lockWaitMs || LOCK_WAIT_MS);
   let acquired = false;
@@ -177,11 +258,83 @@ function withTargetLock(key, fn, opts = {}) {
     }
   }
 
+  heldLocks.set(lockDir, 1);
   try {
     return fn();
   } finally {
+    heldLocks.delete(lockDir);
     try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch (_) {}
   }
+}
+
+function withBoxLock(line, fn, opts = {}) {
+  const canonical = lineOf(line) || String(line || '').trim();
+  if (!canonical) return fn();
+  return withTargetLock(`box::${canonical}`, fn, opts);
+}
+
+/**
+ * 两端（Claude / Codex）统一的边界钩子引擎判别：
+ * - 绝不因 hook_event_name === 'PostToolUse' 硬编码判成 codex（Claude Code 同样发 PostToolUse）；
+ * - 保留 PostToolBatch -> claude；
+ * - 优先使用显式声明、payload 专有字段、会话 ID 与环境变量精确比对、注册表 snap、
+ *   以及 .mail-boundary-state.json 已登记 target 的 engine。
+ */
+function detectBoundaryEngine(input = {}, opts = {}) {
+  const env = opts.env || process.env;
+  if (env.INBOX_BOUNDARY_ENGINE) return normalizeEngine(env.INBOX_BOUNDARY_ENGINE);
+  if (input && input.engine) return normalizeEngine(input.engine);
+  const ev = String(input?.hook_event_name || '');
+  if (ev === 'PostToolBatch') return 'claude';
+  if (input?.thread_id || input?.threadId) return 'codex';
+
+  const sid = String(
+    opts.sessionId
+    || input?.session_id
+    || input?.sessionId
+    || ''
+  ).trim();
+
+  const codexEnvSid = String(env.CODEX_THREAD_ID || '').trim();
+  const claudeEnvSid = String(env.CLAUDE_CODE_SESSION_ID || '').trim();
+  if (sid) {
+    if (codexEnvSid && sid === codexEnvSid && sid !== claudeEnvSid) return 'codex';
+    if (claudeEnvSid && sid === claudeEnvSid && sid !== codexEnvSid) return 'claude';
+  }
+
+  const snap = opts.snap;
+  if (sid && snap && typeof snap === 'object') {
+    const lineHit = (Array.isArray(snap.lines) ? snap.lines : []).find((x) => x && x.sessionId === sid && x.engine);
+    if (lineHit) return normalizeEngine(lineHit.engine);
+    const rawHit = (Array.isArray(snap.allRaw) ? snap.allRaw : []).find((x) => x && x.sessionId === sid && x.engine);
+    if (rawHit) return normalizeEngine(rawHit.engine);
+  }
+
+  if (sid) {
+    try {
+      const state = loadBoundaryState({ env, statePath: opts.statePath, inboxDir: opts.inboxDir });
+      const hits = Object.values(state?.targets || {}).filter((e) => e && e.sessionId === sid && e.engine);
+      if (hits.length) {
+        const engines = [...new Set(hits.map((e) => normalizeEngine(e.engine)))];
+        if (engines.length === 1) return engines[0];
+        if (opts.line) {
+          const canon = lineOf(opts.line);
+          const lineMatch = hits.find((e) => lineOf(e.line) === canon);
+          if (lineMatch) return normalizeEngine(lineMatch.engine);
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (codexEnvSid && !claudeEnvSid) return 'codex';
+  if (claudeEnvSid && !codexEnvSid) return 'claude';
+
+  const tp = String(input?.transcript_path || input?.transcriptPath || '');
+  if (tp.includes('/.claude/') || tp.includes('\\.claude\\')) return 'claude';
+  if (tp.includes('/.codex/') || tp.includes('\\.codex\\')) return 'codex';
+
+  if (ev === 'PostToolUse' || ev === 'PreToolUse') return 'codex';
+  return 'claude';
 }
 
 function loadBoundaryState(opts = {}) {
@@ -230,6 +383,8 @@ function ensureTargetEntry(state, line, engine, sessionId) {
         engine: normalizeEngine(engine),
         attempts: 0,
         lastErr: null,
+        msgIds: [],
+        textSha256: null,
       },
       lastBoundaryDeliverAt: 0,
       updatedAt: 0,
@@ -239,8 +394,18 @@ function ensureTargetEntry(state, line, engine, sessionId) {
   if (!Array.isArray(entry.pendingMsgIds)) entry.pendingMsgIds = [];
   if (!Array.isArray(entry.pendingReceipts)) entry.pendingReceipts = [];
   if (!entry.fallbackWake || typeof entry.fallbackWake !== 'object') {
-    entry.fallbackWake = { armed: false, armedAt: 0, queueItemId: null, engine: normalizeEngine(engine), attempts: 0, lastErr: null };
+    entry.fallbackWake = {
+      armed: false,
+      armedAt: 0,
+      queueItemId: null,
+      engine: normalizeEngine(engine),
+      attempts: 0,
+      lastErr: null,
+      msgIds: [],
+      textSha256: null,
+    };
   }
+  if (!Array.isArray(entry.fallbackWake.msgIds)) entry.fallbackWake.msgIds = [];
   return entry;
 }
 
@@ -293,6 +458,27 @@ function isReceiptMsg(m) {
 
 function isAskMsg(m) {
   return Boolean(m && (m.ask || ASK_TAG.test(String(m.tag || ''))));
+}
+
+function extractHashCodes(text) {
+  return [...new Set([...String(text || '').matchAll(/#([0-9a-f]{4})\b/gi)].map((m) => m[1].toLowerCase()))];
+}
+
+function extractReceiptCodes(m) {
+  if (!m) return [];
+  const tag = String(m.tag || '');
+  const text = String(m.text || '');
+  const codes = new Set();
+  if (RECEIPT_TAG.test(tag)) {
+    for (const c of extractHashCodes(tag)) codes.add(c);
+  }
+  for (const [mark] of text.matchAll(new RegExp(RECEIPT_HEAD.source, 'gi'))) {
+    for (const c of extractHashCodes(mark)) codes.add(c);
+  }
+  for (const [, id] of text.matchAll(/#([0-9a-f]{4})[ \t]*(?:同一件|一起)/gi)) {
+    codes.add(id.toLowerCase());
+  }
+  return [...codes];
 }
 
 function stamp(ms) {
@@ -376,7 +562,7 @@ function isOwnFallbackQueueItem(item, line, engine, sessionId, trackedQueueItemI
     // 若条目显式带 [target:...] 且不属于当前 sessionId，严守换棒隔离绝不误认
     if (/\[target:[^\]]+\]/.test(txt)) return false;
   }
-  const escapedLine = String(line).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedLine = escapeRegExp(line);
   return new RegExp(`^【(?:信箱投递|信箱指路|信箱待读)】发给 ${escapedLine}(?:[:：]|\\(共\\s*\\d+\\s*封|\\s*\\[)`).test(txt);
 }
 
@@ -386,6 +572,789 @@ function buildFallbackWakeText({ line, engine, sessionId, pendingCount, receiptC
   if (urgentCount > 0) parts.push(`含 ${urgentCount} 条急件`);
   if (receiptCodes.length > 0) parts.push(`含回执 ${receiptCodes.map((c) => `#${c}`).join(' ')}`);
   return `${prefix}: ${parts.join('，')}。若当前轮工具边界已读完请直接忽略；否则请按本轮信箱钩子或 node ~/.claude/scripts/inbox.js read "${line}" 处理。`;
+}
+
+/**
+ * 严格分类单条 Codex 队列项：
+ * - 非纯文本、人工输入、未知格式或含疑似凭据一律立即丢弃正文返回脱敏对象（绝不落盘/不打印/不删）。
+ * - 显式 [target:<eng>:<sid>] 或收件线不匹配当前目标线程 ⇒ 标记 other-thread，绝不碰。
+ */
+function classifyCodexMachineReminder(item, { line, engine = 'codex', sessionId = '' } = {}) {
+  const id = String(item?.id || '');
+  const inputs = Array.isArray(item?.input) ? item.input : [];
+  if (!id || !inputs.length || inputs.some((x) => !x || x.type !== 'text' || typeof x.text !== 'string')) {
+    return { id, isMachine: false, belongsToTarget: false, kind: 'non-machine', redacted: true, keepReason: 'human-or-unknown' };
+  }
+  const txt = codexItemText(item);
+  if (!txt) {
+    return { id, isMachine: false, belongsToTarget: false, kind: 'non-machine', redacted: true, keepReason: 'human-or-unknown' };
+  }
+  if (containsPotentialCredential(txt)) {
+    return { id, isMachine: false, belongsToTarget: false, kind: 'credential-redacted', redacted: true, keepReason: 'credential-risk' };
+  }
+
+  let kind = null;
+  let targetLine = '';
+  let declaredCount = null;
+  let m;
+  if ((m = REMINDER_RECEIPT_WAKE_RE.exec(txt))) {
+    kind = 'receipt-wake';
+    targetLine = m[1].trim();
+  } else if ((m = REMINDER_INBOX_BUNDLE_RE.exec(txt))) {
+    kind = 'inbox-bundle';
+    targetLine = m[1].trim();
+    declaredCount = Number(m[2]);
+  } else if ((m = REMINDER_INBOX_SINGLE_RE.exec(txt))) {
+    kind = 'inbox-single';
+    targetLine = m[1].trim();
+    declaredCount = 1;
+  } else if ((m = REMINDER_INBOX_DUE_RE.exec(txt))) {
+    kind = 'inbox-due';
+    targetLine = m[1].trim();
+  } else if ((m = REMINDER_INBOX_FALLBACK_RE.exec(txt))) {
+    kind = 'inbox-fallback';
+    targetLine = m[1].trim();
+    const cm = /忙时有\s*(\d+)\s*条/.exec(txt);
+    if (cm) declaredCount = Number(cm[1]);
+  } else {
+    return { id, isMachine: false, belongsToTarget: false, kind: 'human-or-unknown', redacted: true, keepReason: 'human-or-unknown' };
+  }
+
+  const normalizedEng = normalizeEngine(engine);
+  let belongsToTarget = Boolean(line && targetLine === line);
+  let keepReason = belongsToTarget ? null : 'other-thread';
+
+  if (belongsToTarget && sessionId) {
+    const markerRe = new RegExp(TARGET_MARKER_RE.source, 'g');
+    let mm;
+    while ((mm = markerRe.exec(txt)) !== null) {
+      const mEng = normalizeEngine(mm[1]);
+      const mSid = String(mm[2] || '').trim();
+      if (mEng !== normalizedEng || mSid !== sessionId) {
+        belongsToTarget = false;
+        keepReason = 'other-thread';
+        break;
+      }
+    }
+  }
+
+  return {
+    id,
+    isMachine: true,
+    belongsToTarget,
+    kind,
+    targetLine,
+    declaredCount,
+    redacted: false,
+    keepReason,
+    textSha256: sha256(txt),
+    exactText: txt,
+  };
+}
+
+function parseInboxBlockHeader(block) {
+  const firstLine = String(block || '').split('\n')[0] || '';
+  const m = /^-\s*\[([^\]]+)\]\s+(\d{2}-\d{2}\s+\d{2}:\d{2})\s+来自\s+([^:(（\n]+?)(?:\([^)]*\))?[:：](.*)$/.exec(firstLine);
+  if (m) {
+    return {
+      tag: m[1].trim(),
+      sentStamp: m[2].trim(),
+      from: m[3].trim(),
+      bodyHead: m[4].trim(),
+      raw: block,
+    };
+  }
+  const tagOnly = /^-\s*\[([^\]]+)\]/.exec(firstLine);
+  return {
+    tag: tagOnly ? tagOnly[1].trim() : '',
+    sentStamp: '',
+    from: '',
+    bodyHead: '',
+    raw: block,
+  };
+}
+
+function matchInboxBlockToMessage(parsedBlock, box, queueItemId) {
+  const tag = parsedBlock.tag;
+  const askMatch = ASK_TAG.exec(tag);
+  if (askMatch) {
+    const code = askMatch[1].toLowerCase();
+    const candidates = box.filter((m) => m && String(m.ask || '').toLowerCase() === code);
+    if (!candidates.length) return null;
+    const bySlot = candidates.filter((m) => m.codexQueueItemId === queueItemId);
+    if (bySlot.length) return bySlot[bySlot.length - 1];
+    if (parsedBlock.sentStamp) {
+      const byStamp = candidates.filter((m) => stamp(m.at) === parsedBlock.sentStamp);
+      if (byStamp.length) return byStamp[byStamp.length - 1];
+    }
+    return candidates[candidates.length - 1];
+  }
+
+  if (RECEIPT_TAG.test(tag)) {
+    const codes = extractHashCodes(tag);
+    const candidates = box.filter((m) => {
+      if (!m || !isReceiptMsg(m)) return false;
+      if (codes.length) {
+        const mCodes = extractReceiptCodes(m);
+        return codes.every((c) => mCodes.includes(c));
+      }
+      return true;
+    });
+    if (!candidates.length) return null;
+    const bySlot = candidates.filter((m) => m.codexQueueItemId === queueItemId);
+    if (bySlot.length) return bySlot[bySlot.length - 1];
+    if (parsedBlock.sentStamp || parsedBlock.from) {
+      const narrowed = candidates.filter((m) =>
+        (!parsedBlock.sentStamp || stamp(m.at) === parsedBlock.sentStamp) &&
+        (!parsedBlock.from || m.from === parsedBlock.from || lineOf(m.from) === lineOf(parsedBlock.from))
+      );
+      if (narrowed.length) return narrowed[narrowed.length - 1];
+    }
+    return candidates[candidates.length - 1];
+  }
+
+  // 知会 / 急 等普通信件
+  const candidates = box.filter((m) => {
+    if (!m) return false;
+    if (tag && String(m.tag || '') !== tag) return false;
+    if (parsedBlock.from && m.from !== parsedBlock.from && lineOf(m.from) !== lineOf(parsedBlock.from)) return false;
+    if (parsedBlock.sentStamp && stamp(m.at) !== parsedBlock.sentStamp) return false;
+    if (parsedBlock.bodyHead) {
+      const head = parsedBlock.bodyHead.replace(/…$/, '');
+      if (head && !String(m.text || '').trim().startsWith(head.slice(0, 24))) return false;
+    }
+    return true;
+  });
+  if (!candidates.length) return null;
+  const bySlot = candidates.filter((m) => m.codexQueueItemId === queueItemId);
+  return (bySlot.length ? bySlot : candidates)[(bySlot.length ? bySlot : candidates).length - 1];
+}
+
+/**
+ * 将单条机器提醒拆解并逐个关联到信箱记录；只要有任何未知/未关联/被外部更新的子项即返回 ok:false。
+ */
+function linkReminderEntries(classified, { line, box, entry } = {}) {
+  const safeBox = Array.isArray(box) ? box : [];
+  const txt = classified.exactText || '';
+  const linked = [];
+  const seenMsgIds = new Set();
+  const addLinked = (subKind, code, msg) => {
+    if (!msg || !msg.id) return;
+    if (seenMsgIds.has(msg.id)) return;
+    seenMsgIds.add(msg.id);
+    linked.push({ kind: subKind, code: code || msg.ask || extractReceiptCodes(msg)[0] || null, msg });
+  };
+
+  if (classified.kind === 'receipt-wake') {
+    const firstLine = txt.split('\n')[0] || '';
+    const afterHead = firstLine.replace(REMINDER_RECEIPT_WAKE_RE, '');
+    const wakePart = afterHead.split('到了')[0] || afterHead;
+    const codes = extractHashCodes(wakePart);
+    if (!codes.length) {
+      return { ok: false, keepReason: 'unknown-entries', entries: [], codes: [] };
+    }
+    for (const code of codes) {
+      const matches = safeBox.filter((m) => m && isReceiptMsg(m) && extractReceiptCodes(m).includes(code));
+      if (!matches.length) {
+        return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes };
+      }
+      // 若同号存在任一未读回执，绝不消除
+      const unreadMatch = matches.find((m) => !m.readAt && !m.withdrawnAt);
+      if (unreadMatch) {
+        return { ok: false, keepReason: 'unread-entry', detail: `#${code}`, entries: linked, codes };
+      }
+      addLinked('receipt', code, matches[matches.length - 1]);
+    }
+    return { ok: true, entries: linked, codes };
+  }
+
+  if (classified.kind === 'inbox-fallback') {
+    const fw = entry?.fallbackWake;
+    if (fw && fw.queueItemId === classified.id && fw.textSha256 && fw.textSha256 !== classified.textSha256) {
+      return { ok: false, keepReason: 'updated-since-armed', entries: [], codes: extractHashCodes(txt) };
+    }
+    const codes = extractHashCodes(txt);
+    const byId = new Map(safeBox.filter((m) => m && m.id).map((m) => [m.id, m]));
+    if (fw && fw.queueItemId === classified.id && Array.isArray(fw.msgIds)) {
+      for (const id of fw.msgIds) {
+        const m = byId.get(id);
+        if (!m) {
+          return { ok: false, keepReason: 'unlinked-entry', detail: id, entries: linked, codes };
+        }
+        addLinked(isAskMsg(m) ? 'ask' : isReceiptMsg(m) ? 'receipt' : 'notice', null, m);
+      }
+    }
+    for (const m of safeBox) {
+      if (m && m.codexQueueItemId === classified.id) {
+        addLinked(isAskMsg(m) ? 'ask' : isReceiptMsg(m) ? 'receipt' : 'notice', null, m);
+      }
+    }
+    for (const code of codes) {
+      const matched = safeBox.filter((m) =>
+        m && (String(m.ask || '').toLowerCase() === code || (isReceiptMsg(m) && extractReceiptCodes(m).includes(code)))
+      );
+      if (!matched.length) {
+        return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes };
+      }
+      addLinked(isAskMsg(matched[matched.length - 1]) ? 'ask' : 'receipt', code, matched[matched.length - 1]);
+    }
+    if (!linked.length) {
+      return { ok: false, keepReason: 'unlinked-entries', entries: [], codes };
+    }
+    if (Number.isFinite(classified.declaredCount) && classified.declaredCount > 0 && linked.length < classified.declaredCount) {
+      return { ok: false, keepReason: 'unlinked-entries', detail: `${linked.length}/${classified.declaredCount}`, entries: linked, codes };
+    }
+    return { ok: true, entries: linked, codes };
+  }
+
+  // inbox-bundle / inbox-single / inbox-due
+  const bodyLines = txt.split('\n').slice(1);
+  const blocks = [];
+  const trailingLines = [];
+  for (const ln of bodyLines) {
+    if (/^-\s*\[/.test(ln)) {
+      blocks.push(ln);
+    } else if (REMINDER_INBOX_FALLBACK_RE.test(ln.trim())) {
+      trailingLines.push(ln.trim());
+    } else if (blocks.length > 0 && trailingLines.length === 0) {
+      blocks[blocks.length - 1] += `\n${ln}`;
+    } else if (ln.trim()) {
+      trailingLines.push(ln.trim());
+    }
+  }
+
+  const recognizedPointers = [];
+  for (const tl of trailingLines) {
+    const pm = REMINDER_INBOX_FALLBACK_RE.exec(tl);
+    if (!pm || pm[1].trim() !== line) {
+      return { ok: false, keepReason: 'unknown-entries', entries: [], codes: extractHashCodes(txt) };
+    }
+    recognizedPointers.push(tl);
+  }
+
+  if (!blocks.length) {
+    return { ok: false, keepReason: 'unknown-entries', entries: [], codes: extractHashCodes(txt) };
+  }
+  if (classified.kind === 'inbox-bundle' && Number.isFinite(classified.declaredCount) && classified.declaredCount > 0) {
+    if (blocks.length + recognizedPointers.length < classified.declaredCount) {
+      return { ok: false, keepReason: 'unparseable-bundle', entries: [], codes: extractHashCodes(txt) };
+    }
+  }
+
+  const allCodes = new Set();
+  for (const block of blocks) {
+    const parsed = parseInboxBlockHeader(block);
+    const matched = matchInboxBlockToMessage(parsed, safeBox, classified.id);
+    if (!matched) {
+      return { ok: false, keepReason: 'unlinked-entry', detail: parsed.tag || 'block', entries: linked, codes: [...allCodes] };
+    }
+    const subKind = isAskMsg(matched) ? 'ask' : isReceiptMsg(matched) ? 'receipt' : 'notice';
+    const subCode = matched.ask || extractReceiptCodes(matched)[0] || null;
+    if (subCode) allCodes.add(subCode);
+    addLinked(subKind, subCode, matched);
+  }
+
+  // 合并进来的所有 codexQueueItemId 引用记录也必须全部关联并核验，杜绝半批误删
+  for (const m of safeBox) {
+    if (m && m.codexQueueItemId === classified.id) {
+      const subKind = isAskMsg(m) ? 'ask' : isReceiptMsg(m) ? 'receipt' : 'notice';
+      const subCode = m.ask || extractReceiptCodes(m)[0] || null;
+      if (subCode) allCodes.add(subCode);
+      addLinked(subKind, subCode, m);
+    }
+  }
+
+  for (const ptr of recognizedPointers) {
+    for (const code of extractHashCodes(ptr)) {
+      allCodes.add(code);
+      const matched = safeBox.filter((m) =>
+        m && (String(m.ask || '').toLowerCase() === code || (isReceiptMsg(m) && extractReceiptCodes(m).includes(code)))
+      );
+      if (!matched.length) {
+        return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes: [...allCodes] };
+      }
+      addLinked(isAskMsg(matched[matched.length - 1]) ? 'ask' : 'receipt', code, matched[matched.length - 1]);
+    }
+  }
+
+  return { ok: true, entries: linked, codes: [...allCodes] };
+}
+
+function readJsonlReadOnly(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const out = [];
+    for (const row of raw.split('\n')) {
+      if (!row.trim()) continue;
+      try { out.push(JSON.parse(row)); } catch (_) {}
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+function hasBoardSelfCloseEvidence(boardsDir, code) {
+  if (!boardsDir || !code) return null;
+  try {
+    if (!fs.existsSync(boardsDir)) return null;
+    const files = fs.readdirSync(boardsDir).filter((f) => f.endsWith('.html') && !f.startsWith('_'));
+    const needle = `#${String(code).toLowerCase()}`;
+    for (const f of files) {
+      let html;
+      try { html = fs.readFileSync(path.join(boardsDir, f), 'utf8'); } catch (_) { continue; }
+      const lower = html.toLowerCase();
+      let pos = lower.indexOf(needle);
+      while (pos >= 0) {
+        const slice = html.slice(Math.max(0, pos - 200), pos + 400);
+        if (slice.includes('自收:')) return `board-self-closed:${f}:#${code}`;
+        pos = lower.indexOf(needle, pos + needle.length);
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+/**
+ * 核验单条子项是否具备「确切已处理证据」（严格禁止只凭 readAt 判定已处理）。
+ */
+function verifyEntryProcessed(subEntry, ctx = {}) {
+  const m = subEntry?.msg;
+  if (!m) return { processed: false, reason: 'unlinked-entry' };
+  if (m.withdrawnAt) {
+    return { processed: true, evidence: `withdrawn:${m.id}` };
+  }
+  if (!m.readAt && !m.deliveredAt) {
+    return { processed: false, reason: 'unread-entry' };
+  }
+  if (m.processedAt || m.handledAt || m.resolvedAt) {
+    return { processed: true, evidence: `explicit-processed:${m.id}` };
+  }
+  if (typeof ctx.evidenceChecker === 'function') {
+    try {
+      const custom = ctx.evidenceChecker(m, subEntry, ctx);
+      if (custom && custom.processed) {
+        return { processed: true, evidence: String(custom.evidence || `custom-evidence:${m.id}`) };
+      }
+    } catch (_) {}
+  }
+  // 经由安全工具步骤边界（PostToolUse / PostToolBatch）已确认吐出 stdout 并写齐 deliveryBatchId
+  if (
+    m.deliveredAt &&
+    m.deliveryState === 'delivered' &&
+    m.deliveryBatchId &&
+    (m.deliveredVia === 'PostToolUse' || m.deliveredVia === 'PostToolBatch')
+  ) {
+    return { processed: true, evidence: `boundary-delivered:${m.deliveredVia}:${m.deliveryBatchId}` };
+  }
+
+  const line = ctx.line || '';
+  const senderLine = lineOf(m.from);
+  const readSibling = typeof ctx.readSiblingBox === 'function' ? ctx.readSiblingBox : () => [];
+
+  // 派活【要你做#xxxx】：必须有收件线回发给发件线的同号回执作为双向闭环证据
+  if (isAskMsg(m)) {
+    const code = String(m.ask || subEntry.code || '').toLowerCase();
+    if (code && senderLine) {
+      const senderBox = readSibling(senderLine);
+      const rcpt = senderBox.find((r) =>
+        r &&
+        lineOf(r.from) === line &&
+        Number(r.at || 0) >= Number(m.at || 0) &&
+        isReceiptMsg(r) &&
+        extractReceiptCodes(r).includes(code)
+      );
+      if (rcpt) {
+        return { processed: true, evidence: `receipt-sent:${senderLine}.jsonl:${rcpt.id || code}` };
+      }
+    }
+    return { processed: false, reason: 'read-only-no-processed-evidence' };
+  }
+
+  // 回执【回执#xxxx】：必须有后续处置动作（向发件线发出的含同号确认/后续派活）或板面自收证据
+  if (isReceiptMsg(m)) {
+    const codes = subEntry.code ? [String(subEntry.code).toLowerCase()] : extractReceiptCodes(m);
+    if (codes.length && senderLine) {
+      const senderBox = readSibling(senderLine);
+      for (const code of codes) {
+        const re = new RegExp(`#${code}(?![0-9a-f])`, 'i');
+        const followup = senderBox.find((r) =>
+          r &&
+          lineOf(r.from) === line &&
+          Number(r.at || 0) >= Number(m.at || 0) &&
+          (re.test(String(r.text || '')) || re.test(String(r.tag || '')))
+        );
+        if (followup) {
+          return { processed: true, evidence: `followup:${senderLine}.jsonl:${followup.id || code}` };
+        }
+        const boardEv = hasBoardSelfCloseEvidence(ctx.boardsDir, code);
+        if (boardEv) {
+          return { processed: true, evidence: boardEv };
+        }
+      }
+    }
+    return { processed: false, reason: 'read-only-no-processed-evidence' };
+  }
+
+  // 普通知会/急件：没有 boundary-delivered / processedAt / withdrawnAt / custom evidence 时，绝不凭 readAt 消除
+  return { processed: false, reason: 'read-only-no-processed-evidence' };
+}
+
+function resolveCodexQueueSocket(env = process.env, opts = {}) {
+  const codexHome = opts.codexHome || env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const socketPath = opts.socketPath
+    || env.LINE_REGISTRY_CODEX_SOCKET
+    || env.CODEX_DAEMON_SOCKET
+    || path.join(codexHome, 'app-server-control', 'app-server-control.sock');
+  const scriptsDir = opts.scriptsDir || env.INBOX_SCRIPTS_DIR || __dirname;
+  const inboxScript = opts.inboxScript || env.INBOX_TEST_TARGET || path.join(scriptsDir, 'inbox.js');
+  return { socketPath, remote: `unix://${socketPath}`, inboxScript };
+}
+
+function isRealUnixSocket(socketPath) {
+  if (!socketPath) return false;
+  try {
+    return fs.statSync(socketPath).isSocket();
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 构造安全的 Codex 队列只读+删除接口（通过 inbox.js _codex-steer 调用 thread/queue/list 与 thread/queue/delete）。
+ * 无真实 Unix socket 或脚本不可用时返回 null，调用方必须降级为只读报告、绝不触碰队列。
+ */
+function createCodexQueueOps(sessionId, opts = {}) {
+  const env = opts.env || process.env;
+  if (!sessionId) return null;
+  const { socketPath, remote, inboxScript } = resolveCodexQueueSocket(env, opts);
+  if (!isRealUnixSocket(socketPath) || !fs.existsSync(inboxScript)) return null;
+  const timeoutMs = positiveOrZeroInt(env.INBOX_CODEX_QUEUE_RPC_TIMEOUT_MS, DEFAULT_CODEX_QUEUE_RPC_TIMEOUT_MS) || DEFAULT_CODEX_QUEUE_RPC_TIMEOUT_MS;
+  const callRpc = (op, extra = {}) => {
+    const req = JSON.stringify({
+      socketPath,
+      remote,
+      threadId: sessionId,
+      op,
+      timeoutMs,
+      ...extra,
+    });
+    const r = cp.spawnSync(process.execPath, [inboxScript, '_codex-steer'], {
+      input: req,
+      encoding: 'utf8',
+      timeout: timeoutMs + 1500,
+      killSignal: 'SIGKILL',
+      env,
+    });
+    try {
+      const out = String(r.stdout || '').trim().split('\n').pop();
+      return out ? JSON.parse(out) : { ok: false, err: String(r.stderr || r.error || `exit ${r.status}`).trim() };
+    } catch (e) {
+      return { ok: false, err: e.message };
+    }
+  };
+  return {
+    list: () => callRpc('queue-list'),
+    delete: (queuedSubmissionId) => callRpc('queue-delete', { queuedSubmissionId }),
+  };
+}
+
+/**
+ * 安全核对并自动消除已处理的 Codex 机器提醒残留：
+ * 1. 要求安全接口同时具备 list + delete；无安全接口或 list 失败时降级为只读结果，绝不触碰队列。
+ * 2. 人工、未知、疑似凭据、别线程、半批、仅已读无确切已处理证据、更新过条目一律保留。
+ * 3. 删前先写仅机器备份（0o600 原子落盘，不含任何人工正文）；备份失败则中止且零删除。
+ * 4. 每删一条前实时重读 queue-list + readBox 原子核对 id、类型、SHA-256、逐字正文未变且无并发新信，再 delete；绝不 reorder。
+ */
+function reconcileCodexQueueResiduals({
+  line,
+  engine = 'codex',
+  sessionId,
+  readBox,
+  state: existingState = null,
+  entry: existingEntry = null,
+  queueOps = null,
+  dryRun = false,
+  alreadyLocked = false,
+  now: nowOverride,
+  env = process.env,
+  statePath,
+  inboxDir,
+  boardsDir,
+  backupDir,
+  evidenceChecker = null,
+}) {
+  const eng = normalizeEngine(engine);
+  const key = targetKey(line, eng, sessionId);
+  if (eng !== 'codex' || !key) {
+    return { ok: false, mode: 'read-only', reason: 'unsupported-target', deletedCount: 0, deleted: [], kept: [], skipped: [] };
+  }
+
+  const run = () => {
+    const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
+    const ops = queueOps || createCodexQueueOps(sessionId, { env });
+    if (!ops || typeof ops.list !== 'function' || (!dryRun && typeof ops.delete !== 'function')) {
+      return {
+        ok: false,
+        mode: 'read-only',
+        reason: 'no-safe-queue-interface',
+        deletedCount: 0,
+        deleted: [],
+        kept: [],
+        skipped: [],
+      };
+    }
+
+    let initialList;
+    try {
+      initialList = ops.list();
+    } catch (e) {
+      return {
+        ok: false,
+        mode: 'read-only',
+        reason: 'queue-list-error',
+        err: e.message,
+        deletedCount: 0,
+        deleted: [],
+        kept: [],
+        skipped: [],
+      };
+    }
+    if (!initialList || !initialList.ok || !Array.isArray(initialList.items)) {
+      return {
+        ok: false,
+        mode: 'read-only',
+        reason: 'queue-list-failed',
+        err: initialList?.err || initialList?.state || 'queue-list-failed',
+        deletedCount: 0,
+        deleted: [],
+        kept: [],
+        skipped: [],
+      };
+    }
+
+    const state = existingState || loadBoundaryState({ env, statePath, inboxDir });
+    const entry = existingEntry || state.targets[key] || null;
+    const box = typeof readBox === 'function' ? readBox(line) : [];
+    const resolvedInboxDir = resolveInboxDir({ env, statePath, inboxDir });
+    const resolvedBoardsDir = boardsDir || env.INBOX_BOARDS_DIR || '';
+    const siblingCache = new Map();
+    const readSiblingBox = (otherLine) => {
+      if (!otherLine) return [];
+      if (otherLine === line) return box;
+      if (!siblingCache.has(otherLine)) {
+        const f = path.join(resolvedInboxDir, `${String(otherLine).replace(/[\/\\:]/g, '_')}.jsonl`);
+        siblingCache.set(otherLine, readJsonlReadOnly(f));
+      }
+      return siblingCache.get(otherLine);
+    };
+
+    const deleteCandidates = [];
+    const kept = [];
+    const humanRedactedIds = [];
+
+    for (const rawItem of initialList.items) {
+      const c = classifyCodexMachineReminder(rawItem, { line, engine: eng, sessionId });
+      if (!c.isMachine) {
+        humanRedactedIds.push(c.id);
+        kept.push({ id: c.id, isMachine: false, kind: c.kind, keepReason: c.keepReason });
+        continue;
+      }
+      if (!c.belongsToTarget) {
+        kept.push({ id: c.id, isMachine: true, kind: c.kind, keepReason: c.keepReason || 'other-thread' });
+        continue;
+      }
+
+      const linked = linkReminderEntries(c, { line, box, entry });
+      if (!linked.ok) {
+        kept.push({
+          id: c.id,
+          isMachine: true,
+          kind: c.kind,
+          codes: linked.codes || [],
+          keepReason: linked.keepReason,
+          ...(linked.detail ? { detail: linked.detail } : {}),
+        });
+        continue;
+      }
+
+      const evidences = [];
+      const unresolved = [];
+      for (const sub of linked.entries) {
+        const v = verifyEntryProcessed(sub, {
+          line,
+          inboxDir: resolvedInboxDir,
+          boardsDir: resolvedBoardsDir,
+          readSiblingBox,
+          evidenceChecker,
+        });
+        if (v.processed) {
+          evidences.push(v.evidence);
+        } else {
+          unresolved.push({ msgId: sub.msg?.id || null, code: sub.code || null, reason: v.reason });
+        }
+      }
+
+      if (unresolved.length > 0) {
+        const isPartial = evidences.length > 0;
+        const primaryReason = isPartial
+          ? 'partial-batch'
+          : (unresolved.some((u) => u.reason === 'unread-entry') ? 'unread-entry' : unresolved[0].reason);
+        kept.push({
+          id: c.id,
+          isMachine: true,
+          kind: c.kind,
+          codes: linked.codes || [],
+          keepReason: primaryReason,
+          resolvedCount: evidences.length,
+          unresolvedCount: unresolved.length,
+        });
+        continue;
+      }
+
+      deleteCandidates.push({
+        id: c.id,
+        kind: c.kind,
+        codes: linked.codes || [],
+        textSha256: c.textSha256,
+        exactText: c.exactText,
+        evidence: [...new Set(evidences)],
+        restoreRefs: linked.entries.map((e) => `${line}.jsonl:${e.msg.id}`),
+        msgIds: linked.entries.map((e) => e.msg.id),
+      });
+    }
+
+    if (dryRun || deleteCandidates.length === 0) {
+      return {
+        ok: true,
+        mode: dryRun ? 'read-only' : 'noop',
+        deletedCount: 0,
+        deleted: [],
+        kept,
+        skipped: [],
+        deleteCandidates: deleteCandidates.map(({ exactText, ...pub }) => pub),
+      };
+    }
+
+    // 删前先写仅机器备份（原子写 + 0o600，绝不含人工正文）；备份失败立即中止、零删除
+    const bDir = resolveBackupDir({ env, statePath, inboxDir, backupDir });
+    const backupFile = path.join(bDir, `${keyHash(key)}-${t}-${randomUUID().slice(0, 8)}.json`);
+    const backupPayload = {
+      version: 1,
+      createdAt: new Date(t).toISOString(),
+      line,
+      engine: eng,
+      sessionId,
+      humanRedactedIds,
+      candidates: deleteCandidates,
+    };
+    try {
+      writeAtomic(backupFile, JSON.stringify(backupPayload, null, 2) + '\n');
+    } catch (e) {
+      return {
+        ok: false,
+        mode: 'read-only',
+        reason: 'backup-failed',
+        err: e.message,
+        deletedCount: 0,
+        deleted: [],
+        kept,
+        skipped: [],
+      };
+    }
+
+    const deleted = [];
+    const skipped = [];
+    const deletedOrGoneIds = new Set();
+
+    for (const cand of deleteCandidates) {
+      // 逐条删除前实时重读 queue-list 原子核对，防止竞态误删更新过条目
+      let liveList;
+      try {
+        liveList = ops.list();
+      } catch (e) {
+        skipped.push({ id: cand.id, codes: cand.codes, status: 'skipped-list-error', err: e.message });
+        continue;
+      }
+      if (!liveList || !liveList.ok || !Array.isArray(liveList.items)) {
+        skipped.push({ id: cand.id, codes: cand.codes, status: 'skipped-list-error', err: liveList?.err || 'list-failed' });
+        continue;
+      }
+      const liveItem = liveList.items.find((x) => x && x.id === cand.id);
+      if (!liveItem) {
+        skipped.push({ id: cand.id, codes: cand.codes, status: 'already-gone' });
+        deletedOrGoneIds.add(cand.id);
+        continue;
+      }
+      const liveClassified = classifyCodexMachineReminder(liveItem, { line, engine: eng, sessionId });
+      if (
+        !liveClassified.isMachine ||
+        !liveClassified.belongsToTarget ||
+        liveClassified.kind !== cand.kind ||
+        liveClassified.textSha256 !== cand.textSha256 ||
+        liveClassified.exactText !== cand.exactText
+      ) {
+        skipped.push({ id: cand.id, codes: cand.codes, status: 'skipped-mutated' });
+        continue;
+      }
+
+      // 删除前再重读信箱，确认无并发新到达的未读/未处理信件引用该槽位或同号回执
+      const latestBox = typeof readBox === 'function' ? readBox(line) : box;
+      const candMsgIdSet = new Set(cand.msgIds || []);
+      const concurrentSlotMsg = latestBox.find((m) => m && m.codexQueueItemId === cand.id && !candMsgIdSet.has(m.id));
+      const concurrentUnreadCode = (cand.codes || []).some((code) =>
+        latestBox.some((m) =>
+          m &&
+          !m.readAt &&
+          !m.withdrawnAt &&
+          (String(m.ask || '').toLowerCase() === code || (isReceiptMsg(m) && extractReceiptCodes(m).includes(code)))
+        )
+      );
+      if (concurrentSlotMsg || concurrentUnreadCode) {
+        skipped.push({ id: cand.id, codes: cand.codes, status: 'skipped-concurrent-new-mail' });
+        continue;
+      }
+
+      let delRes;
+      try {
+        delRes = ops.delete(cand.id);
+      } catch (e) {
+        skipped.push({ id: cand.id, codes: cand.codes, status: 'delete-failed', err: e.message });
+        continue;
+      }
+      if (delRes && delRes.ok && delRes.deleted !== false) {
+        deleted.push({ id: cand.id, kind: cand.kind, codes: cand.codes, evidence: cand.evidence, backupPath: backupFile });
+        deletedOrGoneIds.add(cand.id);
+      } else {
+        skipped.push({ id: cand.id, codes: cand.codes, status: 'delete-failed', err: delRes?.err || delRes?.state || 'deleted=false' });
+      }
+    }
+
+    // 仅当 tracked fallback queueItemId 确认已删除或已不存在时才清除记录
+    if (entry && entry.fallbackWake?.queueItemId && deletedOrGoneIds.has(entry.fallbackWake.queueItemId)) {
+      entry.fallbackWake.queueItemId = null;
+      entry.fallbackWake.textSha256 = null;
+      entry.fallbackWake.msgIds = [];
+      if (!entry.pendingMsgIds.length) {
+        entry.fallbackWake.armed = false;
+      }
+      entry.updatedAt = t;
+      saveBoundaryState(state, { env, statePath, inboxDir });
+    }
+
+    return {
+      ok: true,
+      mode: 'applied',
+      backupPath: backupFile,
+      deletedCount: deleted.length,
+      deleted,
+      kept,
+      skipped,
+    };
+  };
+
+  return alreadyLocked ? run() : withTargetLock(key, run, { env, statePath, inboxDir });
 }
 
 function priorityRank(m, now, starveThresholdMs) {
@@ -515,19 +1484,25 @@ function enqueueTier2Busy({
   return withTargetLock(key, () => {
     const state = loadBoundaryState({ env, statePath });
     const entry = ensureTargetEntry(state, line, eng, sessionId);
-    const box = readBox(line);
-    const targetMsg = box.find((x) => x && x.id === msg.id) || msg;
-
-    // 送达与入队严格分开：绝不提前写 readAt
-    targetMsg.deliveryLevel = effectiveLevel;
-    if (effectiveLevel === 1) targetMsg.steer = true;
-    targetMsg.deliveryState = 'enqueued';
-    targetMsg.enqueuedAt = targetMsg.enqueuedAt || t;
-    targetMsg.targetKey = key;
-    targetMsg.targetEngine = eng;
-    targetMsg.targetSid = sessionId;
-    delete targetMsg.readAt;
-    writeBox(line, box);
+    let targetMsg = msg;
+    const box = withBoxLock(line, () => {
+      const latestBox = readBox(line);
+      targetMsg = latestBox.find((x) => x && x.id === msg.id) || msg;
+      // 若消息已被并发读走或作废，绝不删 readAt 复活已读消息
+      if (!targetMsg.readAt && !targetMsg.withdrawnAt) {
+        // 送达与入队严格分开：绝不提前写 readAt
+        targetMsg.deliveryLevel = effectiveLevel;
+        if (effectiveLevel === 1) targetMsg.steer = true;
+        targetMsg.deliveryState = 'enqueued';
+        targetMsg.enqueuedAt = targetMsg.enqueuedAt || t;
+        targetMsg.targetKey = key;
+        targetMsg.targetEngine = eng;
+        targetMsg.targetSid = sessionId;
+        delete targetMsg.readAt;
+        writeBox(line, latestBox);
+      }
+      return latestBox;
+    }, { env, statePath });
 
     if (!entry.pendingMsgIds.includes(targetMsg.id)) {
       entry.pendingMsgIds.push(targetMsg.id);
@@ -584,14 +1559,23 @@ function enqueueTier2Busy({
         fw.armed = true;
         fw.queueItemId = ownItem.id;
         fw.lastErr = null;
+        fw.msgIds = [...entry.pendingMsgIds];
         if (typeof codexOps.update === 'function') {
           const ur = codexOps.update(ownItem.id, wakeText, urgentCount > 0);
-          fallbackAction = ur && ur.ok ? 'updated-single-fallback' : 'kept-single-fallback';
+          if (ur && ur.ok) {
+            fw.textSha256 = sha256(wakeText);
+            fallbackAction = 'updated-single-fallback';
+          } else {
+            fw.textSha256 = sha256(codexItemText(ownItem));
+            fallbackAction = 'kept-single-fallback';
+          }
         } else {
+          fw.textSha256 = sha256(codexItemText(ownItem));
           fallbackAction = 'kept-single-fallback';
         }
       } else if (fw.armed && liveItems === null) {
         // 列表查询不可用但状态已武装 ⇒ 不重复排第二条
+        fw.msgIds = [...entry.pendingMsgIds];
         fallbackAction = 'kept-single-fallback';
       } else {
         // 尚无保底条目（含上次失败待重试或旧条目已消费）⇒ 排入唯一 1 条保底唤醒
@@ -601,11 +1585,14 @@ function enqueueTier2Busy({
           fw.armed = true;
           fw.armedAt = t;
           fw.queueItemId = eq.queueItemId || null;
+          fw.msgIds = [...entry.pendingMsgIds];
+          fw.textSha256 = sha256(wakeText);
           fw.lastErr = null;
           fallbackAction = 'armed-single-fallback';
         } else {
           fw.armed = false;
           fw.queueItemId = null;
+          fw.textSha256 = null;
           fw.lastErr = eq?.err || '保底唤醒入队失败';
           fallbackErr = fw.lastErr;
           fallbackAction = 'fallback-enqueue-failed';
@@ -615,7 +1602,9 @@ function enqueueTier2Busy({
       // Claude（或已由外部排好单条保底项）：状态表内武装单条保底唤醒并记录已有 queueItemId
       if (fallbackQueueItemId) {
         fw.queueItemId = fallbackQueueItemId;
+        fw.textSha256 = null; // 外部排入的条目正文可能被合并，由 reconcile 按正文子项逐条核验
       }
+      fw.msgIds = [...entry.pendingMsgIds];
       if (!fw.armed) {
         fw.armed = true;
         fw.armedAt = t;
@@ -676,7 +1665,8 @@ function collectPendingTier2(box, entry, key, sessionId = '') {
  * - 先检查 isSafeToolBoundary
  * - 持锁读取 box + boundary-state，剔除已读
  * - 若有积压且通过冷却/饥饿检查：按急缓 + 防饥饿排序、组批
- * - 先吐出 stdout（崩溃点之前不改 readAt），吐出成功后再原子提交 readAt/deliveredAt、清理 rw.pending 与过时 Codex 保底队列项
+ * - 先吐出 stdout（崩溃点之前不改 readAt），吐出成功后再原子提交 readAt/deliveredAt、
+ *   清理 rw.pending，并通过 reconcileCodexQueueResiduals 安全消除全部子项均有确切已处理证据的机器提醒。
  */
 function deliverAtBoundary({
   input,
@@ -689,9 +1679,14 @@ function deliverAtBoundary({
   rwLoad = null,
   rwSave = null,
   deleteFallbackQueueItem = null,
+  queueOps = null,
+  evidenceChecker = null,
+  boardsDir = '',
+  backupDir = '',
   now: nowOverride,
   env = process.env,
   statePath,
+  inboxDir,
 }) {
   const safety = isSafeToolBoundary(input);
   if (!safety.safe) {
@@ -703,30 +1698,47 @@ function deliverAtBoundary({
   const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
 
   return withTargetLock(key, () => {
-    const state = loadBoundaryState({ env, statePath });
+    const state = loadBoundaryState({ env, statePath, inboxDir });
     const entry = state.targets[key] || ensureTargetEntry(state, line, eng, sessionId);
     const box = readBox(line);
     const pending = collectPendingTier2(box, entry, key, sessionId);
 
     if (!pending.length) {
-      // 已全部通过 read / UserPromptSubmit 读掉 ⇒ 清理残余状态与过时保底队列项，绝不再投
       let cleanedFallback = false;
-      const staleQid = entry.fallbackWake?.queueItemId || null;
-      if (entry.fallbackWake?.armed || entry.pendingMsgIds.length || entry.pendingReceipts.length) {
+      let reconcile = null;
+      const hadState = Boolean(entry.fallbackWake?.armed || entry.pendingMsgIds.length || entry.pendingReceipts.length);
+      if (hadState) {
         entry.pendingMsgIds = [];
         entry.pendingReceipts = [];
         entry.fallbackWake.armed = false;
-        entry.fallbackWake.queueItemId = null;
         entry.updatedAt = t;
-        saveBoundaryState(state, { env, statePath });
-        if (eng === 'codex' && staleQid && typeof deleteFallbackQueueItem === 'function') {
-          try {
-            const dr = deleteFallbackQueueItem(staleQid);
-            cleanedFallback = Boolean(dr && dr.ok);
-          } catch (_) {}
+        saveBoundaryState(state, { env, statePath, inboxDir });
+      }
+      if (eng === 'codex' && (hadState || entry.fallbackWake?.queueItemId || box.length > 0)) {
+        try {
+          reconcile = reconcileCodexQueueResiduals({
+            line,
+            engine: eng,
+            sessionId,
+            readBox,
+            state,
+            entry,
+            queueOps,
+            alreadyLocked: true,
+            now: t,
+            env,
+            statePath,
+            inboxDir,
+            boardsDir,
+            backupDir,
+            evidenceChecker,
+          });
+          cleanedFallback = Boolean(reconcile && reconcile.deletedCount > 0);
+        } catch (_) {
+          cleanedFallback = false;
         }
       }
-      return { delivered: false, reason: 'no-pending-tier2', cleanedFallback };
+      return { delivered: false, reason: 'no-pending-tier2', cleanedFallback, ...(reconcile ? { reconcile } : {}) };
     }
 
     const starve = starveMs(env);
@@ -760,14 +1772,20 @@ function deliverAtBoundary({
 
     const batchId = randomUUID();
     const seenIds = new Set(seen.map((m) => m.id));
-    for (const m of seen) {
-      m.readAt = t;
-      m.deliveredAt = t;
-      m.deliveryState = 'delivered';
-      m.deliveredVia = safety.eventName;
-      m.deliveryBatchId = batchId;
-    }
-    writeBox(line, box);
+    withBoxLock(line, () => {
+      const latestBox = readBox(line);
+      let dirty = false;
+      for (const m of latestBox) {
+        if (!m || !seenIds.has(m.id)) continue;
+        if (!m.readAt) m.readAt = t;
+        m.deliveredAt = m.deliveredAt || t;
+        m.deliveryState = 'delivered';
+        m.deliveredVia = safety.eventName;
+        m.deliveryBatchId = batchId;
+        dirty = true;
+      }
+      if (dirty) writeBox(line, latestBox);
+    }, { env, statePath, inboxDir });
 
     // 同步清理 rw.pending 中已随本批送达的回执，防止 due 事后重复叫醒
     const deliveredRcpts = entry.pendingReceipts.filter((r) => seenIds.has(r.msgId));
@@ -796,20 +1814,34 @@ function deliverAtBoundary({
     entry.lastBoundaryDeliverAt = t;
     entry.updatedAt = t;
 
-    let cleanedFallback = false;
-    const oldQueueItemId = entry.fallbackWake?.queueItemId || null;
     if (remaining === 0 && entry.pendingMsgIds.length === 0) {
       entry.fallbackWake.armed = false;
-      entry.fallbackWake.queueItemId = null;
       entry.fallbackWake.lastErr = null;
     }
-    saveBoundaryState(state, { env, statePath });
+    saveBoundaryState(state, { env, statePath, inboxDir });
 
-    // 若本批已清空全部积压，尝试删除 Codex 队列中过时的保底唤醒项（绝不碰人工条目）
-    if (remaining === 0 && entry.pendingMsgIds.length === 0 && eng === 'codex' && oldQueueItemId && typeof deleteFallbackQueueItem === 'function') {
+    let cleanedFallback = false;
+    let reconcile = null;
+    if (eng === 'codex') {
       try {
-        const dr = deleteFallbackQueueItem(oldQueueItemId);
-        cleanedFallback = Boolean(dr && dr.ok);
+        reconcile = reconcileCodexQueueResiduals({
+          line,
+          engine: eng,
+          sessionId,
+          readBox,
+          state,
+          entry,
+          queueOps,
+          alreadyLocked: true,
+          now: t,
+          env,
+          statePath,
+          inboxDir,
+          boardsDir,
+          backupDir,
+          evidenceChecker,
+        });
+        cleanedFallback = Boolean(reconcile && reconcile.deletedCount > 0);
       } catch (_) {
         cleanedFallback = false;
       }
@@ -824,14 +1856,15 @@ function deliverAtBoundary({
       deliveredIds: [...seenIds],
       remaining,
       cleanedFallback,
+      ...(reconcile ? { reconcile } : {}),
       payload,
     };
-  }, { env, statePath });
+  }, { env, statePath, inboxDir });
 }
 
 /**
- * 在 UserPromptSubmit 或 inbox.js read 后同步清理该 targetKey 的边界状态与过时保底唤醒，
- * 确保已读信件不再触发后续边界送达或保底唤醒。
+ * 在 UserPromptSubmit 或 inbox.js read 后同步清理该 targetKey 的边界状态，
+ * 并仅在队列机器提醒的全部条目都具备确切已处理证据时（不可只凭 readAt）安全消除过时提醒。
  */
 function acknowledgeDelivered({
   line,
@@ -839,9 +1872,14 @@ function acknowledgeDelivered({
   sessionId,
   readBox,
   deleteFallbackQueueItem = null,
+  queueOps = null,
+  evidenceChecker = null,
+  boardsDir = '',
+  backupDir = '',
   now: nowOverride,
   env = process.env,
   statePath,
+  inboxDir,
 }) {
   const eng = normalizeEngine(engine);
   const key = targetKey(line, eng, sessionId);
@@ -849,7 +1887,7 @@ function acknowledgeDelivered({
   const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
 
   return withTargetLock(key, () => {
-    const state = loadBoundaryState({ env, statePath });
+    const state = loadBoundaryState({ env, statePath, inboxDir });
     const entry = state.targets[key];
     if (!entry) return { cleaned: false };
     const box = readBox(line);
@@ -859,44 +1897,66 @@ function acknowledgeDelivered({
     entry.pendingReceipts = entry.pendingReceipts.filter((r) => pendingIdSet.has(r.msgId));
     entry.updatedAt = t;
 
-    let cleanedFallback = false;
-    const oldQid = entry.fallbackWake?.queueItemId || null;
     if (pending.length === 0) {
       entry.fallbackWake.armed = false;
-      entry.fallbackWake.queueItemId = null;
       entry.fallbackWake.lastErr = null;
     }
-    saveBoundaryState(state, { env, statePath });
+    saveBoundaryState(state, { env, statePath, inboxDir });
 
-    if (pending.length === 0 && eng === 'codex' && oldQid && typeof deleteFallbackQueueItem === 'function') {
+    let cleanedFallback = false;
+    let reconcile = null;
+    if (eng === 'codex') {
       try {
-        const dr = deleteFallbackQueueItem(oldQid);
-        cleanedFallback = Boolean(dr && dr.ok);
+        reconcile = reconcileCodexQueueResiduals({
+          line,
+          engine: eng,
+          sessionId,
+          readBox,
+          state,
+          entry,
+          queueOps,
+          alreadyLocked: true,
+          now: t,
+          env,
+          statePath,
+          inboxDir,
+          boardsDir,
+          backupDir,
+          evidenceChecker,
+        });
+        cleanedFallback = Boolean(reconcile && reconcile.deletedCount > 0);
       } catch (_) {}
     }
-    return { cleaned: true, remaining: pending.length, cleanedFallback };
-  }, { env, statePath });
+    return { cleaned: true, remaining: pending.length, cleanedFallback, ...(reconcile ? { reconcile } : {}) };
+  }, { env, statePath, inboxDir });
 }
 
 /**
- * 按收件线同步清理所有已读完的 targetKey 边界状态与过时 Codex 保底队列项
- * （供 `inbox.js read <线名>` 在未传 session_id 时调用，防止读完后又被边界或保底重复消费）。
+ * 按收件线同步清理所有已读完的 targetKey 边界状态，并按确切已处理证据安全核对 Codex 队列残留。
  */
 function acknowledgeLineDelivered({
   line,
   readBox,
   deleteFallbackQueueItemForSession = null,
+  queueOpsForSession = null,
+  evidenceChecker = null,
+  boardsDir = '',
+  backupDir = '',
   now: nowOverride,
   env = process.env,
   statePath,
+  inboxDir,
 }) {
   if (!line) return [];
-  const initial = loadBoundaryState({ env, statePath });
+  const initial = loadBoundaryState({ env, statePath, inboxDir });
   const matches = Object.values(initial.targets || {}).filter((e) => e && e.line === line);
   const out = [];
   for (const e of matches) {
     const deleter = typeof deleteFallbackQueueItemForSession === 'function'
       ? (qid) => deleteFallbackQueueItemForSession(e.engine, e.sessionId, qid)
+      : null;
+    const ops = typeof queueOpsForSession === 'function'
+      ? queueOpsForSession(e.engine, e.sessionId)
       : null;
     out.push(acknowledgeDelivered({
       line: e.line,
@@ -904,9 +1964,14 @@ function acknowledgeLineDelivered({
       sessionId: e.sessionId,
       readBox,
       deleteFallbackQueueItem: deleter,
+      queueOps: ops,
+      evidenceChecker,
+      boardsDir,
+      backupDir,
       now: nowOverride,
       env,
       statePath,
+      inboxDir,
     }));
   }
   return out;
@@ -915,7 +1980,7 @@ function acknowledgeLineDelivered({
 /**
  * 保底唤醒排空（用于无安全工具边界、整轮结束或 due 巡检时对仍未读的 targetKey 仅唤醒一次）。
  * - 若目标仍在忙：保持 armed，不重复排多条。
- * - 若目标已读完：自动撤防，不唤醒。
+ * - 若目标已读完：自动撤防，不唤醒；Codex 侧顺带按确切已处理证据安全核对队列残留。
  * - 若目标空闲且仍有未读二档积压：一次唤醒送出全部合并批次，成功后标 deliveredAt/readAt 并撤防。
  */
 function flushFallbackWakes({
@@ -924,32 +1989,65 @@ function flushFallbackWakes({
   wakeTarget,
   rwLoad = null,
   rwSave = null,
+  queueOpsForSession = null,
+  evidenceChecker = null,
+  boardsDir = '',
+  backupDir = '',
   now: nowOverride,
   env = process.env,
   statePath,
+  inboxDir,
 }) {
   const t = Number.isFinite(nowOverride) ? nowOverride : nowMs(env);
-  const initialState = loadBoundaryState({ env, statePath });
+  const initialState = loadBoundaryState({ env, statePath, inboxDir });
   const keys = Object.keys(initialState.targets || {});
   const results = [];
 
   for (const key of keys) {
     const res = withTargetLock(key, () => {
-      const state = loadBoundaryState({ env, statePath });
+      const state = loadBoundaryState({ env, statePath, inboxDir });
       const entry = state.targets[key];
-      if (!entry || !entry.fallbackWake?.armed) return null;
+      if (!entry) return null;
       const { line, engine, sessionId } = entry;
       const box = readBox(line);
       const pending = collectPendingTier2(box, entry, key, sessionId);
       if (!pending.length) {
-        entry.pendingMsgIds = [];
-        entry.pendingReceipts = [];
-        entry.fallbackWake.armed = false;
-        entry.fallbackWake.queueItemId = null;
-        entry.updatedAt = t;
-        saveBoundaryState(state, { env, statePath });
-        return { targetKey: key, status: 'cleared-already-read' };
+        const hadArmed = Boolean(entry.fallbackWake?.armed || entry.pendingMsgIds.length || entry.pendingReceipts.length);
+        if (hadArmed) {
+          entry.pendingMsgIds = [];
+          entry.pendingReceipts = [];
+          entry.fallbackWake.armed = false;
+          entry.updatedAt = t;
+          saveBoundaryState(state, { env, statePath, inboxDir });
+        }
+        let reconcile = null;
+        if (engine === 'codex' && (hadArmed || entry.fallbackWake?.queueItemId)) {
+          try {
+            const ops = typeof queueOpsForSession === 'function' ? queueOpsForSession(engine, sessionId) : null;
+            reconcile = reconcileCodexQueueResiduals({
+              line,
+              engine,
+              sessionId,
+              readBox,
+              state,
+              entry,
+              queueOps: ops,
+              alreadyLocked: true,
+              now: t,
+              env,
+              statePath,
+              inboxDir,
+              boardsDir,
+              backupDir,
+              evidenceChecker,
+            });
+          } catch (_) {}
+        }
+        if (!hadArmed && (!reconcile || !reconcile.deletedCount)) return null;
+        return { targetKey: key, status: 'cleared-already-read', ...(reconcile ? { reconcile } : {}) };
       }
+
+      if (!entry.fallbackWake?.armed) return null;
 
       // Codex 已有队列内保底条目且已入队成功时，不需要 due 再发第二条
       if (engine === 'codex' && entry.fallbackWake.queueItemId) {
@@ -969,18 +2067,24 @@ function flushFallbackWakes({
         entry.fallbackWake.armed = true;
         entry.fallbackWake.lastErr = null;
         entry.updatedAt = t;
-        saveBoundaryState(state, { env, statePath });
+        saveBoundaryState(state, { env, statePath, inboxDir });
         return { targetKey: key, line, status: 'queued-turn-end', queueItemId: entry.fallbackWake.queueItemId || null, pendingCount: pending.length };
       }
       if (wr && wr.status === 'sent') {
         const seenIds = new Set(seen.map((m) => m.id));
-        for (const m of seen) {
-          m.readAt = t;
-          m.deliveredAt = t;
-          m.deliveryState = 'delivered';
-          m.deliveredVia = 'fallback-wake';
-        }
-        writeBox(line, box);
+        withBoxLock(line, () => {
+          const latestBox = readBox(line);
+          let dirty = false;
+          for (const m of latestBox) {
+            if (!m || !seenIds.has(m.id)) continue;
+            if (!m.readAt) m.readAt = t;
+            m.deliveredAt = m.deliveredAt || t;
+            m.deliveryState = 'delivered';
+            m.deliveredVia = 'fallback-wake';
+            dirty = true;
+          }
+          if (dirty) writeBox(line, latestBox);
+        }, { env, statePath, inboxDir });
         if (entry.pendingReceipts.length && typeof rwLoad === 'function' && typeof rwSave === 'function') {
           try {
             const rw = rwLoad();
@@ -1001,14 +2105,14 @@ function flushFallbackWakes({
           entry.fallbackWake.queueItemId = null;
         }
         entry.updatedAt = t;
-        saveBoundaryState(state, { env, statePath });
+        saveBoundaryState(state, { env, statePath, inboxDir });
         return { targetKey: key, line, status: 'woken', deliveredCount: seen.length, sid: wr.sid || sessionId };
       }
       entry.fallbackWake.lastErr = wr?.err || wr?.status || 'wake-failed';
       entry.updatedAt = t;
-      saveBoundaryState(state, { env, statePath });
+      saveBoundaryState(state, { env, statePath, inboxDir });
       return { targetKey: key, status: wr?.status || 'error', err: entry.fallbackWake.lastErr };
-    }, { env, statePath });
+    }, { env, statePath, inboxDir });
     if (res) results.push(res);
   }
   return results;
@@ -1020,10 +2124,15 @@ module.exports = {
   DEFAULT_COOLDOWN_MS,
   DEFAULT_BOUNDARY_CAP,
   UNSAFE_TOOL_NAMES,
+  lineOf,
+  sha256,
   targetKey,
   normalizeEngine,
   resolveStatePath,
+  resolveBackupDir,
   withTargetLock,
+  withBoxLock,
+  detectBoundaryEngine,
   loadBoundaryState,
   saveBoundaryState,
   isSafeToolBoundary,
@@ -1032,6 +2141,11 @@ module.exports = {
   isOwnFallbackQueueItem,
   fallbackMarker,
   buildFallbackWakeText,
+  classifyCodexMachineReminder,
+  linkReminderEntries,
+  verifyEntryProcessed,
+  createCodexQueueOps,
+  reconcileCodexQueueResiduals,
   sortBoundaryMessages,
   formatBoundaryBatch,
   collectPendingTier2,

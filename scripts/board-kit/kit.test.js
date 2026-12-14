@@ -3167,9 +3167,12 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     await page.goto(harness);
     await until(async () => (await bar.isVisible()) && /后台在跑 1 个/.test(await sum.textContent()), `${viewport.width}: 应显示「后台在跑 1 个」`);
     assert.match(await sum.textContent(), /^后台在跑 1 个Gemini App运行 1agy运行 0/, '排队不计运行');
-    // 默认就列每件:任务名 / 引擎 / 动静 / 轮次 / 已跑分钟
+    // 1214 ask-5fc23fdf:默认收起只露计数,点击展开后列每件
     assert.equal(await rows.count(), 2);
-    assert.equal(await lines.first().isVisible(), true, '默认可见每行');
+    assert.equal(await page.locator('#hbar-list').isVisible(), false, '默认收起只露计数');
+    assert.equal(await fold.textContent(), '展开');
+    await fold.click();
+    assert.equal(await lines.first().isVisible(), true, '点展开后可见每行');
     if (viewport.width > 640) {
       assert.equal(await lines.first().innerText(), `Gemini App · ${marker} 修排序 — 在改 kit.js\n在干 · 第 2 轮 · 已跑 29 分`);
       assert.match(await lines.nth(1).innerText(), /agy · hbarfix1214 排队件 — 等并发位[\s\S]*排队 · 不到 1 分/);
@@ -3335,10 +3338,12 @@ test('Harness 后台条让位:971/460/1280 带内联刷新标、提交浮钮,矩
     await page.goto(harness);
     await until(async () => (await page.locator('#hbar .hbar-row').count()) === 2, `${w}: 两件出现`);
     await settle();
+    assert.equal(await page.locator('#hbar-list').isVisible(), false, `${w}: 默认收起`);
+    await page.locator('#hbar .hbar-fold').click(); await settle();
     let g = await geo(page);
     clear(g, `${w} 平时`);
-    if (w === 1280) assert.ok(Math.round(g.bar.w) === 880 && g.bar.r <= g.badge.l, `1280 放得下:条保持 880 宽,只在碰到刷新标时左挪 ${JSON.stringify(g.bar)}`);
-    if (w === 971) assert.ok(g.bar.r <= g.badge.l, '971:条让出右下刷新标(实测原先盖住第二行用时)');
+    if (w === 1280) assert.ok(Math.round(g.bar.w) === 880 && g.badge.b <= g.bar.t, `1280:条保持 880 等宽,刷新标在上方独立一层 ${JSON.stringify(g.bar)}`);
+    if (w === 971) assert.ok(Math.round(g.bar.w) === 880 && g.badge.b <= g.bar.t, '971:条保持 880 等宽,刷新标在上方不盖底栏');
     // 窄栏一件两行:动静有实宽、在条内可读,用时不被截
     if (w === 460) {
       for (const a of g.acts) assert.ok(a && a.w > 120 && a.r <= g.bar.r, `460: 动静被长名挤掉 ${JSON.stringify(a)}`);
@@ -3358,7 +3363,7 @@ test('Harness 后台条让位:971/460/1280 带内联刷新标、提交浮钮,矩
     await settle(); clear(await geo(page), `${w} 有更新+提交`);
     await page.evaluate(() => { document.querySelector('#refresh-badge').classList.remove('upd-pending'); document.getElementById('refresh-text').textContent = '自动刷新中 · 3 分钟前载入'; });
     await settle(); g = await geo(page); clear(g, `${w} 提交`);
-    if (w <= 640) assert.ok(g.badge.w < 30, '窄栏平时刷新标仍是小点');
+    if (w <= 640) assert.ok(g.badge.t < 40 && g.badge.r <= g.vw, '窄栏刷新标在上方独立一层不出界');
     // 点开第一项:第二项用时完整可见;刷新后仍不重叠
     await lines.first().click(); await settle();
     assert.equal(await page.locator('.hbar-det').first().isVisible(), true, `${w}: 点开详情`);
@@ -3398,5 +3403,292 @@ test('Harness 后台条让位:971/460/1280 带内联刷新标、提交浮钮,矩
   const og = await geo(other);
   assert.equal(og.bar, null);
   assert.equal(await other.evaluate(() => document.documentElement.className), '');
-  assert.deepEqual([og.vw - og.badge.r, og.vh - og.badge.b, og.vh - og.fab.b], [14, 14, 58], '未映射板刷新标右 14 下 14、提交下 58 不变');
+  assert.deepEqual([og.vw - og.badge.r, og.badge.t, og.vh - og.fab.b], [14, 10, 58], '未映射板刷新标右上独立层(右 14 上 10)、提交下 58 不变');
+});
+
+
+test('readable1214 编号清单自动分行：五点五纵坐标、常见序号、旧卡动态新卡、非清单豁免与幂等', { timeout: 90000 }, async t => {
+  let playwright;
+  try {
+    playwright = require(process.env.KIT_TEST_PLAYWRIGHT || 'playwright');
+  } catch (error) {
+    if (process.env.KIT_TEST_PLAYWRIGHT || error.code !== 'MODULE_NOT_FOUND') throw error;
+    return t.skip('安装 Playwright 后运行浏览器用例');
+  }
+  const css = fs.readFileSync(path.join(path.dirname(process.env.KIT_TEST_SOURCE || __filename), 'kit.css'), 'utf8');
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const fiveText = '① 每到可停的节点，先把原话、决定、禁令、待办、日期、责任人、在跑任务和验收依据存到对话外。压后和交接后逐项核对，有遗漏先补，无法确认只暂停相关操作。② 同一目标且能做完下一步就继续。空间快满先保存再压缩。Claude 能逐次指定重点，Codex 用独立记录保底。③ 换负责人或进入无关新阶段才准备交接。同一任务只有在压完仍不够而新会话读完必需材料能装下，或核过证据仍反复犯同一错时，才考虑换。新旧都装不下就拆小读入范围。④ 接班确认待办、已做动作和在跑任务后，原会话才交出责任。只剩等待就登记到期提醒。⑤ 明细只存一份，平时读变化，关键冲突回查原文，不靠缩短原话省用量。';
+  const html = `<!doctype html><html lang="zh"><meta charset="utf-8"><link rel="stylesheet" href="/kit.css"><main class="wrap">
+    <p data-gen="${Math.floor(Date.now() / 1000)}">gen</p>
+    <div class="zone"><h2>要你的</h2><span class="n">2 件</span></div>
+    <article class="card" data-ack="ask-five-1214" data-accept="1" data-accept-fmt="2"><div class="body">
+      <div class="top"><h2 class="q">部分完成 · 先保住决定和待办</h2></div>
+      <div class="accept-ans">
+        <div class="accept-got-h">理由</div>
+        <p class="accept-ans-p" id="five-p" style="overflow-wrap:anywhere">${fiveText}</p>
+        <p class="accept-ans-p" id="rich-p">前言说明：<br>1. 第一条带<b>加粗</b>和<a href="https://example.com/1.html">链接1</a>。<br>2. 第二条原断行保留。</p>
+        <p class="accept-ans-p" id="dun-p">说明：1、先核对日期与原话 2、再做压后对账 3、最后交接责任</p>
+        <p class="accept-ans-p" id="cn-p">步骤如下：（1）检查上游状态（2）确认下游回执（3）归档留痕</p>
+        <p class="accept-ans-p" id="short-p">①核对 ②交付 ③复查</p>
+        <p class="accept-ans-p" id="nonlist-p">2026.12.14 上线 v1.2 和 v2.0，金额 ¥1.50 与 $2.30，比例 3.14%，见①②两项与(1)(2)，见①、②两项，见①和②两项，地址 https://example.com/1.html。</p>
+        <pre><code id="code-p">1. not a list 2. still code</code></pre>
+        <div class="otext-b" id="otext-p">① 原文复制块不动 ② 保持原样</div>
+      </div>
+      <div class="checks"><div class="crow"><span class="mk"></span><span class="txt"><b>确认</b><div class="opts"><div class="opt" data-val="通过"><b>通过</b></div></div></span></div></div>
+      <textarea id="raw-ta">1. 输入框里不动 2. 保持原样</textarea>
+    </div></article>
+  </main><script src="/kit.js"></script></html>`;
+  const page = await browser.newPage({ viewport: { width: 971, height: 970 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/*', r => {
+    const { pathname } = new URL(r.request().url());
+    if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (pathname.endsWith('.html')) return r.fulfill({ contentType: 'text/html; charset=utf-8', body: html });
+    return r.fulfill({ json: {} });
+  });
+  await page.goto('https://readable1214.test/b.html');
+  await page.waitForTimeout(300);
+
+  // ① 原五点卡：5 条独立项、5 个严格递增纵坐标、原字标点不丢、不折叠
+  const five = await page.evaluate(() => {
+    const p = document.getElementById('five-p');
+    const items = [...p.querySelectorAll('.nlist-item')];
+    return {
+      count: items.length,
+      ys: items.map(el => Math.round(el.getBoundingClientRect().top)),
+      marks: items.map(el => el.querySelector('.nlist-mark')?.textContent),
+      text: p.textContent.replace(/\s+/g, ''),
+      alignOk: items.every(el => {
+        const m = el.querySelector('.nlist-mark')?.getBoundingClientRect();
+        const b = el.querySelector('.nlist-body')?.getBoundingClientRect();
+        return m && b && b.left >= m.right - 1;
+      }),
+    };
+  });
+  assert.equal(five.count, 5, '五点拆成 5 条');
+  assert.deepEqual(five.marks, ['①', '②', '③', '④', '⑤']);
+  for (let i = 1; i < five.ys.length; i++) assert.ok(five.ys[i] > five.ys[i - 1], `第 ${i + 1} 点纵坐标应严格大于前一点: ${JSON.stringify(five.ys)}`);
+  assert.equal(five.alignOk, true, '序号与正文换行对齐');
+  assert.equal(five.text, fiveText.replace(/\s+/g, ''), '保留原字标点不增不删');
+
+  // ② 其他序号形式 + 前言/加粗/链接/原断行保留 + 非清单豁免
+  const others = await page.evaluate(() => ({
+    richItems: document.querySelectorAll('#rich-p .nlist-item').length,
+    richBold: document.querySelector('#rich-p b')?.textContent,
+    richLink: document.querySelector('#rich-p a')?.getAttribute('href'),
+    richPre: document.querySelector('#rich-p .nlist-pre')?.textContent.trim(),
+    dunItems: document.querySelectorAll('#dun-p .nlist-item').length,
+    cnItems: document.querySelectorAll('#cn-p .nlist-item').length,
+    shortItems: document.querySelectorAll('#short-p .nlist-item').length,
+    shortYs: [...document.querySelectorAll('#short-p .nlist-item')].map(el => Math.round(el.getBoundingClientRect().top)),
+    shortMarks: [...document.querySelectorAll('#short-p .nlist-item .nlist-mark')].map(el => el.textContent),
+    nonListItems: document.querySelectorAll('#nonlist-p .nlist-item').length,
+    codeItems: document.querySelectorAll('#code-p .nlist-item').length,
+    otextItems: document.querySelectorAll('#otext-p .nlist-item').length,
+    taVal: document.getElementById('raw-ta').value,
+  }));
+  assert.equal(others.richItems, 2);
+  assert.equal(others.richBold, '加粗');
+  assert.equal(others.richLink, 'https://example.com/1.html');
+  assert.equal(others.richPre, '前言说明：');
+  assert.equal(others.dunItems, 3);
+  assert.equal(others.cnItems, 3);
+  assert.equal(others.shortItems, 3, '短清单 ①核对 ②交付 ③复查 应拆成 3 行');
+  assert.deepEqual(others.shortMarks, ['①', '②', '③']);
+  assert.ok(others.shortYs[1] > others.shortYs[0] && others.shortYs[2] > others.shortYs[1], `短清单 3 点纵坐标严格递增: ${JSON.stringify(others.shortYs)}`);
+  assert.equal(others.nonListItems, 0, '日期小数版本号金额网址短引用不误判');
+  assert.equal(others.codeItems, 0, '代码块不误判');
+  assert.equal(others.otextItems, 0, '原文复制块不误判');
+  assert.equal(others.taVal, '1. 输入框里不动 2. 保持原样');
+
+  // ③ 重复渲染幂等 + 动态插入新卡也生效
+  await page.evaluate(() => {
+    if (window.__formatNumberedLists) window.__formatNumberedLists(document);
+    if (window.__formatNumberedLists) window.__formatNumberedLists(document);
+    const art = document.createElement('article');
+    art.className = 'card';
+    art.innerHTML = '<div class="body"><p class="accept-ans-p" id="dyn-p">① 动态新卡第一点内容较长 ② 动态新卡第二点内容较长</p></div>';
+    document.querySelector('main.wrap').appendChild(art);
+  });
+  await page.waitForTimeout(200);
+  const after = await page.evaluate(() => ({
+    fiveCount: document.querySelectorAll('#five-p .nlist-item').length,
+    dynCount: document.querySelectorAll('#dyn-p .nlist-item').length,
+    dynYs: [...document.querySelectorAll('#dyn-p .nlist-item')].map(el => Math.round(el.getBoundingClientRect().top)),
+  }));
+  assert.equal(after.fiveCount, 5, '重复渲染不叠加');
+  assert.equal(after.dynCount, 2, '动态新卡自动分行生效');
+  assert.ok(after.dynYs[1] > after.dynYs[0], '动态新卡两点不同纵坐标');
+  assert.deepEqual(errors, []);
+});
+
+test('readable1214 后台条默认收起、等宽不变、上方刷新标不遮挡（1280/971/460 含刷新）', { timeout: 90000 }, async t => {
+  let playwright;
+  try {
+    playwright = require(process.env.KIT_TEST_PLAYWRIGHT || 'playwright');
+  } catch (error) {
+    if (process.env.KIT_TEST_PLAYWRIGHT || error.code !== 'MODULE_NOT_FOUND') throw error;
+    return t.skip('安装 Playwright 后运行浏览器用例');
+  }
+  const css = fs.readFileSync(path.join(path.dirname(process.env.KIT_TEST_SOURCE || __filename), 'kit.css'), 'utf8');
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const badge = `<div id="refresh-badge" style="position:fixed;right:14px;bottom:14px;z-index:99;background:var(--card);border:1px solid var(--line);border-radius:999px;padding:6px 12px;font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--ink-3);box-shadow:var(--shadow);display:flex;align-items:center;gap:7px">
+    <span style="width:6px;height:6px;border-radius:50%;background:var(--good);flex:none"></span><span id="refresh-text">自动刷新中 · 5s前载入</span>
+  </div>`;
+  const cards = Array.from({ length: 4 }, (_, i) => `<article class="card"><div class="body"><h2 class="q">卡片 ${i}</h2><p>${'正文 '.repeat(30)}</p></div></article>`).join('');
+  const board = `<!doctype html><html lang="zh"><meta charset="utf-8"><link rel="stylesheet" href="/kit.css"><div class="wrap">
+    <header class="head"><div class="eyebrow"><span class="dot"></span>示例项目-工具优化</div><h1>示例项目-工具优化 状态板</h1></header>
+    <p data-gen="${Math.floor(Date.now() / 1000)}">g</p>${cards}</div>${badge}<button type="button" class="ans-subfab" hidden>提交</button><script src="/kit.js"></script></html>`;
+  const payload = { tasks: [
+    { engine: 'Gemini App', state: 'running', name: '任务甲', elapsed: 300, activity: '执行中', round: 2 },
+    { engine: 'agy', state: 'queued', name: '任务乙', elapsed: 15, activity: '等并发位', round: 1 },
+  ] };
+  const route = async r => {
+    const { pathname } = new URL(r.request().url());
+    if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_board_helpers.json') return r.fulfill({ json: payload });
+    if (pathname.endsWith('.html')) return r.fulfill({ contentType: 'text/html; charset=utf-8', body: board });
+    return r.fulfill({ json: {} });
+  };
+  const url = 'http://127.0.0.1:8777/' + encodeURIComponent('示例项目-工具优化.html');
+  for (const vp of [{ width: 1280, height: 800 }, { width: 971, height: 970 }, { width: 460, height: 850 }]) {
+    const page = await browser.newPage({ viewport: vp });
+    await page.route('**/*', route);
+    await page.goto(url);
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#hbar');
+      return b && !b.hidden && /Gemini App/.test(b.textContent || '');
+    });
+    // ① 首次打开默认收起
+    assert.equal(await page.locator('#hbar-list').isVisible(), false, `${vp.width}: 首次打开默认收起`);
+    assert.equal(await page.locator('#hbar .hbar-fold').textContent(), '展开');
+    // 后台数据轮询不强行展开
+    await page.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('#hbar-list').isVisible(), false, `${vp.width}: 后台刷新不强行展开`);
+
+    // ② 自动刷新徽标在上方/右上独立一层，不盖标题/卡/浮钮，长短切换底栏宽度不变
+    const measure = () => page.evaluate(() => {
+      const R = el => { const r = el.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width }; };
+      return {
+        wrap: R(document.querySelector('.wrap')),
+        bar: R(document.querySelector('#hbar')),
+        badge: R(document.querySelector('#refresh-badge')),
+        h1: R(document.querySelector('h1')),
+        eyebrow: R(document.querySelector('.eyebrow')),
+      };
+    });
+    const mShort = await measure();
+    assert.ok(mShort.badge.t < 60 && mShort.badge.b <= mShort.h1.t + 2, `${vp.width}: 刷新标在上方且不盖标题 ${JSON.stringify(mShort)}`);
+    assert.ok(Math.abs(mShort.bar.w - mShort.wrap.w) <= 2, `${vp.width}: 底栏与界面等宽 ${JSON.stringify({ bar: mShort.bar.w, wrap: mShort.wrap.w })}`);
+
+    await page.evaluate(() => {
+      const rt = document.getElementById('refresh-text');
+      rt.textContent = '有更新 · 你停手几秒就自动换上';
+      rt.closest('#refresh-badge').classList.add('upd-pending');
+    });
+    await page.waitForTimeout(100);
+    const mLong = await measure();
+    assert.ok(Math.abs(mLong.bar.w - mShort.bar.w) < 0.5, `${vp.width}: 刷新文字长短切换底栏宽度不变 ${JSON.stringify({ s: mShort.bar.w, l: mLong.bar.w })}`);
+    assert.ok(mLong.badge.b <= mLong.h1.t + 2 && mLong.badge.r <= vp.width, `${vp.width}: 长刷新标仍不盖标题不出界 ${JSON.stringify(mLong.badge)}`);
+
+    // ③ 点击展开 → 后台刷新不强行收起 → 整页刷新后仍恢复默认收起
+    await page.locator('#hbar .hbar-fold').click();
+    assert.equal(await page.locator('#hbar-list').isVisible(), true, `${vp.width}: 点击展开`);
+    await page.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('#hbar-list').isVisible(), true, `${vp.width}: 展开后后台刷新不强行收起`);
+
+    await page.reload();
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#hbar');
+      return b && !b.hidden && /Gemini App/.test(b.textContent || '');
+    });
+    assert.equal(await page.locator('#hbar-list').isVisible(), false, `${vp.width}: 整页刷新后默认收起不复用旧展开态`);
+    await page.close();
+  }
+});
+
+test('readable1214 #cbea r1214-3ce6 迁移结论直显、自动刷新保输入焦点滚动与异常路径', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), t0 = new Date(now).setHours(0, 0, 0, 0);
+  const ago = min => Math.max(now - min * 60e3, t0 + (300 - min) * 1000);
+  const row = (ack, { st = 'doing', created, upd = now - 5 * 60e3, eta = now, title, why = '', extra = '' }) =>
+    `<div class="crow" id="row-${ack}" data-status="${st}" data-ack="${ack}" data-eta="${md(eta)}" data-created="${stamp(created)}" data-fp0="${stamp(created)}"
+    data-upd="${stamp(upd)}" data-txt-at="${stamp(upd)}" ${extra}><span class="mk"></span><span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
+  const makePage = (gen, ce6Why) => {
+    const rows = [
+      // 两条较新但只有「你的原话」（空摘要）的行，不能挤掉 r1214-3ce6
+      row('r1214-e53b', { st: 'todo', created: ago(2), upd: ago(2), title: '哎，然后复审除了Harness以外', why: '你说 · 18:03 · 你的原话:「哎，然后复审除了Harness以外」', extra: 'data-origin="you"' }),
+      row('r1214-616e', { st: 'todo', created: ago(3), upd: ago(3), title: '我觉得你整体这个思路没什么问题', why: '你说 · 18:02 · 你的原话:「我觉得你整体这个思路没什么问题」', extra: 'data-origin="you"' }),
+      ...Array.from({ length: 5 }, (_, i) => row(`r1214-fill${i}`, { created: ago(5 + i), upd: ago(5 + i), title: `事项${i}`, why: `现状:事项${i}进展正常。`, extra: `data-origin="you" data-name="事项${i}"` })),
+      row('r1214-3ce6', { created: ago(25), upd: ago(1), title: '为什么会有事情会漏在板外啊？', why: ce6Why, extra: 'data-origin="you" data-asked="1" data-answer-seen="1" data-name="示例业务现在能全部切换吗"' }),
+    ];
+    const card = `<article class="card" data-ack="ask-draft-cbea" data-since="${stamp(ago(10))}"><div class="body"><div class="top"><h2 class="q">测试未提交输入保护</h2></div>
+      <div class="checks"><div class="crow"><span class="mk"></span><span class="txt"><b>选一个</b><div class="opts"><div class="opt" data-val="好"><b>好</b></div></div></span></div></div></div></article>`
+      + `<div style="height:1400px"></div>`;
+    return shell(card, rows, now).replace(/data-gen="[^"]+"/, `data-gen="${gen}"`);
+  };
+  let htmlVer = 1, failFetch = false;
+  const v1 = makePage('gen-v1', '现状:旧结论待核对。下一步:核对。');
+  const v2 = makePage('gen-v2', '现状:暂不全迁，两笔日期已补，忙时收信和旧会话覆写待验。下一步:AI Harness 核自动补记及真实吞吐。');
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/*', r => {
+    const { pathname } = new URL(r.request().url());
+    if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/b.html') {
+      if (failFetch) return r.fulfill({ status: 503, body: 'busy' });
+      return r.fulfill({ contentType: 'text/html; charset=utf-8', body: htmlVer === 1 ? v1 : v2 });
+    }
+    return r.fulfill({ json: {} });
+  });
+  await page.goto('https://cbea1214.test/b.html');
+  await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+
+  // ① r1214-3ce6 不被两条空摘要挤出首屏
+  const vis1 = await page.evaluate(() => document.querySelector('#fsx-host-digest a.fsx-row[href="#row-r1214-3ce6"]')?.textContent || '');
+  assert.match(vis1 || '', /旧结论待核对/, 'r1214-3ce6 在首屏可见且不被空摘要挤出');
+
+  // ② 滚下去 + 输入未提交文字 + 保持焦点，然后服务端更新 r1214-3ce6 迁移结论，触发自动刷新
+  await page.evaluate(() => { window.__pageStamp = 'alive-cbea'; window.scrollTo(0, 420); });
+  const ta = page.locator('article.card[data-ack="ask-draft-cbea"] textarea').first();
+  await ta.waitFor({ state: 'visible', timeout: 5000 });
+  await ta.fill('未提交草稿-不要丢');
+  await ta.focus();
+  const scrollBefore = await page.evaluate(() => window.scrollY);
+  htmlVer = 2;
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForFunction(() => /暂不全迁，两笔日期已补/.test(document.querySelector('#fsx-host-digest')?.textContent || ''), null, { timeout: 5000 });
+
+  const state = await page.evaluate(() => ({
+    stamp: window.__pageStamp,
+    val: document.querySelector('article.card[data-ack="ask-draft-cbea"] textarea')?.value,
+    focused: document.activeElement === document.querySelector('article.card[data-ack="ask-draft-cbea"] textarea'),
+    scrollY: window.scrollY,
+    ce6: document.querySelector('#fsx-host-digest a.fsx-row[href="#row-r1214-3ce6"] .fsx-dg-now')?.textContent || '',
+  }));
+  assert.equal(state.stamp, 'alive-cbea', '已打开页原位刷新，不能全量重载');
+  assert.equal(state.val, '未提交草稿-不要丢', '保留未提交输入');
+  assert.equal(state.focused, true, '保留输入焦点');
+  assert.ok(Math.abs(state.scrollY - scrollBefore) < 80, `保留阅读位置 ${JSON.stringify({ scrollBefore, after: state.scrollY })}`);
+  assert.match(state.ce6, /暂不全迁，两笔日期已补/, '最新迁移结论直接可读，不被空摘要/已看替代');
+
+  // ③ 异常路径：503 刷新失败时不丢输入/焦点/已渲染结论且不报错
+  failFetch = true;
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'auto'));
+  await page.waitForTimeout(300);
+  assert.equal(await ta.inputValue(), '未提交草稿-不要丢');
+  assert.deepEqual(errors, []);
 });

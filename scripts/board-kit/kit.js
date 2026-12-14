@@ -1451,9 +1451,84 @@
   // mode: 'auto'       定时 + 页面可见 + 他闲着 —— 照旧,按位置分流
   //       'hint-only'  他刚展开面板 —— 绝不打断,只亮提示(理论上已无内容可提示)
   //       'background' 面板收起,**他看不见** —— 直接换掉,没有观众就没有打断
+  function applyLiveUpdate(newDoc, newGen, newNoteGen) {
+    try {
+      if (!newDoc || !document.body) return false;
+      var active = document.activeElement;
+      var selStart = null, selEnd = null;
+      if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
+        try { selStart = active.selectionStart; selEnd = active.selectionEnd; } catch (e) {}
+      }
+      var prevY = window.scrollY;
+      var genEl = document.querySelector('[data-gen]');
+      if (genEl && newGen) {
+        genEl.setAttribute('data-gen', newGen);
+        if (newNoteGen) genEl.setAttribute('data-note-gen', newNoteGen);
+        else genEl.removeAttribute('data-note-gen');
+      }
+      ['data-first-screen-waits', 'data-row-alerts', 'data-codex-owner', 'data-chat-watch-health'].forEach(function (attr) {
+        var src = newDoc.querySelector('[' + attr + ']'), dst = document.querySelector('[' + attr + ']');
+        if (src && dst) dst.setAttribute(attr, src.getAttribute(attr) || '');
+      });
+      var isLedgerRow = function (r) {
+        if (!r || !r.getAttribute) return false;
+        if (r.closest && (r.closest('.fsx-blk') || r.closest('.fsx-dg-keep') || r.closest('.fsx-dg-rest'))) return false;
+        var cd = r.closest && r.closest('article.card');
+        if (cd && cd.querySelector && cd.querySelector('.ans-note, .opts')) return false;
+        return true;
+      };
+      var curMap = Object.create(null), lastHost = null;
+      Array.prototype.forEach.call(document.querySelectorAll('.crow[data-ack]'), function (r) {
+        if (!isLedgerRow(r)) return;
+        var ack = r.getAttribute('data-ack');
+        if (ack) { curMap[ack] = r; lastHost = r.parentNode; }
+      });
+      Array.prototype.forEach.call(newDoc.querySelectorAll('.crow[data-ack]'), function (nr) {
+        if (!isLedgerRow(nr)) return;
+        var ack = nr.getAttribute('data-ack');
+        if (!ack) return;
+        var cur = curMap[ack];
+        if (cur) {
+          Array.prototype.slice.call(cur.attributes).forEach(function (a) {
+            if (/^data-/.test(a.name) && !nr.hasAttribute(a.name)) cur.removeAttribute(a.name);
+          });
+          Array.prototype.slice.call(nr.attributes).forEach(function (a) {
+            if (/^data-/.test(a.name) || a.name === 'class') cur.setAttribute(a.name, a.value);
+          });
+          var ntxt = nr.querySelector('.txt'), ctxt = cur.querySelector('.txt');
+          if (ntxt && ctxt && ctxt.innerHTML !== ntxt.innerHTML) ctxt.innerHTML = ntxt.innerHTML;
+        } else if (lastHost) {
+          lastHost.appendChild(document.importNode(nr, true));
+        }
+      });
+      loadedRows = rowSnapshot(document);
+      loadedAt = Date.now();
+      updPending = false;
+      var rt = document.getElementById('refresh-text');
+      if (rt) {
+        rt.textContent = '自动刷新中 · 刚刚更新';
+        var rb = rt.closest ? rt.closest('#refresh-badge') : null;
+        if (rb) rb.classList.remove('upd-pending');
+      }
+      if (typeof paintFirstScreen === 'function') paintFirstScreen();
+      if (typeof window.__formatNumberedLists === 'function') window.__formatNumberedLists(document);
+      if (active && document.contains(active) && document.activeElement !== active) {
+        try { active.focus({ preventScroll: true }); } catch (e) { try { active.focus(); } catch (_) {} }
+        if (selStart !== null && typeof active.setSelectionRange === 'function') {
+          try { active.setSelectionRange(selStart, selEnd); } catch (e) {}
+        }
+      }
+      if (Math.abs(window.scrollY - prevY) > 2) {
+        try { window.scrollTo(0, prevY); } catch (e) {}
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
   function reloadIfChanged(ms, mode){
     if (Date.now() - loadedAt < ms) return;
-    if (Date.now() - lastAct < 1500) return;   // 他正在动 —— 再新的内容也不值得在这一刻打断他
+    if (ms > 0 && Date.now() - lastAct < 1500) return;   // 他正在动 —— 再新的内容也不值得在这一刻打断他
     fetch(paneUrl(location.href, PANE_S), { cache: 'no-store' })   // 1110 面板归属:带上本面板的标记,伺服才记得到是哪个会话的面板在看
       .then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1467,6 +1542,11 @@
         var notes = t.match(/data-gen="[^"]+" data-note-gen="([0-9a-f]+)"/);
         if (m[1] + ':' + (notes ? notes[1] : '') === currentGen() &&
             rowSnapshot(new DOMParser().parseFromString(t, 'text/html')) === loadedRows) return;     // ⭐ 没变 ⇒ 不 reload,这是绝大多数情况
+        // ⭐ 1214 #cbea:已打开的可见页原位刷新台账行与首屏进展,保留未提交输入、焦点与阅读位置,绝不因没焦点或滚动全量重载
+        if (!document.hidden && applyLiveUpdate(new DOMParser().parseFromString(t, 'text/html'), m[1], notes ? notes[1] : '')) {
+          probe('live', { m: mode });
+          return;
+        }
         if (Date.now() - lastAct < 1500) return;  // 取回来的这段时间里他动了 ⇒ 让给他
         // ⛔⛔ 2026-08-30:负责人**又**撞到白块(同一句原话:「把上方的一个白色区域拉下来挡住所有内容」)。
         //   ⚠ 上面那道 1500ms 活动保护**没坏** —— 坏的是它守的那个前提。
@@ -1534,6 +1614,7 @@
     }
     if (Date.now() - lastAct > UPD_IDLE) reloadIfChanged(60000, 'auto');   // 1020 晚:停手 4 秒就查(原来要闲 60 秒),有更新就换上
   }, 15000);
+  try { window.__reloadIfChanged = reloadIfChanged; } catch (e) {}
 
   // ⭐⭐⭐ 0918 负责人两句原话,这一段同时回答它们:
   //   「**开板第一屏给我看什么?肯定是给我看当前还有什么事项要做。你先告诉我我要做什么,
@@ -4636,10 +4717,31 @@
         vis.push(x); if (inVis) inVis.add(x);
       };
       //   只有露出的行占键:谁先露谁当代表,后来撞键的那行记 dupOf、留在「其余」里(点开照旧跳原行)
-      // 1214 ① 排序:等你的真卡行 → 今天亲口交代的(开着的和今天做完的,新的在前)→ 其余红行 → 改了钟点 → 今天做完的别的事 → 旧的他说的 → 最近动过的
+      // 1214 #cbea:今天交代的事项里,有真实进展/结论的排在纯「你的原话」空摘要之前,避免 r1214-3ce6 等最新结论被空摘要挤出首屏
+      function hasDigestSummary(x) {
+        if (x.doneT) {
+          var s0 = String(x.it.r.getAttribute('data-sum') || '').trim();
+          return !!s0 && !/^(?:\d{2}-\d{2}\s*)?看过了回答\s*[:：]/.test(s0);
+        }
+        var s = projSub(x.it.r.getAttribute('data-ack') || '') || ownNow(plain(x.it.f.why)) || '';
+        if (s === '没写现状') s = '';
+        s = s.replace(/^\d{2}-\d{2}\s+\d{1,2}:\d[\dx]\s*/, '').replace(/\s+/g, ' ').trim();
+        if (/^(?:你(?:说|问)\s*·\s*\d{1,2}:\d{2}\s*·\s*)?你的原话\s*[:：]/.test(s)) s = '';
+        if (s) return true;
+        if (x.it.f.waitFor || x.it.r.getAttribute('data-eta-what')) return true;
+        var ks = dupKeys(x);
+        for (var i = 0; i < ks.length; i++) if (ks[i].indexOf('n:') === 0 && nameIdx[ks[i].slice(2)]) return true;
+        return false;
+      }
+      // 1214 ① 排序:等你的真卡行 → 今天亲口交代的(有摘要优先于空摘要,开着的在今天做完前,新的在前)→ 其余红行 → 改了钟点 → 今天做完的别的事 → 旧的他说的 → 最近动过的
       var youRed = reds.filter(function (x) { return x.red.you; });
-      var todayL = all.concat(doneT).filter(function (x) { return x.today && !(x.red && x.red.you); }).sort(function (a, b) {
-        return ((a.doneT ? 1 : 0) - (b.doneT ? 1 : 0)) || ((b.his && b.his.open ? 1 : 0) - (a.his && a.his.open ? 1 : 0)) || (b.born || 0) - (a.born || 0);   // 今天没做完的在前(其中说了超过 2 小时还没结论的先,1205 规则;新的在前),今天做完的结果排在后面(12-14 派活线插话)
+      var todayL = all.concat(doneT).filter(function (x) { return x.today && !(x.red && x.red.you); });
+      todayL.forEach(function (x) { x.hasSum = hasDigestSummary(x); });
+      todayL.sort(function (a, b) {
+        return ((a.doneT ? 1 : 0) - (b.doneT ? 1 : 0))
+          || ((b.hasSum ? 1 : 0) - (a.hasSum ? 1 : 0))
+          || ((b.his && b.his.open ? 1 : 0) - (a.his && a.his.open ? 1 : 0))
+          || (b.born || 0) - (a.born || 0);
       });
       var doneO = doneT.filter(function (x) { return !x.today; }).sort(function (a, b) { return b.dt - a.dt; });
       //   不是他今天交代的做完行只补空位(排在最后):1113 定了首屏不拿做完的挤在办的事,rotfix1205 守
@@ -6466,7 +6568,7 @@
   window.__hbar = { isPage: hbarIsPage, clean: hbarClean, dur: hbarDur, mins: hbarMins, parse: hbarParse, summary: hbarSummary, tail: hbarTail, timeoutMs: HBAR_TIMEOUT_MS };
   if (typeof document === 'undefined' || !hbarIsPage(location)) return;
 
-  var bar, head, toggleBtn, list, pad, timer = null, busy = false, folded = false, openKey = null;
+  var bar, head, toggleBtn, list, pad, timer = null, busy = false, folded = true, openKey = null;
   function el(tag, cls, text) {
     var n = document.createElement(tag); if (cls) n.className = cls;
     if (text != null) n.textContent = text; return n;
@@ -6501,8 +6603,7 @@
     dodgeRaf = raf(function () { dodgeRaf = 0; dodge(); });
   }
   function hbarFloats() {
-    var out = [], badge = document.querySelector('#refresh-badge');
-    if (badge) out.push(badge);
+    var out = [];
     Array.prototype.forEach.call(document.querySelectorAll('.ans-subfab'), function (f) { out.push(f); });
     return out.filter(function (n) {
       if (n.hidden || !n.getClientRects().length) return false;
@@ -6514,47 +6615,23 @@
   function dodge() {
     if (!bar) return;
     var root = document.documentElement, cls = root.classList;
-    var was = [bar.style.left, bar.style.width, bar.style.transform, cls.contains('hbar-tight'), cls.contains('hbar-lift-badge'), cls.contains('hbar-lift-fab'), liftPad].join('|');
-    bar.style.left = bar.style.width = bar.style.transform = '';
-    cls.remove('hbar-tight', 'hbar-lift-badge', 'hbar-lift-fab'); root.style.removeProperty('--hbar-lift'); root.style.removeProperty('--hbar-lift-fab');
+    var was = [cls.contains('hbar-on'), cls.contains('hbar-lift-fab'), liftPad].join('|');
+    cls.remove('hbar-lift-fab'); root.style.removeProperty('--hbar-lift-fab');
     liftPad = 0;
     cls.toggle('hbar-on', !bar.hidden);
     if (!bar.hidden) {
-      var vw = document.documentElement.clientWidth, vh = window.innerHeight;
-      var floats = hbarFloats(), b = bar.getBoundingClientRect();
-      var hits = floats.filter(function (f) { return hbarHit(b, f.getBoundingClientRect()); });
-      if (hits.length) {
-        var gutter = 0;
-        for (var k = 0; k < 3 && hits.length; k++) {
-          hits.forEach(function (f) { gutter = Math.max(gutter, vw - f.getBoundingClientRect().left + 8); });
-          var w = Math.min(880, vw - 12 - gutter);
-          if (w < 560) { gutter = -1; break; }
-          bar.style.transform = 'none'; bar.style.width = w + 'px'; bar.style.left = Math.max(12, Math.min((vw - w) / 2, vw - gutter - w)) + 'px';
-          b = bar.getBoundingClientRect();
-          hits = floats.filter(function (f) { return hbarHit(b, f.getBoundingClientRect()); });
-        }
-        if (gutter < 0 || hits.length) {
-          bar.style.left = bar.style.width = bar.style.transform = '';
-          cls.add('hbar-tight');
-          b = bar.getBoundingClientRect();
-          var base = vh - b.top + 8, top = b.top;
-          hbarFloats().forEach(function (f) {
-            var r = f.getBoundingClientRect(); if (!hbarHit(b, r)) return;
-            if (f.id === 'refresh-badge') {
-              cls.add('hbar-lift-badge'); root.style.setProperty('--hbar-lift', base + 'px');
-            } else { cls.add('hbar-lift-fab'); }
-          });
-          var fabAt = base;
-          if (cls.contains('hbar-lift-badge')) { var rb = document.querySelector('#refresh-badge').getBoundingClientRect(); top = Math.min(top, rb.top); fabAt = vh - rb.top + 8; }
-          if (cls.contains('hbar-lift-fab')) {
-            root.style.setProperty('--hbar-lift-fab', fabAt + 'px');
-            Array.prototype.forEach.call(document.querySelectorAll('.ans-subfab'), function (f) { if (!f.hidden && f.getClientRects().length) top = Math.min(top, f.getBoundingClientRect().top); });
-          }
-          if (top < b.top) liftPad = Math.ceil(vh - top + 16);
-        }
+      var vh = window.innerHeight, b = bar.getBoundingClientRect();
+      var fabs = hbarFloats(), hitFab = fabs.some(function (f) { return hbarHit(b, f.getBoundingClientRect()); });
+      if (hitFab) {
+        var fabAt = Math.ceil(vh - b.top + 8);
+        cls.add('hbar-lift-fab');
+        root.style.setProperty('--hbar-lift-fab', fabAt + 'px');
+        var top = b.top;
+        fabs.forEach(function (f) { top = Math.min(top, f.getBoundingClientRect().top); });
+        if (top < b.top) liftPad = Math.ceil(vh - top + 16);
       }
     }
-    var now = [bar.style.left, bar.style.width, bar.style.transform, cls.contains('hbar-tight'), cls.contains('hbar-lift-badge'), cls.contains('hbar-lift-fab'), liftPad].join('|');
+    var now = [cls.contains('hbar-on'), cls.contains('hbar-lift-fab'), liftPad].join('|');
     if (now !== was) fitPad();
   }
   function fold() {
@@ -6637,7 +6714,7 @@
       if (s.failed) chip(g, 'hbar-fail', '失败 ' + s.failed);
       head.appendChild(g);
     });
-    if (!folded && res.tasks.length) chip(head, 'hbar-hint', '点一行看详情');
+    if (res.tasks.length) chip(head, 'hbar-hint', '点一行看详情');
     paintList(); fold(); dodge();
   }
   var unmapped = false;
@@ -6675,4 +6752,202 @@
     window.__hbarRefresh = refresh;
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+
+// 1214 共用编号清单自动分行(显示层不改存储原文):
+//   识别明确连续编号(圈号 ①②…、1. 2.、1、2、及中文/英文括号常见序号),每点另起一行并换行对齐;
+//   保留前言、原字标点、原断行、长文、链接、加粗与卡片交互;豁免日期/小数/版本号/金额/网址/短引用/代码/输入框;幂等不叠加,动态新卡同样生效。
+(function () {
+  var ZH_NUMS = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10 };
+  var FILE_EXT_RE = /^(?:js|css|html|htm|py|md|json|txt|png|jpe?g|gif|svg|webp|pdf|csv|xlsx?|docx?|zip|log|sh|ts|tsx|jsx)\b/i;
+  var SKIP_ANCESTOR = 'code, pre, textarea, input, select, button, a, .otext-b, .ocode, .hbar, .ans-box, .ans-opts, .checks, .cimgs, script, style, .nlist-list, .nlist-item';
+  var TARGET_SEL = 'article.card p, article.card .accept-ans-p, article.card dd, article.card li, article.card .accept-got-v';
+
+  function scanMarkersInText(text, nodeIdx) {
+    var out = [], re = /([\u2460-\u2473])|（([1-9]|1\d|20)）|（([一二三四五六七八九十])）|\(([1-9]|1\d|20)\)|([1-9]|1\d|20)、|([1-9]|1\d|20)\.(?![\d.\/])/g, m;
+    while ((m = re.exec(text))) {
+      var pos = m.index, raw = m[0], before = text.slice(0, pos), after = text.slice(pos + raw.length);
+      // 网址内不拆
+      if (/https?:\/\/\S*$/i.test(before)) continue;
+      var style, val;
+      if (m[1]) {
+        style = 'circled'; val = m[1].charCodeAt(0) - 0x2460 + 1;
+        if (pos > 0 && /[A-Za-z0-9]/.test(before.charAt(before.length - 1))) continue;
+      } else if (m[2]) {
+        style = 'paren_cn'; val = parseInt(m[2], 10);
+        if (pos > 0 && /[0-9$¥€£\/.]/.test(before.charAt(before.length - 1))) continue;
+      } else if (m[3]) {
+        style = 'paren_zh'; val = ZH_NUMS[m[3]] || 0;
+        if (pos > 0 && /[0-9$¥€£\/.]/.test(before.charAt(before.length - 1))) continue;
+      } else if (m[4]) {
+        style = 'paren_en'; val = parseInt(m[4], 10);
+        if (pos > 0 && /[A-Za-z0-9$¥€£\/._-]/.test(before.charAt(before.length - 1))) continue;
+      } else if (m[5]) {
+        style = 'dunhao'; val = parseInt(m[5], 10);
+        if (pos > 0 && /[A-Za-z0-9$¥€£\/._-]/.test(before.charAt(before.length - 1))) continue;
+      } else if (m[6]) {
+        style = 'dot'; val = parseInt(m[6], 10);
+        if (pos > 0 && !/(?:^|[\s。；;！？!?：:）)」』》】])$/.test(before.slice(-1))) continue;
+        if (FILE_EXT_RE.test(after)) continue;
+        if (!after || (!/^\s/.test(after) && !/^[\u4e00-\u9fff「『“（(A-Z]/.test(after))) continue;
+      }
+      if (!val) continue;
+      out.push({ style: style, val: val, raw: raw, nodeIdx: nodeIdx, start: pos, end: pos + raw.length });
+    }
+    return out;
+  }
+
+  function findBestSequence(children, markers) {
+    var byStyle = Object.create(null);
+    markers.forEach(function (mk) { (byStyle[mk.style] = byStyle[mk.style] || []).push(mk); });
+    var best = null;
+    Object.keys(byStyle).forEach(function (st) {
+      var list = byStyle[st];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].val !== 1) continue;
+        var seq = [list[i]], expect = 2;
+        for (var j = i + 1; j < list.length; j++) {
+          if (list[j].val === expect) { seq.push(list[j]); expect++; }
+        }
+        if (seq.length < 2) continue;
+        // 核对每项存在独立正文(允许 ①核对 ②交付 ③复查 等短清单，仅排除 见①②两项 / 见①、② / 见①和② / (1)(2) 等无独立正文的短引用)
+        var ok = true;
+        for (var k = 0; k < seq.length; k++) {
+          var a = seq[k], b = k + 1 < seq.length ? seq[k + 1] : null;
+          var txt = slicePlainText(children, a.nodeIdx, a.end, b ? b.nodeIdx : children.length, b ? b.start : 0).trim();
+          if (!txt || /^[\s、，,。；;：:·\-—~～/和与及至到]+$/.test(txt) || !/[A-Za-z0-9\u4e00-\u9fff]/.test(txt)) { ok = false; break; }
+        }
+        if (ok && (!best || seq.length > best.length)) best = seq;
+      }
+    });
+    return best;
+  }
+
+  function slicePlainText(children, sNode, sOff, eNode, eOff) {
+    var out = '';
+    for (var i = sNode; i <= eNode && i < children.length; i++) {
+      var n = children[i];
+      if (i === sNode && i === eNode) {
+        if (n.nodeType === 3) out += n.nodeValue.slice(sOff, eOff);
+      } else if (i === sNode) {
+        if (n.nodeType === 3) out += n.nodeValue.slice(sOff);
+        else out += n.textContent || '';
+      } else if (i === eNode) {
+        if (eOff > 0 && n.nodeType === 3) out += n.nodeValue.slice(0, eOff);
+      } else {
+        out += n.nodeType === 3 ? n.nodeValue : (n.textContent || '');
+      }
+    }
+    return out;
+  }
+
+  function buildRangeFrag(children, sNode, sOff, eNode, eOff, trimStart) {
+    var frag = document.createDocumentFragment();
+    var started = !trimStart;
+    for (var i = sNode; i <= eNode && i < children.length; i++) {
+      var n = children[i];
+      if (n.nodeType === 3) {
+        var str = n.nodeValue;
+        var a = (i === sNode) ? sOff : 0;
+        var b = (i === eNode) ? eOff : str.length;
+        var piece = str.slice(a, b);
+        if (!started) {
+          piece = piece.replace(/^[ \t]+/, '');
+          if (piece) started = true;
+        }
+        if (piece) frag.appendChild(document.createTextNode(piece));
+      } else {
+        if (i === eNode && eOff === 0) break;
+        if (!started && n.tagName === 'BR') continue;
+        started = true;
+        frag.appendChild(n.cloneNode(true));
+      }
+    }
+    // 去掉条目尾部多余的 <br>（仅清理因原断行紧挨下一序号留下的尾 <br>）
+    while (frag.lastChild && ((frag.lastChild.nodeType === 3 && !frag.lastChild.nodeValue.trim()) || frag.lastChild.tagName === 'BR')) {
+      frag.removeChild(frag.lastChild);
+    }
+    return frag;
+  }
+
+  function formatElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.getAttribute('data-nlist-done') === '1' || el.querySelector('.nlist-list')) return false;
+    if (el.closest && el.closest(SKIP_ANCESTOR)) return false;
+    if (el.querySelector && el.querySelector('input, textarea, select, button, table, ul, ol, pre')) return false;
+    var children = Array.prototype.slice.call(el.childNodes);
+    if (!children.length) return false;
+    var markers = [];
+    for (var i = 0; i < children.length; i++) {
+      if (children[i].nodeType === 3 && children[i].nodeValue) {
+        markers = markers.concat(scanMarkersInText(children[i].nodeValue, i));
+      }
+    }
+    if (markers.length < 2) return false;
+    var seq = findBestSequence(children, markers);
+    if (!seq) return false;
+
+    var out = document.createDocumentFragment();
+    var pre = buildRangeFrag(children, 0, 0, seq[0].nodeIdx, seq[0].start, false);
+    if (pre.childNodes.length) {
+      var preSpan = document.createElement('span');
+      preSpan.className = 'nlist-pre';
+      preSpan.appendChild(pre);
+      out.appendChild(preSpan);
+    }
+    var listSpan = document.createElement('span');
+    listSpan.className = 'nlist-list';
+    for (var k = 0; k < seq.length; k++) {
+      var cur = seq[k], nxt = k + 1 < seq.length ? seq[k + 1] : null;
+      var item = document.createElement('span');
+      item.className = 'nlist-item';
+      var mk = document.createElement('span');
+      mk.className = 'nlist-mark';
+      mk.textContent = cur.raw;
+      var body = document.createElement('span');
+      body.className = 'nlist-body';
+      body.appendChild(buildRangeFrag(children, cur.nodeIdx, cur.end, nxt ? nxt.nodeIdx : children.length, nxt ? nxt.start : 0, true));
+      item.appendChild(mk);
+      item.appendChild(body);
+      listSpan.appendChild(item);
+    }
+    out.appendChild(listSpan);
+    el.setAttribute('data-nlist-done', '1');
+    el.classList.add('nlist-host');
+    el.replaceChildren(out);
+    return true;
+  }
+
+  function formatNumberedLists(root) {
+    if (typeof document === 'undefined') return 0;
+    var scope = root && root.querySelectorAll ? root : document;
+    var n = 0;
+    if (scope !== document && scope.matches && scope.matches(TARGET_SEL)) {
+      if (formatElement(scope)) n++;
+    }
+    Array.prototype.forEach.call(scope.querySelectorAll(TARGET_SEL), function (el) {
+      if (formatElement(el)) n++;
+    });
+    return n;
+  }
+
+  try { window.__formatNumberedLists = formatNumberedLists; } catch (e) {}
+  if (typeof document === 'undefined') return;
+  var rafId = 0;
+  function scheduleFormat() {
+    if (rafId) return;
+    var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
+    rafId = raf(function () { rafId = 0; formatNumberedLists(document); });
+  }
+  function boot() {
+    formatNumberedLists(document);
+    if (typeof MutationObserver === 'function' && document.body) {
+      new MutationObserver(function (muts) {
+        for (var i = 0; i < muts.length; i++) {
+          if (muts[i].addedNodes && muts[i].addedNodes.length) { scheduleFormat(); return; }
+        }
+      }).observe(document.body, { childList: true, subtree: true });
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();

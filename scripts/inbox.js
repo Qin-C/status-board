@@ -1046,12 +1046,18 @@ function send() {
         msg = '判断在不在等或叫醒时出错,回执已进信箱。';
       }
     } else {
+      let rcptWakeRes = {};
       try {
-        msg = executeReceiptWake(line, m, codes, receiptMode, snap, rcptPlan, {
+        const runRcptWake = () => executeReceiptWake(line, m, codes, receiptMode, snap, rcptPlan, {
           steer: effectiveLevel === 1,
           forceEligible: requestedLevel === 1 || requestedLevel === 2,
           resolved,
+          box,
+          outResult: rcptWakeRes,
         });
+        msg = (effectiveLevel === 1 && resolved.engine === 'codex')
+          ? mailBoundary.withTargetLock(mailBoundary.targetKey(line, 'codex', resolved.sessionId), runRcptWake)
+          : runRcptWake();
         if (effectiveLevel === 2 && resolved.engine !== 'codex' && (claudeBusy || /正在跑/.test(msg)) && rcptPlan?.kind !== 'self-receipt') {
           const eligible = rcptPlan?.eligible?.length
             ? rcptPlan.eligible
@@ -1071,23 +1077,68 @@ function send() {
           Object.assign(m, patch);
           box = updateBoxMessage(line, m.id, patch);
         } else if (effectiveLevel === 1 && !/已通过 turn\/steer|已叫醒对方/.test(msg) && rcptPlan?.kind !== 'self-receipt') {
+          const r = rcptWakeRes.wake || {};
+          const targetSid = r.sid || resolved.sessionId;
+          const patch = {
+            deliveryState: 'enqueued',
+            deliveryLevel: 1,
+            wakeSid: targetSid,
+            wakeEngine: resolved.engine,
+            ...(r.err ? { wakeErr: r.err } : {}),
+            ...(r.queuedOnly ? { queuedOnly: true } : {}),
+            ...(r.queueItemId ? { codexQueueItemId: r.queueItemId } : {}),
+          };
+          Object.assign(m, patch);
+          box = updateBoxMessage(line, m.id, patch);
           mailBoundary.queueUrgentFallback({
             line,
             engine: resolved.engine,
-            sessionId: resolved.sessionId,
+            sessionId: targetSid,
             msg: m,
             readBox,
             writeBox,
             now: t,
+            fallbackQueueItemId: r.queueItemId || null,
           });
-          const patch = { deliveryState: 'enqueued', deliveryLevel: 1, wakeSid: resolved.sessionId, wakeEngine: resolved.engine };
-          Object.assign(m, patch);
-          box = updateBoxMessage(line, m.id, patch);
+          if (resolved.engine === 'codex' && r.status && r.status !== 'sent') {
+            log('codex-wake-failed', m, line, {
+              sid: targetSid,
+              level: 1,
+              queuedOnly: !!r.queuedOnly,
+              steerFailed: !!r.steerFailed,
+              placedFirst: !!r.placedFirst,
+              placedAfterHuman: !!r.placedAfterHuman,
+              merged: !!r.merged,
+              err: r.err || msg,
+            });
+            rcptWakeRes.codexSteerFailed = true;
+          }
         }
       } catch (e) {
         rwLog({ code: codes[0] || null, ...(codes.length > 1 ? { codes } : {}), from: fromLine, to: line, result: 'error', err: detail(e) });
         receiptProblem(line, `判断或叫醒失败: ${detail(e)}`);
         msg = '判断在不在等或叫醒时出错,回执已进信箱。';
+      }
+      if (rcptWakeRes.codexSteerFailed) {
+        const r = rcptWakeRes.wake || {};
+        const unread = unreadOf(box);
+        const stale = unread.filter((x) => t - x.at > STALE_MS).length;
+        console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。`);
+        console.log(`  档位: ${effectiveLevel} 档(${tierWhy})`);
+        if (stale) console.log(`⚠ 它信箱里有 ${stale} 条挂满 24 小时没读 ⇒ 这条线可能停了;要它知道就 SendMessage 直发一条汇总。`);
+        console.log(`  回执:${msg}`);
+        console.error(`⛔ ${r.err || msg}`);
+        recordSend('codex-wake-failed', {
+          receiptMsg: msg,
+          err: r.err || msg,
+          queuedOnly: !!r.queuedOnly,
+          steerFailed: !!r.steerFailed,
+          placedFirst: !!r.placedFirst,
+          placedAfterHuman: !!r.placedAfterHuman,
+          merged: !!r.merged,
+        });
+        process.exitCode = 1;
+        return;
       }
     }
     const unread = unreadOf(box);
@@ -1112,7 +1163,7 @@ function send() {
       msg: m,
       box,
     });
-    const wr = codexBusy ? mailBoundary.withTargetLock(codexTargetKey, runCodexDelivery) : runCodexDelivery();
+    const wr = (codexBusy || effectiveLevel === 1) ? mailBoundary.withTargetLock(codexTargetKey, runCodexDelivery) : runCodexDelivery();
     if (wr.status === 'sent') {
       const deferredBusyTurnEnd = effectiveLevel === 2 && (codexBusy || wr.queuedForTurnEnd);
       const patch = {
@@ -1353,19 +1404,26 @@ function send() {
 function withdraw() {
   const to = arg('--to'), id = String(arg('--id') || '').toLowerCase();
   if (!to || !/^[0-9a-f]{4}$/.test(id)) { console.error('用法:inbox.js withdraw --to "<线名>" --id a1b2'); process.exit(2); }
-  const line = lineOf(to), box = readBox(line);
-  const hits = box.filter((m) => m.ask === id);
-  const open = hits.find((m) => !m.readAt);
-  if (!open) {
-    const last = hits[hits.length - 1];
-    if (!last) { console.error(`⛔ 「${line}」信箱里没有 #${id}。`); process.exit(2); }
-    if (last.withdrawnAt) { console.log(`#${id} 早已作废(${stamp(last.withdrawnAt)})。`); return; }
-    console.error(`⛔ 对方已读到 #${id}(${stamp(last.readAt)}),作废不了 ⇒ 要改要停,SendMessage 直发告诉它。`); process.exit(2);
-  }
+  const line = lineOf(to);
   const t = now();
-  open.withdrawnAt = t; open.readAt = t;          // 作废 = 不再贴、不再叫醒(所有「未读」判断都只看 readAt)
-  writeBox(line, box);
-  log('withdrawn', open, line);
+  const outcome = withBoxLock(line, () => {
+    const box = readBox(line);
+    const hits = box.filter((m) => m.ask === id);
+    const open = hits.find((m) => !m.readAt);
+    if (!open) {
+      const last = hits[hits.length - 1];
+      if (!last) return { kind: 'missing' };
+      if (last.withdrawnAt) return { kind: 'already', at: last.withdrawnAt };
+      return { kind: 'read', at: last.readAt };
+    }
+    open.withdrawnAt = t; open.readAt = t;          // 作废 = 不再贴、不再叫醒(所有「未读」判断都只看 readAt)
+    writeBox(line, box);
+    return { kind: 'ok', open };
+  });
+  if (outcome.kind === 'missing') { console.error(`⛔ 「${line}」信箱里没有 #${id}。`); process.exit(2); }
+  if (outcome.kind === 'already') { console.log(`#${id} 早已作废(${stamp(outcome.at)})。`); return; }
+  if (outcome.kind === 'read') { console.error(`⛔ 对方已读到 #${id}(${stamp(outcome.at)}),作废不了 ⇒ 要改要停,SendMessage 直发告诉它。`); process.exit(2); }
+  log('withdrawn', outcome.open, line);
   console.log(`✓ 已作废「${line}」信箱里的 #${id}(对方没读到)。`);
 }
 
@@ -1526,11 +1584,23 @@ function read(line, argv = process.argv.slice(3)) {
   if (!peek) {
     const unread = unreadOf(shown).filter(canReadMsg), observed = observeWake(box, t);
     if (unread.length || observed) {
+      const unreadIds = new Set(unread.map((m) => m && m.id).filter(Boolean));
+      const unreadLegacy = unread.filter((m) => m && !m.id);
+      let markedCount = 0;
       withBoxLock(canonical, () => {
-        markRead(canonical, unread, t, 'read');
-        writeBox(canonical, box);
+        const latest = readBox(canonical);
+        const toMark = latest.filter((m) => m && !m.readAt && (
+          (m.id && unreadIds.has(m.id)) ||
+          (!m.id && unreadLegacy.some((u) => u.at === m.at && u.from === m.from && u.text === m.text))
+        ));
+        if (toMark.length) {
+          markRead(canonical, toMark, t, 'read');
+          markedCount = toMark.length;
+        }
+        const obs = observeWake(latest, t);
+        if (toMark.length || obs) writeBox(canonical, latest);
       });
-      if (unread.length) {
+      if (markedCount || unread.length) {
         try { mailBoundary.acknowledgeLineDelivered({ line: canonical, readBox, deleteFallbackQueueItemForSession: deleteCodexFallbackForSession, now: t }); } catch (_) { /* fail-open */ }
       }
     }
@@ -2120,10 +2190,10 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
             queueItemId: ownItem.id,
             err: activeWriter
               ? (placedFirst
-                ? '对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条（已合并进队首待发条目且置顶）'
+                ? '对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条（已合并进队首待发条目且置顶，并登记最近安全工具边界优先送达）'
                 : '对方被桌面版占着,插不进当前回合,已保留人工排队首位(排在人工之后并登记最近工具边界优先送达，已合并置顶)')
               : (placedFirst
-                ? `插队失败,已排第一(${steerErr})；已合并进队首待发条目且置顶，只排队了,对方这一轮做完才看到`
+                ? `插队失败,已排第一(${steerErr})；已合并进队首待发条目且置顶，只排队了,对方这一轮做完才看到（并登记最近安全工具边界优先送达）`
                 : `插队失败(${steerErr})；已保留人工排队首位(排在人工之后并登记最近工具边界优先送达，已合并置顶)`),
           };
         }
@@ -2167,12 +2237,12 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
           ...(queueItemId ? { queueItemId } : {}),
           err: activeWriter
             ? (placedFirst
-              ? '对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条'
+              ? '对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条（并登记最近安全工具边界优先送达）'
               : placedAfterHuman
                 ? '对方被桌面版占着,插不进当前回合,已保留人工排队首位(排在人工之后并登记最近工具边界优先送达)'
                 : `对方被桌面版占着,插不进当前回合,且未能移至队首,只排队了(${steerErr})`)
             : (placedFirst
-              ? `插队失败,已排第一(${steerErr})；只排队了,对方这一轮做完才看到`
+              ? `插队失败,已排第一(${steerErr})；只排队了,对方这一轮做完才看到（并登记最近安全工具边界优先送达）`
               : placedAfterHuman
                 ? `插队失败(${steerErr})；已保留人工排队首位(排在人工之后并登记最近工具边界优先送达)`
                 : `插队失败(${steerErr})；未能移至队首，只排队了,对方这一轮做完才看到`),
@@ -2356,12 +2426,12 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
           ...(queueItemId ? { queueItemId } : {}),
           err: isActiveWriter
             ? (placedFirst
-              ? `对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条${merged ? '（已合并进队首待发条目且置顶）' : ''}`
+              ? `对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条${merged ? '（已合并进队首待发条目且置顶，并登记最近安全工具边界优先送达）' : '（并登记最近安全工具边界优先送达）'}`
               : placedAfterHuman
                 ? `对方被桌面版占着,插不进当前回合,已保留人工排队首位(排在人工之后并登记最近工具边界优先送达${merged ? '，已合并置顶' : ''})`
                 : `对方被桌面版占着,插不进当前回合,且未能移至队首,只排队了(${resumeErr})`)
             : (placedFirst
-              ? `插队失败,已排第一(Codex daemon 未响应 resume:${resumeErr})；只排队了,对方这一轮做完才看到`
+              ? `插队失败,已排第一(Codex daemon 未响应 resume:${resumeErr})；只排队了,对方这一轮做完才看到（并登记最近安全工具边界优先送达）`
               : placedAfterHuman
                 ? `插队失败(Codex daemon 未响应 resume:${resumeErr})；已保留人工排队首位(排在人工之后并登记最近工具边界优先送达)`
                 : `插队失败(Codex daemon 未响应 resume:${resumeErr})；未能移至队首，只排队了,对方这一轮做完才看到`),
@@ -2773,7 +2843,12 @@ function executeReceiptWake(to, m, codes, mode, registry, plan, opts = {}) {
     rwLog({ ...base, hits, why, result: 'merged' });
     return `对方在等(${why.join(';')}),但 ${stamp(st.last[to])} 刚因回执叫醒过它 ⇒ 合并:看门过了 10 分钟它还没读就一次叫醒。`;
   }
-  const r = wake(to, receiptWakeText(to, items), false, registry, { steer, ...(opts.resolved ? { resolved: opts.resolved } : {}) });
+  const r = wake(to, receiptWakeText(to, items), false, registry, {
+    steer,
+    ...(opts.resolved ? { resolved: opts.resolved } : {}),
+    ...(opts.box ? { line: to, msg: m, box: opts.box } : {}),
+  });
+  if (opts.outResult && typeof opts.outResult === 'object') opts.outResult.wake = r;
   if (r.status === 'sent') {
     for (const { wakeKey } of eligible) st.woken[wakeKey] = t;
     st.last[to] = t; rwSave(st);
@@ -2788,6 +2863,10 @@ function executeReceiptWake(to, m, codes, mode, registry, plan, opts = {}) {
     snooze();
     rwLog({ ...base, hits, why, result: 'busy-pending', sid: r.sid });
     return `对方在等,但它正在跑 ⇒ 交给看门:10 分钟内它还没读就叫醒。`;
+  }
+  if (r.queuedOnly) {
+    rwLog({ ...base, hits, why, result: 'queued-only', sid: r.sid, err: r.err || undefined });
+    return r.err || '对方在忙,插不进当前回合,已排入唯一保底队列并登记最近安全工具边界优先送达。';
   }
   rwLog({ ...base, hits, why, result: r.status === 'dead' ? 'dead' : 'error', err: r.err || undefined });
   receiptProblem(to, `#${eligible.map((e) => e.code).join(' #')} ${r.status} ${r.err || ''}`);
@@ -2882,17 +2961,28 @@ const dayOf = (ms) => { const d = new Date(ms); const p = (n) => String(n).padSt
 function bounceToOwner(m, line, t, box) {
   const owner = lineOf(String(m.from || '').replace(/\s*[（(].*$/, '')) || '状态板';
   const key = `${line}|${dayOf(t)}`;
-  const sb = owner === line ? box : readBox(owner);
-  let b = sb.find((x) => x.bounce === key && !x.readAt);
-  if (!b) {
-    b = { id: `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: t, from: '信箱看门', tag: '知会', fyi: true, bounce: key, asks: [], first: String(m.text || '').slice(0, BOUNCE_PREVIEW_CAP) };
-    sb.push(b);
+  const applyBounce = (sb) => {
+    let b = sb.find((x) => x.bounce === key && !x.readAt);
+    if (!b) {
+      b = { id: `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: t, from: '信箱看门', tag: '知会', fyi: true, bounce: key, asks: [], first: String(m.text || '').slice(0, BOUNCE_PREVIEW_CAP) };
+      sb.push(b);
+    }
+    if (!b.asks.includes(m.ask)) b.asks.push(m.ask);
+    b.text = `${m.from} 发给 ${line} 的 ${b.asks.map((a) => '#' + a).join(' ')} 到期了,对方没开着,送不到(机器明天还会再发)⇒ 那条线多半暂停了或没人接:`
+      + `看它的板要不要标暂停(board.py pause <板>)或换主人。第一条原文:${b.first}`;
+    return b.id;
+  };
+  if (owner === line) {
+    const id = applyBounce(box);
+    return { to: owner, id };
   }
-  if (!b.asks.includes(m.ask)) b.asks.push(m.ask);
-  b.text = `${m.from} 发给 ${line} 的 ${b.asks.map((a) => '#' + a).join(' ')} 到期了,对方没开着,送不到(机器明天还会再发)⇒ 那条线多半暂停了或没人接:`
-    + `看它的板要不要标暂停(board.py pause <板>)或换主人。第一条原文:${b.first}`;
-  if (owner !== line) writeBox(owner, sb);
-  return { to: owner, id: b.id };
+  const id = withBoxLock(owner, () => {
+    const sb = readBox(owner);
+    const bid = applyBounce(sb);
+    writeBox(owner, sb);
+    return bid;
+  });
+  return { to: owner, id };
 }
 
 function observeWake(box, t) {
@@ -2972,11 +3062,18 @@ function dueBox(line, box, hit, t, dry, senders) {
     const { lastSpoke, boards } = activity;
     const reason = lastSpoke ? `最后发话 ${lastSpoke}` : boards.length ? '没有有效发话记录' : '没认出对应板';
     if (!dry) {
-      for (const m of hit) {
-        m.dueAt = t;
-        m.dueResult = 'idle';
-      }
-      writeBox(line, box);
+      const hitIds = new Set(hit.map((m) => m && m.id).filter(Boolean));
+      withBoxLock(line, () => {
+        const latest = readBox(line);
+        let dirty = false;
+        for (const m of latest) {
+          if (!m || !hitIds.has(m.id) || m.readAt || m.dueAt) continue;
+          m.dueAt = t;
+          m.dueResult = 'idle';
+          dirty = true;
+        }
+        if (dirty) writeBox(line, latest);
+      });
       for (const m of hit) log('idle', m, line, { lastSpoke, boards });
     }
     console.log(`${dry ? '[dry] ' : ''}${line} → ${ids} 到期: idle(${reason}),只留信箱`);
@@ -2987,47 +3084,112 @@ function dueBox(line, box, hit, t, dry, senders) {
   if (r.status === 'busy') { console.log(`${line} → 先不叫:那条线正在跑(${ids} 到期;下一轮再看)`); return; }
   if (r.status === 'sent' || (dry && r.status === 'alive')) {
     if (dry) { console.log(`[dry] ${line} → 会叫醒 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期,连同全部未读 ${unread.length} 条一起送进去`); return; }
+    const hitIds = new Set(hit.map((m) => m && m.id).filter(Boolean));
+    const unreadIds = new Set(unread.map((m) => m && m.id).filter(Boolean));
+    withBoxLock(line, () => {
+      const latest = readBox(line);
+      const otherUnread = [];
+      let dirty = false;
+      for (const m of latest) {
+        if (!m || m.readAt) continue;
+        if (hitIds.has(m.id)) {
+          m.dueAt = t; m.dueResult = 'woken'; m.dueWakeSid = r.sid; m.readAt = t;
+          dirty = true;
+        } else if (unreadIds.has(m.id)) {
+          otherUnread.push(m);
+        }
+      }
+      if (otherUnread.length) {
+        markRead(line, otherUnread, t, 'due');
+        dirty = true;
+      }
+      if (dirty) writeBox(line, latest);
+    });
     for (const m of hit) {
-      m.dueAt = t; m.dueResult = 'woken'; m.dueWakeSid = r.sid; m.readAt = t;
       log('woken', m, line, { sid: r.sid, ...(r.steered ? { steered: true, turnId: r.turnId } : {}), lateMin: Math.round((t - m.by) / 60000) });
     }
-    markRead(line, unread.filter((m) => !hit.includes(m)), t, 'due');
-    writeBox(line, box);
     console.log(`✓ ${line} → 叫醒了 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期,送进全部未读 ${unread.length} 条`);
     return;
   }
 
   const outcomes = [];
+  const hitUpdates = new Map();
+  const sameLineBounces = [];
   for (const m of hit) {
     const back = lineOf(m.from);
     if (dry) {
       outcomes.push(`#${m.ask} ${back ? `会知会发信线「${back}」` : '发信线未知，会汇总给 AI Harness'}`);
       continue;
     }
+    const upd = { dueAt: t, dueResult: 'undeliverable', dueBounce: null };
     m.dueAt = t; m.dueResult = 'undeliverable';
     log('undeliverable', m, line, { why: r.status, err: r.err || undefined });
     try {
       if (MACHINE_FROM.test(String(m.from || ''))) {
-        m.dueBounce = bounceToOwner(m, line, t, box);
-      } else if (back) {
-        const sb = back === line ? box : readBox(back);
-        let bounce = sb.find((b) => b.deadlineBounceFor === m.id);
-        if (!bounce) {
-          bounce = { id: randomUUID(), at: t, from: '信箱看门', tag: '知会', fyi: true, deadlineBounceFor: m.id,
-            text: `你 #${m.ask} 发给 ${line} 的那件到期了,对方没开着,送不到 ⇒ 你来决定直发还是告诉负责人。原文:${m.text}` };
-          sb.push(bounce);
-          if (back !== line) writeBox(back, sb);
+        const owner = lineOf(String(m.from || '').replace(/\s*[（(].*$/, '')) || '状态板';
+        if (owner === line) {
+          sameLineBounces.push({ kind: 'machine', m, upd });
+        } else {
+          upd.dueBounce = bounceToOwner(m, line, t, box);
         }
-        m.dueBounce = { to: back, id: bounce.id };
+      } else if (back) {
+        if (back === line) {
+          sameLineBounces.push({ kind: 'human', m, upd });
+        } else {
+          const bid = withBoxLock(back, () => {
+            const sb = readBox(back);
+            let bounce = sb.find((b) => b.deadlineBounceFor === m.id);
+            if (!bounce) {
+              bounce = { id: randomUUID(), at: t, from: '信箱看门', tag: '知会', fyi: true, deadlineBounceFor: m.id,
+                text: `你 #${m.ask} 发给 ${line} 的那件到期了,对方没开着,送不到 ⇒ 你来决定直发还是告诉负责人。原文:${m.text}` };
+              sb.push(bounce);
+              writeBox(back, sb);
+            }
+            return bounce.id;
+          });
+          upd.dueBounce = { to: back, id: bid };
+        }
         senders.add(back);
       }
-      outcomes.push(`#${m.ask} ${m.dueBounce ? `已知会发信线「${m.dueBounce.to}」` : '发信线未知，将进入 AI Harness 对账汇总'}`);
+      if (upd.dueBounce) m.dueBounce = upd.dueBounce;
+      if (m.id) hitUpdates.set(m.id, upd);
+      outcomes.push(`#${m.ask} ${upd.dueBounce || sameLineBounces.some((x) => x.m === m) ? `已知会发信线「${upd.dueBounce ? upd.dueBounce.to : line}」` : '发信线未知，将进入 AI Harness 对账汇总'}`);
     } catch (e) {
       noteDueFailure(e);
+      if (m.id) hitUpdates.set(m.id, upd);
       outcomes.push(`#${m.ask} 退信失败，将进入 AI Harness 对账汇总`);
     }
   }
-  if (!dry) writeBox(line, box);
+  if (!dry) {
+    withBoxLock(line, () => {
+      const latest = readBox(line);
+      let dirty = false;
+      for (const item of sameLineBounces) {
+        if (item.kind === 'machine') {
+          item.upd.dueBounce = bounceToOwner(item.m, line, t, latest);
+          dirty = true;
+        } else {
+          let bounce = latest.find((b) => b.deadlineBounceFor === item.m.id);
+          if (!bounce) {
+            bounce = { id: randomUUID(), at: t, from: '信箱看门', tag: '知会', fyi: true, deadlineBounceFor: item.m.id,
+              text: `你 #${item.m.ask} 发给 ${line} 的那件到期了,对方没开着,送不到 ⇒ 你来决定直发还是告诉负责人。原文:${item.m.text}` };
+            latest.push(bounce);
+            dirty = true;
+          }
+          item.upd.dueBounce = { to: line, id: bounce.id };
+        }
+      }
+      for (const m of latest) {
+        if (!m || !hitUpdates.has(m.id)) continue;
+        const u = hitUpdates.get(m.id);
+        m.dueAt = u.dueAt;
+        m.dueResult = u.dueResult;
+        if (u.dueBounce) m.dueBounce = u.dueBounce;
+        dirty = true;
+      }
+      if (dirty) writeBox(line, latest);
+    });
+  }
   console.log(`${dry ? '[dry]' : '✗'} ${line} → 叫不醒(${r.status}${r.err ? ':' + r.err : ''}):${outcomes.join('；')}`);
 }
 
@@ -3054,8 +3216,15 @@ function due() {
           { label: `${back} 退信叫醒` });
         continue;
       }
-      markRead(back, unread, t, 'due');
-      writeBox(back, sb);
+      const sentIds = new Set(unread.map((m) => m && m.id).filter(Boolean));
+      withBoxLock(back, () => {
+        const latest = readBox(back);
+        const toMark = latest.filter((m) => m && !m.readAt && sentIds.has(m.id));
+        if (toMark.length) {
+          markRead(back, toMark, t, 'due');
+          writeBox(back, latest);
+        }
+      });
       incident(`bounce-wake:${back}`, null, { label: `${back} 退信叫醒` });
       console.log(`  ✓ 叫醒了发信线「${back}」`);
     } catch (e) { noteDueFailure(e); }
@@ -3070,16 +3239,17 @@ function due() {
         writeBox,
         rwLoad,
         rwSave,
-        wakeTarget: ({ line: wLine, engine: wEngine, sessionId: wSid, text: wText }) => {
+        wakeTarget: ({ line: wLine, engine: wEngine, sessionId: wSid, text: wText, pending: wPending }) => {
           const matched = (fbSnap.lines || []).find((x) =>
             x && x.sessionId === wSid && (!wEngine || x.engine === wEngine)
           ) || lineRegistry.resolveLine(wLine, fbSnap);
           if (!matched) return { status: 'dead', err: 'target-not-found' };
+          const hasUrgent = Array.isArray(wPending) && wPending.some(isUrgentMessage);
           const isBusy = matched.engine === 'codex'
             ? (matched.status === 'busy' || hasCodexWriterLock(matched, fbSnap.codexPaths))
             : matched.status === 'busy';
           if (isBusy) return { status: 'busy', sid: matched.sessionId };
-          return wake(wLine, wText, false, fbSnap, { resolved: matched });
+          return wake(wLine, wText, false, fbSnap, { resolved: matched, steer: hasUrgent, line: wLine });
         },
       });
       const wokenLines = (Array.isArray(fbRes) ? fbRes : (fbRes?.results || [])).filter((x) => x && (x.action === 'woken' || x.status === 'woken' || x.status === 'sent')).map((x) => x.line).filter(Boolean);
@@ -3267,24 +3437,91 @@ function formatHookOutput(line, unread) {
 function hook(input) {
   const files = boxFiles();
   if (!files.length) return;                         // 绝大多数时候到这里就结束:零 token
-  const sid = String(input.session_id || '').trim();
+  const sid = String(input.session_id || input.sessionId || input.thread_id || input.threadId || '').trim();
   const snap = registrySnap({ includeLiveStatus: false });
   const title = myTitle(sid, snap.allRaw);
-  if (!title) return;
   const t = now();
-  if (input.hook_event_name === 'UserPromptSubmit') {
+  const evName = String(input.hook_event_name || '');
+  if (evName === 'PostToolBatch' || evName === 'PostToolUse' || evName === 'PreToolUse') {
+    let line = title ? lineOf(title) : '';
+    if (!line && sid) {
+      try {
+        const st = mailBoundary.loadBoundaryState();
+        const hit = Object.values(st?.targets || {}).find((e) => e && e.sessionId === sid && e.line);
+        if (hit) line = lineOf(hit.line);
+      } catch (_) {}
+    }
+    if (!line) return;
+    const engine = typeof mailBoundary.detectBoundaryEngine === 'function'
+      ? mailBoundary.detectBoundaryEngine(input, { env: process.env, snap, sessionId: sid, line })
+      : (evName === 'PostToolBatch' ? 'claude' : 'codex');
+    const normalizedInput = evName === 'PreToolUse'
+      ? { ...input, session_id: sid, hook_event_name: 'PostToolUse' }
+      : (input.session_id ? input : { ...input, session_id: sid });
+    mailBoundary.deliverAtBoundary({
+      input: normalizedInput,
+      line,
+      engine,
+      sessionId: sid,
+      now: t,
+      readBox,
+      writeBox,
+      emitStdout: (payload) => {
+        let finalPayload = payload;
+        if (evName === 'PreToolUse') {
+          try {
+            const parsed = JSON.parse(payload);
+            if (parsed?.hookSpecificOutput) {
+              parsed.hookSpecificOutput.hookEventName = 'PreToolUse';
+              finalPayload = JSON.stringify(parsed);
+            }
+          } catch (_) {}
+        }
+        process.stdout.write(finalPayload + '\n');
+      },
+      rwLoad,
+      rwSave,
+    });
+    return;
+  }
+  if (!title) return;
+  if (evName === 'UserPromptSubmit') {
     const line = lineOf(title);
     const box = readBox(line);
     const unread = unreadOf(box).filter((m) => lineRegistry.isMessageForSession(m, { sessionId: sid, title }, snap));
     const observed = observeWake(box, t);
-    if (!unread.length) { if (observed) writeBox(line, box); return; }
+    if (!unread.length) {
+      if (observed) {
+        withBoxLock(line, () => {
+          const latest = readBox(line);
+          if (observeWake(latest, t)) writeBox(line, latest);
+        });
+      }
+      return;
+    }
+    const commitHookSeen = (seenList) => {
+      const seenIds = new Set(seenList.map((m) => m && m.id).filter(Boolean));
+      const seenLegacy = seenList.filter((m) => m && !m.id);
+      let marked = 0;
+      withBoxLock(line, () => {
+        const latest = readBox(line);
+        const toMark = latest.filter((m) => m && !m.readAt && (
+          (m.id && seenIds.has(m.id)) ||
+          (!m.id && seenLegacy.some((u) => u.at === m.at && u.from === m.from && u.text === m.text))
+        ));
+        if (toMark.length) {
+          markRead(line, toMark, t, 'hook');
+          marked = toMark.length;
+        }
+        const obs = observeWake(latest, t);
+        if (toMark.length || obs) writeBox(line, latest);
+      });
+      return marked;
+    };
     if (tokenPilotLine(input, 'TOKEN_PILOT_INBOX') === line) {
       const { out, seen } = pilotInbox(input, line, unread, t);
       if (seen.length || observed) {
-        withBoxLock(line, () => {
-          markRead(line, seen, t, 'hook');
-          writeBox(line, box);
-        });
+        commitHookSeen(seen);
         if (seen.length) {
           try { mailBoundary.acknowledgeLineDelivered({ line, readBox, deleteFallbackQueueItemForSession: deleteCodexFallbackForSession, now: t }); } catch (_) { /* fail-open */ }
         }
@@ -3293,35 +3530,14 @@ function hook(input) {
       return;
     }
     const { out, seen } = formatHookOutput(line, unread);
-    withBoxLock(line, () => {
-      markRead(line, seen, t, 'hook');
-      writeBox(line, box);
-    });
+    commitHookSeen(seen);
     if (seen.length) {
       try { mailBoundary.acknowledgeLineDelivered({ line, readBox, deleteFallbackQueueItemForSession: deleteCodexFallbackForSession, now: t }); } catch (_) { /* fail-open */ }
     }
     process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: out } }));
     return;
   }
-  if (input.hook_event_name === 'PostToolBatch' || input.hook_event_name === 'PostToolUse') {
-    const line = lineOf(title);
-    const engine = input.hook_event_name === 'PostToolUse' ? 'codex' : 'claude';
-    const sid = String(input.session_id || '');
-    mailBoundary.deliverAtBoundary({
-      input,
-      line,
-      engine,
-      sessionId: sid,
-      now: t,
-      readBox,
-      writeBox,
-      emitStdout: (payload) => process.stdout.write(payload + '\n'),
-      rwLoad,
-      rwSave,
-    });
-    return;
-  }
-  if (input.hook_event_name === 'Stop' && !input.stop_hook_active) {
+  if (evName === 'Stop' && !input.stop_hook_active) {
     const late = [];
     // 10-24 复盘:原来只认 from === 本会话标题 ⇒ 换棒后(v2.5 → v2.6)发的信、和脚本代发的「全局事实比对(AI Harness)」永远没人被提醒(眼镜总控 4 条挂了 3 天)。
     // 改成按线名比,括号里写着线名的代发信也算这条线的。
@@ -3331,13 +3547,24 @@ function hook(input) {
       const line = f.replace(/\.jsonl$/, '');
       let box;
       try { box = readBox(line); } catch (e) { console.error(detail(e)); continue; }
+      const candidates = box.filter((m) =>
+        m && !m.readAt && !m.escalated && (t - m.at > STALE_MS) && mine(m.from) &&
+        !(line === me && lineOf(m.from) === me && (isReceiptTag(m.tag) || inboxReceiptIds(m.tag, m.text).length))
+      );
+      if (!candidates.length) continue;
       let hit = 0;
-      for (const m of box) {
-        if (m.readAt || m.escalated || !(t - m.at > STALE_MS) || !mine(m.from)) continue;
-        if (line === me && lineOf(m.from) === me && (isReceiptTag(m.tag) || inboxReceiptIds(m.tag, m.text).length)) continue;
-        m.escalated = t; hit++;
-      }
-      if (hit) { writeBox(line, box); late.push(`${line} ${hit} 条`); }
+      try {
+        withBoxLock(line, () => {
+          const latest = readBox(line);
+          for (const m of latest) {
+            if (m.readAt || m.escalated || !(t - m.at > STALE_MS) || !mine(m.from)) continue;
+            if (line === me && lineOf(m.from) === me && (isReceiptTag(m.tag) || inboxReceiptIds(m.tag, m.text).length)) continue;
+            m.escalated = t; hit++;
+          }
+          if (hit) writeBox(line, latest);
+        });
+      } catch (e) { console.error(detail(e)); continue; }
+      if (hit) late.push(`${line} ${hit} 条`);
     }
     if (!late.length) return;
     process.stdout.write(JSON.stringify({

@@ -11,6 +11,7 @@
  *   node ~/.claude/scripts/line-registry.js list [--json]
  *   node ~/.claude/scripts/line-registry.js resolve <线名> [--json]
  *   node ~/.claude/scripts/line-registry.js who <事由关键词> [--json]
+ *   node ~/.claude/scripts/line-registry.js catalog [--json] [--line <线名>] [--board <板名>] [--active-only]
  *
  * 测试/隔离环境变量:
  *   LINE_REGISTRY_CLAUDE_DIR / INBOX_REGISTRY
@@ -25,6 +26,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
+const lineCatalog = require('./line-catalog');
 
 // 依据: agy conversations list 本机离线 CLI 查询通常 <1s，5s 封顶防阻塞调用方。
 const AGY_TIMEOUT_MS = 5000;
@@ -350,10 +352,108 @@ function parsePointerBulletLine(rawLine) {
   return results;
 }
 
+function parseAliasBulletLine(rawLine) {
+  const m = /^\s*[-*]\s*明确别名[^:：]*[:：]\s*(.+?)\s*$/.exec(String(rawLine || ''));
+  if (!m) return [];
+  const body = m[1].replace(/[。.]\s*$/, '').trim();
+  if (!body) return [];
+  const results = [];
+  for (const rawSeg of splitTopLevel(body, ';；,，')) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    const arrow = findTopLevelArrow(seg);
+    if (!arrow) continue;
+    const lhs = cleanTargetText(extractTopLevelParens(seg.slice(0, arrow.index)).outside);
+    const rhsRaw = seg.slice(arrow.index + arrow.length).trim();
+    const rhsParsed = extractTopLevelParens(rhsRaw);
+    const rhs = cleanTargetText(rhsParsed.outside.split(/[,，。；;]/)[0]);
+    const alias = lineOf(lhs) || lhs;
+    const targetLine = lineOf(rhs) || rhs;
+    const neverMatch = [];
+    for (const grp of rhsParsed.groups) {
+      for (const nm of grp.matchAll(/(?:绝不|不)匹配\s*[`「"']?([^`」"',，；;()（）\s]+)[`」"']?/g)) {
+        const cleaned = cleanTargetText(nm[1]);
+        if (cleaned && !neverMatch.includes(cleaned)) neverMatch.push(cleaned);
+      }
+    }
+    if (alias && targetLine && normalizeTitle(alias) !== normalizeTitle(targetLine)) {
+      results.push({ alias, targetLine, neverMatch, rawText: seg });
+    }
+  }
+  return results;
+}
+
+function extractDomainTokens(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/⛔/gu, ' ')
+    .replace(/(?:机器上的一切|上的一切|的一切|机器|相关|一切|所有|全部)/g, ' ')
+    .trim();
+  const tokens = [];
+  const add = (t) => {
+    const s = String(t || '').trim().toLowerCase();
+    if (s.length >= 2 && !tokens.includes(s)) tokens.push(s);
+  };
+  for (const m of cleaned.matchAll(/[a-z0-9][a-z0-9._-]{1,}/gi)) add(m[0]);
+  for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{2,}/g)) add(m[0]);
+  return tokens;
+}
+
+function parseExclusionRedirects(excludesText) {
+  const redirects = [];
+  for (const rawClause of splitTopLevel(String(excludesText || ''), ';；')) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+    const arrow = findTopLevelArrow(clause);
+    if (!arrow) continue;
+    const lhsRaw = clause.slice(0, arrow.index).trim();
+    const rhsRaw = clause.slice(arrow.index + arrow.length).trim();
+    if (!lhsRaw || !rhsRaw) continue;
+    const lhsParsed = extractTopLevelParens(lhsRaw);
+    const rhsParsed = extractTopLevelParens(rhsRaw);
+    const targetLine = cleanTargetText(rhsParsed.outside.split(/[,，。；;]/)[0]);
+    const canonicalTarget = lineOf(targetLine) || targetLine;
+    if (!canonicalTarget) continue;
+    const triggers = extractDomainTokens(lhsParsed.outside);
+    if (!triggers.length) continue;
+    const exceptions = [];
+    for (const grp of rhsParsed.groups) {
+      for (const em of grp.matchAll(/(?:只管|仅管|除了|唯独)\s*([^,，；;()（）]+)/g)) {
+        const phrase = em[1].trim().toLowerCase();
+        if (!phrase) continue;
+        // 去掉与触发域重叠的前缀（如「香港续费」→「续费」），保留核心例外词
+        let core = phrase;
+        for (const trig of triggers) {
+          if (core.startsWith(trig) && core.length > trig.length) {
+            core = core.slice(trig.length).trim();
+          }
+        }
+        if (core.length >= 2 && !exceptions.includes(core)) exceptions.push(core);
+        if (phrase.length >= 2 && !exceptions.includes(phrase)) exceptions.push(phrase);
+      }
+    }
+    redirects.push({
+      triggers,
+      targetLine: canonicalTarget,
+      exceptions,
+      rawText: clause,
+    });
+  }
+  return redirects;
+}
+
+function resolveExplicitAlias(query, routing) {
+  if (!routing || !routing.aliases || routing.aliases.size === 0) return null;
+  const base = lineOf(query) || String(query || '').trim();
+  if (!base) return null;
+  const norm = normalizeTitle(base);
+  return routing.aliases.get(norm) || null;
+}
+
 function parseRoutingMarkdown(markdown) {
   const lines = String(markdown || '').split(/\r?\n/);
   const entries = [];
   const pointers = [];
+  const aliasList = [];
   let fallbackLine = DEFAULT_FALLBACK_LINE;
   let seenTable = false;
 
@@ -382,6 +482,7 @@ function parseRoutingMarkdown(markdown) {
             owns,
             parentTopic: '',
             excludes,
+            exclusionRedirects: parseExclusionRedirects(excludes),
             lastConfirmed,
             rawText: '',
             summary: summarizeScope(owns),
@@ -401,8 +502,13 @@ function parseRoutingMarkdown(markdown) {
     }
 
     if (seenTable) {
-      const parsedPointers = parsePointerBulletLine(lines[i]);
-      if (parsedPointers.length) pointers.push(...parsedPointers);
+      const parsedAliases = parseAliasBulletLine(lines[i]);
+      if (parsedAliases.length) {
+        aliasList.push(...parsedAliases);
+      } else {
+        const parsedPointers = parsePointerBulletLine(lines[i]);
+        if (parsedPointers.length) pointers.push(...parsedPointers);
+      }
     }
     i += 1;
   }
@@ -416,7 +522,25 @@ function parseRoutingMarkdown(markdown) {
       byLine.set(ptr.line, ptr);
     }
   }
-  return { entries, pointers, byLine, fallbackLine };
+  const aliases = new Map();
+  const aliasesByTarget = new Map();
+  const neverMatchByQuery = new Map();
+  for (const item of aliasList) {
+    const normAlias = normalizeTitle(item.alias);
+    if (!aliases.has(normAlias)) {
+      aliases.set(normAlias, item);
+      if (!aliasesByTarget.has(item.targetLine)) aliasesByTarget.set(item.targetLine, []);
+      if (!aliasesByTarget.get(item.targetLine).includes(item.alias)) {
+        aliasesByTarget.get(item.targetLine).push(item.alias);
+      }
+      for (const nm of item.neverMatch || []) {
+        const normNm = normalizeTitle(nm);
+        if (!neverMatchByQuery.has(normNm)) neverMatchByQuery.set(normNm, new Set());
+        neverMatchByQuery.get(normNm).add(normalizeTitle(item.targetLine));
+      }
+    }
+  }
+  return { entries, pointers, byLine, aliases, aliasesByTarget, neverMatchByQuery, fallbackLine };
 }
 
 function loadRoutingTable(opts = {}) {
@@ -431,6 +555,8 @@ function loadRoutingTable(opts = {}) {
       entries: [],
       pointers: [],
       byLine: new Map(),
+      aliases: new Map(),
+      aliasesByTarget: new Map(),
       fallbackLine: DEFAULT_FALLBACK_LINE,
     };
   }
@@ -890,6 +1016,7 @@ function formatCandidateDesc(entries) {
 function buildResolvedEntry(entry, lineSummary, lineSessions, matchedBy) {
   const dualActive = Boolean(lineSummary?.dualActive);
   const exactMatch = matchedBy === 'exact-title' || matchedBy === 'normalized-title';
+  const confirmedHandoff = matchedBy === 'dual-confirmed-primary';
   const baseCandidates = lineSummary?.candidates || (() => {
     const map = {};
     for (const s of lineSessions) {
@@ -899,7 +1026,7 @@ function buildResolvedEntry(entry, lineSummary, lineSessions, matchedBy) {
     return map;
   })();
   const activeEngines = lineSummary?.activeEngines;
-  const warning = exactMatch ? null : (lineSummary?.warning || null);
+  const warning = (exactMatch || confirmedHandoff) ? null : (lineSummary?.warning || null);
   return {
     line: entry.line,
     engine: entry.engine,
@@ -913,7 +1040,8 @@ function buildResolvedEntry(entry, lineSummary, lineSessions, matchedBy) {
     scope: lineSummary?.scope || '',
     dualActive,
     ...(dualActive ? {
-      conflict: !exactMatch,
+      conflict: !(exactMatch || confirmedHandoff),
+      handoffConfirmed: confirmedHandoff,
       activeEngines,
       ...(warning ? { warning } : {}),
     } : {}),
@@ -938,7 +1066,41 @@ function resolveTarget(query, snapshot = null, opts = {}) {
     };
   }
   const snap = snapshot || loadRegistry(opts);
-  const lineSessions = collectLineSessions(targetLine, snap);
+  const routing = opts.routing || snap.routing || null;
+  const aliasHit = resolveExplicitAlias(rawQuery, routing);
+  let lineSessions = collectLineSessions(targetLine, snap);
+  let usedAlias = null;
+
+  if (!lineSessions.length && aliasHit) {
+    const aliasSessions = collectLineSessions(aliasHit.targetLine, snap);
+    if (aliasSessions.length) {
+      lineSessions = aliasSessions;
+      usedAlias = aliasHit;
+    }
+  } else if (lineSessions.length && aliasHit) {
+    const ownerSessions = collectLineSessions(aliasHit.targetLine, snap);
+    const hasExplicit = hasExplicitTargetSpec(rawQuery);
+    if (ownerSessions.length && !hasExplicit && (opts.strictDualActive || opts.holdPrimaryOnDualActive || opts.migrationGuard)) {
+      const both = [...ownerSessions, ...lineSessions];
+      return {
+        ok: false,
+        target: null,
+        errorCode: 'ALIAS_MIGRATION_CONFLICT',
+        query: rawQuery,
+        line: targetLine,
+        error: `⛔ 别名「${targetLine}」已有独立活跃会话，但原主线「${aliasHit.targetLine}」仍未归档，禁止提前换主；请用完整标题指定：${formatCandidateDesc(both)}`,
+        candidates: both.map((s) => ({
+          engine: s.engine,
+          sessionId: s.sessionId,
+          title: s.title,
+          status: s.status,
+          lastActivityAt: s.lastActivityAt,
+        })),
+        near: [],
+      };
+    }
+  }
+
   if (!lineSessions.length) {
     const near = nearLines(rawQuery, snap);
     return {
@@ -970,7 +1132,16 @@ function resolveTarget(query, snapshot = null, opts = {}) {
   const normLine = normalizeTitle(canonicalLine);
   const queryVer = extractVersion(rawQuery);
   const normQueryNoParen = normalizeTitle(stripTrailingParens(rawQuery));
-  const explicitSpec = normQuery !== normLine;
+  const explicitSpec = usedAlias ? hasExplicitTargetSpec(rawQuery) : (normQuery !== normLine);
+  const withAliasMeta = (resObj) => {
+    if (!usedAlias || !resObj || !resObj.ok || !resObj.target) return resObj;
+    const finalMatchedBy = resObj.matchedBy === 'line' ? 'explicit-alias' : resObj.matchedBy;
+    resObj.matchedBy = finalMatchedBy;
+    resObj.target.matchedBy = finalMatchedBy;
+    resObj.target.aliasUsed = usedAlias.alias;
+    resObj.target.canonicalLine = usedAlias.targetLine;
+    return resObj;
+  };
 
   const makeCandidates = (list) => list.map((s) => ({
     engine: s.engine,
@@ -1111,25 +1282,64 @@ function resolveTarget(query, snapshot = null, opts = {}) {
         near: [],
       };
     }
-    // 第三方或明确机器自记发无版本双活线名：保持原行为，按最近活跃路由并带双活告警
+    // 无论严格还是默认模式，先核对已确认交接证据：已确认交班时与目录保持一致，防止旧棒收尾刷新 lastActivityAt 导致路由反跳
+    const activePeers = lineSummary?.activeEngines
+      ? lineSummary.activeEngines.map((ae) => lineSessions.find((s) => s.sessionId === ae.sessionId) || ae)
+      : lineSessions;
+    const boardData = opts.boardData || (opts.disableBoardHandoff ? null : lineCatalog.loadBoardBindings(opts));
+    let verifiedBoard = opts.verifiedBoard;
+    if (verifiedBoard === undefined && boardData && boardData.verifiedBoards && boardData.verifiedBoards.size > 0) {
+      const bind = lineCatalog.bindBoardForLine(canonicalLine, lineSessions, boardData, { lineOf, normalizeTitle });
+      verifiedBoard = bind.boardStatus === 'verified' ? bind.board : null;
+    }
+    const pick = lineCatalog.pickIncumbentSession(canonicalLine, activePeers, {
+      confirmedPrimary: opts.confirmedPrimary,
+      boardData,
+      verifiedBoard: verifiedBoard || null,
+      extractVersion,
+      normalizeTitle,
+    });
+    if (pick.handoffConfirmed && pick.incumbent) {
+      return withAliasMeta({
+        ok: true,
+        target: buildResolvedEntry(pick.incumbent, lineSummary, lineSessions, 'dual-confirmed-primary'),
+        matchedBy: 'dual-confirmed-primary',
+        handoffReason: pick.reason,
+        ambiguous: false,
+        selfBlocked: false,
+      });
+    }
+    if (opts.strictDualActive || opts.holdPrimaryOnDualActive) {
+      return {
+        ok: false,
+        target: null,
+        errorCode: 'DUAL_ACTIVE_CONFLICT',
+        query: rawQuery,
+        line: canonicalLine,
+        error: `⛔ 线「${canonicalLine}」当前双活且无明确交接证据，拒绝按低版本或最后活跃猜主；请用完整标题指定或确认交棒：${formatCandidateDesc(lineSessions)}`,
+        candidates: makeCandidates(lineSessions),
+        near: [],
+      };
+    }
+    // 无明确交接证据时：第三方或明确机器自记发无版本双活线名保持原默认兼容行为（带双活告警），不更改真实派发
     const primary = (lineSummary && lineSessions.find((s) => s.sessionId === lineSummary.sessionId)) || lineSessions[0];
-    return {
+    return withAliasMeta({
       ok: true,
       target: buildResolvedEntry(primary, lineSummary, lineSessions, explicitSpec ? 'line-fallback' : 'line'),
       matchedBy: explicitSpec ? 'line-fallback' : 'line',
       ambiguous: false,
       selfBlocked: false,
-    };
+    });
   }
 
   // 4. 普通单活线：不受双活拦截影响
-  return {
+  return withAliasMeta({
     ok: true,
     target: buildResolvedEntry(lineSessions[0], lineSummary, lineSessions, 'line'),
     matchedBy: 'line',
     ambiguous: false,
     selfBlocked: false,
-  };
+  });
 }
 
 function resolveLine(query, snapshot = null, opts = {}) {
@@ -1212,7 +1422,7 @@ function inboxSendCommand(line) {
   return `node ~/.claude/scripts/inbox.js send --to "${safeLine}" --from "<本线>" --tag 知会 --text "<正文>"`;
 }
 
-function scoreTextAgainstEntry(lineText, ownsText, excludesText, query) {
+function scoreTextAgainstEntry(lineText, ownsText, excludesText, query, skipExcludePenalty = false) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) return { score: 0, matchedTerms: [], coverage: 0, ownsMatched: false, segMasks: [] };
 
@@ -1343,7 +1553,7 @@ function scoreTextAgainstEntry(lineText, ownsText, excludesText, query) {
     }
   }
 
-  if (score > 0 && q.length >= 2 && excludesText.includes(q) && !lineText.includes(q) && !ownsText.includes(q)) {
+  if (!skipExcludePenalty && score > 0 && q.length >= 2 && excludesText.includes(q) && !lineText.includes(q) && !ownsText.includes(q)) {
     score = Math.max(0, score - 25);
   }
 
@@ -1358,13 +1568,19 @@ function scoreRoutingEntry(entry, query) {
   const lineText = String(entry.line || '').toLowerCase();
   const ownsText = String(entry.owns || '').toLowerCase();
   const excludesText = String(entry.excludes || '').toLowerCase();
-  const base = scoreTextAgainstEntry(lineText, ownsText, excludesText, query);
+  const qLower = String(query || '').trim().toLowerCase();
+  const hitExcludeException = (entry.exclusionRedirects || []).some(
+    (r) => (r.exceptions || []).some((ex) => qLower.includes(ex)),
+  );
+  const base = scoreTextAgainstEntry(lineText, ownsText, excludesText, query, hitExcludeException);
   let { score, matchedTerms, coverage } = base;
 
+  let parentMatched = false;
   if (base.ownsMatched && entry.parentTopic) {
     const parentText = String(entry.parentTopic).toLowerCase();
     const parentRes = scoreTextAgainstEntry('', parentText, '', query);
     if (parentRes.score > 0) {
+      parentMatched = true;
       score += Math.round(parentRes.score * 0.5);
       const mergedTerms = [...matchedTerms];
       for (const t of parentRes.matchedTerms) {
@@ -1384,11 +1600,76 @@ function scoreRoutingEntry(entry, query) {
     }
   }
 
-  return { score, matchedTerms, coverage };
+  if (entry.isSubPointer && score > 0) {
+    const parentHit = parentMatched || (entry.parentTopic
+      ? scoreTextAgainstEntry('', String(entry.parentTopic).toLowerCase(), '', query).score > 0
+      : false);
+    if (!parentHit) {
+      // 未命中父项目（如查「AI平台-运维」未提 客户项目甲/物流商）时，若仅命中 2 字符以内纯字母泛词（如 ai），不误挂无关子线
+      const hasStrongOwnTerm = matchedTerms.some((t) => {
+        const s = String(t || '').trim();
+        return s.length >= 3 || /[\u4e00-\u9fff]{2,}/.test(s);
+      });
+      if (!hasStrongOwnTerm) {
+        score = 0;
+        matchedTerms = [];
+        coverage = 0;
+      }
+    } else if (!base.ownsMatched) {
+      // 命中父项目但未命中自身专职词（如「给客户项目甲 Session发消息」未提 AI/入口）时降权，确保总控线严格排前
+      score = Math.max(1, Math.floor(score * 0.5));
+    }
+  }
+
+  return { score, matchedTerms, coverage, ownsMatched: base.ownsMatched };
+}
+
+function splitCompoundLineName(raw) {
+  const s = String(raw || '').trim();
+  const m = /^([^\s\-·/]+)[\-·]([^\s\-·/]+)$/.exec(s);
+  if (!m) return null;
+  return { prefix: m[1].toLowerCase(), suffix: m[2].toLowerCase() };
+}
+
+function isBlockedByCompoundBoundary(rawQuery, entry, routing) {
+  const qNorm = normalizeTitle(lineOf(rawQuery) || rawQuery);
+  const entryNorm = normalizeTitle(entry.line);
+  // 1. 显式「绝不匹配」声明（如 运维 → 示例-运维 绝不匹配 AI平台-运维）
+  const neverSet = routing.neverMatchByQuery && routing.neverMatchByQuery.get(qNorm);
+  if (neverSet && neverSet.has(entryNorm)) return true;
+
+  // 2. 泛化复合线名边界：查询是「A-角色」（如 AI平台-运维 / 示例业务-运维），候选是「B-角色」（如 示例-运维）且前缀不同
+  const qComp = splitCompoundLineName(lineOf(rawQuery) || rawQuery);
+  const eComp = splitCompoundLineName(entry.line);
+  if (qComp && eComp && qComp.suffix === eComp.suffix && qComp.prefix !== eComp.prefix) {
+    return true;
+  }
+  return false;
+}
+
+function hasDistinctProjectAnchor(pointerItem, tableItem) {
+  if (!pointerItem || !tableItem) return false;
+  // 若表格条目的覆盖度已几乎覆盖全查询（如「服务器部署」100% 命中 示例-运维），表格优先
+  if (tableItem.coverage >= 0.85) return false;
+  const tableTerms = new Set((tableItem.matchedTerms || []).map((t) => t.toLowerCase()));
+  const tableLine = String(tableItem.entry.line || '').toLowerCase();
+  const tableOwns = String(tableItem.entry.owns || '').toLowerCase();
+  const genericTerms = new Set(['项目', '内部', '相关', '分工', '总控', '入口', '消息', '部署', '测试', '问题']);
+  for (const term of pointerItem.matchedTerms || []) {
+    const t = String(term || '').toLowerCase();
+    if (t.length < 2 || genericTerms.has(t)) continue;
+    if (tableTerms.has(t)) continue;
+    // 该项目锚点词既不在表格命中词里，也不在表格线名/职责文本里 ⇒ 查询明确指向该项目
+    if (!tableLine.includes(t) && !tableOwns.includes(t)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function whoHandles(query, snapshot = null, opts = {}) {
   const rawQuery = String(query || '').trim();
+  const queryLower = rawQuery.toLowerCase();
   const snap = snapshot || loadRegistry(opts);
   const routing = opts.routing || snap.routing || loadRoutingTable(opts);
 
@@ -1440,8 +1721,82 @@ function whoHandles(query, snapshot = null, opts = {}) {
     };
   };
 
+  // 0. 精确活跃复合线名或明确别名直接命中（例：活跃中的「AI平台-运维」直接命中自身；「运维」精确命中 示例-运维）
+  const qLine = lineOf(rawQuery) || rawQuery;
+  const qNorm = normalizeTitle(qLine);
+  const exactActiveLine = (snap.lines || []).find((l) => normalizeTitle(l.line) === qNorm);
+  if (exactActiveLine && splitCompoundLineName(qLine) && !routing.byLine.has(exactActiveLine.line)) {
+    const exactEntry = {
+      line: exactActiveLine.line,
+      source: 'registry-exact',
+      repoGuide: false,
+      summary: exactActiveLine.scope || '',
+      owns: '',
+    };
+    return {
+      query: rawQuery,
+      matched: true,
+      fallback: false,
+      fallbackReason: null,
+      routingFile: routing.file,
+      matches: [buildMatch(exactEntry, 1, 200, [qLine], false)],
+    };
+  }
+
+  const aliasHit = resolveExplicitAlias(rawQuery, routing);
+  if (aliasHit && qNorm === normalizeTitle(aliasHit.alias)) {
+    const targetEntry = routing.byLine.get(aliasHit.targetLine) || {
+      line: aliasHit.targetLine,
+      source: 'alias',
+      repoGuide: false,
+      summary: '',
+      owns: '',
+    };
+    return {
+      query: rawQuery,
+      matched: true,
+      fallback: false,
+      fallbackReason: null,
+      routingFile: routing.file,
+      matches: [buildMatch({ ...targetEntry, source: 'alias' }, 1, 150, [aliasHit.alias], false)],
+    };
+  }
+
+  // 1. 检查「不归它」结构化除外跳转（例：香港/status-board-hk 非续费 → 排除 示例-运维 并转 AI平台）
+  const excludedLines = new Set();
+  const redirectScored = [];
+  for (const entry of routing.entries || []) {
+    for (const redir of entry.exclusionRedirects || []) {
+      const matchedTrig = redir.triggers.find((t) => queryLower.includes(t));
+      if (!matchedTrig) continue;
+      const hitException = (redir.exceptions || []).some((ex) => queryLower.includes(ex));
+      if (hitException) continue;
+      excludedLines.add(entry.line);
+      const existing = redirectScored.find((r) => normalizeTitle(r.entry.line) === normalizeTitle(redir.targetLine));
+      if (!existing) {
+        const reg = resolveLine(redir.targetLine, snap, opts);
+        const targetMeta = routing.byLine.get(redir.targetLine);
+        redirectScored.push({
+          entry: {
+            line: redir.targetLine,
+            source: 'exclude-redirect',
+            repoGuide: false,
+            summary: (targetMeta && targetMeta.summary) || (reg ? reg.scope : '') || summarizeScope(redir.rawText),
+            owns: '',
+          },
+          score: 140,
+          matchedTerms: [matchedTrig],
+          coverage: 1,
+          registered: !!reg,
+        });
+      }
+    }
+  }
+
   const tableScored = [];
   for (const entry of routing.entries || []) {
+    if (excludedLines.has(entry.line)) continue;
+    if (isBlockedByCompoundBoundary(rawQuery, entry, routing)) continue;
     const { score, matchedTerms, coverage } = scoreRoutingEntry(entry, rawQuery);
     if (score > 0) {
       const reg = resolveLine(entry.line, snap, opts);
@@ -1456,6 +1811,8 @@ function whoHandles(query, snapshot = null, opts = {}) {
 
   const pointerScored = [];
   for (const entry of routing.pointers || []) {
+    if (entry.line && excludedLines.has(entry.line)) continue;
+    if (entry.line && isBlockedByCompoundBoundary(rawQuery, entry, routing)) continue;
     const { score, matchedTerms, coverage } = scoreRoutingEntry(entry, rawQuery);
     if (score > 0) {
       const reg = entry.repoGuide ? null : resolveLine(entry.line, snap, opts);
@@ -1469,12 +1826,16 @@ function whoHandles(query, snapshot = null, opts = {}) {
     || String(a.entry.line || a.entry.rawText).localeCompare(String(b.entry.line || b.entry.rawText), 'zh-CN')
   ));
 
-  // 表格命中优先于指路命中；仅当表格仅为弱碎片命中（如单子词 ai）而指路覆盖度更高且得分显著领先时，选用指路命中
+  // 合并顺序：除外跳转优先；其次若项目指路命中独立项目锚点（且表格未高覆盖命中），项目指路优先于通用动作词表格命中
   let chosen = [];
-  if (tableScored.length > 0) {
-    const pointerOverridesWeakTable = pointerScored.length > 0
-      && pointerScored[0].coverage > tableScored[0].coverage
-      && pointerScored[0].score >= tableScored[0].score * 2;
+  if (redirectScored.length > 0) {
+    redirectScored.sort((a, b) => (b.score - a.score) || (Number(b.registered) - Number(a.registered)));
+    chosen = [...redirectScored, ...tableScored];
+  } else if (tableScored.length > 0) {
+    const pointerOverridesWeakTable = pointerScored.length > 0 && (
+      hasDistinctProjectAnchor(pointerScored[0], tableScored[0])
+      || (pointerScored[0].coverage > tableScored[0].coverage && pointerScored[0].score >= tableScored[0].score * 2)
+    );
     chosen = pointerOverridesWeakTable ? pointerScored : tableScored;
   } else if (pointerScored.length > 0) {
     chosen = pointerScored;
@@ -1565,15 +1926,34 @@ function printWhoText(res) {
   }
 }
 
+function buildCatalog(snapshot = null, opts = {}) {
+  const snap = snapshot || loadRegistry(opts);
+  return lineCatalog.buildCatalog(snap, {
+    ...opts,
+    helpers: {
+      lineOf,
+      normalizeTitle,
+      extractVersion,
+      formatTime,
+      collectLineSessions,
+    },
+  });
+}
+
 function main(argv = process.argv.slice(2)) {
   const jsonFlag = argv.includes('--json');
   const allowSelfFlag = argv.includes('--allow-self');
+  const strictDualFlag = argv.includes('--strict-dual');
+  const holdPrimaryFlag = argv.includes('--hold-primary');
+  const activeOnlyFlag = argv.includes('--active-only');
   let fromSessionId = '';
   let fromTitle = '';
+  let lineFilter = '';
+  let boardFilter = '';
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--json' || a === '--allow-self') continue;
+    if (a === '--json' || a === '--allow-self' || a === '--strict-dual' || a === '--hold-primary' || a === '--active-only') continue;
     if (a === '--from-session') {
       fromSessionId = String(argv[++i] || '').trim();
       continue;
@@ -1588,6 +1968,22 @@ function main(argv = process.argv.slice(2)) {
     }
     if (a.startsWith('--from=')) {
       fromTitle = a.slice('--from='.length).trim();
+      continue;
+    }
+    if (a === '--line') {
+      lineFilter = String(argv[++i] || '').trim();
+      continue;
+    }
+    if (a.startsWith('--line=')) {
+      lineFilter = a.slice('--line='.length).trim();
+      continue;
+    }
+    if (a === '--board') {
+      boardFilter = String(argv[++i] || '').trim();
+      continue;
+    }
+    if (a.startsWith('--board=')) {
+      boardFilter = a.slice('--board='.length).trim();
       continue;
     }
     positional.push(a);
@@ -1609,7 +2005,15 @@ function main(argv = process.argv.slice(2)) {
       process.exit(2);
     }
     const snap = loadRegistry();
-    const res = resolveTarget(rawQuery, snap, { fromSessionId, fromTitle, allowSelf: allowSelfFlag });
+    const boardData = (strictDualFlag || holdPrimaryFlag) ? lineCatalog.loadBoardBindings() : null;
+    const res = resolveTarget(rawQuery, snap, {
+      fromSessionId,
+      fromTitle,
+      allowSelf: allowSelfFlag,
+      strictDualActive: strictDualFlag,
+      holdPrimaryOnDualActive: holdPrimaryFlag,
+      boardData,
+    });
     if (!res.ok || !res.target) {
       if (jsonFlag) {
         console.log(JSON.stringify({
@@ -1664,7 +2068,23 @@ function main(argv = process.argv.slice(2)) {
     return;
   }
 
-  console.error('用法: line-registry.js list [--json] | resolve <线名> [--json] | who <事由关键词> [--json]');
+  if (sub === 'catalog' || sub === 'directory') {
+    const snap = loadRegistry();
+    const cat = buildCatalog(snap, {
+      lineFilter: lineFilter || positional.slice(1).join(' ').trim(),
+      boardFilter,
+      activeOnly: activeOnlyFlag,
+    });
+    for (const w of cat.warnings) console.error(`⚠ ${w}`);
+    if (jsonFlag) {
+      console.log(JSON.stringify(cat, null, 2));
+    } else {
+      console.log(lineCatalog.formatCatalogText(cat));
+    }
+    return;
+  }
+
+  console.error('用法: line-registry.js list [--json] | resolve <线名> [--strict-dual] [--hold-primary] [--json] | who <事由关键词> [--json] | catalog [--json] [--line <线名>] [--board <板名>] [--active-only]');
   process.exit(2);
 }
 
@@ -1690,5 +2110,9 @@ module.exports = {
   resolveRoutingFile,
   parseRoutingMarkdown,
   loadRoutingTable,
+  resolveExplicitAlias,
+  collectLineSessions,
+  buildCatalog,
+  loadBoardBindings: lineCatalog.loadBoardBindings,
   whoHandles,
 };
