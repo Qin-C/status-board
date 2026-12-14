@@ -2951,6 +2951,100 @@ test('dg1214 最近的进展:今天交代的先露、新旧混排、同一件合
   assert.deepEqual(errors, []);
 });
 
+// ⭐ 1214 #8af2 仅看过回答不等于今天做完:
+//   锁住:① 仅看回答(data-answer-seen="1" / 看过了回答:…)不标「今天做完」、不进首屏占完成位 ② 真实完成(验收通过 / 实结 / 带 data-selfclosed)照旧标「今天做完」
+//   ③ 同名或「你已看过「…」那一行的回答」关联有在做项时,保留在做项真实状态与「同一件另有 N 行」,不被仅看回答盖掉 ④ 真实点击展开「其余」可见「已看回答」分段,点行能跳回台账原记录。
+test('dg1214 #8af2 仅看回答不作今天做完:仅看/真完成/关联有在做/其余展开可追原记录', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md, shell } = s;
+  const now = Date.now(), t0 = new Date(now).setHours(0, 0, 0, 0);
+  const ago = min => Math.max(now - min * 60e3, t0 + (300 - min) * 1000);
+  const row = (ack, { st = 'doing', created, upd = ago(5), eta = now, title, why = '', res = '', extra = '' }) =>
+    `<div class="crow" id="row-${ack}" data-status="${st}" data-ack="${ack}" data-eta="${md(eta)}" data-created="${stamp(created)}" data-fp0="${stamp(created)}"
+    data-upd="${stamp(upd)}" data-txt-at="${stamp(upd)}" ${extra}><span class="mk"></span><span class="txt"><b>${title}</b>`
+    + (why ? `<span class="why">${why}</span>` : '') + (res ? `<span class="res">${res}</span>` : '') + '</span></div>';
+  const rows = [
+    // 关联在做项:真实状态在联调,同题后面来了两条仅看回答(同名 + 「你已看过…那一行」),不能被盖掉
+    row('r1214-open1', { st: 'doing', created: ago(50), title: '12-14 你说:消息分档联调 seen8af2', why: '现状:第一档急件插队仍在联调。',
+      extra: 'data-origin="you" data-name="消息分档联调" data-wait-for="测试线联调结果"' }),
+    row('r1214-seen-dup1', { st: 'done', created: ago(10), upd: ago(2), title: '12-14 你问:消息分档联调进展如何 seen8af2',
+      res: '你 12-14 14:35 看过了回答', extra: 'data-origin="you" data-asked="1" data-answer-seen="1" data-name="消息分档联调" data-sum="看过了回答: 消息分档联调进展如何"' }),
+    row('r1214-seen-dup2', { st: 'done', created: ago(12), upd: ago(3), title: '追问分档进展 seen8af2',
+      res: '不用再验:你已看过「12-14 你说:消息分档联调…」那一行的回答', extra: 'data-origin="you" data-asked="1" data-answer-seen="1" data-sum="看过了回答: 追问分档进展"' }),
+    // 独立仅看回答(含实际答复 .res 与纯机械 .res、以及无 data-answer-seen 但 data-sum 写「看过了回答:」的旧行)
+    row('r1214-seen-rich', { st: 'done', created: ago(15), upd: ago(4), title: '# Files mentioned by the user',
+      res: '已答复三项进度：消息分档仍在联调；后台条已显示。',
+      extra: 'data-origin="you" data-asked="1" data-answer-seen="1" data-name="分档与后台任务进度" data-sum="看过了回答: Files mentioned by the user"' }),
+    row('r1214-seen-plain', { st: 'done', created: ago(18), upd: ago(5), title: '# Files mentioned by the user',
+      res: '你 12-14 14:35 看过了回答',
+      extra: 'data-origin="you" data-asked="1" data-answer-seen="1" data-name="后台条放哪与刷新成本" data-sum="看过了回答: Files mentioned by the user"' }),
+    row('r1214-seen-legacy', { st: 'done', created: ago(25), upd: ago(6), title: '12-14 你问:旧版仅看行 seen8af2',
+      res: '你 12-14 14:10 看过了回答', extra: 'data-origin="you" data-name="旧版仅看行" data-sum="看过了回答: 旧版仅看行"' }),
+    // 真实完成:验收通过 + 自收(即便带 data-answer-seen 也因 data-selfclosed 保留真完成)
+    row('r1214-real-acc', { st: 'done', created: ago(35), upd: ago(7), title: '12-14 你说:右栏显示后台帮手 seen8af2',
+      res: '你 12-14 14:33 验收通过', extra: 'data-origin="you" data-name="右栏显示后台帮手" data-sum="验收通过: 右栏显示后台帮手"' }),
+    row('r1214-real-self', { st: 'done', created: ago(40), upd: ago(8), title: '12-14 你说:记账换新对话 seen8af2',
+      res: '自收:专用对话失效自动换新', extra: `data-origin="you" data-answer-seen="1" data-selfclosed="${stamp(ago(8))}" data-name="记账换新对话" data-sum="专用对话失效自动换新"` }),
+  ];
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const errors = [];
+  const read = (page, sel) => page.evaluate(sel => Array.from(document.querySelectorAll(sel)).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => {
+    const name = a.querySelector('.nx-t').cloneNode(true); name.querySelectorAll('.nx-tag, .fsx-dg-when, .fsx-dg-dup, .tried-mark').forEach(x => x.remove());
+    const tag = a.querySelector('.nx-tag'), sub = a.querySelector('.fsx-dg-now'), dup = a.querySelector('.fsx-dg-dup');
+    return { name: name.textContent.trim(), tag: tag ? tag.textContent : '', sub: sub ? sub.textContent : '', dup: dup ? dup.textContent : '',
+      href: a.getAttribute('href'), done: a.classList.contains('fsx-dg-done'), doneTag: !!(tag && tag.classList.contains('nx-done')),
+      overflow: a.scrollWidth > a.clientWidth + 1 };
+  }), sel);
+  const body = shell('', rows, now);
+  for (const [w, h] of [[1280, 800], [460, 900]]) {
+    const page = await browser.newPage({ viewport: { width: w, height: h } });
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+      if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+      if (pathname === '/b.html') return route.fulfill({ contentType: 'text/html', body });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto('https://seen8af2.test/b.html');
+    await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+    const vis = await read(page, '#fsx-host-digest a.fsx-row');
+    // ①②③ 首屏只有真实在做项 + 真实完成项,绝无仅看回答标「今天做完」
+    assert.deepEqual(vis.map(x => [x.name, x.tag, x.done]), [
+      ['消息分档联调', '等测试线联调结果', false],
+      ['右栏显示后台帮手', '今天做完', true],
+      ['记账换新对话', '今天做完', true],
+    ], `${w}: 首屏应保留在做项与真完成,不把仅看回答标今天做完`);
+    assert.equal(vis[0].dup, '同一件另有 2 行', '在做项挂上同名与指名两条仅看回答,状态不被盖掉');
+    assert.match(vis[0].sub, /第一档急件插队仍在联调/, '在做项现状取对应行本身');
+    assert.equal(vis[1].sub, '你已验收通过');
+    assert.equal(vis[2].sub, '专用对话失效自动换新');
+    assert.equal(vis.some(x => x.overflow), false, `${w}: 首屏无横向溢出`);
+    // ④ 真实点击展开「其余」,核对「已看回答」分段、非绿色标签,并点击追回原记录
+    const rh = page.locator('.fsx-dg-rest-h');
+    assert.match(await rh.textContent(), /^其余 5 件 ▸$/);
+    await rh.click();
+    assert.ok(await page.locator('.fsx-dg-rest-l .fsx-dg-grp-h', { hasText: '已看回答 5 件' }).count(), '其余中单列「已看回答」分段');
+    const rest = await read(page, '.fsx-dg-rest-l a.fsx-row');
+    assert.equal(rest.length, 5);
+    assert.ok(rest.every(x => x.tag === '已看回答' && !x.done && !x.doneTag), '仅看回答统一标「已看回答」且不套绿完成样式');
+    const rich = rest.find(x => x.href === '#row-r1214-seen-rich');
+    const plain = rest.find(x => x.href === '#row-r1214-seen-plain');
+    assert.match(rich.sub, /已答复三项进度：消息分档仍在联调/, '有实际答复摘要时直接显示摘要');
+    assert.equal(plain.sub, '你已看过回答', '纯机械句退回「你已看过回答」');
+    assert.equal(rest.some(x => x.overflow), false, `${w}: 其余无横向溢出`);
+    // 真实点击其余里的仅看回答行 → 展开台账并跳到原记录
+    await page.locator('.fsx-dg-rest-l a.fsx-row[href="#row-r1214-seen-rich"]').click();
+    await page.waitForTimeout(150);
+    const origVis = await page.locator('#row-r1214-seen-rich').evaluate(el => el.checkVisibility({ checkVisibilityCSS: true }));
+    assert.equal(origVis, true, `${w}: 点击其余里的已看回答行应能展开并追到台账原记录`);
+    await page.close();
+  }
+  assert.deepEqual(errors, []);
+});
+
+
 test('Harness 后台条:纯函数按合约计数、轮次、白名单与防注入(1214 hbar)', () => {
   const ctx = { window: {}, document: undefined, location: { hostname: '127.0.0.1', port: '8777', pathname: '/x.html' } };
   vm.createContext(ctx);
@@ -2958,10 +3052,15 @@ test('Harness 后台条:纯函数按合约计数、轮次、白名单与防注�
   assert.ok(block.length > 100, 'kit.js 末尾应有 1214 后台条区块');
   vm.runInContext(block.replace("typeof document === 'undefined'", 'true'), ctx, { filename: 'kit.js' });
   const h = ctx.window.__hbar;
-  const loc = (port, p, host = '127.0.0.1') => ({ hostname: host, port, pathname: p });
+  const loc = (port, p, host = '127.0.0.1', protocol = 'http:') => ({ hostname: host, port, pathname: p, protocol });
   assert.equal(h.isPage(loc('8777', '/' + encodeURIComponent('示例项目-工具优化.html'))), true);
   assert.equal(h.isPage(loc('8777', '/示例项目-工具优化.html', 'localhost')), true);
-  assert.equal(h.isPage(loc('8777', '/' + encodeURIComponent('本机-示例业务.html'))), false, '别板不出现');
+  assert.equal(h.isPage(loc('8777', '/' + encodeURIComponent('示例项目-状态板.html'))), true, '其他已登记工作线板允许出现');
+  assert.equal(h.isPage(loc('8777', '/' + encodeURIComponent('示例-基建.html'), 'ecom.localhost')), true, '本机 *.localhost 别名允许出现');
+  assert.equal(h.isPage(loc('8777', '/index.html')), false, '总览页不出现');
+  assert.equal(h.isPage(loc('8777', '/_index.html')), false, '内部页不出现');
+  assert.equal(h.isPage(loc('8777', '/proposals/' + encodeURIComponent('示例项目-工具优化.html'))), false, '子目录方案页不出现');
+  assert.equal(h.isPage(loc('8777', '/..%2foutside.html')), false, '路径穿越不出现');
   assert.equal(h.isPage(loc('8000', '/' + encodeURIComponent('示例项目-工具优化.html'))), false, '非 8777 不出现');
   assert.equal(h.isPage(loc('8777', '/示例项目-工具优化.html', 'evil.test')), false, '非本机不出现');
   assert.equal(h.parse(null), null);
@@ -2973,7 +3072,8 @@ test('Harness 后台条:纯函数按合约计数、轮次、白名单与防注�
     { engine: 'agy', state: 'done', name: '收尾', elapsed: 30, activity: '已交' },
     { engine: 'agy', state: 'queued', name: '排队的', elapsed: 5 },
     { engine: 'Gemini App', state: 'failed', name: '失败的', elapsed: 99, round: 3 },
-    { engine: 'Gemini App', state: 'running', name: '<img src=x onerror=alert(1)>\u202e\u0000长' + '字'.repeat(80), elapsed: 1750, activity: 'a\nb', round: 2 },
+    { engine: 'Gemini App', state: 'running', name: '<img src=x onerror=alert(1)>\u202e\u0000长' + '字'.repeat(80), elapsed: 1750, activity: 'a\nb', round: 2,
+      history: [{ engine: 'Gemini App', state: 'failed', round: 1, elapsed: 3405, activity: '已中断\u0000' }, { engine: 'codex', state: 'failed', round: 1 }] },
     { engine: 'agy', state: 'running', name: 7, elapsed: -1, round: 'x' },
     { engine: 'agy', state: 'sleeping', name: '不认的状态' },
   ] });
@@ -2981,6 +3081,7 @@ test('Harness 后台条:纯函数按合约计数、轮次、白名单与防注�
   assert.equal(Array.from(tasks[0].name).length, 60, '名字截到 60 字');
   assert.doesNotMatch(tasks[0].name, /[\u0000\u202e]/, '去掉控制字符与方向符');
   assert.equal(tasks[0].activity, 'a b');
+  assert.deepEqual(JSON.parse(JSON.stringify(tasks[0].history)), [{ engine: 'Gemini App', state: 'failed', round: 1, elapsed: 3405, activity: '已中断' }], 'history 按白名单清洗并去控制符');
   assert.equal(tasks[1].name, '(无名任务)');
   assert.equal(tasks[1].elapsed, null);
   assert.equal(tasks[1].round, null, '轮次不是数字就不显示');
@@ -2997,9 +3098,10 @@ test('Harness 后台条:纯函数按合约计数、轮次、白名单与防注�
   assert.equal(h.dur(125), '2 分 5 秒');
   assert.equal(h.dur(3725), '1 时 2 分');
   assert.equal(h.dur(null), '—');
+  assert.ok(h.timeoutMs >= 32000, '前端超时应覆盖服务端双缓存未命中总延迟（15s registry + 15s ps）');
 });
 
-test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认一行一件、失败单列、真点击展开收起、多状态刷新与异常(1214 hbar)', { timeout: 60000 }, async t => {
+test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认一行一件、失败单列、真点击展开收起、多状态刷新与异常(1214 hbar)', { timeout: 90000 }, async t => {
   let playwright;
   try {
     playwright = require(process.env.KIT_TEST_PLAYWRIGHT || 'playwright');
@@ -3017,7 +3119,8 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     </main><script src="/kit.js"></script></html>`;
   const payloads = {
     two: { tasks: [
-      { engine: 'Gemini App', state: 'running', name: `${marker} 修排序`, elapsed: 1750, activity: '在改 kit.js', round: 2 },
+      { engine: 'Gemini App', state: 'running', name: `${marker} 修排序`, elapsed: 1750, activity: '在改 kit.js', round: 2,
+        history: [{ engine: 'Gemini App', state: 'failed', round: 1, elapsed: 3405, activity: '已中断' }] },
       { engine: 'agy', state: 'queued', name: `${marker} 排队件`, elapsed: 8, activity: '等并发位', round: 1 },
     ] },
     mixed: { tasks: [
@@ -3033,8 +3136,9 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     const { pathname } = new URL(r.request().url());
     if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
     if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
-    if (pathname === '/_harness_helpers.json') {
+    if (pathname === '/_board_helpers.json') {
       hits++;
+      if (mode === '404') return r.fulfill({ status: 404, json: { error: 'unmapped board' } });
       if (mode === '503') return r.fulfill({ status: 503, body: 'busy' });
       if (mode === 'bad') return r.fulfill({ contentType: 'application/json', body: '{"tasks":"oops"' });
       if (mode === 'hang') return new Promise(() => {});
@@ -3076,7 +3180,7 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     assert.equal(await page.locator('.hbar-det').first().isVisible(), false, '详情默认收起');
     await lines.first().click();
     assert.equal(await page.locator('.hbar-det').first().isVisible(), true, '点一行展开详情');
-    assert.match(await page.locator('.hbar-det').first().innerText(), /任务[\s\S]*修排序[\s\S]*引擎[\s\S]*Gemini App[\s\S]*状态[\s\S]*在干[\s\S]*用时[\s\S]*29 分 10 秒[\s\S]*轮次[\s\S]*第 2 轮[\s\S]*最近动静[\s\S]*在改 kit\.js/);
+    assert.match(await page.locator('.hbar-det').first().innerText(), /任务[\s\S]*修排序[\s\S]*引擎[\s\S]*Gemini App[\s\S]*状态[\s\S]*在干[\s\S]*用时[\s\S]*29 分 10 秒[\s\S]*轮次[\s\S]*第 2 轮[\s\S]*最近动静[\s\S]*在改 kit\.js[\s\S]*转派记录[\s\S]*第 1 轮 Gemini App 失败（已中断 · 56 分 45 秒） → 当前第 2 轮 Gemini App/);
     await lines.first().click();
     assert.equal(await page.locator('.hbar-det').first().isVisible(), false, '再点收起');
     // 整块收起 / 展开
@@ -3119,7 +3223,7 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     if (viewport.width === 1280) {
       mode = 'hang';
       void page.evaluate(() => window.__hbarRefresh());
-      await page.waitForFunction(() => /后台 不可用超时/.test(document.querySelector('#hbar .hbar-sum').textContent), null, { timeout: 15000 });
+      await page.waitForFunction(() => /后台 不可用超时/.test(document.querySelector('#hbar .hbar-sum').textContent), null, { timeout: 42000 });
     }
     // 空闲显示零，区别获取失败
     mode = 'empty';
@@ -3130,16 +3234,30 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     assert.deepEqual(errors, []);
     await page.close();
   }
-  // 别板 / 非 8777:不建条、不发请求
+  // 未映射板(404):静默隐藏且不再报不可用; 非板 URL / 非 8777:不建条、不发请求
+  const unmappedPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  await unmappedPage.route('**/*', route);
+  mode = '404';
+  hits = 0;
+  await unmappedPage.goto('http://127.0.0.1:8777/' + encodeURIComponent('未映射板.html'));
+  await unmappedPage.waitForTimeout(400);
+  assert.equal(await unmappedPage.locator('#hbar').isVisible(), false, '未映射板 404 静默隐藏后台条');
+  assert.equal(await unmappedPage.locator('.hbar-pad').isVisible(), false, '未映射板 404 不占底部留白');
+  const hitsAfter404 = hits;
+  await unmappedPage.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+  await unmappedPage.waitForTimeout(200);
+  assert.equal(hits, hitsAfter404, '未映射板 404 后停止继续轮询');
+  await unmappedPage.close();
+
   hits = 0;
   const other = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   await other.route('**/*', route);
-  for (const u of ['http://127.0.0.1:8777/' + encodeURIComponent('本机-示例业务.html'), `https://${marker}.test/` + encodeURIComponent('示例项目-工具优化.html')]) {
+  for (const u of ['http://127.0.0.1:8777/index.html', 'http://127.0.0.1:8777/proposals/' + encodeURIComponent('示例项目-工具优化.html'), `https://${marker}.test/` + encodeURIComponent('示例项目-工具优化.html')]) {
     await other.goto(u);
     await other.waitForTimeout(400);
     assert.equal(await other.locator('#hbar, .hbar-pad').count(), 0, `${u} 不应有后台条`);
   }
-  assert.equal(hits, 0, '别板不请求 /_harness_helpers.json');
+  assert.equal(hits, 0, '非板 URL 不请求 /_board_helpers.json');
 });
 
 test('Harness 后台条让位:971/460/1280 带内联刷新标、提交浮钮,矩形互不遮挡;点开收起、刷新、失败态、窄栏两行(1214 hbar 让位)', { timeout: 90000 }, async t => {
@@ -3177,7 +3295,7 @@ test('Harness 后台条让位:971/460/1280 带内联刷新标、提交浮钮,矩
     const { pathname } = new URL(r.request().url());
     if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
     if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
-    if (pathname === '/_harness_helpers.json') return mode === '503' ? r.fulfill({ status: 503, body: 'busy' }) : r.fulfill({ json: payloads[mode] });
+    if (pathname === '/_board_helpers.json') return mode === '404' ? r.fulfill({ status: 404, json: { error: 'unmapped board' } }) : mode === '503' ? r.fulfill({ status: 503, body: 'busy' }) : r.fulfill({ json: payloads[mode] });
     if (pathname.endsWith('.html')) return r.fulfill({ contentType: 'text/html', body: board });
     return r.fulfill({ json: {} });
   };
@@ -3270,14 +3388,15 @@ test('Harness 后台条让位:971/460/1280 带内联刷新标、提交浮钮,矩
     assert.deepEqual(errors, []);
     await page.close();
   }
-  // 别板:没有条,刷新标与提交原样不动
+  // 未映射板(404):没有条,刷新标与提交原样不动
   const other = await browser.newPage({ viewport: { width: 971, height: 970 } });
   await other.route('**/*', route);
-  await other.goto('http://127.0.0.1:8777/' + encodeURIComponent('本机-示例业务.html'));
+  mode = '404';
+  await other.goto('http://127.0.0.1:8777/' + encodeURIComponent('未映射板.html'));
   await other.evaluate(() => { document.querySelector('.ans-subfab').hidden = false; });
   await other.waitForTimeout(300);
   const og = await geo(other);
   assert.equal(og.bar, null);
   assert.equal(await other.evaluate(() => document.documentElement.className), '');
-  assert.deepEqual([og.vw - og.badge.r, og.vh - og.badge.b, og.vh - og.fab.b], [14, 14, 58], '别板刷新标右 14 下 14、提交下 58 不变');
+  assert.deepEqual([og.vw - og.badge.r, og.vh - og.badge.b, og.vh - og.fab.b], [14, 14, 58], '未映射板刷新标右 14 下 14、提交下 58 不变');
 });

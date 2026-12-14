@@ -4421,7 +4421,16 @@
       //     ⛔ 今天的全部露出不收 —— 一天能交代十几件,全露就是又给他 16 件;仍按 DG_VIS 露,多的写进件数。
       //     ⛔ 按标题字面相似去重 —— 「改 A 店」「改 B 店」会被吞成一件;只认明确关联。
       //     ⛔ 做完的行用 data-status 写「已修好」之类结论 —— 状态常不准(见 tagOf 上方),只用作者写的 data-sum。
-      var doneT = [], t0d = t0;
+      // 1214 #8af2:仅看过回答不等于落地完成(data-answer-seen="1" / 机器写的「看过了回答:…」/「你 … 看过了回答」),不进「今天做完」、不盖掉关联在做项,单独标「已看回答」归入「其余」可展开追原记录
+      function isAnswerSeen(r) {
+        if (r.getAttribute('data-accept-at') || r.getAttribute('data-selfclosed')) return false;
+        if (r.getAttribute('data-answer-seen') === '1') return true;
+        var s0 = String(r.getAttribute('data-sum') || '').trim();
+        if (/^(?:\d{2}-\d{2}\s*)?看过了回答\s*[:：]/.test(s0)) return true;
+        var res = r.querySelector('.txt .res');
+        return !!(res && /^(?:你\s*(?:\d{2}-\d{2}\s*)?(?:\d{1,2}:\d{2}\s*)?看过了回答(?:$|[\s；;，,。])|不用再验\s*[:：]\s*你已看过)/.test((res.textContent || '').trim()));
+      }
+      var doneT = [], seenT = [], t0d = t0;
       Array.prototype.forEach.call(document.querySelectorAll('div.crow[data-ack][data-status="done"]'), function (r) {
         if (seenR && seenR.has(r)) return;
         if (r.closest && (r.closest('.fsx-blk') || r.closest('.fsx-dg-keep'))) return;
@@ -4430,9 +4439,11 @@
         ['data-selfclosed', 'data-accept-at', 'data-txt-at', 'data-upd'].some(function (k) { dt = stampMs(r.getAttribute(k)); return dt !== null; });   // 收口时刻:自收 / 验收先,没有才用最近一次改字
         if (dt === null || dt < t0d || dt > cx.now + 6e4) return;
         if (seenR) seenR.add(r);
-        doneT.push({ it: { r: r, f: rowFacts(r), title: rowTitleText(r), mv: { t: dt, src: 'txt' } }, grp: 'done', doneT: true, dt: dt });
+        var seenOnly = isAnswerSeen(r);
+        var entry = { it: { r: r, f: rowFacts(r), title: rowTitleText(r), mv: { t: dt, src: 'txt' } }, grp: seenOnly ? 'seen' : 'done', doneT: !seenOnly, seenOnly: seenOnly, dt: dt };
+        if (seenOnly) seenT.push(entry); else doneT.push(entry);
       });
-      if (!all.length && !doneT.length) return;
+      if (!all.length && !doneT.length && !seenT.length) return;
       var moved = function (x) { var mv = x.it.mv; return mv && mv.t !== null && mv.src !== 'fp0' ? mv.t : null; };
       var now = cx.now;
       // ⭐ 1207 复核四轮 ②(独立冷读:三问能答 16/28):「等你」只认「要你的」里真有一张没点的卡挂着这一行 ——
@@ -4545,10 +4556,10 @@
       }
       var hm = function (t) { var d = new Date(t); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); };
       all.forEach(function (x) { x.his = hisOf(x.it.r); x.red = dgRed(x.it); });
-      doneT.forEach(function (x) { x.his = hisOf(x.it.r); if (x.his) x.his.open = false; x.red = null; });   // 做完了就不是「说了还没结论」
+      doneT.concat(seenT).forEach(function (x) { x.his = hisOf(x.it.r); if (x.his) x.his.open = false; x.red = null; });   // 做完了或已看回答就不是「说了还没结论」
       // 1214 ①:今天亲口交代的(见 doneT 上方那段)。落行时刻取 data-created,没有退 data-fp0
       var bornAt = function (r) { var v = stampMs(r.getAttribute('data-created')); return v === null ? stampMs(r.getAttribute('data-fp0')) : v; };
-      all.concat(doneT).forEach(function (x) {
+      all.concat(doneT, seenT).forEach(function (x) {
         var r = x.it.r, b = bornAt(r);
         x.born = b; x.today = b !== null && b >= t0 && (r.getAttribute('data-origin') === 'you' || !!x.his);
       });
@@ -4584,7 +4595,7 @@
         var r = x.it.r, ks = ['a:' + (r.getAttribute('data-ack') || '')], nm = (r.getAttribute('data-name') || '').replace(/\s+/g, ' ').trim(), yc = r.getAttribute('data-you-card') || '';
         if (nm) ks.push('n:' + nm);
         if (yc) ks.push('c:' + yc);
-        var res = r.querySelector('.txt .res'), m = res && /你已验收通过「([^」]{4,}?)…?」那一行/.exec(res.textContent || '');
+        var res = r.querySelector('.txt .res'), m = res && /你已(?:验收通过|看过)「([^」]{4,}?)…?」那一行/.exec(res.textContent || '');
         if (m) {
           var pre = m[1].replace(/…$/, '');
           for (var i = 0; i < all.length + doneT.length; i++) {
@@ -4634,6 +4645,13 @@
       //   不是他今天交代的做完行只补空位(排在最后):1113 定了首屏不拿做完的挤在办的事,rotfix1205 守
       youRed.forEach(take); todayL.forEach(take); reds.forEach(take); amber.forEach(take);
       his.forEach(take); calm.forEach(take); all.forEach(take); doneO.forEach(take);   // 最后一轮补没记过动静的,别让列表空着
+      // 1214 #8af2:仅看过回答不进首屏、不占代表位,只挂到已露关联行(如在做项)下并在「其余」保留原记录入口
+      seenT.sort(function (a, b) { return b.dt - a.dt; });
+      seenT.forEach(function (x) {
+        var ks = dupKeys(x), own = null;
+        for (var i = 0; i < ks.length && !own; i++) if (keyOwner[ks[i]] && keyOwner[ks[i]] !== x) own = keyOwner[ks[i]];
+        if (own) { x.dupOf = own; (own.dups = own.dups || []).push(x); }
+      });
       // ⭐ 1208 冷读:过了答应时刻(别的线没做到、机器已追)不算进头部「标红」的件数,另起一句说「不用你」;只剩它时头部不写「先看」
       // ⭐ 1208 冷读(只看截图):「标红的共 N 件」把「过了预计 N 天」(球在线上、不要他动手)和「等你」合在一起数、用同一种红 ⇒ 分开数、分开颜色,
       //   照上面「过了答应时刻」的做法:等你 = 红,单独数;过了预计 = 琥珀(.fsx-dg-late / .nx-late),另起一句写明不用你动手;只剩它时整块琥珀。
@@ -4723,6 +4741,7 @@
       function tagOf(x) {
         var it = x.it, wt, dp, m;
         if (x.doneT) return { tag: '今天做完', wait: '', done: 1 };   // 1214 ②
+        if (x.seenOnly) return { tag: '已看回答', wait: '', seen: 1 };   // 1214 #8af2:仅看过回答不作完成
         if (x.done) return { tag: '', wait: '' };
         if (x.red && x.red.unsettledDrop) return { tag: '已收掉', wait: '' };
         if (x.red && x.red.you) return { tag: '等你', wait: x.red.label };
@@ -4873,12 +4892,12 @@
           .replace(/[（(]\s*[）)]/g, '').replace(/\s{2,}/g, ' ').replace(/^[\s、,，;；·]+|[\s、,，;；·]+$/g, '').trim();
       }
       function nowLine(x, S) {   // 一句结论 · 标签没说完的那段;没有结论 ⇒ 只出那段(见上面 1207 readable)
-        var it = x.it, mine = !!(x.red && x.red.you), d = el('span', 'fsx-dg-now'), g = dedupeGist(padMD(x.doneT ? doneGist(it.r) : dgGist(it)));
+        var it = x.it, mine = !!(x.red && x.red.you), d = el('span', 'fsx-dg-now'), g = dedupeGist(padMD(x.doneT || x.seenOnly ? doneGist(it.r) : dgGist(it)));
         if (!mine && youNow(g)) g = '';
         if (/^(?:你(?:说|问)\s*·\s*\d{1,2}:\d{2}\s*·\s*)?你的原话\s*[:：]/.test(g)) g = '';   // 1214:「你的原话:「…」」是把他的话再贴一遍,不是进展
-        var w = x.doneT ? '' : g ? S.wait : stateOf(it, S, mine), parts = [];
+        var w = x.doneT || x.seenOnly ? '' : g ? S.wait : stateOf(it, S, mine), parts = [];
         // 1214:有结论、标签又没说在等谁 / 哪天再看 ⇒ 补上「下一步 / 预计哪天」,他知道下次什么时候有结果、在等谁;只用行上写的下一步和预计日,不编
-        if (g && !w && !S.tag && !x.doneT && x.today && it.f.open && !/今天|明天|\d{2}-\d{2}/.test(g)) {
+        if (g && !w && !S.tag && !x.doneT && !x.seenOnly && x.today && it.f.open && !/今天|明天|\d{2}-\d{2}/.test(g)) {
           var nt = stateOf(it, S, mine);
           if (nt) { nt = relDays(nt); if (it.f.eta !== null && !/\d{2}-\d{2}|今天|明天/.test(nt)) nt += ' · 预计' + relDays(fmtMD(it.f.eta)); w = trimDup(g, nt); }
         }
@@ -4899,7 +4918,11 @@
       function doneGist(r) {
         var s0 = String(r.getAttribute('data-sum') || '').trim();
         if (/^验收通过\s*[:：]/.test(s0)) return r.getAttribute('data-accept-at') || /验收通过/.test(r.textContent || '') ? '你已验收通过' : '';   // 机器照标题拼的「验收通过: 12 14 …」不是结论
-        if (/^(?:\d{2}-\d{2}\s*)?看过了回答\s*[:：]/.test(s0)) return '你已看过回答';   // 同上:「12-14看过了回答: 你 12 14 11 2x 说 …」是把标题再贴一遍
+        if (/^(?:\d{2}-\d{2}\s*)?看过了回答\s*[:：]/.test(s0)) {
+          var resEl = r.querySelector('.txt .res'), resT = resEl ? String(resEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+          if (resT && !/^(?:你\s*(?:\d{2}-\d{2}\s*)?(?:\d{1,2}:\d{2}\s*)?看过了回答(?:$|[\s；;，,。])|不用再验\s*[:：])/.test(resT)) return fitGist(resT);
+          return '你已看过回答';
+        }   // 同上:「12-14看过了回答: …」先取实际答复摘要,纯机械句退回「你已看过回答」
         var s = s0.replace(/\s*#(?=[0-9]*[a-f])[0-9a-f]{4}(?![0-9A-Za-z])/g, '')
           .replace(/[;；,，]?\s*已回执[^;；,，。]*/g, '')
           .replace(/[（(]?\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b[)）]?(?:\s*在远端)?/g, '')
@@ -5006,8 +5029,8 @@
       }
       blk.appendChild(list);
       // ④ 其余只有一层:按原来的分块分段列出,点开一次全露;做完待验收 / 已搁置的排最后
-      var restX = all.concat(doneT.filter(function (x) { return x.dupOf; })).filter(function (x) { return inVis ? !inVis.has(x) : vis.indexOf(x) < 0; });   // 1214:做完的只把首屏那件的另一行收进「其余」(保留能跳原行),其余做完的留在台账 —— 12-14 派活线插话:已结和历史别全塞进其余(改前 18 件,全塞进去变 70 件)
-      var GRP = [['wait', '卡着的'], ['external', '在等别人'], ['doing', '在推进'], ['watch', '定了日子、到点再看'], ['done', '今天做完'], ['', '其他']];
+      var restX = all.concat(doneT.filter(function (x) { return x.dupOf; }), seenT.filter(function (x) { return x.today || x.dupOf; })).filter(function (x) { return inVis ? !inVis.has(x) : vis.indexOf(x) < 0; });   // 1214:做完的只把首屏那件的另一行收进「其余」;仅看过回答(今天/关联项)单独归「已看回答」可追原记录
+      var GRP = [['wait', '卡着的'], ['external', '在等别人'], ['doing', '在推进'], ['watch', '定了日子、到点再看'], ['done', '今天做完'], ['seen', '已看回答'], ['', '其他']];
       var knownGroups = GRP.map(function (g) { return g[0]; });
       var rest = el('div', 'fsx-dg-rest'), rh = el('button', 'fsx-dg-rest-h'), rl = el('div', 'fsx-dg-rest-l'), rb = el('section', 'fsx-blk fsx-teal fsx-dg-restblk');
       rh.type = 'button';
@@ -6345,22 +6368,32 @@
 //   用户 12-14 13:57 验收打回:「不能只露计数」⇒ 默认就列每件,不是点开才看到。
 //   数据只从伺服 GET /_harness_helpers.json 来({tasks:[{engine,state,name,elapsed,activity,round}]},结束/失败伺服保留 180 秒),
 //   页面可见时每 5 秒拉一次(与 register.tsx 子代理轮询同频),切到后台停拉、回来立刻补一次;不经 AI。
-//   503 / 4 秒超时 / 返回不合约 ⇒「后台 不可用」;tasks 为空 ⇒ 不显示(register.tsx 平时不占位置);别的板 ⇒ 不建条也不发请求。
+//   503 / 35 秒超时（覆盖服务端 registry 15s + ps 15s 双缓存未命中总延迟） / 返回不合约 ⇒「后台 不可用」;tasks 为空 ⇒ 零态显示;未映射板 404 ⇒ 静默隐藏停轮询;非板 URL ⇒ 不建条也不发请求。
 //   一律 textContent 写字、按白名单认 engine/state、名字与动静去控制字符并截长 ⇒ 伺服返回什么都不会变成标签或链接。
 //   不遮正文:页尾垫一块与条同高的空位(.hbar-pad,随条高变),能滚到最后一张卡;列表最多占 40% 屏高,多了在条内滚。
 //   否过什么、为什么:⛔ 只露「后台 N」计数、点开才列 —— 用户 12-14 13:57 打回;⛔ 放右下 —— 右下 bottom:58px 是「提交」浮钮(.ans-subfab);
 //   ⛔ 改 body padding —— 与别的 body 规则互相覆盖;⛔ 空数据也常驻「后台 0」—— 派活方定「无数据无显示」;⛔ innerHTML 拼 —— 名字来自任务书,防注入。
 (function () {
-  var HBAR_PAGE = '示例项目-工具优化.html';
-  var HBAR_POLL_MS = 5000, HBAR_TIMEOUT_MS = 4000;
+  var HBAR_POLL_MS = 5000, HBAR_TIMEOUT_MS = 35000;
   var HBAR_ENGINES = ['Gemini App', 'agy'];
   var HBAR_STATES = { queued: '排队', running: '在干', failed: '失败', done: '结束' };
   function hbarIsPage(loc) {
+    var proto = String(loc.protocol || 'http:').toLowerCase();
+    if (proto !== 'http:') return false;
     var h = String(loc.hostname || '').toLowerCase();
-    if (String(loc.port) !== '8777' || !(h === '127.0.0.1' || h === 'localhost')) return false;
-    var seg = String(loc.pathname || '').split('/').pop();
-    try { seg = decodeURIComponent(seg); } catch (e) { return false; }
-    return seg === HBAR_PAGE;
+    var localHost = h === '127.0.0.1' || h === 'localhost' || /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.localhost$/.test(h);
+    if (String(loc.port) !== '8777' || !localHost) return false;
+    var rawPath = String(loc.pathname || '');
+    if (rawPath.charAt(0) !== '/') return false;
+    var low = rawPath.toLowerCase();
+    if (low.indexOf('%2f') >= 0 || low.indexOf('%5c') >= 0 || low.indexOf('%00') >= 0 || rawPath.indexOf('\\') >= 0) return false;
+    var rawRel = rawPath.slice(1);
+    if (!rawRel || rawRel.indexOf('/') >= 0) return false;
+    var seg;
+    try { seg = decodeURIComponent(rawRel); } catch (e) { return false; }
+    if (!seg || seg.length > 200 || seg.indexOf('/') >= 0 || seg.indexOf('\\') >= 0 || seg.indexOf('..') >= 0) return false;
+    if (seg.charAt(0) === '.' || seg.charAt(0) === '_' || seg === 'index.html' || !/\.html$/i.test(seg)) return false;
+    return true;
   }
   function hbarClean(s, max) {
     if (typeof s !== 'string') return '';
@@ -6386,10 +6419,27 @@
       var t = data.tasks[i];
       if (!t || typeof t !== 'object') continue;
       if (HBAR_ENGINES.indexOf(t.engine) < 0 || !Object.prototype.hasOwnProperty.call(HBAR_STATES, t.state)) continue;
-      out.push({ engine: t.engine, state: t.state, name: hbarClean(t.name, 60) || '(无名任务)',
+      var hist = [];
+      if (Array.isArray(t.history)) {
+        for (var j = 0; j < t.history.length; j++) {
+          var h = t.history[j];
+          if (!h || typeof h !== 'object') continue;
+          if (HBAR_ENGINES.indexOf(h.engine) < 0 || !Object.prototype.hasOwnProperty.call(HBAR_STATES, h.state)) continue;
+          hist.push({
+            engine: h.engine,
+            state: h.state,
+            round: (typeof h.round === 'number' && isFinite(h.round) && h.round >= 1) ? Math.floor(h.round) : null,
+            elapsed: (typeof h.elapsed === 'number' && isFinite(h.elapsed) && h.elapsed >= 0) ? h.elapsed : null,
+            activity: hbarClean(h.activity, 80)
+          });
+        }
+      }
+      var item = { engine: t.engine, state: t.state, name: hbarClean(t.name, 60) || '(无名任务)',
         elapsed: (typeof t.elapsed === 'number' && isFinite(t.elapsed) && t.elapsed >= 0) ? t.elapsed : null,
         round: (typeof t.round === 'number' && isFinite(t.round) && t.round >= 1) ? Math.floor(t.round) : null,
-        activity: hbarClean(t.activity, 80) });
+        activity: hbarClean(t.activity, 80) };
+      if (hist.length) item.history = hist;
+      out.push(item);
     }
     if (data.tasks.length && !out.length) return null;
     var rank = { running: 0, queued: 1, done: 2, failed: 3 };
@@ -6413,7 +6463,7 @@
     if (t.state === 'running') return '在干' + round + ' · 已跑 ' + hbarMins(t.elapsed);
     return HBAR_STATES[t.state] + round + ' · 跑了 ' + hbarMins(t.elapsed);
   }
-  window.__hbar = { isPage: hbarIsPage, clean: hbarClean, dur: hbarDur, mins: hbarMins, parse: hbarParse, summary: hbarSummary, tail: hbarTail };
+  window.__hbar = { isPage: hbarIsPage, clean: hbarClean, dur: hbarDur, mins: hbarMins, parse: hbarParse, summary: hbarSummary, tail: hbarTail, timeoutMs: HBAR_TIMEOUT_MS };
   if (typeof document === 'undefined' || !hbarIsPage(location)) return;
 
   var bar, head, toggleBtn, list, pad, timer = null, busy = false, folded = false, openKey = null;
@@ -6530,8 +6580,18 @@
     chip(line, 'hbar-tail', hbarTail(t));
     r.appendChild(line);
     var det = el('div', 'hbar-det'); det.id = 'hbar-det-' + i;
-    [['任务', t.name], ['引擎', t.engine], ['状态', HBAR_STATES[t.state]], ['用时', hbarDur(t.elapsed)],
-     ['轮次', t.round ? '第 ' + t.round + ' 轮' : '—'], ['最近动静', t.activity || '—']].forEach(function (kv) {
+    var kvs = [['任务', t.name], ['引擎', t.engine], ['状态', HBAR_STATES[t.state]], ['用时', hbarDur(t.elapsed)],
+      ['轮次', t.round ? '第 ' + t.round + ' 轮' : '—'], ['最近动静', t.activity || '—']];
+    if (t.history && t.history.length) {
+      var hparts = t.history.map(function (h) {
+        var rtxt = h.round ? '第 ' + h.round + ' 轮 ' : '';
+        var detail = [h.activity, h.elapsed != null ? hbarDur(h.elapsed) : ''].filter(Boolean).join(' · ');
+        return rtxt + h.engine + ' ' + HBAR_STATES[h.state] + (detail ? '（' + detail + '）' : '');
+      });
+      var curLabel = (t.round ? '当前第 ' + t.round + ' 轮 ' : '当前 ') + t.engine;
+      kvs.push(['转派记录', hparts.join(' → ') + ' → ' + curLabel]);
+    }
+    kvs.forEach(function (kv) {
       var d = el('div', 'hbar-kv'); chip(d, 'hbar-k', kv[0]); chip(d, 'hbar-v', kv[1]); det.appendChild(d);
     });
     var open = openKey === key;
@@ -6580,21 +6640,34 @@
     if (!folded && res.tasks.length) chip(head, 'hbar-hint', '点一行看详情');
     paintList(); fold(); dodge();
   }
+  var unmapped = false;
+  function hideUnmapped() {
+    unmapped = true;
+    if (timer) { clearInterval(timer); timer = null; }
+    lastTasks = []; list.textContent = ''; head.textContent = '';
+    bar.classList.remove('hbar-down'); bar.removeAttribute('title');
+    bar.hidden = true; pad.hidden = true;
+    dodge();
+  }
   function refresh() {
-    if (busy || document.hidden) return Promise.resolve();
+    if (busy || unmapped || document.hidden) return Promise.resolve();
     busy = true;
     var ctl = typeof AbortController === 'function' ? new AbortController() : null;
     var kill = setTimeout(function () { if (ctl) ctl.abort(); }, HBAR_TIMEOUT_MS);
-    var why = '';
-    return fetch('/_harness_helpers.json', { cache: 'no-store', signal: ctl ? ctl.signal : undefined, headers: { Accept: 'application/json' } })
-      .then(function (r) { if (!r.ok) { why = '伺服 ' + r.status; throw 0; } return r.json().catch(function () { why = '数据无效'; throw 0; }); })
+    var why = '', is404 = false;
+    return fetch('/_board_helpers.json', { cache: 'no-store', signal: ctl ? ctl.signal : undefined, headers: { Accept: 'application/json' } })
+      .then(function (r) {
+        if (r.status === 404) { is404 = true; throw 0; }
+        if (!r.ok) { why = '伺服 ' + r.status; throw 0; }
+        return r.json().catch(function () { why = '数据无效'; throw 0; });
+      })
       .then(function (data) { var tasks = hbarParse(data); if (!tasks) { why = '数据无效'; throw 0; } paint({ ok: true, tasks: tasks }); })
-      .catch(function (e) { paint({ ok: false, why: why || (e && e.name === 'AbortError' ? '超时' : '连不上') }); })
+      .catch(function (e) { if (is404) { hideUnmapped(); return; } paint({ ok: false, why: why || (e && e.name === 'AbortError' ? '超时' : '连不上') }); })
       .then(function () { clearTimeout(kill); busy = false; });
   }
   function schedule() {
     if (timer) { clearInterval(timer); timer = null; }
-    if (!document.hidden) { refresh(); timer = setInterval(refresh, HBAR_POLL_MS); }
+    if (!unmapped && !document.hidden) { refresh(); timer = setInterval(refresh, HBAR_POLL_MS); }
   }
   function start() {
     build(); schedule();

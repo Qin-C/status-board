@@ -40,7 +40,7 @@ _HARNESS_HELPERS_DONE_TTL = 180       # 依据: 已完成与失败任务在接�
 _BOARD_HELPERS_REGISTRY_TTL = 60.0    # 依据: line-registry 列表变化低频, 60 秒短缓存避免高频拉起 node 子进程
 _BOARD_HELPERS_REGISTRY_TIMEOUT = 15.0  # 依据: 实测高负载(load 40)下 node line-registry.js list --json 可超 5 秒, 15 秒兜底防误报超时
 _HARNESS_HELPERS_LOCK = threading.Lock()
-_HARNESS_HELPERS_CACHE = {"ts": None, "body": None, "body_with_line": None}
+_HARNESS_HELPERS_CACHE = {"ts": None, "body": None, "body_with_line": None, "board_name": None}
 _HELPERS_CACHE_GUARD = threading.Lock()
 _HELPERS_LINE_LOCKS = {_HARNESS_HELPERS_LINE: _HARNESS_HELPERS_LOCK}
 _HELPERS_LINE_CACHE = {_HARNESS_HELPERS_LINE: _HARNESS_HELPERS_CACHE}
@@ -86,19 +86,20 @@ def _harness_norm_line(value):
     return re.sub(r"\s*v[0-9]+(?:\.[0-9]+)*$", "", s, flags=re.I).rstrip()
 
 
-def _harness_safe_name(brief, engine_label):
-    fallback = f"{engine_label} 任务"
-    raw = str(brief or "").strip()
-    if not raw:
-        return fallback
-    first = raw.splitlines()[0].strip()
-    first = re.sub(r"^\s*#+\s*", "", first)
-    first = re.sub(r"^(?:\[[^\]]{1,24}\]\s*)+", "", first)
-    first = re.sub(r"^(?:任务|Task)\s*[:：]\s*", "", first, flags=re.I)
-    clause = re.split(r"[。！？；\n]", first, maxsplit=1)[0].strip()
-    if not clause:
-        return fallback
-    scrub = clause
+_HARNESS_DISPATCH_CLAUSE_RE = re.compile(
+    r"^(?:只许碰|只许改|只碰|只改|仅许碰|仅许改|仅碰|仅改|仅授权|你独占|独占|"
+    r"禁改|禁止|勿动|勿改|不许|正本误报已修|立刻续|续本目录|续做|续跑|续接|"
+    r"先核|按本目录|前件已退|及相同验收|独立新任务|忽略此前|开始实施前|分批写)"
+)
+_HARNESS_META_MAX_BYTES = 65536       # 依据: 单次运行 meta.json / summary.json 仅数 KB, 64 KiB 上限防异常大文件
+_HARNESS_PRIOR_ROUND_CAP = 20         # 依据: 正常转派为 2-5 轮, 20 轮上限防伪造超大轮次号循环读盘
+
+
+def _harness_scrub_display_name(text, max_len=28):
+    """对单句任务名或本板行短事名执行路径/凭据/ID 白名单清洗; 不足 2 个汉字返回空串。"""
+    scrub = str(text or "").strip()
+    if not scrub:
+        return ""
     scrub = re.sub(r"(?:https?|file)://\S+", " ", scrub, flags=re.I)
     scrub = re.sub(r"\S+@\S+", " ", scrub)
     scrub = re.sub(r"(?:~|\.\.?)/[^\s，,。；;：:（）()\[\]'\"`]+", " ", scrub)
@@ -113,6 +114,7 @@ def _harness_safe_name(brief, engine_label):
     scrub = re.sub(r"\b[A-Z][A-Z0-9_]{4,}\b", " ", scrub)
     scrub = re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", " ", scrub)
     scrub = re.sub(r"\b\d{8}-\d{6}(?:-[A-Za-z0-9_-]+)?\b", " ", scrub)
+    scrub = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", scrub)
     scrub = re.sub(r"#[A-Za-z0-9_-]+", " ", scrub)
     scrub = re.sub(r"(?i)\b(?:ask|card|row|task|conv|sess|session|run|pid|id)[-_:=]?[A-Za-z0-9]{4,}\b", " ", scrub)
     scrub = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", " ", scrub)
@@ -130,10 +132,9 @@ def _harness_safe_name(brief, engine_label):
             if safe:
                 tokens.append(safe)
     if cjk_count < 2:
-        return fallback
+        return ""
     out = ""
     truncated = False
-    max_len = 24
     for tok in tokens:
         sep = " " if (out and (out[-1].isascii() or tok[0].isascii())) else ""
         cand = out + sep + tok
@@ -150,8 +151,46 @@ def _harness_safe_name(brief, engine_label):
             break
     out = out.strip()
     if not out:
-        return fallback
+        return ""
     return (out + "…") if truncated else out
+
+
+def _harness_is_dispatch_clause(clause):
+    head = str(clause or "").strip()
+    head = re.sub(r"^(?:\[[^\]]{1,24}\]\s*)+", "", head)
+    head = re.sub(r"^(?:\d{1,2}:\d{2}(?::\d{2})?\s*)+", "", head)
+    head = re.sub(r"^(?:#[A-Za-z0-9_-]+\s*)+", "", head)
+    head = re.sub(r"^(?:任务|Task)\s*[:：]\s*", "", head, flags=re.I)
+    head = head.strip()
+    if not head:
+        return True
+    if _HARNESS_DISPATCH_CLAUSE_RE.match(head):
+        return True
+    if re.match(r"^续\s*(?:#[A-Za-z0-9_-]+|[0-9a-f]{6,})", head, flags=re.I):
+        return True
+    return False
+
+
+def _harness_safe_name(brief, engine_label):
+    fallback = f"{engine_label} 任务"
+    raw = str(brief or "").strip()
+    if not raw:
+        return fallback
+    first = raw.splitlines()[0].strip()
+    first = re.sub(r"^\s*#+\s*", "", first)
+    first = re.sub(r"^(?:\[[^\]]{1,24}\]\s*)+", "", first)
+    first = re.sub(r"^(?:任务|Task)\s*[:：]\s*", "", first, flags=re.I)
+    sentence = re.split(r"[。！？；\n]", first, maxsplit=1)[0].strip()
+    if not sentence:
+        return fallback
+    for clause in re.split(r"[，,]", sentence):
+        clause = clause.strip()
+        if not clause or _harness_is_dispatch_clause(clause):
+            continue
+        cleaned = _harness_scrub_display_name(clause)
+        if cleaned:
+            return cleaned
+    return fallback
 
 
 def _harness_safe_activity(row, engine_label, state, now):
@@ -214,7 +253,213 @@ def _harness_origin_key(raw_dir):
     return norm
 
 
-def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE):
+def _harness_read_json_nofollow(path, max_bytes=_HARNESS_META_MAX_BYTES):
+    """只读打开单个普通 JSON 元数据文件(拒软链、拒非常规文件、限大小), 不读任务正文/日志/转录。"""
+    import json, stat
+    if not path or "\x00" in path:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(8192, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def _harness_verified_run_dir(raw_dir):
+    """核验 ps 返回的运行目录为真实绝对目录且无路径穿越/软链, 返回 (origin_dir, round_dir, path_round) 或 None。"""
+    s = str(raw_dir or "").strip()
+    if not s or "\x00" in s or not os.path.isabs(s):
+        return None
+    raw_parts = [p for p in s.split("/") if p]
+    if ".." in raw_parts or "." in raw_parts:
+        return None
+    norm = os.path.normpath(s)
+    if norm != "/" and os.path.islink(norm):
+        return None
+    if not os.path.isdir(norm):
+        return None
+    parent = os.path.dirname(norm)
+    base = os.path.basename(norm)
+    if os.path.basename(parent) == "rounds" and base.isdigit():
+        path_round = int(base)
+        if path_round < 2:
+            return None
+        origin = os.path.dirname(parent)
+        if not origin or os.path.islink(parent) or os.path.islink(origin) or not os.path.isdir(origin):
+            return None
+        real_origin = os.path.realpath(origin)
+        real_rounds = os.path.realpath(parent)
+        real_round = os.path.realpath(norm)
+        if real_rounds != os.path.join(real_origin, "rounds") or real_round != os.path.join(real_rounds, base):
+            return None
+        return origin, norm, path_round
+    return norm, norm, 1
+
+
+def _harness_recover_prior_rounds(raw_dir, latest_round, existing_rounds, target_norm):
+    """仅基于当前 ps 已证实的同线同一父件 rounds/<R> 目录, 按需只读缺失旧轮的 meta.json/summary.json。"""
+    if latest_round <= 1:
+        return []
+    verified = _harness_verified_run_dir(raw_dir)
+    if verified is None:
+        return []
+    origin, _, path_round = verified
+    if path_round < 2:
+        return []
+    max_round = min(latest_round, path_round, _HARNESS_PRIOR_ROUND_CAP)
+    real_origin = os.path.realpath(origin)
+    rounds_dir = os.path.join(origin, "rounds")
+    real_rounds = os.path.realpath(rounds_dir)
+    recovered = []
+    for rnum in range(1, max_round):
+        if rnum in existing_rounds:
+            continue
+        cand_dir = origin if rnum == 1 else os.path.join(rounds_dir, str(rnum))
+        expected_real = real_origin if rnum == 1 else os.path.join(real_rounds, str(rnum))
+        if os.path.islink(cand_dir) or not os.path.isdir(cand_dir) or os.path.realpath(cand_dir) != expected_real:
+            continue
+        meta = _harness_read_json_nofollow(os.path.join(cand_dir, "meta.json"))
+        if meta is None:
+            continue
+        if _harness_norm_line(meta.get("line")) != target_norm:
+            continue
+        raw_mr = meta.get("round")
+        if raw_mr is not None:
+            if isinstance(raw_mr, bool):
+                continue
+            try:
+                if int(raw_mr) != rnum:
+                    continue
+            except (ValueError, TypeError):
+                continue
+        summary = _harness_read_json_nofollow(os.path.join(cand_dir, "summary.json")) or {}
+        engine_raw = str(meta.get("engine") or summary.get("engine") or "").strip().lower()
+        engine_label = _HARNESS_ENGINE_MAP.get(engine_raw)
+        if not engine_label:
+            continue
+        outcome = str(meta.get("outcome") or summary.get("outcome") or "").strip().lower()
+        status_raw = str(meta.get("status") or "").strip().lower()
+        if not outcome and not status_raw:
+            continue
+        if outcome == "ok" or (not outcome and status_raw == "ok"):
+            state = "done"
+            activity = "已完成"
+        else:
+            state = "failed"
+            activity = _HARNESS_FAILED_ACTIVITY.get(outcome or status_raw, "已失败")
+        try:
+            started = float(meta.get("started_epoch") or 0)
+        except (ValueError, TypeError):
+            started = 0.0
+        raw_fin = meta.get("finished_epoch")
+        if raw_fin is None:
+            raw_fin = summary.get("finished_epoch")
+        try:
+            finished = float(raw_fin) if raw_fin is not None else 0.0
+        except (ValueError, TypeError):
+            finished = 0.0
+        raw_sec = meta.get("seconds")
+        if raw_sec is None:
+            raw_sec = summary.get("seconds")
+        try:
+            seconds = float(raw_sec) if raw_sec is not None else 0.0
+        except (ValueError, TypeError):
+            seconds = 0.0
+        if finished > 0 and started > 0 and finished >= started:
+            elapsed = max(0, int(finished - started))
+        elif seconds > 0:
+            elapsed = max(0, int(seconds))
+        else:
+            elapsed = 0
+        recovered.append((rnum, started, {
+            "engine": engine_label,
+            "state": state,
+            "round": rnum,
+            "elapsed": elapsed,
+            "activity": activity,
+        }))
+    return recovered
+
+
+def _harness_board_row_name(raw_dir, board_name, board_cache, target_norm=None, root=None):
+    """严格限定本板同源: 按运行元数据里的 board_row 读取本板对应行短事名, 绝不跨板/跨线或读软链。"""
+    if not board_name:
+        return ""
+    verified = _harness_verified_run_dir(raw_dir)
+    if verified is None:
+        return ""
+    origin, round_dir, _ = verified
+    cand_dirs = [round_dir] if origin == round_dir else [round_dir, origin]
+    row_ack = ""
+    for cdir in cand_dirs:
+        for fn in ("meta.json", "meta.pending.json"):
+            meta = _harness_read_json_nofollow(os.path.join(cdir, fn))
+            if not meta:
+                continue
+            if target_norm and meta.get("line") and _harness_norm_line(meta.get("line")) != target_norm:
+                continue
+            br = meta.get("board_row")
+            if not isinstance(br, dict):
+                continue
+            row_board = os.path.basename(str(br.get("board") or "").strip())
+            ack = str(br.get("row") or "").strip()
+            if row_board == board_name and re.fullmatch(r"[A-Za-z0-9._-]{2,80}", ack):
+                row_ack = ack
+                break
+        if row_ack:
+            break
+    if not row_ack:
+        return ""
+    if board_name not in board_cache:
+        src = None
+        base_root = root or ROOT
+        cand = os.path.join(base_root, board_name)
+        try:
+            if (not os.path.islink(cand)
+                    and os.path.dirname(os.path.realpath(cand)) == os.path.realpath(base_root)
+                    and os.path.isfile(cand)):
+                src = BP.read_board_snapshot(cand)
+        except OSError:
+            src = None
+        board_cache[board_name] = src
+    src = board_cache.get(board_name)
+    if not src:
+        return ""
+    try:
+        import board
+        a, b, z = board._row_span(src, row_ack)
+        f = board._row_facts(src[a:b], src[b:z])
+        t = board._html_unescape_attr(f.get("name") or "").strip()
+        if not t:
+            t = board._accept_row_name(board._html_unescape_attr(f.get("title") or ""))
+            m = board._ROW_TITLE_SRC.match(t)
+            t = (t[m.end():].strip() if m and t[m.end():].strip() else t)
+    except (OSError, ValueError, KeyError, AttributeError, ImportError):
+        return ""
+    return _harness_scrub_display_name(t)
+
+
+def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE, board_name=None):
     if not isinstance(rows, list):
         raise ValueError("ps output must be a list")
     target_norm = _harness_norm_line(line)
@@ -267,6 +512,7 @@ def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE):
             elapsed = max(0, int(finished - started)) if started > 0 else 0
         else:
             elapsed = max(0, int(now - started)) if started > 0 else 0
+        raw_dir = row.get("dir")
         item = {
             "engine": engine_label,
             "state": state,
@@ -275,27 +521,38 @@ def _harness_sanitize_rows(rows, now, line=_HARNESS_HELPERS_LINE):
             "elapsed": elapsed,
             "activity": _harness_safe_activity(row, engine_label, state, now),
         }
-        origin = _harness_origin_key(row.get("dir")) or f"__nodir_{idx}"
-        grouped.setdefault(origin, []).append((round_num, started, expired_done, item))
+        origin = _harness_origin_key(raw_dir) or f"__nodir_{idx}"
+        grouped.setdefault(origin, []).append((round_num, started, expired_done, item, raw_dir))
 
+    board_cache = {}
     tasks = []
     for members in grouped.values():
         members.sort(key=lambda entry: (entry[0], entry[1]))
-        _, _, latest_expired, latest_item = members[-1]
+        latest_round, _, latest_expired, latest_item, latest_dir = members[-1]
         if latest_expired:
             continue
-        if len(members) > 1:
-            history = [
-                {
-                    "engine": m[3]["engine"],
-                    "state": m[3]["state"],
-                    "round": m[3]["round"],
-                    "elapsed": m[3]["elapsed"],
-                    "activity": m[3]["activity"],
-                }
-                for m in members[:-1]
-            ]
-            latest_item = dict(latest_item, history=history)
+        if board_name:
+            row_name = _harness_board_row_name(latest_dir, board_name, board_cache, target_norm=target_norm)
+            if row_name:
+                latest_item = dict(latest_item, name=row_name)
+        prior_entries = [
+            (m[0], m[1], {
+                "engine": m[3]["engine"],
+                "state": m[3]["state"],
+                "round": m[3]["round"],
+                "elapsed": m[3]["elapsed"],
+                "activity": m[3]["activity"],
+            })
+            for m in members[:-1]
+        ]
+        existing_rounds = {entry[0] for entry in prior_entries}
+        if latest_round > 1:
+            recovered = _harness_recover_prior_rounds(latest_dir, latest_round, existing_rounds, target_norm)
+            if recovered:
+                prior_entries.extend(recovered)
+        if prior_entries:
+            prior_entries.sort(key=lambda entry: (entry[0], entry[1]))
+            latest_item = dict(latest_item, history=[entry[2] for entry in prior_entries])
         tasks.append(latest_item)
     tasks.sort(key=lambda item: (_HARNESS_STATE_ORDER.get(item["state"], 9), -item["elapsed"], item["engine"], item["name"], item["round"]))
     return {"tasks": tasks}
@@ -312,7 +569,7 @@ def _helpers_line_slot(line):
             _HELPERS_LINE_LOCKS[key] = lock
         cache = _HELPERS_LINE_CACHE.get(key)
         if cache is None:
-            cache = {"ts": None, "body": None, "body_with_line": None}
+            cache = {"ts": None, "body": None, "body_with_line": None, "board_name": None}
             _HELPERS_LINE_CACHE[key] = cache
         return lock, cache
 
@@ -331,7 +588,7 @@ def _harness_run_ps(timeout, line=_HARNESS_HELPERS_LINE):
     return json.loads(proc.stdout)
 
 
-def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False):
+def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, board_name=None):
     import json, time
     lock, cache = _helpers_line_slot(line)
     body_key = "body_with_line" if include_line else "body"
@@ -339,21 +596,26 @@ def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False):
         mono = time.monotonic()
         cached_ts = cache.get("ts")
         cached_body = cache.get(body_key)
-        if cached_ts is not None and cached_body is not None and (mono - cached_ts) < _HARNESS_HELPERS_TTL:
+        cached_board = cache.get("board_name")
+        if (cached_ts is not None and cached_body is not None
+                and (mono - cached_ts) < _HARNESS_HELPERS_TTL
+                and (board_name is None or cached_board == board_name)):
             return cached_body
         try:
             rows = _harness_run_ps(_HARNESS_HELPERS_TIMEOUT, line=line)
-            payload = _harness_sanitize_rows(rows, time.time(), line=line)
+            payload = _harness_sanitize_rows(rows, time.time(), line=line, board_name=board_name)
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             body_with_line = json.dumps({"line": line, "tasks": payload["tasks"]}, ensure_ascii=False).encode("utf-8")
         except Exception:
             cache["ts"] = None
             cache["body"] = None
             cache["body_with_line"] = None
+            cache["board_name"] = None
             raise
         cache["ts"] = time.monotonic()
         cache["body"] = body
         cache["body_with_line"] = body_with_line
+        cache["board_name"] = board_name
         return body_with_line if include_line else body
 
 
@@ -1423,7 +1685,7 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
             return self._send_bytes(404, b'{"error":"unmapped board"}',
                                     extra_headers=_BOARD_HELPERS_HEADERS)
         try:
-            body = _harness_helpers_snapshot(line=line, include_line=True)
+            body = _harness_helpers_snapshot(line=line, include_line=True, board_name=board_name)
         except subprocess.TimeoutExpired:
             return self._send_bytes(503, b'{"error":"board helpers timeout"}',
                                     extra_headers=_BOARD_HELPERS_HEADERS)
