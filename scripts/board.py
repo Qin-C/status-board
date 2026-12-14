@@ -15135,6 +15135,7 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
                     observed[key] = route
                     observed_changed = True
         locked_ids = set()
+        tried_pass_ids = set()
         # 1113 负责人第一次真点(AI Harness 报):验收卡点「通过」他就认了 ⇒ 不等他点「交给这条线」、也不被同板别的草稿 / 刚交等满压住,先单独收掉。
         if BP._load().get('accept_autoclose', True) is not False and not dry:
             # 1113 夜(示例-投流达人【急】):点完通过 17 秒就收,38 秒后写的补充没人收 ⇒ 只收没写补充、点完满一分半的;带补充的照普通回答叫醒那条线
@@ -15146,6 +15147,7 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
                          if _wake_time_left(deadline) > 0 else None)
                 done_ids = set()
                 for x in passes:
+                    tried_pass_ids.add((x['page'], x['id']))
                     accepted = _accept_pass(bpath, x['id'], x['choice'], x.get('note', ''), owner=owner, deadline=deadline)
                     if accepted:
                         woken.setdefault(x['page'], {})[x['id']] = x['ts']; done_ids.add((x['page'], x['id']))
@@ -15198,7 +15200,9 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
                 _pq = x['acceptance'] and x.get('choice') in _ACCEPT_YES and not str(x.get('note') or '').strip()
                 if _pq and not _accept_quiet(x, now):
                     continue                                 # 刚点通过:等满一分半(他可能还要写补充),这一轮不收也不叫
-                accepted = _accept_pass(bpath, x['id'], x['choice'], x.get('note', ''), owner=owner, deadline=deadline) if _pq else False
+                _already_tried = (x['page'], x['id']) in tried_pass_ids
+                accepted = (_accept_pass(bpath, x['id'], x['choice'], x.get('note', ''), owner=owner, deadline=deadline)
+                            if (_pq and not _already_tried) else False)
                 if accepted:
                     woken.setdefault(x['page'], {})[x['id']] = x['ts']
                 elif accepted is not None:
@@ -15854,6 +15858,8 @@ MERGE_SAME_SAY_MAX_RECS = 200
 _MERGE_SAY_WORDS_RE = re.compile(r"并进|合进|并入|一起交")
 _DONE_HIS_ORIGIN_RE = re.compile(r"你(?:说|问|交代|提|要)|他(?:说|问|交代)|老板(?:说|问|交代)")
 _DONE_ACTION_VERB_RE = re.compile(r"改|装|修|重设|补|做")
+_DONE_ASKED_QUOTED_RE = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"')
+_DONE_ASKED_INQUIRY_RE = re.compile(r"(?:要不要|是否(?:要|需要)?|需不需要|该不该|值不值得)\s*(?:改|装|修|重设|补|做)")
 _DONE_WAIT_ACCEPT_RE = re.compile(r"等你验收|验收卡等你点|等[^。！？；;\n]{0,20}验收")
 
 
@@ -16006,7 +16012,15 @@ def _row_is_his_action(tag, title, ack=""):
         is_his = (inferred == ORIGIN_YOU) or bool(_DONE_HIS_ORIGIN_RE.search(title or ""))
     if not is_his:
         return False, ""
-    m = _DONE_ACTION_VERB_RE.search(title or "")
+    scan_title = title or ""
+    # 12-14 #cbea：纯提问行(data-asked="1")引号内引述的原话（如“……已补回”）或纯决策询问（如“要不要做……”）
+    # 不是动手指令，避免误触发闸②把自动收卡卡死；非提问行与引号外真动手指令仍按原规则严拦。
+    if _card_attr(tag, "data-asked") == "1":
+        unquoted = _DONE_ASKED_QUOTED_RE.sub("", scan_title)
+        if unquoted.strip():
+            scan_title = unquoted
+        scan_title = _DONE_ASKED_INQUIRY_RE.sub("", scan_title)
+    m = _DONE_ACTION_VERB_RE.search(scan_title)
     return bool(m), (m.group(0) if m else "")
 
 

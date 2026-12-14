@@ -359,9 +359,15 @@ function pickIncumbentSession(line, activePeers, opts = {}) {
     : (t) => String(t || '').trim().toLowerCase();
   const extractVersion = opts.extractVersion;
 
-  // 2. head-sessions.json 认领记录（board.py head / boards-server.py 写入）
+  const verifiedBoards = opts.boardData && opts.boardData.verifiedBoards ? opts.boardData.verifiedBoards : null;
+  const boardMeta = (verifiedBoard && verifiedBoards && verifiedBoards.has(verifiedBoard)) ? verifiedBoards.get(verifiedBoard) : null;
+  const boardStamp = String((boardMeta && boardMeta.headStamp) || '').trim().toLowerCase();
+  const boardBaton = String((boardMeta && boardMeta.baton) || '').trim().toLowerCase();
+  const boardHeaderConflict = Boolean(boardStamp && boardBaton && boardStamp !== boardBaton);
+
+  // 2. head-sessions.json 认领记录（board.py head / boards-server.py 写入）；若板头已有不一致的棒次/盖戳（陈旧记录或陈旧板头），拒绝确认
   const headSessions = opts.boardData && opts.boardData.headSessions ? opts.boardData.headSessions : {};
-  if (verifiedBoard && headSessions && typeof headSessions === 'object') {
+  if (verifiedBoard && !boardHeaderConflict && headSessions && typeof headSessions === 'object') {
     const rec = headSessions[verifiedBoard];
     if (rec && typeof rec === 'object') {
       const recSid = String(rec.sessionId || '').trim();
@@ -376,7 +382,10 @@ function pickIncumbentSession(line, activePeers, opts = {}) {
       }
       if (hits.length === 1) {
         const peerVer = typeof extractVersion === 'function' ? String(extractVersion(hits[0].title) || '').toLowerCase() : '';
-        if (!recBaton || !peerVer || peerVer === recBaton) {
+        const batonOk = !recBaton || !peerVer || peerVer === recBaton;
+        const boardBatonOk = !boardBaton || !peerVer || peerVer === boardBaton;
+        const boardStampOk = !boardStamp || !peerVer || peerVer === boardStamp;
+        if (batonOk && boardBatonOk && boardStampOk) {
           return { incumbent: hits[0], handoffConfirmed: true, reason: 'board-head-session' };
         }
       }
@@ -384,20 +393,17 @@ function pickIncumbentSession(line, activePeers, opts = {}) {
   }
 
   // 3. 已核板板头 data-head-ok（board.py head 盖戳）与棒次一致，且唯一匹配某活跃会话版本
-  const verifiedBoards = opts.boardData && opts.boardData.verifiedBoards ? opts.boardData.verifiedBoards : null;
-  if (verifiedBoard && verifiedBoards && verifiedBoards.has(verifiedBoard) && typeof extractVersion === 'function') {
-    const meta = verifiedBoards.get(verifiedBoard);
-    const stamp = String((meta && meta.headStamp) || '').trim().toLowerCase();
-    const baton = String((meta && meta.baton) || '').trim().toLowerCase();
-    if (stamp && (!baton || baton === stamp)) {
-      const hits = activePeers.filter((s) => String(extractVersion(s.title) || '').toLowerCase() === stamp);
+  if (verifiedBoard && boardMeta && !boardHeaderConflict && typeof extractVersion === 'function') {
+    if (boardStamp && (!boardBaton || boardBaton === boardStamp)) {
+      const hits = activePeers.filter((s) => String(extractVersion(s.title) || '').toLowerCase() === boardStamp);
       if (hits.length === 1) {
         return { incumbent: hits[0], handoffConfirmed: true, reason: 'board-head-stamp' };
       }
     }
   }
 
-  return { incumbent: null, handoffConfirmed: false, reason: 'ambiguous-dual-active' };
+  const reason = boardHeaderConflict ? 'stale-board-header' : (verifiedBoard ? 'ambiguous-dual-active' : 'no-verified-board');
+  return { incumbent: null, handoffConfirmed: false, reason };
 }
 
 function computeFreshness(lastActivityAt, nowMs = Date.now()) {
@@ -419,27 +425,17 @@ function sanitizeSourceStatus(status) {
   return s.replace(/\/[^\s)）]+/g, '<local>');
 }
 
-function buildCatalog(snapshot, opts = {}) {
-  const helpers = opts.helpers;
-  if (!helpers) throw new Error('buildCatalog requires helpers');
-  const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
-  const boardData = opts.boardData || loadBoardBindings(opts);
-  const routing = snapshot.routing || { entries: [], pointers: [], byLine: new Map(), aliases: new Map(), aliasesByTarget: new Map() };
-  const aliasesByTarget = routing.aliasesByTarget || new Map();
-  const aliasesMap = routing.aliases || new Map();
-
-  const activeLineNames = new Set((snapshot.lines || []).map((l) => helpers.normalizeTitle(l.line)));
-  const entries = [];
-  const warnings = [];
-
-  // 第一阶段：先绑定所有线的板并检测跨线共享板冲突，确保冲突板不提供 scope 也不作为交接证据
+function bindBoardsForLines(snapshot, boardData, helpers) {
   const prepared = [];
+  const byLine = new Map();
   const byVerifiedBoard = new Map();
+  const warnings = [];
   for (const item of snapshot.lines || []) {
     const lineSessions = helpers.collectLineSessions(item.line, snapshot);
     const boardBind = bindBoardForLine(item.line, lineSessions, boardData, helpers);
     const rec = { item, lineSessions, boardBind, sharedConflict: null };
     prepared.push(rec);
+    byLine.set(item.line, rec);
     if (boardBind.boardStatus === 'verified' && boardBind.board) {
       if (!byVerifiedBoard.has(boardBind.board)) byVerifiedBoard.set(boardBind.board, []);
       byVerifiedBoard.get(boardBind.board).push(rec);
@@ -460,6 +456,98 @@ function buildCatalog(snapshot, opts = {}) {
       o.sharedConflict = { type: 'shared-board', board: boardName, lines: ownerNames };
     }
   }
+  return { prepared, byLine, byVerifiedBoard, warnings };
+}
+
+function resolveLineDuty(boardBind, sharedConflict, boardData) {
+  if (boardBind && boardBind.boardStatus === 'verified' && boardBind.board && boardData && boardData.verifiedBoards && boardData.verifiedBoards.has(boardBind.board)) {
+    const bMeta = boardData.verifiedBoards.get(boardBind.board);
+    return {
+      scope: bMeta.scope || '',
+      scopeStatus: bMeta.scopeStatus || 'missing',
+      scopeSource: bMeta.scopeSource || 'none',
+      scopeReason: bMeta.scopeReason || '',
+      board: boardBind.board,
+      boardStatus: 'verified',
+    };
+  }
+  if (boardBind && boardBind.boardStatus === 'conflict') {
+    return {
+      scope: '',
+      scopeStatus: 'board-conflict',
+      scopeSource: 'none',
+      scopeReason: sharedConflict ? 'board-shared-conflict' : 'board-multi-match',
+      board: null,
+      boardStatus: 'conflict',
+    };
+  }
+  if (boardData && boardData.status && boardData.status !== 'ok') {
+    return {
+      scope: '',
+      scopeStatus: 'unavailable',
+      scopeSource: 'none',
+      scopeReason: 'boards-unavailable',
+      board: null,
+      boardStatus: 'unknown',
+    };
+  }
+  return {
+    scope: '',
+    scopeStatus: 'board-unknown',
+    scopeSource: 'none',
+    scopeReason: 'board-unknown',
+    board: null,
+    boardStatus: 'unknown',
+  };
+}
+
+function resolveDutyScopeMap(snapshot, opts = {}) {
+  const helpers = opts.helpers;
+  if (!helpers) throw new Error('resolveDutyScopeMap requires helpers');
+  const boardData = opts.boardData || loadBoardBindings(opts);
+  const bound = bindBoardsForLines(snapshot, boardData, helpers);
+  const dutyByLine = new Map();
+  const activeOwnersByBoard = new Map();
+  for (const rec of bound.prepared) {
+    dutyByLine.set(rec.item.line, resolveLineDuty(rec.boardBind, rec.sharedConflict, boardData));
+    if (rec.boardBind.boardStatus === 'verified' && rec.boardBind.board) {
+      activeOwnersByBoard.set(rec.boardBind.board, rec.item.line);
+    }
+  }
+  for (const extraLine of opts.extraLines || []) {
+    const name = String(extraLine || '').trim();
+    if (!name || dutyByLine.has(name)) continue;
+    const bBind = bindBoardForLine(name, [], boardData, helpers);
+    let sharedConflict = null;
+    let effectiveBind = bBind;
+    if (bBind.boardStatus === 'verified' && bBind.board && activeOwnersByBoard.has(bBind.board) && activeOwnersByBoard.get(bBind.board) !== name) {
+      sharedConflict = { type: 'shared-board', board: bBind.board, lines: [activeOwnersByBoard.get(bBind.board), name] };
+      effectiveBind = { ...bBind, board: null, boardStatus: 'conflict', boardSource: null, boardCandidates: [bBind.board] };
+    }
+    dutyByLine.set(name, resolveLineDuty(effectiveBind, sharedConflict, boardData));
+  }
+  return {
+    boardData,
+    boardsStatus: sanitizeSourceStatus(boardData.status),
+    bound,
+    byLine: dutyByLine,
+    warnings: bound.warnings,
+  };
+}
+
+function buildCatalog(snapshot, opts = {}) {
+  const helpers = opts.helpers;
+  if (!helpers) throw new Error('buildCatalog requires helpers');
+  const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const boardData = opts.boardData || loadBoardBindings(opts);
+  const routing = snapshot.routing || { entries: [], pointers: [], byLine: new Map(), aliases: new Map(), aliasesByTarget: new Map() };
+  const aliasesByTarget = routing.aliasesByTarget || new Map();
+  const aliasesMap = routing.aliases || new Map();
+
+  const activeLineNames = new Set((snapshot.lines || []).map((l) => helpers.normalizeTitle(l.line)));
+  const entries = [];
+  // 第一阶段：先绑定所有线的板并检测跨线共享板冲突，确保冲突板不提供 scope 也不作为交接证据
+  const { prepared, warnings } = bindBoardsForLines(snapshot, boardData, helpers);
 
   for (const { item, lineSessions, boardBind, sharedConflict } of prepared) {
     const aliases = aliasesByTarget.get(item.line) || [];
@@ -557,23 +645,7 @@ function buildCatalog(snapshot, opts = {}) {
     }
 
     // 目录 scope 仅来自唯一绑定的已核状态板板头长期职责主句；未核明/临时进度/无板/冲突板一律留空并给来源状态
-    let scope = '';
-    let scopeStatus = 'board-unknown';
-    let scopeSource = 'none';
-    let scopeReason = 'board-unknown';
-    if (boardBind.boardStatus === 'verified' && boardBind.board && boardData.verifiedBoards.has(boardBind.board)) {
-      const bMeta = boardData.verifiedBoards.get(boardBind.board);
-      scope = bMeta.scope || '';
-      scopeStatus = bMeta.scopeStatus || 'missing';
-      scopeSource = bMeta.scopeSource || 'none';
-      scopeReason = bMeta.scopeReason || '';
-    } else if (boardBind.boardStatus === 'conflict') {
-      scopeStatus = 'board-conflict';
-      scopeReason = sharedConflict ? 'board-shared-conflict' : 'board-multi-match';
-    } else if (boardData.status && boardData.status !== 'ok') {
-      scopeStatus = 'unavailable';
-      scopeReason = 'boards-unavailable';
-    }
+    const { scope, scopeStatus, scopeSource, scopeReason } = resolveLineDuty(boardBind, sharedConflict, boardData);
 
     const freshInfo = computeFreshness(chosenAt, nowMs);
     if (!scope) unknowns.push('scope');
@@ -707,8 +779,12 @@ module.exports = {
   scanVerifiedBoards,
   loadBoardBindings,
   bindBoardForLine,
+  bindBoardsForLines,
+  resolveLineDuty,
+  resolveDutyScopeMap,
   pickIncumbentSession,
   computeFreshness,
+  sanitizeSourceStatus,
   buildCatalog,
   formatCatalogText,
 };

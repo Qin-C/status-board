@@ -793,12 +793,35 @@ function send() {
   const fromLine = lineOf(from);
   const allowSelf = Boolean(alertId || isMachineFrom(from) || lineRegistry.isMachineSender(from) || process.argv.includes('--allow-self'));
   const targetRes = to
-    ? lineRegistry.resolveTarget(to, snap, { fromSessionId: senderSid, fromTitle: from, fromLine, allowSelf })
+    ? lineRegistry.resolveTarget(to, snap, { fromSessionId: senderSid, fromTitle: from, fromLine, allowSelf, strictDualActive: true })
     : { ok: false, target: null, errorCode: 'NOT_FOUND', near: [] };
   const resolved = targetRes.ok ? targetRes.target : null;
   const recipientScanMs = performance.now() - scanStart;
   if (!rawLine || !resolved) {
     if (targetRes.errorCode && targetRes.errorCode !== 'NOT_FOUND') {
+      if (targetRes.errorCode === 'DUAL_ACTIVE_CONFLICT' || targetRes.errorCode === 'ALIAS_MIGRATION_CONFLICT') {
+        const blockedId = alertId || `${t.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+        sendAuditLog({
+          id: blockedId,
+          from,
+          to: targetRes.line || rawLine,
+          rawTo: to,
+          tag,
+          outcome: targetRes.errorCode === 'ALIAS_MIGRATION_CONFLICT'
+            ? 'undelivered-alias-migration-conflict'
+            : 'undelivered-dual-active-conflict',
+          deliveryState: 'undelivered-pending-handoff',
+          errorCode: targetRes.errorCode,
+          handoffReason: targetRes.handoffReason || null,
+          boardStatus: targetRes.boardStatus || null,
+          candidates: targetRes.candidates || [],
+          textPreview: String(text || '').slice(0, 120),
+          why: targetRes.error,
+        });
+        console.error(targetRes.error);
+        console.error(`未投递（未入箱、未叫醒；已记可追溯待交接未送达记录 id=${blockedId}）`);
+        process.exit(2);
+      }
       console.error(targetRes.error);
       process.exit(2);
     }
@@ -3607,9 +3630,9 @@ function main() {
     const cli = process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '';
     const from = cli ? myTitle(cli, snap.allRaw) : '';
     const allowSelf = Boolean(lineRegistry.isMachineSender(from) || process.argv.includes('--allow-self'));
-    const tRes = lineRegistry.resolveTarget(to, snap, { fromSessionId: cli, fromTitle: from, allowSelf });
+    const tRes = lineRegistry.resolveTarget(to, snap, { fromSessionId: cli, fromTitle: from, allowSelf, strictDualActive: true });
     if (!tRes.ok || !tRes.target) {
-      console.log(JSON.stringify({ status: 'error', errorCode: tRes.errorCode, err: tRes.error }));
+      console.log(JSON.stringify({ status: 'error', errorCode: tRes.errorCode, err: tRes.error, candidates: tRes.candidates || [] }));
       process.exit(1);
     }
     console.log(JSON.stringify(wake(tRes.target.line, text || '', process.argv.includes('--probe'), snap, { steer, resolved: tRes.target })));

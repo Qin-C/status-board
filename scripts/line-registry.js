@@ -955,7 +955,11 @@ function loadRegistry(opts = {}) {
       lastActivityAt: primary.lastActivityAt,
       lastActive: primary.lastActive,
       wake: primary.wake,
-      scope: route ? route.summary : '',
+      scope: '',
+      scopeStatus: 'unloaded',
+      scopeSource: 'none',
+      scopeReason: 'not-loaded',
+      routingHint: route ? route.summary : '',
       dualActive,
       ...(dualActive ? {
         conflict: true,
@@ -1013,6 +1017,39 @@ function formatCandidateDesc(entries) {
   return entries.map((e) => `「${e.title}」(${e.engine}:${String(e.sessionId || '').slice(0, 8)})`).join(' / ');
 }
 
+function formatDutyScopeText(scope, scopeStatus, scopeReason) {
+  if (scope) return scope;
+  if (scopeStatus === 'temporary') return '未核明（板头为临时进展，非长期职责）';
+  if (scopeStatus === 'unverified' || scopeStatus === 'missing') return '未核明（板头未声明长期职责）';
+  if (scopeStatus === 'board-conflict') return '未核明（板绑定冲突）';
+  if (scopeStatus === 'board-unknown') return '未核明（未绑定已核状态板）';
+  if (scopeStatus === 'unavailable') return '未核明（板目录不可用）';
+  return scopeReason ? `未核明（${scopeReason}）` : '未核明';
+}
+
+function enrichRegistryScopes(snap, opts = {}) {
+  if (!snap || !Array.isArray(snap.lines)) return null;
+  const dutyMap = lineCatalog.resolveDutyScopeMap(snap, {
+    ...opts,
+    boardData: opts.boardData || snap._boardData,
+    helpers: { lineOf, normalizeTitle, collectLineSessions },
+  });
+  for (const item of snap.lines) {
+    const duty = dutyMap.byLine.get(item.line);
+    if (!duty) continue;
+    item.scope = duty.scope;
+    item.scopeStatus = duty.scopeStatus;
+    item.scopeSource = duty.scopeSource;
+    item.scopeReason = duty.scopeReason;
+    item.board = duty.board;
+    item.boardStatus = duty.boardStatus;
+  }
+  if (snap.sources) snap.sources.boards = dutyMap.boardsStatus;
+  snap._dutyMap = dutyMap;
+  snap._boardData = dutyMap.boardData;
+  return dutyMap;
+}
+
 function buildResolvedEntry(entry, lineSummary, lineSessions, matchedBy) {
   const dualActive = Boolean(lineSummary?.dualActive);
   const exactMatch = matchedBy === 'exact-title' || matchedBy === 'normalized-title';
@@ -1038,6 +1075,11 @@ function buildResolvedEntry(entry, lineSummary, lineSessions, matchedBy) {
     lastActive: entry.lastActive,
     wake: entry.wake,
     scope: lineSummary?.scope || '',
+    scopeStatus: lineSummary?.scopeStatus || 'unloaded',
+    scopeSource: lineSummary?.scopeSource || 'none',
+    scopeReason: lineSummary?.scopeReason || 'not-loaded',
+    ...(lineSummary?.board !== undefined ? { board: lineSummary.board, boardStatus: lineSummary.boardStatus } : {}),
+    routingHint: lineSummary?.routingHint || '',
     dualActive,
     ...(dualActive ? {
       conflict: !(exactMatch || confirmedHandoff),
@@ -1286,11 +1328,17 @@ function resolveTarget(query, snapshot = null, opts = {}) {
     const activePeers = lineSummary?.activeEngines
       ? lineSummary.activeEngines.map((ae) => lineSessions.find((s) => s.sessionId === ae.sessionId) || ae)
       : lineSessions;
-    const boardData = opts.boardData || (opts.disableBoardHandoff ? null : lineCatalog.loadBoardBindings(opts));
+    const boardData = opts.boardData || snap._boardData || (opts.disableBoardHandoff ? null : lineCatalog.loadBoardBindings(opts));
     let verifiedBoard = opts.verifiedBoard;
+    let boardStatus = 'unknown';
     if (verifiedBoard === undefined && boardData && boardData.verifiedBoards && boardData.verifiedBoards.size > 0) {
-      const bind = lineCatalog.bindBoardForLine(canonicalLine, lineSessions, boardData, { lineOf, normalizeTitle });
+      const boundAll = (snap._dutyMap && snap._dutyMap.bound) || lineCatalog.bindBoardsForLines(snap, boardData, { lineOf, normalizeTitle, collectLineSessions });
+      const rec = boundAll.byLine.get(canonicalLine);
+      const bind = rec ? rec.boardBind : lineCatalog.bindBoardForLine(canonicalLine, lineSessions, boardData, { lineOf, normalizeTitle });
+      boardStatus = bind.boardStatus || 'unknown';
       verifiedBoard = bind.boardStatus === 'verified' ? bind.board : null;
+    } else if (verifiedBoard) {
+      boardStatus = 'verified';
     }
     const pick = lineCatalog.pickIncumbentSession(canonicalLine, activePeers, {
       confirmedPrimary: opts.confirmedPrimary,
@@ -1316,7 +1364,10 @@ function resolveTarget(query, snapshot = null, opts = {}) {
         errorCode: 'DUAL_ACTIVE_CONFLICT',
         query: rawQuery,
         line: canonicalLine,
-        error: `⛔ 线「${canonicalLine}」当前双活且无明确交接证据，拒绝按低版本或最后活跃猜主；请用完整标题指定或确认交棒：${formatCandidateDesc(lineSessions)}`,
+        handoffReason: pick.reason,
+        boardStatus,
+        verifiedBoard: verifiedBoard || null,
+        error: `⛔ 线「${canonicalLine}」当前双活且无明确交接证据(${pick.reason})，拒绝按低版本或最后活跃猜主；请用完整标题指定或确认交棒：${formatCandidateDesc(lineSessions)}`,
         candidates: makeCandidates(lineSessions),
         near: [],
       };
@@ -1672,6 +1723,22 @@ function whoHandles(query, snapshot = null, opts = {}) {
   const queryLower = rawQuery.toLowerCase();
   const snap = snapshot || loadRegistry(opts);
   const routing = opts.routing || snap.routing || loadRoutingTable(opts);
+  const includeBoardScope = opts.includeBoardScope !== false;
+  let dutyMapCache = snap._dutyMap || null;
+  const lookupDuty = (lineName) => {
+    if (!includeBoardScope || !lineName) return null;
+    if (!dutyMapCache || !dutyMapCache.byLine.has(lineName)) {
+      dutyMapCache = lineCatalog.resolveDutyScopeMap(snap, {
+        ...opts,
+        boardData: opts.boardData || snap._boardData || (dutyMapCache && dutyMapCache.boardData),
+        extraLines: [lineName],
+        helpers: { lineOf, normalizeTitle, collectLineSessions },
+      });
+      snap._dutyMap = dutyMapCache;
+      snap._boardData = dutyMapCache.boardData;
+    }
+    return dutyMapCache.byLine.get(lineName) || null;
+  };
 
   const buildMatch = (entry, rank, score, matchedTerms, fallback) => {
     if (entry.repoGuide) {
@@ -1685,7 +1752,11 @@ function whoHandles(query, snapshot = null, opts = {}) {
         score,
         matchedTerms,
         fallback: false,
-        scope: entry.rawText || entry.summary || '',
+        scope: '',
+        scopeStatus: 'repo-guide',
+        scopeSource: 'routing-pointer',
+        scopeReason: 'repo-guide',
+        routingHint: entry.rawText || entry.summary || '',
         registered: false,
         engine: null,
         sessionId: null,
@@ -1698,7 +1769,9 @@ function whoHandles(query, snapshot = null, opts = {}) {
         wake: null,
       };
     }
-    const reg = resolveLine(entry.line, snap, opts);
+    const duty = lookupDuty(entry.line);
+    const reg = resolveLine(entry.line, snap, { ...opts, boardData: opts.boardData || snap._boardData });
+    const routingHint = entry.summary || (reg ? reg.routingHint : '') || '';
     return {
       rank,
       line: entry.line,
@@ -1707,7 +1780,12 @@ function whoHandles(query, snapshot = null, opts = {}) {
       score,
       matchedTerms,
       fallback,
-      scope: entry.summary || (reg ? reg.scope : ''),
+      scope: duty ? duty.scope : '',
+      scopeStatus: duty ? duty.scopeStatus : 'unloaded',
+      scopeSource: duty ? duty.scopeSource : 'none',
+      scopeReason: duty ? duty.scopeReason : 'not-loaded',
+      ...(duty ? { board: duty.board, boardStatus: duty.boardStatus } : {}),
+      routingHint,
       registered: !!reg,
       engine: reg ? reg.engine : null,
       sessionId: reg ? reg.sessionId : null,
@@ -1885,7 +1963,8 @@ function formatListJson(snap) {
 }
 
 function printTextList(snap) {
-  console.log(`数据源: claude=${snap.sources.claude} | codex=${snap.sources.codex} | agy=${snap.sources.agy} | routing=${snap.sources.routing}`);
+  const boardsPart = snap.sources.boards ? ` | boards=${snap.sources.boards}` : '';
+  console.log(`数据源: claude=${snap.sources.claude} | codex=${snap.sources.codex} | agy=${snap.sources.agy} | routing=${snap.sources.routing}${boardsPart}`);
   if (!snap.lines.length) {
     console.log('(无活跃线路)');
     return;
@@ -1915,12 +1994,14 @@ function printWhoText(res) {
     const tag = m.fallback ? `（${res.fallbackReason}）` : (m.source === 'pointer' ? '（项目指路）' : '');
     const where = m.registered ? m.engine : '未在活跃登记中找到';
     const sid = m.sessionId || '-';
+    const dutyText = formatDutyScopeText(m.scope, m.scopeStatus, m.scopeReason);
     console.log([
       `${m.rank}. 负责线: ${m.line}${tag}`,
       `   住哪家: ${where}`,
       `   会话号: ${sid}`,
       `   怎么联系: ${m.contact}`,
-      `   它管什么: ${m.scope || '-'}`,
+      `   它管什么: ${dutyText}`,
+      ...(m.routingHint && m.routingHint !== m.scope ? [`   路由规则: ${m.routingHint}`] : []),
       ...(m.dualActive && m.warning ? [`   ⚠ ${m.warning}`] : []),
     ].join('\n'));
   }
@@ -1992,6 +2073,7 @@ function main(argv = process.argv.slice(2)) {
 
   if (sub === 'list') {
     const snap = loadRegistry();
+    enrichRegistryScopes(snap);
     for (const w of snap.warnings) console.error(`⚠ ${w}`);
     if (jsonFlag) console.log(formatListJson(snap));
     else printTextList(snap);
@@ -2005,14 +2087,14 @@ function main(argv = process.argv.slice(2)) {
       process.exit(2);
     }
     const snap = loadRegistry();
-    const boardData = (strictDualFlag || holdPrimaryFlag) ? lineCatalog.loadBoardBindings() : null;
+    enrichRegistryScopes(snap);
     const res = resolveTarget(rawQuery, snap, {
       fromSessionId,
       fromTitle,
       allowSelf: allowSelfFlag,
       strictDualActive: strictDualFlag,
       holdPrimaryOnDualActive: holdPrimaryFlag,
-      boardData,
+      boardData: snap._boardData,
     });
     if (!res.ok || !res.target) {
       if (jsonFlag) {
@@ -2043,7 +2125,8 @@ function main(argv = process.argv.slice(2)) {
         `怎么叫醒: ${hit.wake.how}`,
         `是否双活: ${hit.dualActive ? `是 (${(hit.activeEngines || []).map((e) => `${e.engine}:${e.sessionId}`).join(', ')})` : '否'}`,
         `匹配方式: ${hit.matchedBy || 'line'}`,
-        `它管什么: ${hit.scope || '未在路由表登记'}`,
+        `它管什么: ${formatDutyScopeText(hit.scope, hit.scopeStatus, hit.scopeReason)}`,
+        ...(hit.routingHint && hit.routingHint !== hit.scope ? [`路由规则: ${hit.routingHint}`] : []),
       ].join('\n'));
     }
     return;
@@ -2112,6 +2195,8 @@ module.exports = {
   loadRoutingTable,
   resolveExplicitAlias,
   collectLineSessions,
+  enrichRegistryScopes,
+  formatDutyScopeText,
   buildCatalog,
   loadBoardBindings: lineCatalog.loadBoardBindings,
   whoHandles,
