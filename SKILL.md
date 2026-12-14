@@ -30,7 +30,7 @@ description: 给某个人（老板 / 客户 / 需要你定期汇报的人）维�
 SK=~/.claude/skills/status-board          # Codex:SK=~/.agents/skills/status-board
 ```
 
-⚠ 不管用哪个，**脚本都放 `~/.claude/scripts/`**（Windows 上就是 `%USERPROFILE%\.claude\scripts`），伺服也一样 —— 下面每一步对两者相同，只有第 5 步（hook）Codex 没有，见文末「Codex 用户」。
+⚠ 不管用哪个，**脚本都放 `~/.claude/scripts/`**（Windows 上就是 `%USERPROFILE%\.claude\scripts`），伺服也一样 —— 下面每一步对两者相同；第 5 步（hook）按实际是否启用接入，未启用时见文末「Codex 与未启用 hook 用户」。
 
 ⚠ **支持的系统**：macOS（最近一次验收 2026-10-01：在一个全新的 HOME 里照下面七步走通，自检全绿）。Linux 没验过。
 **Windows：按下面各步里的「Windows」那段装；还没在真 Windows 上验过，装完跑第 7 步自检，把结果发回给负责人。**
@@ -120,9 +120,8 @@ cp "$SK"/hooks/*.js ~/.claude/hooks/
 - `board-pane-check.js` — 板不在他面板里时提醒你重新打开
 - `board-freshness-check.js` — 板太久没更新时提醒
 
-⚠ 装不装都不影响 `board.py` 本身。要生效还得在 `settings.json` 里挂上，
-格式见你的 harness 文档。
-⚠ 这两个是 Claude Code 的 hook（`node` 跑）；**Codex 没有 hook，跳过这一步**，改按文末「Codex 用户」那段做。
+⚠ 装不装都不影响 `board.py` 本身。要生效还得在对应宿主配置（如 `settings.json` / Codex hooks 配置）里挂上，
+格式见你的 harness 文档。Claude Code 与 Codex 都可按实际启用/未启用区分；若当前环境未启用 hook，改按文末「Codex 与未启用 hook 用户」那段用 `AGENTS.md` 兜底。
 
 ### 6.（可选）排队区现拉 GitHub 卡
 
@@ -242,17 +241,13 @@ Windows 上这个文件在 `%USERPROFILE%\.status-board\board-config.json`（Git
 
 ---
 
-## Codex 用户（没有 hook，靠 AGENTS.md 一句话补）
+## Codex 与未启用 hook 用户
 
-Claude Code 那边有几样是 **hook 自动做的**；Codex 没有 hook，这几样**不会发生**：
+在 Codex 里用 `board.py path <线名>` 查板，首次接手先用 `board.py touch <板>` 记录本线程与板的对应关系。用 `open_in_codex` 在右栏打开命令返回的 8777 地址。没有右栏工具时，在浏览器打开同一地址。
 
-| Claude Code 下自动发生的 | Codex 下 |
-|---|---|
-| 他在板上点的回答，下一轮自动贴进对话 | ❌ 没有 ⇒ 用下面那句 AGENTS.md 补 |
-| 在聊天里问他问题而没上板 ⇒ 提醒你挂到板上（提问框兜底） | ❌ 没有 ⇒ 只能靠 AGENTS.md 里的规矩 |
-| 板太久没更新就拦住收工（`board-freshness-check.js`） | ❌ 没有 |
-| 板不在右侧面板时提醒重开（`board-pane-check.js`） | ❌ 没有面板 |
-| 接班「棒次」闸、`head --baton` 认本会话、右栏 ▶ 打开板（读 Claude 桌面版的会话注册表） | ⏭ 自动跳过，并印一句「不查」—— 不报错、不挡用板 |
+按功能逐项核对宿主实际启用并信任的 hook。Codex 可通过 `~/.codex/hooks.json` 接入。例如，发话时的 `board-prompt.js` 可以注入待处理答复并提醒每日复核。面板提醒、收尾检查和自动记账各自配置，启用其中一项不会自动开启其他项。
+
+缺少相应 hook 时，每轮先查答复和到期事项，向负责人提问前先挂卡，收尾核对板上进度和右栏。下面这条规则可用于手动补齐。
 
 **在那个人的仓的 `AGENTS.md` 里加一句**（`<板>` 换成 `board.py path <线名>` 给的那个路径）：
 

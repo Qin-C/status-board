@@ -6943,6 +6943,33 @@ def _live_board_by_name(path):
     return None
 
 
+def _resolve_stored_board_path(path, *, cache=None, logged=None):
+    """按状态文件里存下的板绝对路径找板:原路径还在直接返回;不在时按文件名经已登记板目录(及 web_root)再找一次,
+    找到就返回新路径并在日志记一条「路径已挪」;找不到返回原路径(由调用方照旧报错)。"""
+    if not path or os.path.isfile(path):
+        return path
+    if cache is not None and path in cache:
+        return cache[path]
+    base = os.path.basename(path)
+    found = None
+    if base and base.endswith(".html") and not base.startswith("_"):
+        cand = _live_board_by_name(path)
+        if cand and os.path.isfile(cand):
+            found = cand
+        else:
+            web_cand = os.path.join(BP.web_root(), base)
+            if os.path.isfile(web_cand) and os.path.realpath(web_cand) != os.path.realpath(path):
+                found = web_cand
+    result = found or path
+    if cache is not None:
+        cache[path] = result
+    if found and (logged is None or (path, found) not in logged):
+        if logged is not None:
+            logged.add((path, found))
+        _wake_log("路径已挪: %s → %s" % (path, found))
+    return result
+
+
 def canonical_board_path(path):
     """给一个板文件路径,返回它**应该**在的规范路径;推不出来就原样返回。"""
     root = canonical_repo_root(path)
@@ -11786,8 +11813,226 @@ def _owe_daily(now=None, *, force=False):
     return stats
 
 
-def cmd_owe(as_json=False, daily=False):
-    """只读:列开着的欠账和今天的数。--daily ⇒ 现在就出一次日报(写日志、核对两边)。"""
+_OWE_EVIDENCE_ANCHOR_RE = re.compile(
+    r"https?://\S+"
+    r"|#[0-9a-zA-Z_-]{2,}"
+    r"|\b[0-9a-f]{7,40}\b"
+    r"|(?:~|\.\.?|/)?[\w.\-\u4e00-\u9fff]+/[\w.\-/\u4e00-\u9fff]+"
+    r"|[\w.\-\u4e00-\u9fff]+\.(?:py|js|ts|tsx|jsx|html|json|jsonl|md|sh|yml|yaml|log|txt|csv|sql)(?=$|[\s\"'`),，。；;：:\]])"
+    r"|\b(?:ask|msg|run|job|pr|issue|om|oc|ou|cli|pid)[-_:=]?[0-9a-zA-Z]{3,}\b"
+    r"|codex-runs/\d{8}-\d{6}",
+    re.I,
+)
+
+
+def _owe_evidence_problem(evidence):
+    """校验 --evidence 是否为可追溯的执行记录，拒绝空或敷衍话术。"""
+    ev = re.sub(r"\s+", " ", str(evidence or "")).strip()
+    if not ev:
+        return "--evidence 不能为空"
+    if len(ev) < 8:
+        return "--evidence 太短，须写可追溯的执行记录（如提交号、文件路径、链接或回执编号）"
+    if not _OWE_EVIDENCE_ANCHOR_RE.search(ev):
+        return "--evidence 缺少可追溯记录（须含提交号、PR/链接、文件路径、单号/编号或测试记录等）"
+    return None
+
+
+def _owe_card_live_on_board(src, card_ack):
+    """卡是否仍在「要你的」区里（活卡）。"""
+    head, end = _yours_zone_span(src)
+    if not head:
+        return False
+    return any(_card_attr(c.group(0).split(">", 1)[0], "data-ack") == card_ack
+               for c in _yours_cards(src[head.end():end]))
+
+
+def _owe_consumed_for_card(board_name, card_ack):
+    """读取 answers-consumed.jsonl 中本板该卡的已收记录列表。"""
+    out = []
+    try:
+        with open(_answers_consumed_file(), encoding="utf-8") as fh:
+            for ln in fh:
+                if card_ack not in ln:
+                    continue
+                try:
+                    x = json.loads(ln)
+                except ValueError:
+                    continue
+                if (isinstance(x, dict) and x.get("id") == card_ack
+                        and os.path.basename(str(x.get("page") or "")) == board_name):
+                    out.append(x)
+    except OSError:
+        pass
+    return out
+
+
+def _owe_pending_draft_for_card(src, board_name, card_ack, st, consumed_rows):
+    """检查板上或流水中是否存在指向该卡的待确认新稿（有则返回新卡号）。"""
+    for (_b, ack), item in _work_items(board_name, src).items():
+        if item.get("kind") == "card" and item.get("source") == (board_name, card_ack):
+            return ack
+    head, end = _yours_zone_span(src)
+    if head:
+        for c in _yours_cards(src[head.end():end]):
+            tag = c.group(0).split(">", 1)[0]
+            ack = _card_attr(tag, "data-ack")
+            src_ref = _card_attr(tag, _WORK_SOURCE_ATTR) or ""
+            if _card_attr(tag, "data-replaces") == card_ack or src_ref.endswith("#" + card_ack):
+                return ack or "新稿卡"
+    pending_ans = _answers_load(board_name)
+    for x in consumed_rows:
+        rep = x.get("replaced_by")
+        if not rep:
+            continue
+        if (_owe_card_live_on_board(src, rep) or rep in pending_ans
+                or st.get(_owe_key(board_name, None, rep), {}).get("open")):
+            return rep
+    return None
+
+
+def _owe_settle_card_check(board_path, card_ack, evidence, answer_ts):
+    """--settle-card 只读校验：限本板 row=null、kind=补充、open、未deliver、原卡已收且无待他确认新稿。
+    否过什么、为什么(#d5e1):
+      ⛔ 因卡从板上消失就自动 close —— 误删卡、换板或未执行完都可能让卡消失，必须显式给可追溯证据才关;
+      ⛔ 写「通过」或写进 answers-consumed —— 无新稿执行不能冒充他本人点通过，也不改动板 HTML。"""
+    card = str(card_ack or "").strip()
+    if not re.fullmatch(r"ask-[0-9a-f]{8}", card):
+        return False, "invalid", "--settle-card 须给严格格式的卡号（ask-8位小写十六进制，如 ask-1234abcd）", None
+    ev_prob = _owe_evidence_problem(evidence)
+    if ev_prob:
+        return False, "invalid", ev_prob, None
+    ev_clean = re.sub(r"\s+", " ", str(evidence)).strip()
+    arg_epoch = _ans_ts_epoch(answer_ts)
+    if arg_epoch is None:
+        return False, "invalid", "--answer-ts 不是有效的时间格式", None
+    p = assert_canonical(board_path)
+    board_name = os.path.basename(p)
+    src = _read_board_path(p)
+    log_path = Path(_owe_file())
+    if log_path.exists():
+        try:
+            with open(log_path, encoding="utf-8"):
+                pass
+        except OSError as e:
+            return False, "io_error", "读取欠账流水失败: %s" % e, None
+    events = _owe_events()
+    st = _owe_fold(events)
+    if _owe_card_live_on_board(src, card):
+        return False, "live_card", "卡 %s 还在「要你的」里（活卡），须先按正常流程收卡" % card, None
+    if card in _answers_load(board_name):
+        return False, "unconsumed", "卡 %s 还有未消化的回答记录，须先收卡" % card, None
+    consumed_rows = _owe_consumed_for_card(board_name, card)
+    draft = _owe_pending_draft_for_card(src, board_name, card, st, consumed_rows)
+    if draft:
+        return False, "pending_draft", "存在待他确认的新稿（%s），不能用 --settle-card 直接结账" % draft, None
+    matched_consumed = False
+    for x in consumed_rows:
+        rec = x.get("rec") if isinstance(x.get("rec"), dict) else {}
+        ts_e = _ans_ts_epoch(rec.get("ts"))
+        if ts_e is not None and ts_e > arg_epoch:
+            return False, "stale_ts", "--answer-ts 早于该卡最新已收回答时间，属陈旧时间", None
+        if ts_e is not None and ts_e == arg_epoch:
+            matched_consumed = True
+    if not matched_consumed:
+        return False, "missing_consumed", "answers-consumed.jsonl 中缺少同板同卡同时间（%s / %s / %s）的收卡记录，不能仅凭卡消失结账" % (
+            board_name, card, answer_ts), None
+    key = _owe_key(board_name, None, card)
+    cur = st.get(key)
+    if cur is None:
+        row_hit = next((o for o in st.values() if o.get("board") == board_name and o.get("card") == card and o.get("row")), None)
+        if row_hit:
+            return False, "has_row", "卡 %s 的欠账已绑定行 %s（有行），请走 row --review 挂回该行" % (card, row_hit.get("row")), None
+        other_hit = next((o for o in st.values() if o.get("card") == card and o.get("board") != board_name), None)
+        if other_hit:
+            return False, "wrong_board", "卡 %s 的欠账在板 %s 上，不在本板 %s（错误板）" % (card, other_hit.get("board"), board_name), None
+        return False, "not_found", "本板 %s 的欠账流水里找不到卡 %s" % (board_name, card), None
+    if cur.get("row") is not None:
+        return False, "has_row", "该欠账已绑定行 %s（有行），不能用 --settle-card" % cur.get("row"), None
+    if cur.get("kind") != "补充":
+        return False, "wrong_kind", "只允许 kind=补充 结账，当前类型为「%s」" % (cur.get("kind") or "?"), None
+    if cur.get("delivered_at"):
+        return False, "delivered", "该欠账已交付新稿（%s），正等他确认，不能直接结账" % cur.get("delivered_at"), None
+    cur_ts = cur.get("answer_ts") or cur.get("opened_at")
+    cur_epoch = _ans_ts_epoch(cur_ts)
+    if cur_epoch is None or arg_epoch != cur_epoch:
+        return False, "stale_ts", "--answer-ts (%s) 与流水原补充时间 (%s) 不一致" % (answer_ts, cur_ts), None
+    if not cur.get("open"):
+        return True, "already_closed", "该欠账已了结（%s），不重复写" % (cur.get("why") or "已关"), dict(
+            key=key, board=board_name, card=card, answer_ts=cur_ts, closed_at=cur.get("closed_at"))
+    entry = dict(ev="close", key=key, board=board_name, row=None, card=card,
+                 at=_owe_iso(time.time()), why="已按补充执行(无新稿)",
+                 answer_ts=cur_ts, evidence=ev_clean, src="settle-card")
+    return True, "ready", "核验通过，可追加 close 结账", entry
+
+
+def _owe_settle_card(board_path, card_ack, evidence, answer_ts, *, apply=False, as_json=False):
+    """显式结掉无行补充欠账：默认演练（不写盘）；--apply 时加锁复核并追加 close，写失败返回非 0。"""
+    ok, status, msg, payload = _owe_settle_card_check(board_path, card_ack, evidence, answer_ts)
+    if not ok:
+        if as_json:
+            print(json.dumps(dict(ok=False, status=status, error=msg, applied=False, appended=False), ensure_ascii=False))
+        else:
+            sys.stderr.write("⛔ %s\n" % msg)
+        return 1
+    if status == "already_closed":
+        if as_json:
+            print(json.dumps(dict(ok=True, status=status, message=msg, applied=False, appended=False, info=payload), ensure_ascii=False))
+        else:
+            print("✓ %s" % msg)
+        return 0
+    if not apply:
+        if as_json:
+            print(json.dumps(dict(ok=True, status="dry_run", message=msg, applied=False, appended=False, entry=payload), ensure_ascii=False))
+        else:
+            print("演练通过（未写流水，加 --apply 才追加）: %s · 原补充时间 %s · 证据: %s"
+                  % (payload["key"], payload["answer_ts"], payload["evidence"]))
+        return 0
+    log_path = Path(_owe_file())
+    lock_path = log_path.with_name("owe-ledger.lock")
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lk:
+            BP.lock_fd(lk.fileno())
+            ok2, status2, msg2, payload2 = _owe_settle_card_check(board_path, card_ack, evidence, answer_ts)
+            if not ok2:
+                if as_json:
+                    print(json.dumps(dict(ok=False, status=status2, error=msg2, applied=False, appended=False), ensure_ascii=False))
+                else:
+                    sys.stderr.write("⛔ %s\n" % msg2)
+                return 1
+            if status2 == "already_closed":
+                if as_json:
+                    print(json.dumps(dict(ok=True, status=status2, message=msg2, applied=False, appended=False, info=payload2), ensure_ascii=False))
+                else:
+                    print("✓ %s" % msg2)
+                return 0
+            with log_path.open("ab", buffering=0) as stream:
+                stream.write((json.dumps(payload2, ensure_ascii=False) + "\n").encode("utf-8"))
+    except OSError as e:
+        err = "写入欠账流水失败: %s" % e
+        if as_json:
+            print(json.dumps(dict(ok=False, status="write_error", error=err, applied=False, appended=False), ensure_ascii=False))
+        else:
+            sys.stderr.write("⛔ %s\n" % err)
+        return 1
+    if as_json:
+        print(json.dumps(dict(ok=True, status="closed", message="已追加 close 结账", applied=True, appended=True, entry=payload2), ensure_ascii=False))
+    else:
+        print("✓ 已追加 close 结账（不动板）: %s · 原补充时间 %s" % (payload2["key"], payload2["answer_ts"]))
+    return 0
+
+
+def cmd_owe(as_json=False, daily=False, settle_card=None, board=None, evidence=None, answer_ts=None, apply=False):
+    """只读:列开着的欠账和今天的数。--daily ⇒ 出日报并核对两边；--settle-card ⇒ 显式结掉无行补充欠账（默认演练）。"""
+    settle_opts = any(x is not None for x in (settle_card, board, evidence, answer_ts)) or bool(apply)
+    if settle_opts:
+        if daily:
+            sys.stderr.write("⛔ --settle-card 不能与 --daily 同用\n")
+            return 2
+        if settle_card is None or board is None or evidence is None or answer_ts is None:
+            sys.stderr.write("⛔ 使用 --settle-card 时必须同时提供 --board、--evidence 和 --answer-ts\n")
+            return 2
+        return _owe_settle_card(board, settle_card, evidence, answer_ts, apply=apply, as_json=as_json)
     if daily:
         stats = _owe_daily(force=True)
     else:
@@ -12454,18 +12699,21 @@ def _accept_pending_retry(now=None, sess_dir=None, dry=False, *, deadline=None):
     done, n = [], 0
     oldest = min(d, key=lambda k: float(d[k].get("at") or 0))
     _sweep_progress("accept-retry", oldest=[oldest, d[oldest].get("at")])
+    resolved_cache = {}
+    moved_logged = set()
     for k in _sweep_order("accept-retry", d):
         if _wake_time_left(deadline) <= 0:
             break
         e = d[k]
         _sweep_progress("accept-retry", after=k)
+        bpath = _resolve_stored_board_path(e.get("path") or "", cache=resolved_cache, logged=moved_logged)
         try:
-            src = _read_board_path(e.get("path") or "")
+            src = _read_board_path(bpath)
         except OSError:
             src = None
         if now - float(e.get("tried") or 0) < WAKE_RETRY_S:   # 11-28:投过没投成的 5 分钟内不再试(负载高时每轮重投 = 重复知会);认不出主人的照旧认出了就投
             continue
-        owner = _accept_owner_for_pass(e.get("board") or "", e.get("path") or "", src, state, writes, live, sdir, quiet=True)
+        owner = _accept_owner_for_pass(e.get("board") or "", bpath, src, state, writes, live, sdir, quiet=True)
         if not owner:
             continue
         if dry:
@@ -20576,7 +20824,7 @@ def _card_dup_q_problem(q, gots=None, why=None, report=None):
 # 依据: 任务书 weekly-1116/F-brief.md 第 1 条起步词表 = 11-16 打回那张卡里的词 + 各线验收卡上常见的内部叫法
 # 1117 晚 I:撤「接口」「API」—— 依据 11-17 示例-投流线的回答卡引用他自己的原话被拦(他问的就是接口 / API;他自己说的词不算内部词)
 PLAIN_WORDS = ("退出码", "exit", "脚本", "部署", "读回", "兜底", "字段", "PR", "commit", "提交号", "哈希",
-               "hook", "钩子", "lint", "selftest", "自检", "变异", "正本", "sync", "子代理", "闸", "本地名单", "未命名号",
+               "lint", "selftest", "自检", "变异", "正本", "sync", "子代理", "闸", "本地名单", "未命名号",
                "参数", "报错码", "json", "日志")
 # 正常业务说法(示例业务卖手机配件、做带货视频,这些是他会说的话)⇒ 先抹掉再找
 _PLAIN_OK_RE = re.compile(r"(?:充电|耳机|USB|Type-?C|数据线|网线|网口|音频|电源|硬件|Lightning|HDMI)\s*接口"
@@ -20589,7 +20837,7 @@ _PLAIN_REPLACEMENTS = {
     "退出码": "结束时的结果", "exit": "退出", "脚本": "自动处理程序", "部署": "上线",
     "读回": "重新打开核对", "兜底": "失败时另有办法", "字段": "这一栏",
     "pr": "待确认的改动", "commit": "这次改动", "提交号": "改动编号", "哈希": "校验编号",
-    "hook": "自动触发的动作", "钩子": "自动触发的动作", "lint": "格式检查",
+    "lint": "格式检查",
     "selftest": "检查", "自检": "检查", "变异": "故意改错再检查", "正本": "正式版本",
     "sync": "同步", "子代理": "负责核对的人", "闸": "必过的检查",
     "本地名单": "这台电脑上的名单", "未命名号": "没有名称的编号", "参数": "设置项",
@@ -21815,16 +22063,19 @@ def _notice_reconcile():
     seen_path = BP.state("board-server", "recovery-no-row.json")
     seen = _launch_json_load(seen_path)
     missing = {}
+    resolved_cache = {}
+    moved_logged = set()
     for (page, ack), rec in records.items():
         try:
-            src = _read_board_path(page)
+            target = _resolve_stored_board_path(page, cache=resolved_cache, logged=moved_logged)
+            src = _read_board_path(target)
             try:
                 a, b, z = _row_span(src, ack)
             except ValueError as exc:
-                key = json.dumps([page, ack, rec.get("recovered_at")], ensure_ascii=False)
+                key = json.dumps([target, ack, rec.get("recovered_at")], ensure_ascii=False)
                 missing[key] = True
                 if key not in seen:
-                    _sweep_alert("recovery-no-row", "%s/%s 恢复仍无落点：%s" % (page, ack, exc))
+                    _sweep_alert("recovery-no-row", "%s/%s 恢复仍无落点：%s" % (target, ack, exc))
                 continue
             fact = _row_facts(src[a:b], src[b:z])
             attr = _card_attr(src[a:b], "data-recovered-at")
@@ -21841,7 +22092,7 @@ def _notice_reconcile():
                 recovered_ts = None
             if recovered_ts is not None and time.time() - recovered_ts < RECOVERY_GRACE_S:
                 continue
-            _sweep_alert("recovery-not-reconciled", "%s/%s 恢复 %s，验收或收行未核实" % (page, ack, expected or "源已确认"))
+            _sweep_alert("recovery-not-reconciled", "%s/%s 恢复 %s，验收或收行未核实" % (target, ack, expected or "源已确认"))
         except (OSError, ValueError, KeyError, TypeError) as e:
             _sweep_alert("recovery-reconcile-error", "%s/%s: %s" % (page, ack, e))
     if missing != seen:
@@ -29318,6 +29569,12 @@ def cmd_launch_heal(reg_root=None, hosts=None, homes=None, log=None, dry=False, 
         _o = by_sid.get(d.get("sessionId") or "") or stems.get(_base(d)) or learned.get(_base(d))
         if _o and d.get("cwd"):
             owners.setdefault(_o, set()).add(d["cwd"])
+    # Claude 的旧会话尚未归档时，保留已显式登记的 Codex 预览入口。
+    # 仅影响共享目录的清理，不据此认领会话或创建启动项。
+    pins = _launch_json_load(os.path.join(os.path.dirname(homes), "launch-pins.json"))
+    for fn, pinned_cwd in pins.items():
+        if fn in alias_of and isinstance(pinned_cwd, str) and os.path.isabs(pinned_cwd):
+            owners.setdefault(fn, set()).add(pinned_cwd)
     for cwd in sorted({d.get("cwd") for d in live if d.get("cwd") and not _is_wt(d["cwd"])}):
         lj = os.path.join(cwd, ".claude", "launch.json")
         if not os.path.exists(lj):
@@ -35553,6 +35810,14 @@ def cmd_selftest():
         _aftx = [c["url"] for c in json.load(open(_ljx))["configurations"]]
         _mtx = int(os.path.getmtime(_ljx))
         _hmv = json.load(open(_hmx)).get(_shx)
+        _write_launch("线乙.html", cwd=_shx, hosts=_hx, quiet=True, record=False)
+        json.dump({"线乙.html": _shx}, open(os.path.join(_d, "launch-pins.json"), "w"))
+        with _cl3.redirect_stdout(io.StringIO()):
+            cmd_launch_heal(reg_root=_rgx, hosts=_hx, homes=_hmx, sids=_smx, titles=_tmx, log=_lgx, quiet=True)
+        _pinned = _launch_board_urls(_ljx)
+    ok = "http://bbb.localhost:8777" in _pinned and "http://aaa.localhost:8777" in _pinned
+    fails += (not ok)
+    cases.append((ok, "touch", "迁到 Codex 的入口与同目录其他板共存，旧会话仍活着也不清掉", str(_pinned)))
     _U = lambda *n: ["http://%s.localhost:8777" % x for x in n]
     ok = (len(_dryx) == 5 and _aftx == _U("aaa", "ccc", "ddd") + ["http://localhost:3000"] and _mtx == 1000000000 and "线乙.html" not in (_hmv or []) and "线甲.html" in (_hmv or []))
     fails += (not ok)
@@ -37336,7 +37601,9 @@ console.log(JSON.stringify(out));
             sid = "cli-sess-1110-pane-test"
             mk, now = _pane_mark(sid), int(time.time())
             env = _st_home_env(dict(os.environ), d)
-            env.pop("CLAUDE_CODE_SESSION_ID", None)
+            # 夹具必须独立于启动自检的宿主。否则从 Codex 运行时，无会话用例也会带入真实线程。
+            for key in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "CODEX_THREAD_ID"):
+                env.pop(key, None)
 
             def run(last, pane, args):
                 json.dump(last, open(os.path.join(sd, "last-fetch.json"), "w"))
@@ -37358,6 +37625,9 @@ console.log(JSON.stringify(out));
                   o4 == "" and "old=open new=open" in l4,
                   o5 == "" and "new=none" in l5,
                   "navigate" in o6 and "?s=" not in o6 and "new=nomark" in l6 and "mark=-" in l6]
+            env["CODEX_THREAD_ID"] = sid
+            oc, lc = run({}, {}, ["--board", "x.html"])
+            g.append("浏览器打开" in oc and "navigate" not in oc and ("8777/x.html?s=%s" % mk) in oc and ("mark=%s" % mk) in lc)
         finally:
             shutil.rmtree(d, ignore_errors=True)
         return all(g), g + ([] if all(g) else [l1[-120:], l2[-120:], o2[-160:], l6[-120:], o6[-160:]])
@@ -45122,7 +45392,7 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         g = {}
         hit = {"出单来源改读主站渠道号脚本:在香港读通了": ["脚本"], "接口通了,API 也对上了": [], "跑完退出码 2": ["退出码"], "exit 2 了": ["exit"], "跑了 selftest": ["selftest"],
                "看 PR 12": ["PR"], "本地名单里有未命名号": ["本地名单", "未命名号"], "日志里没报错码": ["日志", "报错码"],
-               "改了钩子和闸": ["钩子", "闸"], "json 字段读回了": ["json", "字段", "读回"], "兜底脚本部署好了": ["兜底", "脚本", "部署"]}
+               "改了钩子和闸": ["闸"], "信任 Codex 钩子": [], "信任 Codex hook": [], "json 字段读回了": ["json", "字段", "读回"], "兜底脚本部署好了": ["兜底", "脚本", "部署"]}
         g["命中的词都认出来"] = all(_plain_hits(k) == v for k, v in hit.items())
         ok_lines = ["香港仓今天发货了", "充电接口换成 Type-C 了", "视频脚本改好了,开头钩子换成新的", "商品参数页补上了尺寸",
                     "Approve 按钮变绿了", "printer 打印正常", "Express 快递单号已回填", "主站渠道名显示出来了", "出单看板来源一栏显示主站的渠道名",
@@ -52868,9 +53138,24 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_claim.add_argument("--ack", required=True, help="原卡或原行号")
     p_claim.add_argument("--to", required=True, help="接手板文件名")
     p_claim.add_argument("--no-touch", action="store_true", help="只登记，不盖戳")
-    p_owe = sub.add_parser("owe", help="1208 欠账(只读):开着的欠账和今天的数;--daily 现在出一次日报并核对板和账")
-    p_owe.add_argument("--json", action="store_true")
-    p_owe.add_argument("--daily", action="store_true")
+    p_owe = sub.add_parser(
+        "owe",
+        help="1208 欠账:列开着的欠账和今天的数;--daily 出日报并核对;--settle-card 显式结掉无行补充欠账",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="查看欠账流水，或显式结掉无行（row=null）的「补充」类欠账。\n"
+                    "\n"
+                    "  · 默认只读：列出当前开着的欠账与今日统计；加 --daily 出一次日报并核对板与账。\n"
+                    "  · --settle-card：仅限本板 row=null、kind=补充、open、未 deliver、原卡已收且无待他确认新稿，\n"
+                    "    且 --answer-ts 与流水原补充时间一致、--evidence 为可追溯执行记录时才可结账。\n"
+                    "    默认只演练不写盘，加 --apply 才加锁复核并追加 close（保留证据与原时间，不动板）。",
+    )
+    p_owe.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    p_owe.add_argument("--daily", action="store_true", help="出一次欠账日报并核对板和账")
+    p_owe.add_argument("--settle-card", dest="settle_card", default=None, help="要结账的卡号（严格 ask-8位小写十六进制，如 ask-1234abcd）")
+    p_owe.add_argument("--board", default=None, help="配合 --settle-card：目标板文件路径（限本板）")
+    p_owe.add_argument("--evidence", default=None, help="配合 --settle-card：可追溯的执行记录")
+    p_owe.add_argument("--answer-ts", dest="answer_ts", default=None, help="配合 --settle-card：流水里的原补充时间")
+    p_owe.add_argument("--apply", action="store_true", help="配合 --settle-card：实际追加 close 到流水（默认仅演练）")
     p_answers = sub.add_parser(
         "answers", help="⭐ 他在板上 / 方案页上直接点的回答里,还没消化的(普通查询登记已看，--mark 标已消化)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -53322,7 +53607,7 @@ def main():
         return cmd_batch(a, ap)
 
     if a.cmd == "owe":
-        sys.exit(cmd_owe(a.json, a.daily))
+        sys.exit(cmd_owe(a.json, a.daily, a.settle_card, a.board, a.evidence, a.answer_ts, a.apply))
     if a.cmd == "answers":
         return cmd_answers(a)
 

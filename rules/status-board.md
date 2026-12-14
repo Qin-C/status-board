@@ -7,6 +7,7 @@
 - 拍板方案及图文审稿用 `plan.py render`(审稿放 ```draft 块,格式见 plan-kit/README.md),不手写;题在讲解前写 `定什么:`,有具体题就不问整套落地(12-08);上架对标审稿只用 示例项目 的 `tools/selection-tools/review.py`。
 - 接班先 `board.py head`;查行用 `rows <板>`,别读板 HTML。
 - 醒来、压缩、换棒后先清 `board.py recheck <板>`:变了 `row --say`,仍对 `row --checked "核了什么"`;touch 或只改日期不算核。
+- Codex 首次接手用 `board.py touch <板>` 记录线程归属，用 `open_in_codex` 在右栏打开 8777 地址。按宿主实际启用的 hook 逐项核对，缺少答复注入时每轮先跑 `board.py answers <板>`。
 - 不使用 `2>/dev/null`;输出空先查退出码,跳过要明说(防静默吞错)。
 
 ## 首屏

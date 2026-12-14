@@ -1970,10 +1970,13 @@ def _autoclose_tick(now, reported):
                 pending.setdefault(path, []).append((page, ack, card, answers, records, mtime))
 
     recoveries = {}
+    resolved_cache = {}
+    moved_logged = set()
     for rec in _recovery_records(board, failed):
         path = Path(ROOT, Path(rec["path"]).name)
+        target = board._resolve_stored_board_path(rec["path"], cache=resolved_cache, logged=moved_logged)
         try:
-            if path in boards and path.samefile(rec["path"]):
+            if path in boards and path.samefile(target):
                 at = rec.get("recovered_at")
                 if isinstance(at, str) and at.strip():
                     recoveries.setdefault(path, {}).setdefault(rec["row"], set()).add(at)

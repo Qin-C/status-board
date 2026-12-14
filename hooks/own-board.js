@@ -359,7 +359,7 @@ function exactBoardPath(cwd, name) {
   return fs.existsSync(file) ? file : '';
 }
 
-// 转录可能很大。只查头部完整 JSONL 行中的第一个有效会话目录。
+// 转录可能很大。只查头部完整 JSONL 行中的第一个有效会话目录（兼容 Claude 顶层 cwd 与 Codex session_meta.payload.cwd）。
 function transcriptCwd(file) {
   if (!file) return '';
   try {
@@ -371,11 +371,57 @@ function transcriptCwd(file) {
       if (size === head.length) lines.pop();
       for (const line of lines) {
         try {
-          const cwd = JSON.parse(line)?.cwd;
+          const obj = JSON.parse(line);
+          const cwd = obj?.cwd || (obj?.type === 'session_meta' ? obj?.payload?.cwd : '');
           if (typeof cwd === 'string' && path.isAbsolute(cwd)) return cwd;
         } catch {}
       }
     } finally { fs.closeSync(fd); }
+  } catch {}
+  return '';
+}
+
+function rolloutMatchesSid(file, sid) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const head = Buffer.alloc(64 * 1024);
+      const size = fs.readSync(fd, head, 0, head.length, 0);
+      const lines = head.subarray(0, size).toString('utf8').split('\n');
+      if (size === head.length) lines.pop();
+      for (const line of lines) {
+        try {
+          const obj = JSON.parse(line);
+          if (obj?.type === 'session_meta') return obj?.payload?.id === sid;
+        } catch {}
+      }
+    } finally { fs.closeSync(fd); }
+  } catch {}
+  return false;
+}
+
+// 缺 transcriptPath 时按精确 sid 到 CODEX_HOME/sessions 下定位 rollout-*.jsonl。
+function findCodexRolloutBySid(sid) {
+  if (!sid || /[\/\\]/.test(sid)) return '';
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const root = path.join(codexHome, 'sessions');
+  try {
+    if (!fs.existsSync(root)) return '';
+    const stack = [root];
+    while (stack.length) {
+      const dir = stack.pop();
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(full);
+        } else if (entry.isFile() && entry.name.endsWith('.jsonl') && entry.name.includes(sid)) {
+          if (rolloutMatchesSid(full, sid)) return full;
+        }
+      }
+    }
   } catch {}
   return '';
 }
@@ -466,6 +512,10 @@ function ownBoard(sid, cwd, { report = true, transcriptPath } = {}) {
   } catch (err) {
     if (!path.isAbsolute(own)) {
       origin = transcriptCwd(transcriptPath);
+      if (!origin) {
+        const rollout = findCodexRolloutBySid(sid);
+        if (rollout) origin = transcriptCwd(rollout);
+      }
       if (origin && origin !== (cwd || process.cwd())) {
         try { return resolveRelativeBoard(origin, own, fallback); }
         catch (err) { originError = err; }
