@@ -23,6 +23,264 @@ PORT = BP.port()
 # 点号保留给机器编号，草稿里的手写题号不能用。
 ANNO_ID = re.compile(r"anno-[0-9a-f]{8}\.[0-9]+\.[0-9]+")
 
+# 只读接口 GET /_harness_helpers.json: 仅返回 AI Harness 线(覆盖同线 Claude 与 Codex)的 Gemini App / agy 帮手摘要。
+# 固定线名且拒绝任何查询参数; 仅限本机回环 Host 与同源读取(无 CORS, Cross-Origin-Resource-Policy: same-origin, no-store)。
+# 复用同目录 agent-run.sh ps --json --line 'AI Harness', 进程级单飞锁 + 短缓存防并发风暴, 异常或超时返回 503 绝不伪装空闲。
+# 否过什么、为什么(12-14):
+#   1. 否过允许 ?line= 选线 —— 固定 AI Harness 并拒绝一切 query 参数, 避免跨线串读;
+#   2. 否过原文黑名单脱敏 —— brief / last_activity 可能含路径、ID、命令与凭据, 改用字段与词表白名单;
+#   3. 否过异常回退 {tasks:[]} 或陈旧缓存 —— 超时/非零退出/坏 JSON 一律 503, 避免把探针故障伪装成空闲;
+#   4. 否过另写目录扫描器 —— 直接复用 agent-run.sh ps --json --line, 与现役状态口径保持一致。
+_HARNESS_HELPERS_LINE = "AI Harness"
+_HARNESS_HELPERS_TTL = 3.0       # 依据: 多标签或轮询并发时 3 秒短缓存防重复拉起 ps 子进程, 同时保持近实时
+_HARNESS_HELPERS_TIMEOUT = 5.0   # 依据: 正常 ps --json 耗时 <0.5 秒, 5 秒兜底防止卡死伺服线程
+_HARNESS_HELPERS_DONE_TTL = 180  # 依据: 已完成与失败任务在接口中保留 180 秒
+_HARNESS_HELPERS_LOCK = threading.Lock()
+_HARNESS_HELPERS_CACHE = {"ts": None, "body": None}
+_HARNESS_PS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-run.sh")
+_HARNESS_ENGINE_MAP = {"gemini-app": "Gemini App", "agy": "agy"}
+_HARNESS_SAFE_WORDS = {
+    "gemini": "Gemini", "app": "App", "agy": "agy", "codex": "Codex",
+    "claude": "Claude", "neon": "Neon", "carbon": "Carbon", "harness": "Harness",
+    "api": "API", "json": "JSON", "http": "HTTP", "https": "HTTPS",
+    "ui": "UI", "ci": "CI", "pr": "PR", "git": "Git", "mcp": "MCP",
+    "cli": "CLI", "host": "Host", "cors": "CORS", "kit": "kit",
+    "html": "HTML", "css": "CSS", "sql": "SQL", "ssh": "SSH",
+    "dns": "DNS", "tls": "TLS", "ssl": "SSL", "rag": "RAG", "ocr": "OCR",
+    "tts": "TTS", "asr": "ASR", "diff": "diff", "patch": "patch",
+}
+_HARNESS_FAILED_ACTIVITY = {
+    "timeout": "已超时",
+    "app-stopped": "已中断",
+    "lost": "已失联",
+    "network": "网络异常",
+    "blocked": "已停下",
+    "empty": "无输出",
+    "partial": "未完成",
+}
+_HARNESS_STATE_ORDER = {"running": 0, "queued": 1, "failed": 2, "done": 3}
+_HARNESS_HELPERS_HEADERS = (
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Vary", "Origin, Sec-Fetch-Site"),
+)
+
+
+def _harness_norm_line(value):
+    s = re.split(r"[（(]", str(value or ""), maxsplit=1)[0].strip()
+    return re.sub(r"\s*v[0-9]+(?:\.[0-9]+)*$", "", s, flags=re.I).rstrip()
+
+
+def _harness_safe_name(brief, engine_label):
+    fallback = f"{engine_label} 任务"
+    raw = str(brief or "").strip()
+    if not raw:
+        return fallback
+    first = raw.splitlines()[0].strip()
+    first = re.sub(r"^\s*#+\s*", "", first)
+    first = re.sub(r"^(?:\[[^\]]{1,24}\]\s*)+", "", first)
+    first = re.sub(r"^(?:任务|Task)\s*[:：]\s*", "", first, flags=re.I)
+    clause = re.split(r"[。！？；\n]", first, maxsplit=1)[0].strip()
+    if not clause:
+        return fallback
+    scrub = clause
+    scrub = re.sub(r"(?:https?|file)://\S+", " ", scrub, flags=re.I)
+    scrub = re.sub(r"\S+@\S+", " ", scrub)
+    scrub = re.sub(r"(?:~|\.\.?)/[^\s，,。；;：:（）()\[\]'\"`]+", " ", scrub)
+    scrub = re.sub(r"(?<![A-Za-z0-9_])/(?:[^\s/，,。；;：:（）()\[\]'\"`]+/)+[^\s，,。；;：:（）()\[\]'\"`]*", " ", scrub)
+    scrub = re.sub(r"\b[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+\b", " ", scrub)
+    scrub = re.sub(r"[A-Za-z]:\\[^\s，,。；;：:（）()\[\]'\"`]+", " ", scrub)
+    scrub = re.sub(r"\b[A-Za-z0-9._-]+\.(?:py|sh|js|ts|tsx|json|md|html|css|yml|yaml|env|log|patch|diff|txt|db|sqlite|pem|key)\b", " ", scrub, flags=re.I)
+    scrub = re.sub(r"\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[baprs]|AKIA|AIza)[A-Za-z0-9_-]{6,}\b", " ", scrub)
+    scrub = re.sub(r"(?i)\b(?:bearer|token|secret|password|passwd|apikey|api_key|cookie|auth|authorization|credential)\b\s*[:=：]?\s*\S*", " ", scrub)
+    scrub = re.sub(r"(?:密码|密钥|凭据|口令|私钥)\s*[:=：是]?\s*\S*", " ", scrub)
+    scrub = re.sub(r"\b[A-Z][A-Z0-9_]{3,}=\S*", " ", scrub)
+    scrub = re.sub(r"\b[A-Z][A-Z0-9_]{4,}\b", " ", scrub)
+    scrub = re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", " ", scrub)
+    scrub = re.sub(r"\b\d{8}-\d{6}(?:-[A-Za-z0-9_-]+)?\b", " ", scrub)
+    scrub = re.sub(r"#[A-Za-z0-9_-]+", " ", scrub)
+    scrub = re.sub(r"(?i)\b(?:ask|card|row|task|conv|sess|session|run|pid|id)[-_:=]?[A-Za-z0-9]{4,}\b", " ", scrub)
+    scrub = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", " ", scrub)
+    scrub = re.sub(r"\b[0-9a-fA-F]{6,}\b", " ", scrub)
+    scrub = re.sub(r"\b[A-Za-z0-9_-]{16,}\b", " ", scrub)
+    tokens = []
+    cjk_count = 0
+    for m in re.finditer(r"[\u4e00-\u9fff]+|[A-Za-z]+", scrub):
+        tok = m.group(0)
+        if "\u4e00" <= tok[0] <= "\u9fff":
+            tokens.append(tok)
+            cjk_count += len(tok)
+        else:
+            safe = _HARNESS_SAFE_WORDS.get(tok.lower())
+            if safe:
+                tokens.append(safe)
+    if cjk_count < 2:
+        return fallback
+    out = ""
+    truncated = False
+    max_len = 24
+    for tok in tokens:
+        sep = " " if (out and (out[-1].isascii() or tok[0].isascii())) else ""
+        cand = out + sep + tok
+        if len(cand) <= max_len:
+            out = cand
+        else:
+            if not out:
+                out = tok[:max_len - 1]
+            elif tok[0] >= "\u4e00":
+                rem = (max_len - 1) - len(out) - len(sep)
+                if rem >= 2:
+                    out = out + sep + tok[:rem]
+            truncated = True
+            break
+    out = out.strip()
+    if not out:
+        return fallback
+    return (out + "…") if truncated else out
+
+
+def _harness_safe_activity(row, engine_label, state, now):
+    if state == "done":
+        return "已完成"
+    if state == "failed":
+        outcome = str(row.get("outcome") or "").strip().lower()
+        return _HARNESS_FAILED_ACTIVITY.get(outcome, "已失败")
+    if state == "queued":
+        qtext = str(row.get("queue_status") or row.get("last_activity") or "")
+        pos = row.get("queue_position")
+        pos_int = pos if isinstance(pos, int) and not isinstance(pos, bool) and pos > 0 else 0
+        pos_suffix = f"·第{pos_int}" if pos_int else ""
+        if "等送活锁" in qtext:
+            return f"排队中·等送活锁{pos_suffix}"
+        if "等用户空闲" in qtext:
+            return f"排队中·等用户空闲{pos_suffix}"
+        if "等并发位" in qtext:
+            return f"排队中·等并发位{pos_suffix}"
+        return f"排队中{pos_suffix}"
+    try:
+        last_ev = float(row.get("last_event_epoch") or 0)
+    except (ValueError, TypeError):
+        last_ev = 0.0
+    if engine_label == "Gemini App":
+        act = str(row.get("last_activity") or "")
+        app_state = str(row.get("app_state") or "").strip().lower()
+        if "工作目录文件有变化" in act:
+            return "执行中·文件有更新"
+        if "还在生成" in act or app_state == "generating":
+            return "执行中·生成中"
+        if app_state in ("stalled", "stuck"):
+            return "疑似停滞"
+        if app_state in ("waiting", "queued"):
+            return "等待响应"
+        if last_ev > 0 and 0 <= now - last_ev <= 120:
+            return "执行中·刚有动静"
+        return "执行中"
+    if last_ev > 0:
+        idle = now - last_ev
+        if 0 <= idle <= 120:
+            return "执行中·持续输出"
+        if idle > 300:
+            return "执行中·静默中"
+        if idle > 120:
+            return "执行中·思考中"
+    return "执行中"
+
+
+def _harness_sanitize_rows(rows, now):
+    if not isinstance(rows, list):
+        raise ValueError("ps output must be a list")
+    tasks = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if _harness_norm_line(row.get("line")) != _HARNESS_HELPERS_LINE:
+            continue
+        engine_label = _HARNESS_ENGINE_MAP.get(str(row.get("engine") or "").strip().lower())
+        if not engine_label:
+            continue
+        raw_state = str(row.get("state") or "").strip().lower()
+        if raw_state == "queued":
+            state = "queued"
+        elif raw_state == "running":
+            state = "running"
+        elif raw_state == "failed":
+            state = "failed"
+        elif raw_state == "done":
+            outcome = str(row.get("outcome") or "").strip().lower()
+            state = "done" if outcome == "ok" else "failed"
+        else:
+            continue
+        raw_round = row.get("round", 1)
+        if isinstance(raw_round, bool):
+            round_num = 1
+        else:
+            try:
+                round_num = int(raw_round)
+            except (ValueError, TypeError):
+                round_num = 1
+        if round_num < 1:
+            round_num = 1
+        try:
+            started = float(row.get("started_epoch") or 0)
+        except (ValueError, TypeError):
+            started = 0.0
+        if state in ("done", "failed"):
+            try:
+                finished = float(row.get("finished_epoch"))
+            except (ValueError, TypeError):
+                continue
+            age = now - finished
+            if not (0 <= age <= _HARNESS_HELPERS_DONE_TTL):
+                continue
+            elapsed = max(0, int(finished - started)) if started > 0 else 0
+        else:
+            elapsed = max(0, int(now - started)) if started > 0 else 0
+        tasks.append({
+            "engine": engine_label,
+            "state": state,
+            "round": round_num,
+            "name": _harness_safe_name(row.get("brief"), engine_label),
+            "elapsed": elapsed,
+            "activity": _harness_safe_activity(row, engine_label, state, now),
+        })
+    tasks.sort(key=lambda item: (_HARNESS_STATE_ORDER.get(item["state"], 9), -item["elapsed"], item["engine"], item["name"], item["round"]))
+    return {"tasks": tasks}
+
+
+def _harness_run_ps(timeout):
+    import json, subprocess
+    proc = subprocess.run(
+        [_HARNESS_PS_SCRIPT, "ps", "--json", "--line", _HARNESS_HELPERS_LINE],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("ps failed")
+    return json.loads(proc.stdout)
+
+
+def _harness_helpers_snapshot():
+    import json, time
+    with _HARNESS_HELPERS_LOCK:
+        mono = time.monotonic()
+        cached_ts = _HARNESS_HELPERS_CACHE["ts"]
+        cached_body = _HARNESS_HELPERS_CACHE["body"]
+        if cached_ts is not None and cached_body is not None and (mono - cached_ts) < _HARNESS_HELPERS_TTL:
+            return cached_body
+        try:
+            rows = _harness_run_ps(_HARNESS_HELPERS_TIMEOUT)
+            payload = _harness_sanitize_rows(rows, time.time())
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        except Exception:
+            _HARNESS_HELPERS_CACHE["ts"] = None
+            _HARNESS_HELPERS_CACHE["body"] = None
+            raise
+        _HARNESS_HELPERS_CACHE["ts"] = time.monotonic()
+        _HARNESS_HELPERS_CACHE["body"] = body
+        return body
+
 
 # ⭐ 1029 负责人(经示例-选品 v2.9,retro-1029.html):「方案板上我回答了一轮,然后你进行了第二轮以后,方案板没有任何动静……我记得原来已经出过这个问题了」
 #   题号按题目文字算 ⇒ 页面重出、题目没改,题号不变;他上一轮的回答一直挂在那个题号下 ⇒ 新版一打开就按「已答」摆出旧回答、新内容被压住。
@@ -827,13 +1085,68 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
         self._send_bytes(200, body, "text/html; charset=utf-8")
         return True
 
-    def _send_bytes(self, code, body, ctype="application/json; charset=utf-8"):
+    def _send_bytes(self, code, body, ctype="application/json; charset=utf-8", extra_headers=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra_headers or ()):
+            self.send_header(k, v)
         self.end_headers()
         if body:
             self.wfile.write(body)
+
+    def _harness_helpers_local_ok(self):
+        import ipaddress
+        from urllib.parse import urlsplit
+        try:
+            peer = ipaddress.ip_address(self.client_address[0])
+            raw_host = (self.headers.get("Host") or "").strip()
+            if not raw_host:
+                return False
+            host = urlsplit("http://" + raw_host)
+            hname = (host.hostname or "").lower()
+            local_host = bool(hname and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*localhost|127\.0\.0\.1|::1", hname))
+            if (not peer.is_loopback or not local_host
+                    or host.username or host.password or host.path or host.query or host.fragment):
+                return False
+            expected_netloc = host.netloc.lower()
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                o = urlsplit(origin.strip())
+                if (o.scheme.lower() != "http" or o.netloc.lower() != expected_netloc
+                        or o.path or o.query or o.fragment or o.username or o.password):
+                    return False
+            referer = self.headers.get("Referer")
+            if referer is not None:
+                r = urlsplit(referer.strip())
+                if r.scheme.lower() != "http" or r.netloc.lower() != expected_netloc:
+                    return False
+            sfs = self.headers.get("Sec-Fetch-Site")
+            if sfs not in (None, "same-origin", "none"):
+                return False
+            if sfs == "none" and (origin is not None or referer is not None):
+                return False
+            return True
+        except ValueError:
+            return False
+
+    def _harness_helpers_get(self):
+        import subprocess
+        if not self._harness_helpers_local_ok():
+            return self._send_bytes(403, b'{"error":"local same-origin request required"}',
+                                    extra_headers=_HARNESS_HELPERS_HEADERS)
+        if "?" in self.path:
+            return self._send_bytes(400, b'{"error":"query parameters not allowed"}',
+                                    extra_headers=_HARNESS_HELPERS_HEADERS)
+        try:
+            body = _harness_helpers_snapshot()
+        except subprocess.TimeoutExpired:
+            return self._send_bytes(503, b'{"error":"harness helpers timeout"}',
+                                    extra_headers=_HARNESS_HELPERS_HEADERS)
+        except (OSError, ValueError, RuntimeError):
+            return self._send_bytes(503, b'{"error":"harness helpers unavailable"}',
+                                    extra_headers=_HARNESS_HELPERS_HEADERS)
+        return self._send_bytes(200, body, extra_headers=_HARNESS_HELPERS_HEADERS)
 
     # ⭐ 0908 负责人:面板被拆后右侧会留一个 launch.json 的「▶ 状态板」按钮,点了却进总览 —— 桌面端只接受 origin 不接受路径。
     #   ⇒ 用 Host 区分:`http://<alias>.localhost:8777`(Chromium 把 *.localhost 全解析到回环)。alias = 板顶 eyebrow 的
@@ -866,6 +1179,8 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
         if self.path.split("?", 1)[0] == "/__wake_health":
             import json
             return self._send_bytes(200, json.dumps(_wake_health_load()).encode("utf-8"))
+        if self.path.split("?", 1)[0] == "/_harness_helpers.json":
+            return self._harness_helpers_get()
         if self.path.split("?", 1)[0] == "/_answers":
             return self._ans_get()
         if self.path.split("?", 1)[0] == "/_pane-handoff":
@@ -1000,6 +1315,9 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
 
     def do_POST(self):
         import json
+        if self.path.split("?", 1)[0] == "/_harness_helpers.json":
+            return self._send_bytes(405, b'{"error":"method not allowed"}',
+                                    extra_headers=_HARNESS_HELPERS_HEADERS + (("Allow", "GET"),))
         if self.path.split("?", 1)[0] == "/_projection-issue":
             return self._projection_issue(json)
         if self.path.split("?", 1)[0] == "/_save-image":

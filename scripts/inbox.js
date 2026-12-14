@@ -1013,6 +1013,7 @@ function send() {
       recordSend('codex-wake-failed', {
         err: wr.err,
         queuedOnly: !!wr.queuedOnly,
+        steerFailed: !!wr.steerFailed,
         placedFirst: !!wr.placedFirst,
         merged: !!wr.merged,
       });
@@ -1613,6 +1614,10 @@ function codexSteerRpc({
             const items = Array.isArray(listRes?.data) ? listRes.data : [];
             return finish({ ok: true, state: 'listed', items });
           }
+          if (op === 'queue-delete') {
+            const delRes = await rpcCall('thread/queue/delete', { threadId, queuedSubmissionId });
+            return finish({ ok: true, state: 'deleted', deleted: Boolean(delRes?.deleted) });
+          }
           if (op === 'queue-update') {
             await rpcCall('thread/queue/update', {
               threadId,
@@ -1749,16 +1754,22 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
     (box && box.some((x) => x && x.wakeSid === sid && x.codexQueueItemId))
   );
 
-  // 1 档(急): 永远先走 turn/steer 插队；失败回落排队时必须放到队首并明说「插队失败,已排第一」
+  // 1 档(急): 永远先走 turn/steer 插队；失败(含桌面版 active writer 占着线程)回落排队时必须放到队首并明说原因
   if (steer) {
     let steerErr = '';
+    let activeWriter = false;
     if (socketOk) {
       const sr = runCodexSteer({ socketPath, remote, threadId: sid, text });
       if (sr.ok && sr.state === 'steered') {
         return { status: 'sent', sid, engine: 'codex', steered: true, turnId: sr.turnId };
       }
-      if (sr.state !== 'idle') {
+      if (sr.state === 'idle' && busy) {
+        // 本地有 writer-lock 但本机 daemon thread/read 看到 notLoaded/idle ⇒ 线程被 Codex 桌面版私有 app-server 独占
+        activeWriter = true;
+        steerErr = '对方被桌面版占着(active writer)';
+      } else if (sr.state !== 'idle') {
         steerErr = sr.err || '未知错误';
+        if (/already has an active writer/i.test(steerErr)) activeWriter = true;
       }
     } else {
       steerErr = `daemon socket 不存在(${socketPath || remote || '未配置'})`;
@@ -1805,7 +1816,9 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
             merged: true,
             mergedCount: merged.count,
             queueItemId: ownItem.id,
-            err: `插队失败,已排第一(${steerErr})；已合并进队首待发条目且置顶，只排队了,对方这一轮做完才看到`,
+            err: activeWriter
+              ? '对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条（已合并进队首待发条目且置顶）'
+              : `插队失败,已排第一(${steerErr})；已合并进队首待发条目且置顶，只排队了,对方这一轮做完才看到`,
           };
         }
       }
@@ -1843,9 +1856,13 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
           steerFailed: true,
           placedFirst,
           ...(queueItemId ? { queueItemId } : {}),
-          err: placedFirst
-            ? `插队失败,已排第一(${steerErr})；只排队了,对方这一轮做完才看到`
-            : `插队失败(${steerErr})；未能移至队首，只排队了,对方这一轮做完才看到`,
+          err: activeWriter
+            ? (placedFirst
+              ? '对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条'
+              : `对方被桌面版占着,插不进当前回合,且未能移至队首,只排队了(${steerErr})`)
+            : (placedFirst
+              ? `插队失败,已排第一(${steerErr})；只排队了,对方这一轮做完才看到`
+              : `插队失败(${steerErr})；未能移至队首，只排队了,对方这一轮做完才看到`),
         };
       }
       return {
@@ -1937,12 +1954,104 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
       };
     }
     if (p.status === 0 && /could not resume thread/i.test(out)) {
+      const resumeErr = detail(p.stderr || p.stdout).replace(/\s+/g, ' ').trim();
+      if (steer) {
+        const isActiveWriter = /already has an active writer/i.test(out);
+        let placedFirst = false;
+        let queueItemId = null;
+        let merged = false;
+        let mergedCount = null;
+        if (socketOk) {
+          const lr = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
+          if (lr.ok && Array.isArray(lr.items)) {
+            const items = lr.items;
+            const newItem = [...items].reverse().find((it) => codexQueueItemText(it) === String(text).trim())
+              || items[items.length - 1]
+              || null;
+            const ownItem = line
+              ? items.find((it) => it && it.id !== newItem?.id && isOwnCodexQueueItem(it, line))
+              : null;
+            if (ownItem && newItem) {
+              const bundle = mergeCodexQueueBundle({
+                existingItem: ownItem,
+                line,
+                newMsg,
+                newLevel: 1,
+                newTextFallback: text,
+                box,
+              });
+              const ur = runCodexSteer({
+                socketPath,
+                remote,
+                threadId: sid,
+                op: 'queue-update',
+                queuedSubmissionId: ownItem.id,
+                text: bundle.text,
+                moveToFront: true,
+                timeoutMs: qTimeout,
+              });
+              if (ur.ok) {
+                const dr = runCodexSteer({
+                  socketPath,
+                  remote,
+                  threadId: sid,
+                  op: 'queue-delete',
+                  queuedSubmissionId: newItem.id,
+                  timeoutMs: qTimeout,
+                });
+                if (dr.ok && dr.deleted) {
+                  merged = true;
+                  mergedCount = bundle.count;
+                  queueItemId = ownItem.id;
+                  placedFirst = true;
+                }
+              }
+            }
+            if (!placedFirst) {
+              const rr = runCodexSteer({
+                socketPath,
+                remote,
+                threadId: sid,
+                op: 'queue-reorder-front',
+                queuedSubmissionId: newItem?.id || null,
+                matchText: text,
+                timeoutMs: qTimeout,
+              });
+              if (rr.ok && rr.front) {
+                placedFirst = true;
+                queueItemId = rr.queueItemId || newItem?.id || null;
+              } else if (items.length <= 1) {
+                placedFirst = true;
+                queueItemId = newItem?.id || null;
+              }
+            }
+          }
+        }
+        return {
+          status: 'error',
+          sid,
+          engine: 'codex',
+          steered: false,
+          queuedOnly: true,
+          steerFailed: true,
+          placedFirst,
+          ...(merged ? { merged: true, mergedCount } : {}),
+          ...(queueItemId ? { queueItemId } : {}),
+          err: isActiveWriter
+            ? (placedFirst
+              ? `对方被桌面版占着,插不进当前回合,已排第一,它这轮做完先看这条${merged ? '（已合并进队首待发条目且置顶）' : ''}`
+              : `对方被桌面版占着,插不进当前回合,且未能移至队首,只排队了(${resumeErr})`)
+            : (placedFirst
+              ? `插队失败,已排第一(Codex daemon 未响应 resume:${resumeErr})；只排队了,对方这一轮做完才看到`
+              : `Codex daemon 未响应 resume，已退回只排队(${resumeErr})`),
+        };
+      }
       return {
         status: 'error',
         sid,
         engine: 'codex',
         queuedOnly: true,
-        err: `Codex daemon 未响应 resume，已退回只排队(${detail(p.stderr || p.stdout).replace(/\s+/g, ' ').trim()})`,
+        err: `Codex daemon 未响应 resume，已退回只排队(${resumeErr})`,
       };
     }
     remoteReason = detail(p.stderr || p.error || p.stdout || `退出码 ${p.status}`).replace(/\s+/g, ' ').trim();

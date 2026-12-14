@@ -1288,3 +1288,45 @@ a.accept-ans-v b{font-weight:700}
 .zone .n{flex-shrink:0;white-space:nowrap}
 .zone [hidden],.fsx-blk[hidden]{display:none}
 .data-through{white-space:nowrap}
+
+/* 1214 Harness 后台条(#be52 #ee37,kit.js 末尾 hbar):只在 8777「示例项目-工具优化.html」出现;贴底一块,照 context 插件输入框上方那块:头一句计数,下面一行一件,失败单列。
+   否过什么、为什么:⛔ 只露计数小胶囊 —— 用户 12-14 13:57 打回「不能只露计数」;⛔ body padding 让位 —— 与别的 body 规则互相覆盖,改用页尾 .hbar-pad(高度由 kit.js 跟条高写);
+   ⛔ z-index 盖过「提交」浮钮 —— .ans-subfab 是 100,本条 85,浮钮出现时仍在最上面可点 */
+.hbar{position:fixed;left:12px;bottom:10px;z-index:85;box-sizing:border-box;width:min(880px,calc(100vw - 44px));background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:12px;box-shadow:0 6px 22px rgba(15,18,24,.14);font-size:13px;line-height:1.4;overflow:hidden}
+@media (min-width:940px){.hbar{left:50%;transform:translateX(-50%)}}
+.hbar[hidden],.hbar-pad[hidden],.hbar-list[hidden],.hbar-det[hidden],.hbar-fold[hidden]{display:none}
+.hbar-pad{display:block;height:120px}
+.hbar-head{display:flex;align-items:center;gap:8px;padding:7px 10px 7px 12px}
+.hbar-sum{flex:1;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:3px 10px;color:var(--dim)}
+.hbar-folded .hbar-sum{cursor:pointer}
+.hbar-n{font-weight:700;color:var(--ink)}
+.hbar-eng{display:inline-flex;align-items:center;gap:5px;padding-left:10px;border-left:1px solid var(--line)}
+.hbar-run{color:var(--good);font-weight:600}
+.hbar-fail{color:var(--crit);background:var(--crit-soft);border-radius:4px;padding:0 5px;font-weight:700}
+.hbar-hint{font-size:12px}
+.hbar-fold{flex-shrink:0;font:inherit;font-size:12px;padding:2px 10px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--dim);cursor:pointer}
+.hbar-fold:hover{color:var(--ink);border-color:var(--ink)}
+.hbar-down{border-color:var(--warn);background:var(--warn-soft)}
+.hbar-down .hbar-n,.hbar-down .hbar-why{color:var(--warn)}
+.hbar-list{max-height:40vh;overflow:auto;border-top:1px solid var(--line-soft)}
+.hbar-line{display:flex;align-items:baseline;gap:10px;width:100%;box-sizing:border-box;margin:0;padding:6px 12px;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.hbar-line:hover{background:var(--line-soft)}
+.hbar-line:focus-visible{outline:2px solid var(--ink);outline-offset:-2px}
+.hbar-l{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hbar-caret::before{content:"›";display:inline-block;width:12px;color:var(--dim);transition:transform .12s}
+.hbar-open .hbar-caret::before{transform:rotate(90deg)}
+.hbar-me{color:var(--dim)}
+.hbar-dot,.hbar-dash{color:var(--dim)}
+.hbar-name{font-weight:600}
+.hbar-tail{flex-shrink:0;color:var(--dim);font-size:12px;white-space:nowrap}
+.hbar-row[data-state="running"] .hbar-tail{color:var(--good)}
+.hbar-row[data-state="queued"] .hbar-tail{color:var(--warn)}
+.hbar-row[data-state="done"] .hbar-l{opacity:.7}
+.hbar-fails{border-top:1px solid var(--line-soft);background:var(--crit-soft)}
+.hbar-gh{padding:5px 12px 0;font-size:12px;font-weight:700;color:var(--crit)}
+.hbar-row[data-state="failed"] .hbar-tail{color:var(--crit);font-weight:700}
+.hbar-det{margin:0 12px 6px 34px;padding:6px 10px;border-left:2px solid var(--line);font-size:12px}
+.hbar-kv{display:flex;gap:8px}
+.hbar-k{flex-shrink:0;width:56px;color:var(--dim)}
+.hbar-v{min-width:0;overflow-wrap:anywhere}
+@media (max-width:520px){.hbar-tail{font-size:11px}.hbar-line{gap:6px;padding:6px 10px}}

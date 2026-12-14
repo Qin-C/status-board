@@ -6337,3 +6337,198 @@
   window.__boardOpenInBrowser = openInBrowser; window.__boardIsExternal = isExternal;
   document.addEventListener('click', openLink, true);
 })();
+
+// ⭐ 1214 Harness 后台条(#be52 #ee37):只在本机 8777 的「示例项目-工具优化.html」出现的常驻后台条,贴底靠输入框一侧。
+//   照 context 插件(register.tsx / label.ts)输入框上方那块:头一句「后台在跑 N 个」+ 两引擎(Gemini App / agy)运行数与失败数;
+//   默认展开,一行一件:「引擎 · 任务名 — 最近动静」,右边「在干 / 排队 · 第 R 轮 · 已跑 M 分」;失败单列一组;点一行展开它的全名、引擎、状态、用时、轮次、动静,再点收起;
+//   头上「收起 / 展开」把整块收成一行计数。N 只数 running:排队、失败、结束都不计运行。
+//   用户 12-14 13:57 验收打回:「不能只露计数」⇒ 默认就列每件,不是点开才看到。
+//   数据只从伺服 GET /_harness_helpers.json 来({tasks:[{engine,state,name,elapsed,activity,round}]},结束/失败伺服保留 180 秒),
+//   页面可见时每 5 秒拉一次(与 register.tsx 子代理轮询同频),切到后台停拉、回来立刻补一次;不经 AI。
+//   503 / 4 秒超时 / 返回不合约 ⇒「后台 不可用」;tasks 为空 ⇒ 不显示(register.tsx 平时不占位置);别的板 ⇒ 不建条也不发请求。
+//   一律 textContent 写字、按白名单认 engine/state、名字与动静去控制字符并截长 ⇒ 伺服返回什么都不会变成标签或链接。
+//   不遮正文:页尾垫一块与条同高的空位(.hbar-pad,随条高变),能滚到最后一张卡;列表最多占 40% 屏高,多了在条内滚。
+//   否过什么、为什么:⛔ 只露「后台 N」计数、点开才列 —— 用户 12-14 13:57 打回;⛔ 放右下 —— 右下 bottom:58px 是「提交」浮钮(.ans-subfab);
+//   ⛔ 改 body padding —— 与别的 body 规则互相覆盖;⛔ 空数据也常驻「后台 0」—— 派活方定「无数据无显示」;⛔ innerHTML 拼 —— 名字来自任务书,防注入。
+(function () {
+  var HBAR_PAGE = '示例项目-工具优化.html';
+  var HBAR_POLL_MS = 5000, HBAR_TIMEOUT_MS = 4000;
+  var HBAR_ENGINES = ['Gemini App', 'agy'];
+  var HBAR_STATES = { queued: '排队', running: '在干', failed: '失败', done: '结束' };
+  function hbarIsPage(loc) {
+    var h = String(loc.hostname || '').toLowerCase();
+    if (String(loc.port) !== '8777' || !(h === '127.0.0.1' || h === 'localhost')) return false;
+    var seg = String(loc.pathname || '').split('/').pop();
+    try { seg = decodeURIComponent(seg); } catch (e) { return false; }
+    return seg === HBAR_PAGE;
+  }
+  function hbarClean(s, max) {
+    if (typeof s !== 'string') return '';
+    var t = s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim();
+    var cs = Array.from(t);
+    return cs.length > max ? cs.slice(0, max - 1).join('') + '…' : t;
+  }
+  function hbarMins(sec) {
+    if (typeof sec !== 'number' || !isFinite(sec) || sec < 0) return '—';
+    return sec < 60 ? '不到 1 分' : Math.floor(sec / 60) + ' 分';
+  }
+  function hbarDur(sec) {
+    if (typeof sec !== 'number' || !isFinite(sec) || sec < 0) return '—';
+    var s = Math.floor(sec);
+    if (s < 60) return s + ' 秒';
+    if (s < 3600) return Math.floor(s / 60) + ' 分 ' + (s % 60) + ' 秒';
+    return Math.floor(s / 3600) + ' 时 ' + Math.floor((s % 3600) / 60) + ' 分';
+  }
+  function hbarParse(data) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data.tasks)) return null;
+    var out = [];
+    for (var i = 0; i < data.tasks.length; i++) {
+      var t = data.tasks[i];
+      if (!t || typeof t !== 'object') continue;
+      if (HBAR_ENGINES.indexOf(t.engine) < 0 || !Object.prototype.hasOwnProperty.call(HBAR_STATES, t.state)) continue;
+      out.push({ engine: t.engine, state: t.state, name: hbarClean(t.name, 60) || '(无名任务)',
+        elapsed: (typeof t.elapsed === 'number' && isFinite(t.elapsed) && t.elapsed >= 0) ? t.elapsed : null,
+        round: (typeof t.round === 'number' && isFinite(t.round) && t.round >= 1) ? Math.floor(t.round) : null,
+        activity: hbarClean(t.activity, 80) });
+    }
+    if (data.tasks.length && !out.length) return null;
+    var rank = { running: 0, queued: 1, done: 2, failed: 3 };
+    out.sort(function (a, b) { return rank[a.state] - rank[b.state]; });
+    return out;
+  }
+  function hbarSummary(tasks) {
+    var sum = { running: 0, failed: 0, engines: {} };
+    HBAR_ENGINES.forEach(function (e) { sum.engines[e] = { running: 0, failed: 0, queued: 0 }; });
+    tasks.forEach(function (t) {
+      var e = sum.engines[t.engine];
+      if (t.state === 'running') { sum.running++; e.running++; }
+      else if (t.state === 'failed') { sum.failed++; e.failed++; }
+      else if (t.state === 'queued') e.queued++;
+    });
+    return sum;
+  }
+  function hbarTail(t) {
+    var round = t.round && t.round >= 1 ? ' · 第 ' + t.round + ' 轮' : '';
+    if (t.state === 'queued') return '排队 · ' + hbarMins(t.elapsed);
+    if (t.state === 'running') return '在干' + round + ' · 已跑 ' + hbarMins(t.elapsed);
+    return HBAR_STATES[t.state] + round + ' · 跑了 ' + hbarMins(t.elapsed);
+  }
+  window.__hbar = { isPage: hbarIsPage, clean: hbarClean, dur: hbarDur, mins: hbarMins, parse: hbarParse, summary: hbarSummary, tail: hbarTail };
+  if (typeof document === 'undefined' || !hbarIsPage(location)) return;
+
+  var bar, head, toggleBtn, list, pad, timer = null, busy = false, folded = false, openKey = null;
+  function el(tag, cls, text) {
+    var n = document.createElement(tag); if (cls) n.className = cls;
+    if (text != null) n.textContent = text; return n;
+  }
+  function build() {
+    bar = el('section', 'hbar'); bar.id = 'hbar'; bar.hidden = true; bar.setAttribute('aria-label', '后台任务');
+    var top = el('div', 'hbar-head');
+    head = el('div', 'hbar-sum');
+    toggleBtn = el('button', 'hbar-fold'); toggleBtn.type = 'button'; toggleBtn.setAttribute('aria-controls', 'hbar-list');
+    top.appendChild(head); top.appendChild(toggleBtn);
+    list = el('div', 'hbar-list'); list.id = 'hbar-list';
+    bar.appendChild(top); bar.appendChild(list);
+    pad = el('div', 'hbar-pad'); pad.hidden = true; pad.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(pad); document.body.appendChild(bar);
+    toggleBtn.addEventListener('click', function () { folded = !folded; fold(); });
+    head.addEventListener('click', function () { if (folded) { folded = false; fold(); } });
+    if (typeof ResizeObserver === 'function') new ResizeObserver(fitPad).observe(bar);
+  }
+  function fitPad() { if (bar && pad && !bar.hidden) pad.style.height = (bar.offsetHeight + 24) + 'px'; }
+  function fold() {
+    var can = lastTasks.length > 0 && !bar.classList.contains('hbar-down');
+    list.hidden = folded || !can;
+    toggleBtn.hidden = !can;
+    toggleBtn.textContent = folded ? '展开' : '收起';
+    toggleBtn.setAttribute('aria-expanded', folded ? 'false' : 'true');
+    bar.classList.toggle('hbar-folded', folded);
+    fitPad();
+  }
+  function chip(parent, cls, text) { var n = el('span', cls, text); parent.appendChild(n); return n; }
+  function row(t, i) {
+    var key = t.engine + '\u0001' + t.name;
+    var r = el('div', 'hbar-row'); r.setAttribute('data-state', t.state);
+    var line = el('button', 'hbar-line'); line.type = 'button';
+    var left = el('span', 'hbar-l');
+    chip(left, 'hbar-caret', '');
+    chip(left, 'hbar-me', t.engine); chip(left, 'hbar-dot', ' · ');
+    chip(left, 'hbar-name', t.name);
+    if (t.activity) { chip(left, 'hbar-dash', ' — '); chip(left, 'hbar-act', t.activity); }
+    line.appendChild(left);
+    chip(line, 'hbar-tail', hbarTail(t));
+    r.appendChild(line);
+    var det = el('div', 'hbar-det'); det.id = 'hbar-det-' + i;
+    [['任务', t.name], ['引擎', t.engine], ['状态', HBAR_STATES[t.state]], ['用时', hbarDur(t.elapsed)],
+     ['轮次', t.round ? '第 ' + t.round + ' 轮' : '—'], ['最近动静', t.activity || '—']].forEach(function (kv) {
+      var d = el('div', 'hbar-kv'); chip(d, 'hbar-k', kv[0]); chip(d, 'hbar-v', kv[1]); det.appendChild(d);
+    });
+    var open = openKey === key;
+    det.hidden = !open; r.classList.toggle('hbar-open', open);
+    line.setAttribute('aria-expanded', open ? 'true' : 'false'); line.setAttribute('aria-controls', det.id);
+    line.addEventListener('click', function () { openKey = openKey === key ? null : key; paintList(); });
+    r.appendChild(det);
+    return r;
+  }
+  var lastTasks = [];
+  function paintList() {
+    list.textContent = '';
+    var live = lastTasks.filter(function (t) { return t.state !== 'failed'; });
+    var bad = lastTasks.filter(function (t) { return t.state === 'failed'; });
+    var i = 0;
+    live.forEach(function (t) { list.appendChild(row(t, i++)); });
+    if (bad.length) {
+      var g = el('div', 'hbar-fails');
+      g.appendChild(el('div', 'hbar-gh', '失败 ' + bad.length + ' 件(结束后保留 3 分钟)'));
+      bad.forEach(function (t) { g.appendChild(row(t, i++)); });
+      list.appendChild(g);
+    }
+    fitPad();
+  }
+  function paint(res) {
+    head.textContent = '';
+    if (!res.ok) {
+      bar.hidden = false; pad.hidden = false; bar.classList.add('hbar-down');
+      chip(head, 'hbar-n', '后台 不可用'); chip(head, 'hbar-why', res.why + ' · 自动再试');
+      bar.title = '后台任务数据暂时拿不到(' + res.why + '),页面会自动再试';
+      lastTasks = []; list.textContent = ''; fold(); return;
+    }
+    bar.classList.remove('hbar-down'); bar.removeAttribute('title');
+    lastTasks = res.tasks;
+
+    bar.hidden = false; pad.hidden = false;
+    var sum = hbarSummary(res.tasks);
+    chip(head, 'hbar-n', '后台在跑 ' + sum.running + ' 个');
+    HBAR_ENGINES.forEach(function (e) {
+      var s = sum.engines[e];
+      var g = el('span', 'hbar-eng'); g.setAttribute('data-engine', e);
+      chip(g, 'hbar-en', e); chip(g, 'hbar-run', '运行 ' + s.running);
+      if (s.failed) chip(g, 'hbar-fail', '失败 ' + s.failed);
+      head.appendChild(g);
+    });
+    if (!folded && res.tasks.length) chip(head, 'hbar-hint', '点一行看详情');
+    paintList(); fold();
+  }
+  function refresh() {
+    if (busy || document.hidden) return Promise.resolve();
+    busy = true;
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var kill = setTimeout(function () { if (ctl) ctl.abort(); }, HBAR_TIMEOUT_MS);
+    var why = '';
+    return fetch('/_harness_helpers.json', { cache: 'no-store', signal: ctl ? ctl.signal : undefined, headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) { why = '伺服 ' + r.status; throw 0; } return r.json().catch(function () { why = '数据无效'; throw 0; }); })
+      .then(function (data) { var tasks = hbarParse(data); if (!tasks) { why = '数据无效'; throw 0; } paint({ ok: true, tasks: tasks }); })
+      .catch(function (e) { paint({ ok: false, why: why || (e && e.name === 'AbortError' ? '超时' : '连不上') }); })
+      .then(function () { clearTimeout(kill); busy = false; });
+  }
+  function schedule() {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (!document.hidden) { refresh(); timer = setInterval(refresh, HBAR_POLL_MS); }
+  }
+  function start() {
+    build(); schedule();
+    document.addEventListener('visibilitychange', schedule);
+    window.__hbarRefresh = refresh;
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();

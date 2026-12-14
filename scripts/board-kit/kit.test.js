@@ -2950,3 +2950,188 @@ test('dg1214 最近的进展:今天交代的先露、新旧混排、同一件合
   await onlyDone.close();
   assert.deepEqual(errors, []);
 });
+
+test('Harness 后台条:纯函数按合约计数、轮次、白名单与防注入(1214 hbar)', () => {
+  const ctx = { window: {}, document: undefined, location: { hostname: '127.0.0.1', port: '8777', pathname: '/x.html' } };
+  vm.createContext(ctx);
+  const block = kit.slice(kit.indexOf('// ⭐ 1214 Harness 后台条'));
+  assert.ok(block.length > 100, 'kit.js 末尾应有 1214 后台条区块');
+  vm.runInContext(block.replace("typeof document === 'undefined'", 'true'), ctx, { filename: 'kit.js' });
+  const h = ctx.window.__hbar;
+  const loc = (port, p, host = '127.0.0.1') => ({ hostname: host, port, pathname: p });
+  assert.equal(h.isPage(loc('8777', '/' + encodeURIComponent('示例项目-工具优化.html'))), true);
+  assert.equal(h.isPage(loc('8777', '/示例项目-工具优化.html', 'localhost')), true);
+  assert.equal(h.isPage(loc('8777', '/' + encodeURIComponent('本机-示例业务.html'))), false, '别板不出现');
+  assert.equal(h.isPage(loc('8000', '/' + encodeURIComponent('示例项目-工具优化.html'))), false, '非 8777 不出现');
+  assert.equal(h.isPage(loc('8777', '/示例项目-工具优化.html', 'evil.test')), false, '非本机不出现');
+  assert.equal(h.parse(null), null);
+  assert.equal(h.parse({}), null);
+  assert.equal(h.parse({ tasks: 'x' }), null);
+  assert.equal(h.parse({ tasks: [{ engine: 'codex', state: 'running' }] }), null, '全是不合约条目 = 无效');
+  assert.equal(JSON.stringify(h.parse({ tasks: [] })), '[]');
+  const tasks = h.parse({ tasks: [
+    { engine: 'agy', state: 'done', name: '收尾', elapsed: 30, activity: '已交' },
+    { engine: 'agy', state: 'queued', name: '排队的', elapsed: 5 },
+    { engine: 'Gemini App', state: 'failed', name: '失败的', elapsed: 99, round: 3 },
+    { engine: 'Gemini App', state: 'running', name: '<img src=x onerror=alert(1)>\u202e\u0000长' + '字'.repeat(80), elapsed: 1750, activity: 'a\nb', round: 2 },
+    { engine: 'agy', state: 'running', name: 7, elapsed: -1, round: 'x' },
+    { engine: 'agy', state: 'sleeping', name: '不认的状态' },
+  ] });
+  assert.deepEqual(Array.from(tasks, t => t.state), ['running', 'running', 'queued', 'done', 'failed']);
+  assert.equal(Array.from(tasks[0].name).length, 60, '名字截到 60 字');
+  assert.doesNotMatch(tasks[0].name, /[\u0000\u202e]/, '去掉控制字符与方向符');
+  assert.equal(tasks[0].activity, 'a b');
+  assert.equal(tasks[1].name, '(无名任务)');
+  assert.equal(tasks[1].elapsed, null);
+  assert.equal(tasks[1].round, null, '轮次不是数字就不显示');
+  assert.equal(h.tail(tasks[0]), '在干 · 第 2 轮 · 已跑 29 分');
+  assert.equal(h.tail(tasks[1]), '在干 · 已跑 —');
+  assert.equal(h.tail(tasks[2]), '排队 · 不到 1 分', '排队不写已跑');
+  assert.equal(h.tail(tasks[3]), '结束 · 跑了 不到 1 分');
+  assert.equal(h.tail(tasks[4]), '失败 · 第 3 轮 · 跑了 1 分');
+  const sum = h.summary(tasks);
+  assert.equal(sum.running, 2, '排队、失败、结束都不计运行');
+  assert.equal(sum.failed, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(sum.engines)), { 'Gemini App': { running: 1, failed: 1, queued: 0 }, agy: { running: 1, failed: 0, queued: 1 } });
+  assert.equal(h.dur(42), '42 秒');
+  assert.equal(h.dur(125), '2 分 5 秒');
+  assert.equal(h.dur(3725), '1 时 2 分');
+  assert.equal(h.dur(null), '—');
+});
+
+test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认一行一件、失败单列、真点击展开收起、多状态刷新与异常(1214 hbar)', { timeout: 60000 }, async t => {
+  let playwright;
+  try {
+    playwright = require(process.env.KIT_TEST_PLAYWRIGHT || 'playwright');
+  } catch (error) {
+    if (process.env.KIT_TEST_PLAYWRIGHT || error.code !== 'MODULE_NOT_FOUND') throw error;
+    return t.skip('安装 Playwright 后运行浏览器用例');
+  }
+  const css = fs.readFileSync(path.join(path.dirname(process.env.KIT_TEST_SOURCE || __filename), 'kit.css'), 'utf8');
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const marker = 'hbarfix1214';
+  const cards = Array.from({ length: 8 }, (_, i) => `<article class="card" data-ack="ask-${marker}-${i}"><div class="body"><div class="top"><h2 class="q">${marker} 卡片 ${i}</h2></div><p>正文 ${'内容 '.repeat(30)}</p></div></article>`).join('');
+  const board = `<!doctype html><html lang="zh"><meta charset="utf-8"><link rel="stylesheet" href="/kit.css"><main class="wrap">
+    <p data-gen="${Math.floor(Date.now() / 1000)}">${marker}</p><div class="zone"><h2>要你的</h2><span class="n">0 件</span></div>${cards}
+    </main><script src="/kit.js"></script></html>`;
+  const payloads = {
+    two: { tasks: [
+      { engine: 'Gemini App', state: 'running', name: `${marker} 修排序`, elapsed: 1750, activity: '在改 kit.js', round: 2 },
+      { engine: 'agy', state: 'queued', name: `${marker} 排队件`, elapsed: 8, activity: '等并发位', round: 1 },
+    ] },
+    mixed: { tasks: [
+      { engine: 'Gemini App', state: 'failed', name: `${marker} 修排序`, elapsed: 1800, activity: '超时退出', round: 2 },
+      { engine: 'agy', state: 'running', name: `${marker} 排队件`, elapsed: 70, activity: '跑测试', round: 1 },
+      { engine: 'agy', state: 'running', name: '<img src=x onerror="window.__pwn=1">', elapsed: 3, activity: '<b>粗</b>' },
+      { engine: 'agy', state: 'done', name: `${marker} 收尾`, elapsed: 30, activity: '已交' },
+    ] },
+    empty: { tasks: [] },
+  };
+  let mode = 'two', hits = 0;
+  const route = async r => {
+    const { pathname } = new URL(r.request().url());
+    if (pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (pathname === '/_harness_helpers.json') {
+      hits++;
+      if (mode === '503') return r.fulfill({ status: 503, body: 'busy' });
+      if (mode === 'bad') return r.fulfill({ contentType: 'application/json', body: '{"tasks":"oops"' });
+      if (mode === 'hang') return new Promise(() => {});
+      return r.fulfill({ json: payloads[mode] });
+    }
+    if (pathname.endsWith('.html')) return r.fulfill({ contentType: 'text/html', body: board });
+    return r.fulfill({ json: {} });
+  };
+  const harness = 'http://127.0.0.1:8777/' + encodeURIComponent('示例项目-工具优化.html');
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 460, height: 800 }]) {
+    const page = await browser.newPage({ viewport });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.route('**/*', route);
+    const bar = page.locator('#hbar'), sum = page.locator('#hbar .hbar-sum'), fold = page.locator('#hbar .hbar-fold');
+    const rows = page.locator('#hbar .hbar-row'), lines = page.locator('#hbar .hbar-line');
+    const until = async (fn, why) => {
+      for (let i = 0; i < 60; i++) {
+        await page.evaluate(() => window.__hbarRefresh && window.__hbarRefresh());
+        if (await fn()) return;
+        await page.waitForTimeout(100);
+      }
+      assert.fail(why);
+    };
+    mode = 'two';
+    await page.goto(harness);
+    await until(async () => (await bar.isVisible()) && /后台在跑 1 个/.test(await sum.textContent()), `${viewport.width}: 应显示「后台在跑 1 个」`);
+    assert.match(await sum.textContent(), /^后台在跑 1 个Gemini App运行 1agy运行 0/, '排队不计运行');
+    // 默认就列每件:任务名 / 引擎 / 动静 / 轮次 / 已跑分钟
+    assert.equal(await rows.count(), 2);
+    assert.equal(await lines.first().isVisible(), true, '默认可见每行');
+    assert.equal(await lines.first().innerText(), `Gemini App · ${marker} 修排序 — 在改 kit.js\n在干 · 第 2 轮 · 已跑 29 分`);
+    assert.match(await lines.nth(1).innerText(), /agy · hbarfix1214 排队件 — 等并发位[\s\S]*排队 · 不到 1 分/);
+    assert.equal(await page.locator('.hbar-det').first().isVisible(), false, '详情默认收起');
+    await lines.first().click();
+    assert.equal(await page.locator('.hbar-det').first().isVisible(), true, '点一行展开详情');
+    assert.match(await page.locator('.hbar-det').first().innerText(), /任务[\s\S]*修排序[\s\S]*引擎[\s\S]*Gemini App[\s\S]*状态[\s\S]*在干[\s\S]*用时[\s\S]*29 分 10 秒[\s\S]*轮次[\s\S]*第 2 轮[\s\S]*最近动静[\s\S]*在改 kit\.js/);
+    await lines.first().click();
+    assert.equal(await page.locator('.hbar-det').first().isVisible(), false, '再点收起');
+    // 整块收起 / 展开
+    await fold.click();
+    assert.equal(await page.locator('#hbar-list').isVisible(), false, '收起只留计数');
+    assert.equal(await fold.textContent(), '展开');
+    await fold.click();
+    assert.equal(await page.locator('#hbar-list').isVisible(), true, '展开回到一行一件');
+    // 不遮正文:滚到底最后一张卡完全在条上方
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    const geo = await page.evaluate(() => {
+      const last = [...document.querySelectorAll('article.card')].pop().getBoundingClientRect();
+      const b = document.querySelector('#hbar').getBoundingClientRect();
+      return { lastBottom: last.bottom, barTop: b.top, barLeft: b.left, barRight: b.right, vw: innerWidth };
+    });
+    assert.ok(geo.lastBottom <= geo.barTop, `${viewport.width}: 最后一张卡不被条遮住 ${JSON.stringify(geo)}`);
+    assert.ok(geo.barLeft >= 0 && geo.barRight <= geo.vw, '条不出界');
+    // 状态变化:刷新后计数与行跟着变,失败单列,已展开的那行保留
+    await lines.nth(1).click();
+    mode = 'mixed';
+    await until(async () => /后台在跑 2 个/.test(await sum.textContent()), '多状态刷新后应为后台在跑 2 个');
+    assert.match(await sum.textContent(), /Gemini App运行 0失败 1agy运行 2/);
+    assert.equal(await rows.count(), 4);
+    assert.deepEqual(await rows.evaluateAll(xs => xs.map(x => x.dataset.state)), ['running', 'running', 'done', 'failed']);
+    assert.equal(await page.locator('.hbar-fails .hbar-row').count(), 1, '失败单列一组');
+    assert.match(await page.locator('.hbar-fails').innerText(), /失败 1 件[\s\S]*Gemini App · hbarfix1214 修排序 — 超时退出[\s\S]*失败 · 第 2 轮 · 跑了 30 分/);
+    assert.equal(await page.locator('.hbar-row.hbar-open').count(), 1, '刷新后已展开的那行(按引擎+名字)保留');
+    assert.match(await page.locator('.hbar-row.hbar-open .hbar-name').textContent(), /排队件/);
+    assert.equal(await page.locator('#hbar img, #hbar b').count(), 0, '名字和动静不变成标签');
+    assert.equal(await page.evaluate(() => window.__pwn), undefined);
+    assert.match(await bar.innerText(), /<img src=x/);
+    // 异常:503 / 无效 / 超时 都显示不可用,不列空行
+    for (const [m, why] of [['503', '伺服 503'], ['bad', '数据无效']]) {
+      mode = m;
+      await until(async () => /后台 不可用/.test(await sum.textContent()), `${m} 应显示不可用`);
+      assert.match(await sum.textContent(), new RegExp(why));
+      assert.equal(await page.locator('#hbar-list').isVisible(), false, '不可用时不列行');
+    }
+    if (viewport.width === 1280) {
+      mode = 'hang';
+      void page.evaluate(() => window.__hbarRefresh());
+      await page.waitForFunction(() => /后台 不可用超时/.test(document.querySelector('#hbar .hbar-sum').textContent), null, { timeout: 15000 });
+    }
+    // 空闲显示零，区别获取失败
+    mode = 'empty';
+    await until(async () => (await bar.isVisible()) && /后台在跑 0 个/.test(await sum.textContent()) && (await rows.count()) === 0, '空闲时如实显示零');
+    assert.equal(await page.locator('.hbar-pad').isVisible(), true);
+    mode = 'two';
+    await until(async () => (await bar.isVisible()) && (await rows.count()) === 2, '恢复后重新出现');
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  // 别板 / 非 8777:不建条、不发请求
+  hits = 0;
+  const other = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  await other.route('**/*', route);
+  for (const u of ['http://127.0.0.1:8777/' + encodeURIComponent('本机-示例业务.html'), `https://${marker}.test/` + encodeURIComponent('示例项目-工具优化.html')]) {
+    await other.goto(u);
+    await other.waitForTimeout(400);
+    assert.equal(await other.locator('#hbar, .hbar-pad').count(), 0, `${u} 不应有后台条`);
+  }
+  assert.equal(hits, 0, '别板不请求 /_harness_helpers.json');
+});
