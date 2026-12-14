@@ -441,6 +441,175 @@ function resolveRelativeBoard(cwd, own, fallback) {
   return file;
 }
 
+const UNTRUSTED_PATH_SEGMENTS = new Set([
+  'scratch', 'tmp', 'temp', 'fakehome', 'mirror', 'mirrors', 'boards-web',
+  'selftest', 'selftests', 'fixture', 'fixtures', '__fixtures__',
+  'test-mirror', 'test_mirror', 'staging', 'sandbox',
+  '_retired', 'retired', '.retired', '_archive', '_archived', 'archive', 'archived',
+]);
+const UNTRUSTED_SEGMENT_RE = /^(?:stage|mirror|fakehome|selftest|test-mirror|test_mirror|_?retired|archived)[-_]|[-_](?:mirror|selftest|fakehome|retired|archived)$/i;
+
+function safeRealpath(target) {
+  if (!target || typeof target !== 'string') return '';
+  try { return fs.realpathSync(target); } catch { return ''; }
+}
+
+function expandHome(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  const home = os.homedir();
+  if (raw === '~') return home;
+  if (raw.startsWith('~/') || raw.startsWith('~\\')) return path.join(home, raw.slice(2));
+  return raw;
+}
+
+function trustedBoardRoots() {
+  const home = os.homedir();
+  const cfgPath = process.env.BOARD_CONFIG || path.join(home, '.status-board', 'board-config.json');
+  let configured = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (Array.isArray(parsed?.board_roots)) configured = parsed.board_roots;
+  } catch {}
+  const rawRoots = configured || [path.join(home, 'work'), path.join(home, '.claude')];
+  const roots = [];
+  const seen = new Set();
+  for (const item of rawRoots) {
+    const real = safeRealpath(expandHome(item));
+    if (real && !seen.has(real)) {
+      try {
+        if (fs.statSync(real).isDirectory()) {
+          seen.add(real);
+          roots.push(real);
+        }
+      } catch {}
+    }
+  }
+  return roots;
+}
+
+function isInsideDir(target, dir) {
+  if (!target || !dir) return false;
+  return target === dir || target.startsWith(dir + path.sep);
+}
+
+function matchingTrustedRoot(realPath, roots) {
+  let best = '';
+  for (const root of roots) {
+    if (isInsideDir(realPath, root) && root.length > best.length) best = root;
+  }
+  return best;
+}
+
+function hasUntrustedPathSegment(relPath) {
+  if (!relPath || relPath === '.') return false;
+  for (const seg of relPath.split(/[\/\\]+/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') return true;
+    const low = seg.toLowerCase();
+    if (UNTRUSTED_PATH_SEGMENTS.has(low) || UNTRUSTED_SEGMENT_RE.test(seg)) return true;
+  }
+  return false;
+}
+
+function hasRetiredMarker(dir, root) {
+  let cur = dir;
+  for (let i = 0; i < 16 && cur && isInsideDir(cur, root); i++) {
+    if (fs.existsSync(path.join(cur, '.retired')) || fs.existsSync(path.join(cur, 'RETIRED'))) return true;
+    if (cur === root) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function sameBoardName(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  if (/[\x00]/.test(a) || /[\x00]/.test(b)) return false;
+  if (a.split(/[\/\\]/).includes('..') || b.split(/[\/\\]/).includes('..')) return false;
+  const baseA = path.basename(a), baseB = path.basename(b);
+  return baseA === baseB && baseA.endsWith('.html');
+}
+
+function collectRegisteredCwds(sid, own, stateObj, writesLines) {
+  const cwds = [];
+  const seen = new Set();
+  const push = dir => {
+    if (typeof dir !== 'string' || !path.isAbsolute(dir) || /[\x00]/.test(dir)) return;
+    if (!seen.has(dir)) {
+      seen.add(dir);
+      cwds.push(dir);
+    }
+  };
+  if (Array.isArray(writesLines)) {
+    for (let i = writesLines.length - 1; i >= 0; i--) {
+      try {
+        const entry = JSON.parse(writesLines[i]);
+        if (entry?.sid === sid && !entry.err && sameBoardName(entry.board, own)) push(entry.cwd);
+      } catch {}
+    }
+  }
+  if (stateObj && typeof stateObj === 'object') {
+    const prefix = sid + '::';
+    for (const [key, entry] of Object.entries(stateObj)) {
+      if (key.startsWith(prefix) && entry?.own && sameBoardName(entry.own, own)) {
+        push(key.slice(prefix.length));
+      }
+    }
+  }
+  return cwds;
+}
+
+function resolveTrustedRegisteredBoard(own, registeredCwds, skipCwds) {
+  if (!registeredCwds.length || !sameBoardName(own, own)) return { file: '', error: null };
+  const roots = trustedBoardRoots();
+  if (!roots.length) return { file: '', error: null };
+  const realWebDir = safeRealpath(WEB_DIR);
+  const resolved = new Map();
+  let lastGitErr = null;
+  for (const regCwd of registeredCwds) {
+    const realCwd = safeRealpath(regCwd);
+    if (!realCwd || skipCwds.has(realCwd)) continue;
+    try { if (!fs.statSync(realCwd).isDirectory()) continue; } catch { continue; }
+    const cwdRoot = matchingTrustedRoot(realCwd, roots);
+    if (!cwdRoot) continue;
+    if (isInsideDir(realCwd, realWebDir)) continue;
+    if (hasUntrustedPathSegment(path.relative(cwdRoot, realCwd))) continue;
+    if (hasRetiredMarker(realCwd, cwdRoot)) continue;
+
+    let file = '';
+    try { file = exactBoardPath(realCwd, own); }
+    catch (err) { lastGitErr = err; continue; }
+    if (!file) continue;
+
+    const realFile = safeRealpath(file);
+    if (!realFile) continue;
+    try {
+      if (!fs.statSync(realFile).isFile()) continue;
+      fs.accessSync(realFile, fs.constants.R_OK);
+    } catch { continue; }
+    const fileRoot = matchingTrustedRoot(realFile, roots);
+    if (!fileRoot) continue;
+    if (isInsideDir(realFile, realWebDir)) continue;
+    if (hasUntrustedPathSegment(path.relative(fileRoot, realFile))) continue;
+    if (hasRetiredMarker(path.dirname(realFile), fileRoot)) continue;
+    if (path.basename(realFile) !== path.basename(own)) continue;
+    try {
+      if (readBoardSnapshot(realFile, 400).includes(retiredTitle)) continue;
+    } catch { continue; }
+
+    if (!resolved.has(realFile)) resolved.set(realFile, realCwd);
+  }
+  if (resolved.size === 1) return { file: [...resolved.keys()][0], error: null };
+  if (resolved.size > 1) {
+    return {
+      file: '',
+      error: Object.assign(new Error(`登记目录冲突：${[...resolved.keys()].join(' | ')}`), { code: 'EBOARDCONFLICT' }),
+    };
+  }
+  return { file: '', error: lastGitErr };
+}
+
 function issueCategory(err) {
   return err.code || (err.status != null ? 'exit-' + err.status : err.name);
 }
@@ -465,9 +634,12 @@ function ownBoard(sid, cwd, { report = true, transcriptPath } = {}) {
   if (!sid) return '';
   const q = process.env.OWN_BOARD_STATE_DIR || path.join(os.homedir(), '.status-board', 'board-stop-hook');
   let own = null;
+  let stateObj = null;
+  let writesLines = null;
   const readErrors = [], readErrorFiles = [];
   try {
     const st = readBoardStopState(path.join(q, 'state.json'));
+    stateObj = st;
     const candidates = Object.entries(st).filter(([key, entry]) => key.startsWith(sid + '::') && entry?.own)
       .map(([, entry]) => entry.own);
     const retired = boardRetirementCheck(candidates);
@@ -480,11 +652,11 @@ function ownBoard(sid, cwd, { report = true, transcriptPath } = {}) {
   }
   if (!own) {
     try {
-      const lines = fs.readFileSync(path.join(q, 'writes.jsonl'), 'utf8').trim().split('\n');
-      for (let i = lines.length - 1; i >= 0 && !own; i--) {
+      writesLines = fs.readFileSync(path.join(q, 'writes.jsonl'), 'utf8').trim().split('\n');
+      for (let i = writesLines.length - 1; i >= 0 && !own; i--) {
         try {
-          const entry = JSON.parse(lines[i]);
-          if (entry.sid === sid && entry.board && !isRetiredBoard(entry.board)) own = entry.board;
+          const entry = JSON.parse(writesLines[i]);
+          if (entry.sid === sid && !entry.err && entry.board && !isRetiredBoard(entry.board)) own = entry.board;
         } catch {}
       }
     } catch (err) {
@@ -502,7 +674,7 @@ function ownBoard(sid, cwd, { report = true, transcriptPath } = {}) {
   }
   if (!own) return '';
   const fallback = path.join(os.homedir(), '.claude', 'boards', path.basename(own));
-  let origin = '', originError;
+  let origin = '', originError, regError;
   try {
     if (path.isAbsolute(own)) {
       fs.accessSync(own, fs.constants.R_OK);
@@ -520,13 +692,27 @@ function ownBoard(sid, cwd, { report = true, transcriptPath } = {}) {
         try { return resolveRelativeBoard(origin, own, fallback); }
         catch (err) { originError = err; }
       }
+      if (writesLines === null) {
+        try { writesLines = fs.readFileSync(path.join(q, 'writes.jsonl'), 'utf8').trim().split('\n'); }
+        catch { writesLines = []; }
+      }
+      const skipCwds = new Set();
+      for (const dir of [cwd || process.cwd(), origin]) {
+        const real = safeRealpath(dir);
+        if (real) skipCwds.add(real);
+      }
+      const registeredCwds = collectRegisteredCwds(sid, own, stateObj, writesLines);
+      const reg = resolveTrustedRegisteredBoard(own, registeredCwds, skipCwds);
+      if (reg.file) return reg.file;
+      if (reg.error) regError = reg.error;
     }
     const reason = e => String(e.stderr || e.message).trim();
-    const retry = originError ? `；起始目录 ${origin}；${reason(originError)}` : '';
+    const retry = (originError ? `；起始目录 ${origin}；${reason(originError)}` : '') + (regError ? `；${reason(regError)}` : '');
     const detail = `原板 ${own}；会话目录 ${cwd || process.cwd()}；同名候选 ${fallback}；${reason(err)}${retry}`;
-    const dedupeKey = [own, issueCategory(originError || err)];
+    const causeErr = regError || originError || err;
+    const dedupeKey = [own, issueCategory(causeErr)];
     if (report) reportBoardIssue('own-board', '状态板路径未确认', detail, { dedupeKey });
-    throw Object.assign(new Error(detail, { cause: originError || err }), { boardIssueKey: ['路径', dedupeKey] });
+    throw Object.assign(new Error(detail, { cause: causeErr }), { boardIssueKey: ['路径', dedupeKey] });
   }
 }
 

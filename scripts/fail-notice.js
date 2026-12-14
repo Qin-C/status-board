@@ -15,8 +15,8 @@
  * 3. 独立渲染与未决台账：失败/部分完成/退出码非零/失联/确认待接手从普通机器回执折叠中剥离独立展示；
  *    delivery.json verified / inbox=verified / readAt 均不等于接手，未决项在下次工具边界
  *    (Claude PostToolBatch / Codex PostToolUse) 及轮首 (UserPromptSubmit) 持续提醒直至接手有据。
- * 4. 重投去重与接手抑制：同线同 taskKey 重投自动合并去重；收到更新的成功回执或确切接手凭证后
- *    立即抑制陈旧失败提醒，不再打扰主会话。
+ * 4. 重投去重与接手抑制：同线同 taskKey 重投自动合并去重；收到更新的成功回执、确切接手凭证、
+ *    或同一轮同一线真实 codex-runs meta.json accept(合格/作废) 且晚于原故障时自动销项并抑制提醒。
  */
 const fs = require('node:fs');
 const os = require('node:os');
@@ -27,11 +27,7 @@ let lineAlias = null;
 try {
   lineAlias = require(path.join(__dirname, 'line-alias'));
 } catch (_) {
-  try {
-    lineAlias = require(path.join(os.homedir(), '.claude', 'scripts', 'line-alias'));
-  } catch (__) {
-    lineAlias = null;
-  }
+  lineAlias = null;
 }
 
 const TRUSTED_MACHINE_FROM_RE = /(?:[（(]机器|^(?:codex-run|gemini-app-run|gemini-web-run|agent-run|dispatch-failure-reconcile|sink-ledger|patrol|持续故障看门|派活巡检|状态板)(?:\b|[（(:/_\-\s]|$))/i;
@@ -71,6 +67,8 @@ const SUCCESS_OUTCOMES = new Set([
   '作废',
 ]);
 
+const ACCEPT_CLOSURE_VERDICTS = new Set(['合格', '作废']);
+
 const FAILURE_TEXT_PATTERNS = [
   { kind: 'partial', re: /(?:(?:状态|outcome|status|结果)\s*[:=：]\s*(?:partial|部分完成|未完成)\b|\bpartial\b|部分完成)/i },
   { kind: 'failed', re: /(?:(?:状态|outcome|status|结果)\s*[:=：]\s*(?:failed|fail|error|失败)\b|\bfailed\b|执行失败|任务失败|异常退出)/i },
@@ -88,8 +86,21 @@ const TAKEOVER_VERIFIED_RE = /(?:接手成功|已接手(?:并|完成|闭环|验�
 const SUCCESS_TEXT_RE = /(?:(?:状态|outcome|status|结果)\s*[:=：]\s*(?:ok|完成|成功|done|completed)\b|跑完\s*[—–-]{1,3}\s*ok\b|全部通过|已完成且验收)/i;
 const HEADLINE_OK_RE = /(?:跑完\s*[—–-]{1,3}\s*ok\b|(?:状态|outcome|status|结果)\s*[:=：]\s*(?:ok|完成|成功|done|completed)\b)/i;
 const TRANSFER_REASON_PAREN_RE = /[（(][^()（）\r\n]{0,80}(?:转派|回退|改派|上次|上一轮|上轮|前任|前次|旧轮|重试)[^()（）\r\n]{0,40}[）)]/g;
+const NO_APP_ROUTE_PAREN_RE = /未交\s*App\s*[（(](?:[^()（）\r\n]|[（(][^()（）\r\n]{0,60}[）)]){0,100}[）)]/gi;
+
+// 局部短语净化（仅用于自由文本失败模式扫描，绝不影响结构化 outcome/exitCode 与同条消息中其它真实故障信号）：
+// 1) 「部分完成后最终交付」「从 partial 转为 ok」等明确已完成闭环的过渡表述（后接失败/未/没/异常等否定词时绝不剥离）；
+// 2) 「历史 partial 记录」「无 partial / 0 条失败」等历史名词引用或零计数否定。
+const RESOLVED_TRANSITION_PHRASE_RE = /(?:(?:\bpartial\b|部分完成|未完成)\s*(?:后|之后)(?:[，,]\s*)?(?:已|最终|均已|全部|顺利|成功)?(?:最终)?(?:交付|完成|闭环|通过|合入|恢复|解决|验收(?:合格)?)|(?:从|由)\s*(?:\bpartial\b|部分完成|未完成)\s*(?:转为|变为|变成|恢复为|补完为|到|至)\s*(?:ok\b|完成|成功|最终交付|已交付|合格|闭环))(?!\s*(?:失败|未|没|不|异常|中断|超时|失联))/gi;
+const HISTORICAL_FAILURE_MENTION_RE = /(?:(?:历史|过往|此前|之前|旧轮|上轮|上一轮)(?:的)?\s*[「“"']?\s*(?:\bpartial\b|部分完成|\bfailed\b|失败|失联)\s*[」”"']?\s*(?:记录|样本|回执|词|字样)|(?:无|零|没有|未见|未发现|(?<![\d.])0\s*(?:条|件|个|次|项))\s*(?:\bpartial\b|部分完成|\bfailed\b|执行失败|任务失败|异常退出|已失联|会话失联|进程消失|失联|确认待接手|待接手|仍未接手|未接手|运行超时|超时被杀|阻塞待处理))/gi;
+
+const TRUSTED_DIGEST_SENDER_RE = /(?:沉底记账|sink-ledger|过期确认提醒|过期未处理|状态板)/i;
+const TRUSTED_DIGEST_HEADER_RE = /【(?:过期未处理[^】\r\n]{0,24}(?:合并|汇总|提醒)|沉底[^】\r\n]{0,24}(?:合并|汇总|提醒))】/;
+const DIGEST_QUOTED_ITEM_RE = /^(\s*\d+[.、)]\s+[^\r\n]*?(?:[·•—–-]\s*)?)(?:追问|原话|原文|提问|问题|卡题|标题|用户问|他问)\s*[:：].*$/;
+
 const ENGINE_SPEC_RE = /(?:引擎|engine|model)\s*[:=：]?\s*[A-Za-z0-9._/-]+/gi;
 const ENGINE_OR_MODEL_NAME_RE = /^(?:gemini-\d[a-z0-9.-]*|claude-(?:opus|sonnet|haiku|\d)[a-z0-9.-]*|gpt-\d[a-z0-9.-]*|o[1-9](?:-[a-z0-9.-]+)?|agy|codex|qwen\d[a-z0-9.-]*|deepseek-[a-z0-9.-]+)$/i;
+const SAFE_RUN_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/;
 
 const TASK_KEY_PATTERNS = [
   /(?:任务|task|run|job|demand)[_\s-]?(?:id|key|name)?\s*[:=：]\s*([A-Za-z0-9][A-Za-z0-9._-]{2,64})/i,
@@ -106,6 +117,10 @@ const TAKEOVER_OWNER_PATTERNS = [
 
 function sha256(str) {
   return createHash('sha256').update(String(str || ''), 'utf8').digest('hex');
+}
+
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function lineOf(title) {
@@ -268,6 +283,30 @@ function compactSummary(text, maxChars = 120) {
   return stripped.length > maxChars ? `${stripped.slice(0, maxChars)}…` : stripped;
 }
 
+function scrubLocalizedNonFailurePhrases(text) {
+  return String(text || '')
+    .replace(RESOLVED_TRANSITION_PHRASE_RE, ' ')
+    .replace(HISTORICAL_FAILURE_MENTION_RE, ' ');
+}
+
+function isTrustedDigestReminder(m, text) {
+  if (!isTrustedMachineSender(m?.from)) return false;
+  if (!TRUSTED_DIGEST_SENDER_RE.test(String(m?.from || '').trim())) return false;
+  const firstLine = String(text || '').split(/\r?\n/)[0] || '';
+  return TRUSTED_DIGEST_HEADER_RE.test(firstLine);
+}
+
+function stripTrustedDigestQuotedContent(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map((line) => {
+      if (/^\s*>/.test(line)) return '';
+      if (DIGEST_QUOTED_ITEM_RE.test(line)) return line.replace(DIGEST_QUOTED_ITEM_RE, '$1');
+      return line;
+    })
+    .join('\n');
+}
+
 /**
  * 判定单条消息是否为「可信机器失败/未完成/失联/确认待接手」回执，或「接手/成功闭环」证据。
  *
@@ -301,12 +340,18 @@ function classifyMessage(m, ctx = {}) {
   // 先剥离括号内的转派/上轮原因（如「(上一轮 partial 转派)」「(上一轮 partial 退出码 8 转派)」），
   // 防止新回执正文或括号引用旧轮 partial / 非零退出码时污染当前 ok 判定。
   const textWithoutTransferReason = text.replace(TRANSFER_REASON_PAREN_RE, '');
-  const headlineFirstLine = textWithoutTransferReason.split(/\r?\n/)[0] || '';
+  // 仅在可信合并提醒中隔离引用追问/原文行，保留结构化状态、非零退出码与非引用失败正文
+  const isDigestReminder = Boolean(trustedMachine && isTrustedDigestReminder(m, textWithoutTransferReason));
+  const textForSignalScan = isDigestReminder
+    ? stripTrustedDigestQuotedContent(textWithoutTransferReason)
+    : textWithoutTransferReason;
+  const headlineFirstLine = textForSignalScan.split(/\r?\n/)[0] || '';
   const hasExplicitOkOutcome = Boolean(metaOutcome && SUCCESS_OUTCOMES.has(metaOutcome) && !FAILURE_OUTCOMES.has(metaOutcome));
   const hasOkHeadline = HEADLINE_OK_RE.test(headlineFirstLine);
+  const headlineExitSource = hasOkHeadline ? headlineFirstLine.replace(NO_APP_ROUTE_PAREN_RE, ' ') : headlineFirstLine;
   const textExitSource = (metaExitCode === 0 || hasExplicitOkOutcome)
     ? ''
-    : (hasOkHeadline ? headlineFirstLine : textWithoutTransferReason);
+    : (hasOkHeadline ? headlineExitSource : textForSignalScan);
   const textExitMatch = textExitSource ? NONZERO_EXIT_RE.exec(textExitSource) : null;
   const exitCode = (metaExitCode !== null && metaExitCode !== 0)
     ? metaExitCode
@@ -329,6 +374,7 @@ function classifyMessage(m, ctx = {}) {
   // 2. 失败/未完成/退出码非零/失联/确认待接手（严格要求可信机器发件人）
   // 主标题明确为「跑完 —— ok」或结构化 outcome=ok/exitCode=0 且无非零退出码时绝不误判失败
   const isExplicitOkHeadline = Boolean((hasOkHeadline || hasExplicitOkOutcome) && (exitCode === null || exitCode === 0));
+  const textForFailureScan = scrubLocalizedNonFailurePhrases(textForSignalScan);
   let failureKind = null;
   if (trustedMachine) {
     if (metaOutcome && FAILURE_OUTCOMES.has(metaOutcome)) {
@@ -337,7 +383,7 @@ function classifyMessage(m, ctx = {}) {
       failureKind = exitCode === 8 ? 'partial' : exitCode === 7 ? 'lost' : 'failed';
     } else if (!isExplicitOkHeadline) {
       for (const pat of FAILURE_TEXT_PATTERNS) {
-        if (pat.re.test(textWithoutTransferReason)) {
+        if (pat.re.test(textForFailureScan)) {
           failureKind = pat.kind;
           break;
         }
@@ -408,12 +454,37 @@ function isTrustedFailureNotice(m, ctx = {}) {
   return classifyMessage(m, ctx).isFailure;
 }
 
+function resolveHomeDir(opts = {}) {
+  const env = opts.env || process.env;
+  if (opts.homeDir && String(opts.homeDir).trim()) return path.resolve(String(opts.homeDir).trim());
+  if (env && env.HOME && String(env.HOME).trim()) return path.resolve(String(env.HOME).trim());
+  return path.resolve(os.homedir());
+}
+
 function resolveInboxDir(opts = {}) {
   const env = opts.env || process.env;
   if (opts.inboxDir) return opts.inboxDir;
   if (opts.ledgerPath) return path.dirname(opts.ledgerPath);
   if (env.INBOX_DIR) return env.INBOX_DIR;
-  return path.join(os.homedir(), '.status-board', 'inbox');
+  return path.join(resolveHomeDir(opts), '.status-board', 'inbox');
+}
+
+function resolveRunsRoot(opts = {}) {
+  const env = opts.env || process.env;
+  if (opts.runsRoot && String(opts.runsRoot).trim()) return path.resolve(String(opts.runsRoot).trim());
+  if (env && env.CODEX_RUNS_ROOT && String(env.CODEX_RUNS_ROOT).trim()) {
+    return path.resolve(String(env.CODEX_RUNS_ROOT).trim());
+  }
+  const homeDir = resolveHomeDir(opts);
+  const explicitCustomHome = Boolean(opts.homeDir || (opts.env && opts.env.HOME));
+  const customInbox = opts.inboxDir || (env && env.INBOX_DIR) || (opts.ledgerPath ? path.dirname(opts.ledgerPath) : '');
+  if (!explicitCustomHome && customInbox) {
+    const absInbox = path.resolve(String(customInbox));
+    if (absInbox !== homeDir && !absInbox.startsWith(homeDir + path.sep)) {
+      return path.join(path.dirname(absInbox), 'codex-runs');
+    }
+  }
+  return path.join(homeDir, '.status-board', 'codex-runs');
 }
 
 function resolveLedgerPath(opts = {}) {
@@ -421,6 +492,358 @@ function resolveLedgerPath(opts = {}) {
   if (opts.ledgerPath) return opts.ledgerPath;
   if (env.INBOX_FAIL_LEDGER_PATH) return env.INBOX_FAIL_LEDGER_PATH;
   return path.join(resolveInboxDir(opts), '.fail-notice-ledger.json');
+}
+
+function safeLstat(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (_) {
+    return null;
+  }
+}
+
+function safeRealpath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch (_) {
+    return '';
+  }
+}
+
+function isValidRunName(name) {
+  const s = String(name || '');
+  return Boolean(s && SAFE_RUN_NAME_RE.test(s) && s !== '.' && s !== '..' && !s.includes('..'));
+}
+
+/**
+ * 纯内存提取消息中指向「当前授权 runsRoot」的规范运行目录引用（零任意路径 stat/read）。
+ */
+function extractAuthorizedRunRefs(mOrText, opts = {}) {
+  const runsRoot = resolveRunsRoot(opts).replace(/\/+$/, '');
+  const homeDir = resolveHomeDir(opts).replace(/\/+$/, '');
+  const prefixes = new Set([runsRoot]);
+
+  if (runsRoot === path.join(homeDir, '.status-board', 'codex-runs')) {
+    prefixes.add('~/.status-board/codex-runs');
+    prefixes.add('$HOME/.status-board/codex-runs');
+    prefixes.add('${HOME}/.status-board/codex-runs');
+  }
+
+  const rootStat = safeLstat(runsRoot);
+  if (rootStat && !rootStat.isSymbolicLink() && rootStat.isDirectory()) {
+    const realRoot = safeRealpath(runsRoot).replace(/\/+$/, '');
+    if (realRoot) prefixes.add(realRoot);
+  }
+
+  const chunks = [];
+  if (typeof mOrText === 'string') {
+    chunks.push(mOrText);
+  } else if (mOrText && typeof mOrText === 'object') {
+    for (const f of ['runDir', 'runPath', 'text']) {
+      if (typeof mOrText[f] === 'string' && mOrText[f]) chunks.push(mOrText[f]);
+    }
+  }
+  if (!chunks.length) return [];
+
+  const combined = chunks.join('\n');
+  const seen = new Set();
+  const out = [];
+  for (const prefix of prefixes) {
+    if (!prefix || !combined.includes(prefix)) continue;
+    const re = new RegExp(
+      `${escapeRegExp(prefix)}\\/([A-Za-z0-9][A-Za-z0-9._-]{1,127})(?:\\/rounds\\/([1-9]\\d{0,5}))?(?:\\/meta\\.json)?(?=$|[\\s()（）\\[\\]【】<>'"\`,;；:：!?！？])`,
+      'g'
+    );
+    let hit;
+    while ((hit = re.exec(combined)) !== null) {
+      const runName = hit[1];
+      const round = hit[2] ? Number(hit[2]) : 1;
+      if (!isValidRunName(runName) || !Number.isInteger(round) || round < 1) continue;
+      const dedupeKey = `${runName}#${round}`;
+      if (!seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        out.push({ runName, round });
+      }
+    }
+  }
+  return out;
+}
+
+function parseAcceptTimestampMs(rawAt) {
+  if (typeof rawAt !== 'string') return NaN;
+  const s = rawAt.trim();
+  if (!s) return NaN;
+  const localMatch = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/.exec(s);
+  if (localMatch) {
+    const yr = Number(localMatch[1]);
+    const mo = Number(localMatch[2]);
+    const dy = Number(localMatch[3]);
+    const hr = Number(localMatch[4]);
+    const mi = Number(localMatch[5]);
+    const sc = Number(localMatch[6]);
+    const ms = localMatch[7] ? Number(localMatch[7].padEnd(3, '0')) : 0;
+    const dt = new Date(yr, mo - 1, dy, hr, mi, sc, ms);
+    if (
+      dt.getFullYear() !== yr ||
+      dt.getMonth() !== mo - 1 ||
+      dt.getDate() !== dy ||
+      dt.getHours() !== hr ||
+      dt.getMinutes() !== mi ||
+      dt.getSeconds() !== sc
+    ) {
+      return NaN;
+    }
+    return dt.getTime();
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) ? parsed : NaN;
+  }
+  return NaN;
+}
+
+function readVerifiedMetaJson(metaPath, realRunsRoot) {
+  const st = safeLstat(metaPath);
+  if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+  const realMeta = safeRealpath(metaPath);
+  if (!realMeta || !realMeta.startsWith(realRunsRoot + path.sep)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(realMeta, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+function doesRunMatchTaskKey(taskKey, runName, meta) {
+  const tk = String(taskKey || '').trim().toLowerCase();
+  if (!tk) return true;
+  const rn = String(runName || '').trim().toLowerCase();
+  if (tk === rn) return true;
+  const rnExtracted = extractTaskKey({ text: runName });
+  if (rnExtracted && tk === rnExtracted) return true;
+  if (tk.length >= 6 && rn.includes(tk)) return true;
+  for (const field of ['demand_id', 'app_tag', 'thread_id', 'task_id', 'job_id']) {
+    const v = String(meta?.[field] || '').trim().toLowerCase();
+    if (v && (tk === v || tk === `#${v}`)) return true;
+  }
+  if (meta?.slug) {
+    const slugTk = extractTaskKey({ text: String(meta.slug) });
+    if (slugTk && tk === slugTk) return true;
+  }
+  return false;
+}
+
+/**
+ * 核验指定任务的真实 codex-runs meta.json 验收销项凭证（可复用只读入口）：
+ * - 严格限制在当前授权 runsRoot 内，拒绝任意路径、.. 穿越与任何层级软链；
+ * - 严禁 readdir/opendir 扫全盘；
+ * - 同一任务 + 同一轮次 + 同一规范线名 + meta.accept.verdict ∈ {合格, 作废} + accept.at 严格晚于原故障方可销项；
+ * - delivery.json / meta.delivery 绝不算销项；后续轮次有未验收失败或在跑记录绝不销项。
+ */
+function resolveRunAcceptClosure({
+  line,
+  taskKey = '',
+  runName = '',
+  round = 1,
+  runRefs = null,
+  text = '',
+  message = null,
+  failureAt = 0,
+  env = process.env,
+  homeDir,
+  inboxDir,
+  ledgerPath,
+  runsRoot,
+} = {}) {
+  const canonLine = canonicalLine(line);
+  if (!canonLine) return { closed: false, reason: 'missing-line' };
+
+  const ioOpts = { env, homeDir, inboxDir, ledgerPath, runsRoot };
+  const candidates = [];
+  const seen = new Set();
+  const pushRef = (rn, rd) => {
+    const n = Number(rd || 1);
+    if (!isValidRunName(rn) || !Number.isInteger(n) || n < 1) return;
+    const k = `${rn}#${n}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      candidates.push({ runName: rn, round: n });
+    }
+  };
+
+  if (runName) pushRef(runName, round);
+  if (Array.isArray(runRefs)) {
+    for (const ref of runRefs) if (ref) pushRef(ref.runName, ref.round);
+  }
+  if (!candidates.length && (message || text)) {
+    for (const ref of extractAuthorizedRunRefs(message || text, ioOpts)) {
+      pushRef(ref.runName, ref.round);
+    }
+  }
+  if (!candidates.length) {
+    return { closed: false, reason: 'no-authorized-run-ref' };
+  }
+
+  const effectiveRunsRoot = resolveRunsRoot(ioOpts);
+  const rootStat = safeLstat(effectiveRunsRoot);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return { closed: false, reason: 'runs-root-unavailable' };
+  }
+  const realRunsRoot = safeRealpath(effectiveRunsRoot);
+  if (!realRunsRoot) {
+    return { closed: false, reason: 'runs-root-realpath-failed' };
+  }
+
+  // 每个 runName 仅保留最高轮次，严禁同一任务在高轮次缺 meta/未验收时回退到低轮次旧合格
+  const maxRoundByRun = new Map();
+  for (const ref of candidates) {
+    const prev = maxRoundByRun.get(ref.runName) || 0;
+    if (ref.round > prev) maxRoundByRun.set(ref.runName, ref.round);
+  }
+  const orderedRefs = candidates
+    .filter((ref) => ref.round === maxRoundByRun.get(ref.runName))
+    .sort((a, b) => b.round - a.round);
+  let lastReason = 'no-matching-accept';
+
+  for (const ref of orderedRefs) {
+    const topRunDir = path.join(effectiveRunsRoot, ref.runName);
+    const topStat = safeLstat(topRunDir);
+    if (!topStat) {
+      lastReason = 'run-dir-not-found';
+      continue;
+    }
+    if (topStat.isSymbolicLink() || !topStat.isDirectory()) {
+      lastReason = 'run-dir-symlink-or-invalid';
+      continue;
+    }
+
+    let targetDir = topRunDir;
+    if (ref.round > 1) {
+      const roundsDir = path.join(topRunDir, 'rounds');
+      const roundsStat = safeLstat(roundsDir);
+      if (!roundsStat || roundsStat.isSymbolicLink() || !roundsStat.isDirectory()) {
+        lastReason = 'rounds-dir-missing-or-invalid';
+        continue;
+      }
+      targetDir = path.join(roundsDir, String(ref.round));
+      const targetStat = safeLstat(targetDir);
+      if (!targetStat || targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+        lastReason = 'round-dir-missing-or-invalid';
+        continue;
+      }
+    }
+
+    const meta = readVerifiedMetaJson(path.join(targetDir, 'meta.json'), realRunsRoot);
+    if (!meta) {
+      lastReason = 'meta-missing-or-invalid';
+      continue;
+    }
+    const hasMetaRound = meta.round !== undefined && meta.round !== null && String(meta.round).trim() !== '';
+    if ((ref.round > 1 && !hasMetaRound) || (hasMetaRound && Number(meta.round) !== ref.round)) {
+      lastReason = 'meta-round-mismatch';
+      continue;
+    }
+    if (!doesRunMatchTaskKey(taskKey, ref.runName, meta)) {
+      lastReason = 'task-key-mismatch';
+      continue;
+    }
+    const metaLine = canonicalLine(meta.line || '');
+    if (!metaLine || metaLine !== canonLine) {
+      return { closed: false, reason: 'line-mismatch' };
+    }
+
+    const accept = meta.accept;
+    if (!accept || typeof accept !== 'object' || Array.isArray(accept)) {
+      return { closed: false, reason: 'pending-accept' };
+    }
+    const verdict = String(accept.verdict || '').trim();
+    if (!ACCEPT_CLOSURE_VERDICTS.has(verdict)) {
+      return { closed: false, reason: `unaccepted-verdict:${verdict || 'empty'}` };
+    }
+    const acceptedAtMs = parseAcceptTimestampMs(accept.at);
+    if (!Number.isFinite(acceptedAtMs) || acceptedAtMs <= 0) {
+      return { closed: false, reason: 'invalid-accept-timestamp' };
+    }
+    const metaFinishedMs = (Number.isFinite(Number(meta.finished_epoch)) && Number(meta.finished_epoch) > 0)
+      ? Math.floor(Number(meta.finished_epoch) * 1000)
+      : 0;
+    const baselineFailureMs = Math.max(Number(failureAt || 0), metaFinishedMs);
+    if (baselineFailureMs <= 0 || !(acceptedAtMs > baselineFailureMs)) {
+      return { closed: false, reason: 'stale-accept-timestamp' };
+    }
+
+    let latestAcceptedAtMs = acceptedAtMs;
+    let latestAcceptedRound = ref.round;
+    const roundsSubdir = path.join(topRunDir, 'rounds');
+    const roundsSubStat = safeLstat(roundsSubdir);
+    if (roundsSubStat) {
+      if (roundsSubStat.isSymbolicLink() || !roundsSubStat.isDirectory()) {
+        return { closed: false, reason: 'rounds-dir-invalid' };
+      }
+      for (let r = ref.round + 1, gaps = 0; r <= ref.round + 32 && gaps < 3; r += 1) {
+        const rDir = path.join(roundsSubdir, String(r));
+        const rStat = safeLstat(rDir);
+        if (!rStat) {
+          gaps += 1;
+          continue;
+        }
+        gaps = 0;
+        if (rStat.isSymbolicLink() || !rStat.isDirectory()) {
+          return { closed: false, reason: `subsequent-round-${r}-invalid` };
+        }
+        const rMeta = readVerifiedMetaJson(path.join(rDir, 'meta.json'), realRunsRoot);
+        if (!rMeta) {
+          return { closed: false, reason: `subsequent-round-${r}-missing-meta` };
+        }
+        if (rMeta.round !== undefined && rMeta.round !== null && String(rMeta.round).trim() !== '' && Number(rMeta.round) !== r) {
+          return { closed: false, reason: `subsequent-round-${r}-mismatch` };
+        }
+        const rOutcome = String(rMeta.outcome || '').trim().toLowerCase();
+        const rStatus = String(rMeta.status || '').trim().toLowerCase();
+        const rRawExit = rMeta.app_exit_code ?? rMeta.exit_code ?? rMeta.rc;
+        const rHasNonZeroExit = rRawExit !== undefined && rRawExit !== null && String(rRawExit).trim() !== '' && Number(rRawExit) !== 0;
+        const rIsCleanSuccess = !rHasNonZeroExit
+          && !FAILURE_OUTCOMES.has(rOutcome)
+          && !FAILURE_OUTCOMES.has(rStatus)
+          && (SUCCESS_OUTCOMES.has(rOutcome) || SUCCESS_OUTCOMES.has(rStatus));
+        if (!rIsCleanSuccess) {
+          const rLine = canonicalLine(rMeta.line || '');
+          const rAcc = rMeta.accept;
+          const rVerdict = (rAcc && typeof rAcc === 'object' && !Array.isArray(rAcc)) ? String(rAcc.verdict || '').trim() : '';
+          const rAccAtMs = (rAcc && typeof rAcc === 'object') ? parseAcceptTimestampMs(rAcc.at) : NaN;
+          const rFinMs = (Number.isFinite(Number(rMeta.finished_epoch)) && Number(rMeta.finished_epoch) > 0)
+            ? Math.floor(Number(rMeta.finished_epoch) * 1000)
+            : 0;
+          const rBaseFailMs = Math.max(baselineFailureMs, rFinMs);
+          if (
+            rLine !== canonLine ||
+            !ACCEPT_CLOSURE_VERDICTS.has(rVerdict) ||
+            !Number.isFinite(rAccAtMs) ||
+            !(rAccAtMs > rBaseFailMs)
+          ) {
+            return { closed: false, reason: `subsequent-round-${r}-unaccepted-failure` };
+          }
+          latestAcceptedAtMs = Math.max(latestAcceptedAtMs, rAccAtMs);
+          latestAcceptedRound = r;
+        }
+      }
+    }
+
+    return {
+      closed: true,
+      runName: ref.runName,
+      round: latestAcceptedRound,
+      verdict,
+      acceptedAtMs: latestAcceptedAtMs,
+      acceptedAt: String(accept.at).trim(),
+      why: String(accept.why || '').trim(),
+      evidence: `meta-accept:${ref.runName}#r${latestAcceptedRound}:${verdict}@${String(accept.at).trim()}`,
+    };
+  }
+
+  return { closed: false, reason: lastReason };
 }
 
 function writeAtomic(file, content) {
@@ -467,7 +890,7 @@ function ledgerKey(line, taskKey) {
 /**
  * 将信箱中的消息同步进未决失败台账：
  * - 同线同 taskKey 重投自动去重（deliveryCount 累加，保持单条台账）；
- * - 收到更新的接手有据/成功回执后自动将旧失败标 resolved 并抑制；
+ * - 收到更新的接手有据/成功回执，或核验到同一轮同一线真实 meta.json accept(合格/作废) 晚于原故障后自动标 resolved 并抑制；
  * - 忽略非本线/错会话/伪造正文消息。
  */
 function syncBoxWithLedger({
@@ -476,12 +899,15 @@ function syncBoxWithLedger({
   box = [],
   now = Date.now(),
   env = process.env,
+  homeDir,
   inboxDir,
   ledgerPath,
+  runsRoot,
   persist = true,
 } = {}) {
   const canonLine = canonicalLine(line);
-  const ledger = loadLedger({ env, inboxDir, ledgerPath });
+  const ioOpts = { env, homeDir, inboxDir, ledgerPath, runsRoot };
+  const ledger = loadLedger(ioOpts);
   if (!canonLine) {
     return { unresolved: [], suppressedMsgIds: new Set(), failureMetaByMsgId: new Map(), ledger };
   }
@@ -493,6 +919,22 @@ function syncBoxWithLedger({
 
   const failureMetaByMsgId = new Map();
   const suppressedMsgIds = new Set();
+  const runRefsByKey = new Map();
+  const recordMsgRunRefs = (key, m) => {
+    const refs = extractAuthorizedRunRefs(m, ioOpts);
+    if (!refs.length) return refs;
+    let bucket = runRefsByKey.get(key);
+    if (!bucket) {
+      bucket = [];
+      runRefsByKey.set(key, bucket);
+    }
+    for (const ref of refs) {
+      if (!bucket.some((x) => x.runName === ref.runName && x.round === ref.round)) {
+        bucket.push(ref);
+      }
+    }
+    return refs;
+  };
 
   for (const m of sorted) {
     const c = classifyMessage(m, { line: canonLine, sessionId });
@@ -504,9 +946,11 @@ function syncBoxWithLedger({
 
     if (c.isFailure) {
       failureMetaByMsgId.set(m.id, c);
+      const msgRefs = recordMsgRunRefs(key, m);
+      const topRef = msgRefs.length ? [...msgRefs].sort((a, b) => b.round - a.round)[0] : null;
       const existing = ledger.entries[key];
       if (existing && existing.state === 'resolved' && Number(existing.resolvedAt || 0) >= msgAt) {
-        // 已被更新的接手/成功回执覆盖的陈旧失败 ⇒ 抑制
+        // 已被更新的接手/成功回执或真实 accept 覆盖的陈旧失败 ⇒ 抑制
         if (m.id) suppressedMsgIds.add(m.id);
         continue;
       }
@@ -521,6 +965,7 @@ function syncBoxWithLedger({
           trackedSessionId: String(sessionId || m.toSessionId || m.targetSid || ''),
           targetSessionId: String(m.toSessionId || m.targetSid || ''),
           taskKey: c.taskKey,
+          ...(topRef ? { runName: topRef.runName, runRound: topRef.round } : {}),
           state: 'unresolved',
           failureKind: c.failureKind,
           statusLabel: c.statusLabel,
@@ -543,6 +988,11 @@ function syncBoxWithLedger({
         // 重投去重：仅当发现未见过的新未读 msgId 时递增 deliveryCount
         const seenIds = Array.isArray(existing.sourceMsgIds) ? existing.sourceMsgIds : [];
         const isNewDelivery = Boolean(isUnreadMsg && m.id && !seenIds.includes(m.id));
+        if (topRef && (!existing.runName || (existing.runName === topRef.runName && topRef.round > Number(existing.runRound || 0)))) {
+          existing.runName = topRef.runName;
+          existing.runRound = topRef.round;
+          dirty = true;
+        }
         if (isNewDelivery) {
           seenIds.push(m.id);
           existing.origin = 'live-unread';
@@ -551,6 +1001,10 @@ function syncBoxWithLedger({
           existing.deliveryCount = seenIds.length;
           existing.latestMsgId = m.id;
           existing.lastFailureAt = Math.max(Number(existing.lastFailureAt || 0), msgAt);
+          if (topRef) {
+            existing.runName = topRef.runName;
+            existing.runRound = Math.max(Number(existing.runRound || 0), topRef.round);
+          }
           existing.failureKind = c.failureKind;
           existing.statusLabel = c.statusLabel;
           existing.exitCode = c.exitCode;
@@ -593,15 +1047,13 @@ function syncBoxWithLedger({
     }
   }
 
-  // 自动消除旧版全历史扫描留下的台账污染，并清理来源消息已全部撤回的未决项：
-  // 1) 凡来源消息在 box 中均已撤回（withdrawnAt）的 unresolved 条目，立即转 resolved 不再泄漏；
-  // 2) 凡缺少 origin='live-unread' 标记的遗留 unresolved 条目（如 11 月以来已读历史回执被误建账），
-  //    若其关联消息在 box 中均无新未读，则降级为 historical-baseline（不删信、不改原件 readAt）。
+  // 自动消除旧版全历史扫描留下的台账污染、清理来源已撤回或已修正误判的条目，并执行真实 meta.json accept 验收销项：
   const withdrawnIdSet = new Set(
     (Array.isArray(box) ? box : [])
       .filter((m) => m && typeof m === 'object' && m.withdrawnAt && m.id)
       .map((m) => m.id)
   );
+  const boxMsgById = new Map(sorted.filter((m) => m.id).map((m) => [m.id, m]));
   const unreadIdSet = new Set(sorted.filter((m) => !m.readAt && !m.deliveredAt && m.id).map((m) => m.id));
   for (const entry of Object.values(ledger.entries)) {
     if (!entry || entry.state !== 'unresolved') continue;
@@ -617,6 +1069,48 @@ function syncBoxWithLedger({
       dirty = true;
       continue;
     }
+    if (
+      trackedIds.length > 0 &&
+      trackedIds.every((id) => withdrawnIdSet.has(id) || (boxMsgById.has(id) && !failureMetaByMsgId.has(id)))
+    ) {
+      entry.state = 'resolved';
+      entry.resolvedAt = now;
+      entry.resolvedBy = 'classifier-reconcile';
+      entry.resolutionEvidence = 'reclassified-non-failure';
+      entry.lastUpdatedAt = now;
+      dirty = true;
+      continue;
+    }
+
+    // 验收销项：核对同一轮同一线真实 codex-runs meta.json accept(合格/作废) 且晚于原故障
+    const candidateRefs = [...(runRefsByKey.get(entry.key) || [])];
+    if (entry.runName) {
+      candidateRefs.push({ runName: entry.runName, round: Number(entry.runRound || 1) });
+    }
+    if (!candidateRefs.length && entry.summary) {
+      candidateRefs.push(...extractAuthorizedRunRefs(entry.summary, ioOpts));
+    }
+    if (candidateRefs.length > 0) {
+      const closure = resolveRunAcceptClosure({
+        line: canonLine,
+        taskKey: entry.taskKey,
+        runRefs: candidateRefs,
+        failureAt: Number(entry.lastFailureAt || entry.firstSeenAt || 0),
+        ...ioOpts,
+      });
+      if (closure.closed) {
+        entry.runName = closure.runName;
+        entry.runRound = closure.round;
+        entry.state = 'resolved';
+        entry.resolvedAt = closure.acceptedAtMs;
+        entry.resolvedBy = 'agent-run-accept';
+        entry.resolutionEvidence = closure.evidence;
+        entry.lastUpdatedAt = now;
+        dirty = true;
+        continue;
+      }
+    }
+
     if (entry.origin === 'live-unread') continue;
     const hasLiveUnread = srcIds.some((id) => unreadIdSet.has(id)) || (entry.latestMsgId && unreadIdSet.has(entry.latestMsgId));
     if (!hasLiveUnread) {
@@ -644,7 +1138,7 @@ function syncBoxWithLedger({
   }
 
   if (dirty && persist) {
-    saveLedger(ledger, { env, inboxDir, ledgerPath });
+    saveLedger(ledger, ioOpts);
   }
 
   const unresolved = Object.values(ledger.entries)
@@ -806,6 +1300,8 @@ module.exports = {
   isAuthorizedUrgent,
   extractTaskKey,
   extractTakeoverOwner,
+  extractAuthorizedRunRefs,
+  resolveRunAcceptClosure,
   classifyMessage,
   isTrustedFailureNotice,
   resolveLedgerPath,

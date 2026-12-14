@@ -41,7 +41,7 @@ function nowMs() {
   return Number.isFinite(fixed) && fixed > 0 ? fixed : Date.now();
 }
 function paneMessageDigest(text) {
-  const normalized = String(text || '').replace(/\d+\s*分钟没被面板拉取/g, '<N> 分钟没被面板拉取');
+  const normalized = String(text || '').replace(/\d+\s*分钟没被[^，,。；;()\s]*拉取/g, '<N> 分钟没被拉取');
   return crypto.createHash('sha1').update(normalized).digest('hex');
 }
 function shouldInjectPaneMsg(sid, board, msg) {
@@ -80,6 +80,29 @@ function log(line) { try { fs.appendFileSync(LOG, new Date().toISOString() + ' '
 //   写到 ~/.claude/boards-web/_said/<板名>.json({"t":"YYYY-MM-DDTHH:MM"} 本地时间,和板上每行记的时间同一种写法),kit.js paintFirstScreen 来取。
 //   只认他亲手发的:别的线发来的消息、后台任务的完成通知都以 `<` 开头的包装到达,不算;读不到 prompt ⇒ 不记(宁可漏记不可错记)。
 const SAID_DIR = path.join(os.homedir(), '.claude', 'boards-web', '_said');
+const MACHINE_HEADS_FILE = path.join(__dirname, 'machine-prompt-heads.json');
+function loadMachinePrefixes() {
+  const fallback = [
+    /^\[SYSTEM NOTIFICATION/i,
+    /^\[Request interrupted/i,
+    /^Another Claude session sent a message/i,
+    /^Background \(from the session that started this one\)/i,
+    /^The [\w-]+ plugin sent a message/i,
+    /^📬\s*\[中途安全边界\]/,
+  ];
+  try {
+    const raw = JSON.parse(fs.readFileSync(MACHINE_HEADS_FILE, 'utf8'));
+    if (raw && Array.isArray(raw.prefixes)) {
+      const compiled = [];
+      for (const pat of raw.prefixes) {
+        try { compiled.push(new RegExp('^' + pat)); } catch (_) {}
+      }
+      if (compiled.length) return compiled;
+    }
+  } catch (_) {}
+  return fallback;
+}
+const MACHINE_PREFIXES = loadMachinePrefixes();
 function promptKind(input) {
   const p = typeof input.prompt === 'string' ? input.prompt.trim() : null;
   if (p === null) return 'none';
@@ -87,7 +110,29 @@ function promptKind(input) {
   // 1013 晚实撞:会话内定时提醒(CronCreate)到点也走 UserPromptSubmit,而且是裸文本 —— 本线 21:03 那条被记成了他发话。
   //   钩子输入里有没有能分出它的字段还没查到(下面日志多记一栏 keys= 就是为了查);先按约定认:以「【」开头的不算他亲手发的。
   if (p[0] === '【') return 'bracket';
-  return p[0] === '<' ? 'wrapped' : (p[0] === '/' ? 'command' : 'human');
+  if (p[0] === '<') return 'wrapped';
+  if (MACHINE_PREFIXES.some((re) => re.test(p))) return 'machine';
+  return p[0] === '/' ? 'command' : 'human';
+}
+function isNonUserPrompt(kind) {
+  return kind === 'wrapped' || kind === 'bracket' || kind === 'machine' || kind === 'empty';
+}
+function isSubagentContext(input) {
+  const envFlag = String(process.env.CODEX_SUBAGENT || '').trim().toLowerCase();
+  if (envFlag && envFlag !== '0' && envFlag !== 'false') return true;
+  if (!input || typeof input !== 'object') return false;
+  return Boolean(
+    input.is_subagent === true
+    || input.subagent === true
+    || input.parent_thread_id
+    || input.parent_session_id
+    || input.agent_role === 'subagent'
+    || input.role === 'subagent'
+  );
+}
+function isSublineTitle(title) {
+  const t = String(title || '').trim();
+  return /^(子线|单开)(?:$|[\s·・\-_:：])/.test(t);
 }
 function noteSaid(board) {
   const d = new Date(), z = (n) => String(n).padStart(2, '0');
@@ -103,33 +148,49 @@ function paneMark(sid) {
   // 依据: 10 位与 board.py PANE_MARK_LEN、boards-server.py PANE_MARK_LEN 同长
   try { return crypto.createHash('sha1').update(String(sid), 'utf8').digest('hex').slice(0, 10); } catch (_) { return ''; }
 }
-// 1110 面板归属 · 新判法(这一周只记):open = 本会话的面板此刻在拉这块板 · other(X) = 在拉别的板 · none = 核不到 / 过期 · nomark = 没有标记
-function checkNew(board, mark) {
-  if (!mark) return 'nomark';
+// 1110 面板归属 · 新判法:open = 本会话的面板此刻在拉这块板 · other(X) = 在拉别的板 · none = 核不到 / 过期 · nomark = 没有标记
+function checkNewDetail(board, mark) {
+  if (!mark) return { status: 'nomark', staleAgeSec: null };
   let rec = null;
   try {
     const panes = JSON.parse(fs.readFileSync(PANE, 'utf8'));
     if (!panes || typeof panes !== 'object' || Array.isArray(panes)) throw new Error('面板记录不是对象');
     rec = panes[mark];
   } catch (err) {
-    return { error: err };
+    return { status: 'error', error: err, staleAgeSec: null };
   }
   if (rec !== undefined && (!rec || !rec.board || !Number.isFinite(Number(rec.t)))) {
-    return { error: new Error('当前面板记录缺少板名或拉取时间') };
+    return { status: 'error', error: new Error('当前面板记录缺少板名或拉取时间'), staleAgeSec: null };
   }
-  if (!rec || typeof rec !== 'object' || !rec.board || !(Date.now() / 1000 - Number(rec.t) < STALE)) return 'none';
-  return rec.board === board ? 'open' : 'other(' + rec.board + ')';
+  if (!rec || typeof rec !== 'object' || !rec.board) return { status: 'none', staleAgeSec: null };
+  const ageSec = Date.now() / 1000 - Number(rec.t);
+  if (!(ageSec < STALE)) {
+    return { status: 'none', staleAgeSec: rec.board === board ? Math.round(ageSec) : null };
+  }
+  return { status: rec.board === board ? 'open' : 'other(' + rec.board + ')', staleAgeSec: null };
 }
-function check(board, mark, isCodex = false) {
+function checkNew(board, mark) {
+  const detail = checkNewDetail(board, mark);
+  return detail.error ? { error: detail.error } : detail.status;
+}
+function codexMessage(board, mark, staleAgeSec) {
+  const url = 'http://127.0.0.1:8777/' + encodeURIComponent(board) + '?s=' + mark;
+  const reason = staleAgeSec === null
+    ? '本线程右栏尚无该板拉取确证（旧窗口或其他线程访问同名板不算本线程已开）'
+    : '已 ' + Math.round(staleAgeSec / 60) + ' 分钟没被本线程右栏拉取';
+  return '⚠ 状态板右栏检查（Codex 主会话）：「' + board + '」' + reason + '。'
+    + '请主会话用 open_in_codex 在右栏打开对应 8777 地址：' + url + ' 。'
+    + '注意：仅当右栏是空白或新标签页时打开，不可抢占或覆盖用户正在看的其他页面；'
+    + '若右栏已打开该板（或正在查看其他页面）则直接忽略本提示。';
+}
+function check(board, mark) {
   let last = null;
   try { last = JSON.parse(fs.readFileSync(FETCH, 'utf8'))[board] || null; } catch (_) {}
   const age = last ? Math.round(Date.now() / 1000 - last) : null;
   if (age !== null && age < STALE) return null;
   const when = age === null ? '从来没被面板拉取过(服务器重启后也会这样)' : Math.round(age / 60) + ' 分钟没被面板拉取';
   const url = 'http://127.0.0.1:8777/' + encodeURIComponent(board) + (mark ? '?s=' + mark : '');
-  const action = isCodex
-    ? '**本轮第一件事**:用浏览器打开 ' + url + ' ,再做别的。'
-    : '**本轮第一件事**:mcp__Claude_Browser__navigate({ url: "' + url + '" }),再做别的。';
+  const action = '**本轮第一件事**:mcp__Claude_Browser__navigate({ url: "' + url + '" }),再做别的。';
   return '⚠ 状态板面板检查:「' + board + '」' + when + ' ⇒ 面板上多半没有这块板(休眠/重开对话会把 pane 整个丢掉,只有你能重开)。'
        + action
        + '(判据:板在面板里时每 ≤60 秒会自己回来拉一次;' + STALE + ' 秒没来 = 没人在看。)';
@@ -141,14 +202,21 @@ const WEB = path.join(os.homedir(), '.claude', 'boards-web');
 function boardByTitle(title) {
   // 1117 #a7c3:与 board.py _title_tail_cut 同一套 —— 先去掉标题末尾的「(等…)」和「·要你进来」(子线停下等人时按规矩改的名)。
   const tail = (x) => String(x || '').replace(/\s*[(\uff08]\s*等[^()\uff08\uff09]*[)\uff09]\s*$/, '').replace(/\s*[·・]\s*要你进来\s*$/, '');
-  const norm = (x) => tail(x).replace(/\s+v\d+(\.\d+)*.*$/i, '').replace(/[-\s]+/g, '').toLowerCase();
+  const dropVer = (x) => tail(x).replace(/(?:\s+|(?<=[^a-z0-9_-]))v\d+(?:\.\d+)*.*$/i, '');
+  const norm = (x) => dropVer(x).replace(/[-\s]+/g, '').toLowerCase();
   const want = norm(title); if (!want) return null;
-  // 第二档:一边少了项目前缀(标题「状态板 v1.7」↔ 板「示例项目-状态板」;标题「示例项目-IOS」↔ 板「ios」)。两档都只认唯一一块。
-  const strip = (x) => tail(x).replace(/\s+v\d+(\.\d+)*.*$/i, '').replace(/^[^-\s]+-/, '').replace(/[-\s]+/g, '').toLowerCase();
+  // 第二档:一边少了项目前缀(标题「状态板 v1.7」↔ 板「示例项目-状态板」;标题「运维v7.8」↔ 板「示例-运维」;标题「示例项目-IOS」↔ 板「ios」)。
+  const strip = (x) => dropVer(x).replace(/^[^-\s]+-/, '').replace(/[-\s]+/g, '').toLowerCase();
+  // 第三档:主线标题省略「-总控」后缀(标题「AI平台 v2.5」↔ 板「AI平台-总控」)。各档均只认唯一一块,多命中不猜。
+  const dropMaster = (x) => (/-总控$/.test(x) ? norm(x.replace(/-总控$/, '')) : '');
   let files = [];
   try { files = fs.readdirSync(WEB).filter((f) => f.endsWith('.html') && !f.startsWith('_') && f !== 'index.html' && !f.includes('-留档')); }
   catch (e) { log('boards-web unreadable: ' + (e && e.message)); return null; }
-  for (const eq of [(b) => norm(b) === want, (b) => strip(b) === want || norm(b) === strip(title)]) {
+  for (const eq of [
+    (b) => norm(b) === want,
+    (b) => strip(b) === want || norm(b) === strip(title),
+    (b) => dropMaster(b) === want,
+  ]) {
     const hits = files.filter((f) => eq(f.replace(/\.html$/, '')));
     if (hits.length === 1) return hits[0];
     if (hits.length > 1) return null;                                                     // 对上不止一块 ⇒ 不猜
@@ -182,9 +250,17 @@ function sessionTranscript(sid) {
 function main(input) {
   const argv = process.argv.slice(2);
   const bi = argv.indexOf('--board'), si = argv.indexOf('--session');
-  const sid = si >= 0 ? argv[si + 1] : (input.session_id || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || '');
-  const isCodex = Boolean(process.env.CODEX_THREAD_ID && !process.env.CLAUDE_CODE_SESSION_ID && !process.env.CLAUDE_CODE_HOST_SESSION_ID);
+  const sid = si >= 0 ? argv[si + 1] : (input.session_id || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID || '');
+  const isCodex = Boolean((process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID) && !process.env.CLAUDE_CODE_SESSION_ID && !process.env.CLAUDE_CODE_HOST_SESSION_ID);
   const tt = argv.indexOf('--title'), title = tt >= 0 ? argv[tt + 1] : (input.session_title || '');
+  if (isSubagentContext(input)) {
+    log(`sid=${String(sid).slice(0, 8)} board=skip title=${JSON.stringify(String(title).slice(0, 30))} verdict=silent(subagent) mode=${isCodex ? 'codex' : 'claude'}`);
+    return;
+  }
+  if (isSublineTitle(title)) {
+    log(`sid=${String(sid).slice(0, 8)} board=skip title=${JSON.stringify(String(title).slice(0, 30))} verdict=silent(subline-title) mode=${isCodex ? 'codex' : 'claude'}`);
+    return;
+  }
   let board = bi >= 0 ? argv[bi + 1] : '', via = 'own';
   if (bi < 0) {
     const transcriptPath = input.transcript_path || (si >= 0 ? sessionTranscript(sid) : '');
@@ -192,14 +268,18 @@ function main(input) {
     catch (err) { log('own-board: ' + err.message); }
   }
   if (!board && title) { board = boardByTitle(title); via = 'title'; }
-  if (!board) { log(`sid=${String(sid).slice(0, 8)} board=none title=${JSON.stringify(String(title).slice(0, 30))} verdict=silent(no-board)`); return; }
+  if (!board) { log(`sid=${String(sid).slice(0, 8)} board=none title=${JSON.stringify(String(title).slice(0, 30))} verdict=silent(no-board) mode=${isCodex ? 'codex' : 'claude'}`); return; }
   const kind = si >= 0 || bi >= 0 ? 'manual' : promptKind(input);
   if (kind === 'human') { try { noteSaid(board); } catch (e) { log('noteSaid threw: ' + (e && e.message)); } }
   // 10-20 晚扫描:别线消息 / 后台通知 / 定时提醒叫醒的轮(没人在看)也逼「第一件事 navigate」,CI 一轮触发两次 ⇒ 只在他亲手发话(或读不到 prompt)时提示
   const par = childParent(board);   // 1110 子线投影:子板投影在父板上 ⇒ 不逼送面板,只记一行
-  if (par) { log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} verdict=silent(child-of=${par}) prompt=${kind}`); return; }
-  const mark = paneMark(sid), oldMsg = check(board, mark, isCodex), pane = checkNew(board, mark);
-  const msg = kind === 'wrapped' || kind === 'bracket' ? null : oldMsg;
+  if (par) { log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} verdict=silent(child-of=${par}) prompt=${kind} mode=${isCodex ? 'codex' : 'claude'}`); return; }
+  const mark = paneMark(sid), oldMsg = check(board, mark), paneDetail = checkNewDetail(board, mark);
+  const pane = paneDetail.error ? { error: paneDetail.error } : paneDetail.status;
+  const candidateMsg = isCodex
+    ? (pane === 'none' && mark ? codexMessage(board, mark, paneDetail.staleAgeSec) : null)
+    : oldMsg;
+  const msg = isNonUserPrompt(kind) ? null : candidateMsg;
   // 手跑每次都输出即时诊断；同会话提醒只在钩子模式去重。
   const deduped = Boolean(kind !== 'manual' && msg && !shouldInjectPaneMsg(sid, board, msg));
   const shown = deduped ? null : msg;
@@ -208,13 +288,15 @@ function main(input) {
     nv = 'unconfirmed';
     const detail = `板 ${board}，面板标记 ${mark}，${pane.error.message}`;
     reportBoardIssue('board-pane-check', '无法确认当前面板', detail, { failed: false, dedupeKey: [board, sid, pane.error.code || pane.error.name] });
-    if (kind !== 'wrapped' && kind !== 'bracket') {
+    if (!isNonUserPrompt(kind)) {
       warning = `⚠ 无法确认当前面板是否打开「${board}」，板级拉取记录可能来自其他窗口。`;
     }
   }
   let age = null; try { const l = JSON.parse(fs.readFileSync(FETCH, 'utf8'))[board]; age = l ? Math.round(Date.now() / 1000 - l) : null; } catch (_) {}
-  const verdict = nv === 'unconfirmed' ? 'unconfirmed' : (shown ? 'RED(printed)' : (deduped ? 'silent(dedupe,<15min)' : 'green(silent)'));
-  log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} age=${age === null ? 'never' : age + 's'} verdict=${verdict} prompt=${kind} keys=${Object.keys(input).sort().join(',')} old=${oldMsg ? 'dead' : 'open'} new=${nv} mark=${mark || '-'}`);
+  const verdict = nv === 'unconfirmed'
+    ? 'unconfirmed'
+    : (shown ? 'RED(printed)' : (deduped ? 'silent(dedupe,<15min)' : (isCodex && typeof nv === 'string' && nv.startsWith('other(') ? 'silent(other-pane)' : 'green(silent)')));
+  log(`sid=${String(sid).slice(0, 8)} board=${board} via=${via} age=${age === null ? 'never' : age + 's'} verdict=${verdict} prompt=${kind} keys=${Object.keys(input).sort().join(',')} old=${oldMsg ? 'dead' : 'open'} new=${nv} mark=${mark || '-'} mode=${isCodex ? 'codex' : 'claude'}`);
   if (warning || shown) process.stdout.write([warning, shown].filter(Boolean).join('\n') + '\n');
 }
 if (process.stdin.isTTY || process.argv.includes('--board') || process.argv.includes('--session') || process.argv.includes('--title')) {

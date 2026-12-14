@@ -487,7 +487,7 @@ test('首屏进展:现状刚改的露在「最近的进展」,其余和做完的
   const stamp = ms => { const d = new Date(ms), p = n => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
   const md = ms => { const d = new Date(ms); return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-  const now = Date.now(), H = 36e5;
+  const now = new Date(2026, 11, 14, 14, 30, 0).getTime(), H = 36e5;
   const row = (ack, st, at, title, why) => `<div class="crow" data-status="${st}" data-ack="${ack}" data-eta="${md(now + 864e5)}" data-you="wait"
     data-fp0="${stamp(now - 5 * 864e5)}" data-upd="${stamp(at)}" data-txt-at="${stamp(at)}"><span class="mk"></span><span class="txt"><b>${title}</b><span class="why">${why}</span></span></div>`;
   const board = fresh => {
@@ -507,6 +507,18 @@ test('首屏进展:现状刚改的露在「最近的进展」,其余和做完的
     </main><script src="/kit.js"></script></html>`;
   };
   const page = await browser.newPage({ viewport: { width: 1280, height: 1400 } });
+  await page.addInitScript(fixed => {
+    const OrigDate = Date;
+    function FixedDate(...args) {
+      if (!(this instanceof FixedDate)) return new OrigDate(fixed).toString();
+      return args.length ? new OrigDate(...args) : new OrigDate(fixed);
+    }
+    FixedDate.prototype = OrigDate.prototype;
+    FixedDate.now = () => fixed;
+    FixedDate.parse = OrigDate.parse;
+    FixedDate.UTC = OrigDate.UTC;
+    window.Date = FixedDate;
+  }, now);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', async route => {
@@ -2823,8 +2835,8 @@ test('selfclose-vis-1213 首屏折叠排版下自收汇总行在要你的区可�
 test('dg1214 最近的进展:今天交代的先露、新旧混排、同一件合并、今天做完有结论、展开与跳转、空数据', { timeout: 90000 }, async t => {
   const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
   const { playwright, css, stamp, md, shell } = s;
-  const now = Date.now(), H = 36e5, D = 864e5, t0 = new Date(now).setHours(0, 0, 0, 0);
-  const ago = min => Math.max(now - min * 60e3, t0 + (300 - min) * 1000);   // 今天的、按分钟先后;凌晨跑也留在今天
+  const now = new Date(2026, 11, 14, 14, 30, 0).getTime(), H = 36e5, D = 864e5, t0 = new Date(now).setHours(0, 0, 0, 0);
+  const ago = min => Math.max(now - min * 60e3, t0 + (300 - min) * 1000);   // 固定测试时钟在 14:30，按分钟先后落在今天
   const row = (ack, { st = 'doing', created, upd = now - 30 * 60e3, eta = now, title, why = '', res = '', extra = '' }) =>
     `<div class="crow" id="row-${ack}" data-status="${st}" data-ack="${ack}" data-eta="${md(eta)}" data-created="${stamp(created)}" data-fp0="${stamp(created)}"
     data-upd="${stamp(upd)}" data-txt-at="${stamp(upd)}" ${extra}><span class="mk"></span><span class="txt"><b>${title}</b>`
@@ -2867,6 +2879,18 @@ test('dg1214 最近的进展:今天交代的先露、新旧混排、同一件合
   const errors = [];
   const open = async (w, h, body) => {
     const page = await browser.newPage({ viewport: { width: w, height: h } });
+    await page.addInitScript(fixed => {
+      const OrigDate = Date;
+      function FixedDate(...args) {
+        if (!(this instanceof FixedDate)) return new OrigDate(fixed).toString();
+        return args.length ? new OrigDate(...args) : new OrigDate(fixed);
+      }
+      FixedDate.prototype = OrigDate.prototype;
+      FixedDate.now = () => fixed;
+      FixedDate.parse = OrigDate.parse;
+      FixedDate.UTC = OrigDate.UTC;
+      window.Date = FixedDate;
+    }, now);
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', route => {
       const { pathname } = new URL(route.request().url());
@@ -2957,7 +2981,7 @@ test('dg1214 最近的进展:今天交代的先露、新旧混排、同一件合
 test('dg1214 #8af2 仅看回答不作今天做完:仅看/真完成/关联有在做/其余展开可追原记录', { timeout: 90000 }, async t => {
   const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
   const { playwright, css, stamp, md, shell } = s;
-  const now = Date.now(), t0 = new Date(now).setHours(0, 0, 0, 0);
+  const now = new Date(2026, 11, 14, 14, 30, 0).getTime(), t0 = new Date(now).setHours(0, 0, 0, 0);
   const ago = min => Math.max(now - min * 60e3, t0 + (300 - min) * 1000);
   const row = (ack, { st = 'doing', created, upd = ago(5), eta = now, title, why = '', res = '', extra = '' }) =>
     `<div class="crow" id="row-${ack}" data-status="${st}" data-ack="${ack}" data-eta="${md(eta)}" data-created="${stamp(created)}" data-fp0="${stamp(created)}"
@@ -2999,6 +3023,18 @@ test('dg1214 #8af2 仅看回答不作今天做完:仅看/真完成/关联有在�
   const body = shell('', rows, now);
   for (const [w, h] of [[1280, 800], [460, 900]]) {
     const page = await browser.newPage({ viewport: { width: w, height: h } });
+    await page.addInitScript(fixed => {
+      const OrigDate = Date;
+      function FixedDate(...args) {
+        if (!(this instanceof FixedDate)) return new OrigDate(fixed).toString();
+        return args.length ? new OrigDate(...args) : new OrigDate(fixed);
+      }
+      FixedDate.prototype = OrigDate.prototype;
+      FixedDate.now = () => fixed;
+      FixedDate.parse = OrigDate.parse;
+      FixedDate.UTC = OrigDate.UTC;
+      window.Date = FixedDate;
+    }, now);
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', route => {
       const { pathname } = new URL(route.request().url());
@@ -3617,7 +3653,7 @@ test('readable1214 后台条默认收起、等宽不变、上方刷新标不遮�
 test('readable1214 #cbea r1214-3ce6 迁移结论直显、自动刷新保输入焦点滚动与异常路径', { timeout: 90000 }, async t => {
   const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
   const { playwright, css, stamp, md, shell } = s;
-  const now = Date.now(), t0 = new Date(now).setHours(0, 0, 0, 0);
+  const now = new Date(2026, 11, 14, 14, 30, 0).getTime(), t0 = new Date(now).setHours(0, 0, 0, 0);
   const ago = min => Math.max(now - min * 60e3, t0 + (300 - min) * 1000);
   const row = (ack, { st = 'doing', created, upd = now - 5 * 60e3, eta = now, title, why = '', extra = '' }) =>
     `<div class="crow" id="row-${ack}" data-status="${st}" data-ack="${ack}" data-eta="${md(eta)}" data-created="${stamp(created)}" data-fp0="${stamp(created)}"
@@ -4201,6 +4237,224 @@ test('live-panel 1214 工作线目录入口：仅本机 8777 挂到页脚次要�
   }
 });
 
+test('search31 #c01a 历史回答全文检索：跨状态找回3万/示例业务迁移/并发、展开分段依据时间原问历史、防退化与隔离回归', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css } = s;
+
+  const concRecord = JSON.stringify({
+    v: 1,
+    ack: 'r1214-conc',
+    short_title: '网页端并发容量够不够',
+    question: '12-14 你问:网页端并发够不够,调研要不要放网页跑？',
+    state: 'seen',
+    seen: true,
+    has_card_basis: true,
+    conclusion: '十二路并发处理日常派单够用，长耗时调研继续放网页端跑',
+    done: '实测二十一件任务中位排队七秒，峰值队列可平滑削峰',
+    left: '补齐排队超时告警核验',
+    data_time: '2026-12-14 17:40 · 线上读回 21 件派单记录',
+    basis: [
+      { label: '回答', text: '十二路并发处理日常派单够用，长耗时调研继续放网页端跑。\n实测二十一件任务中位排队七秒。' },
+      { label: '理由', text: '独立上下文窗口不占主会话额度，队列上限十五件。' },
+      { label: '对比表', rows: [['通道', '并发上限', '中位排队'], ['网页端', '12路', '7秒']] }
+    ],
+    ts: '2026-12-14T18:05',
+    history: [
+      {
+        ts: '2026-12-14T17:45',
+        conclusion: '十二路并发处理日常派单够用，长耗时调研继续放网页端跑',
+        done: '实测二十一件任务中位排队七秒',
+        left: '补齐排队超时告警核验',
+        user_reply: { choice: '看过了', note: '先把监控加上', ts: '2026-12-14T18:05' }
+      }
+    ]
+  }).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  function buildBoardHtml(gen, extraNewRows) {
+    return `<!doctype html><meta charset="utf-8"><title>工程总控 状态板</title>
+<link rel="stylesheet" href="/kit.css">
+<div class="wrap">
+  <header class="head"><div class="eyebrow">第 v3.1 棒 · 来源:实测</div><h1>工程总控 状态板</h1><p class="sub" id="freshness" data-gen="${gen}">生成于 <b>2026-12-14 22:20</b> · <span id="age"></span></p></header>
+  <div class="zone"><h2>要你的</h2><span class="n">2 件</span>
+    <article class="card" data-ack="ask-dec1" data-since="2026-12-14T21:00">
+      <div class="body"><div class="top"><h2 class="q">切流窗口定在明早八点可以吗？</h2>
+        <div class="otext"><div class="otext-h">背景原文</div><div class="otext-b">第一段决策背景原文绝不折叠。<br>第二段保留完整可见高度与复制。</div></div>
+        <div class="checks"><div class="opts"><div class="opt pick"><b>照定</b></div><div class="opt"><b>改期</b></div></div></div>
+      </div></div>
+    </article>
+    <article class="card" data-ack="ask-3w01" data-asked="1" data-accept="1" data-done-state="partial" data-left="逐条核对历史差异后新会话签收 ${['/Us', 'ers/demo/.claude/scratch/secret'].join('')}" data-since="2026-12-14T21:10">
+      <div class="body">
+        <span class="done-state ds-partial">部分完成 · 还差：逐条核对历史差异</span>
+        <h2 class="q">部分完成 · 不按3万自动开交接，空间不足先保存检查点再自动压缩</h2>
+        <div><small>你问：这个3万阈值 [3万]+ 现在到底是不是合适的阈值？ &lt;img src=x onerror=window.__xss=1&gt;</small></div>
+        <small class="live-proof">线上读回 · 12-14 21:10 五次压缩样本 3.5万-6.8万 ~/.status-board/codex-runs/run1</small>
+        <div class="accept-ans"><div class="accept-got-h">回答</div><p class="accept-ans-p"><a class="accept-ans-v" href="#row-r1214-3w"><b>不按3万自动开交接，空间不足先保存检查点再自动压缩。</b></a>两线五次压缩后均在3.5万至6.8万之间，按3万切会频繁重开，产物已记 .gemini-task/t1/result.md。</p></div>
+        <div class="checks"><div class="opts"><div class="opt pick" data-val="通过"><b>看过了</b></div><div class="opt" data-val="不通过"><b>没答到点上</b></div></div></div>
+      </div>
+    </article>
+  </div>
+  <div class="zone"><h2>你交代的</h2><span class="n">6 件</span></div>
+  <article class="card"><div class="body"><div class="checks">
+    <div class="crow" data-status="doing" data-ack="r1214-3w" data-asked="1" data-origin="you" data-created="2026-12-14T17:39" data-upd="2026-12-14T21:10" data-eta="12-14" data-name="自动压缩3万阈值是否合适">
+      <span class="mk"></span><span class="txt"><b>这个3万阈值 [3万]+ 现在到底是不是合适的阈值？</b><span class="why">现状:已挂回答卡说明五次压缩实测。下一步:逐条核对历史差异。</span></span>
+    </div>
+    <div class="crow" data-status="done" data-ack="r1214-conc" data-asked="1" data-answer-seen="1" data-origin="you" data-created="2026-12-14T12:00" data-upd="2026-12-14T18:05" data-eta="12-14" data-name="网页端并发容量够不够" data-sum="看过了回答: 12 14 你问 网页端并发够不够" data-answer-record="${concRecord}">
+      <span class="mk"></span><span class="txt"><b>12-14 你问:网页端并发够不够,调研要不要放网页跑？</b><span class="res">你 12-14 18:05 看过了回答</span></span>
+    </div>
+    <div class="crow" data-status="done" data-ack="r1214-mig" data-asked="1" data-accept-at="2026-12-14T20:30" data-origin="you" data-created="2026-12-14T15:00" data-upd="2026-12-14T20:30" data-eta="12-14" data-name="四线与运维切换安排" data-live="12-14 20:25 六线演练对账单" data-sum="六线准备材料与压测全部达标">
+      <span class="mk"></span><span class="txt"><b>这几条业务线到底什么时候一起切过来？</b><span class="res">示例业务迁移六份准备材料与四十路压测已全部达标，定于明早统一接班。</span></span>
+    </div>
+    ${extraNewRows}
+  </div></div></article>
+  <div class="zone"><h2>排队中的活</h2></div>
+</div>
+<script src="/kit.js" data-board-kit="s31"></script>`;
+  }
+
+  const threeNewRows = [1, 2, 3].map(i => `
+    <div class="crow" data-status="doing" data-ack="r1214-new${i}" data-asked="1" data-origin="you" data-created="2026-12-14T22:1${i}" data-upd="2026-12-14T22:1${i}" data-eta="12-14" data-name="新增日常问答第${i}条">
+      <span class="mk"></span><span class="txt"><b>新增日常核对第${i}问进展如何？</b><span class="why">现状:第${i}项常规检查正常推进。下一步:明早复核。</span></span>
+    </div>`).join('\n');
+
+  let liveBoardBody = buildBoardHtml('1797258000', threeNewRows);
+  const archiveA = `<div class="wrap"><div class="crow" data-status="done" data-ack="r1201-arch" data-asked="1" data-answer-seen="1" data-name="早期留档灰度答复" data-sum="看过了回答: 早期留档"><span class="txt"><b>12-01 你问:留档冷数据能否检索？</b><span class="res">留档页冷数据同样支持全文关键词找回。</span></span></div></div>`;
+  const boardB = `<!doctype html><meta charset="utf-8"><title>独立B板 状态板</title><link rel="stylesheet" href="/kit.css"><div class="wrap"><header class="head"><h1>独立B板 状态板</h1><p class="sub" id="freshness" data-gen="1797258001">生成</p></header><div class="zone"><h2>要你的</h2><span class="n">0 件</span></div><div class="zone"><h2>你交代的</h2><span class="n">0 件</span></div><article class="card"><div class="body"><div class="checks"></div></div></article><div class="zone"><h2>排队中的活</h2></div></div><script src="/kit.js" data-board-kit="s31"></script>`;
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+  const pageErrors = [];
+  page.on('pageerror', e => pageErrors.push(String(e)));
+
+  let failArchive = false;
+  await page.route('**/*', r => {
+    const u = new URL(r.request().url());
+    if (u.pathname === '/kit.js') return r.fulfill({ contentType: 'application/javascript', body: kit });
+    if (u.pathname === '/kit.css') return r.fulfill({ contentType: 'text/css', body: css });
+    if (u.pathname === '/a.html') return r.fulfill({ contentType: 'text/html; charset=utf-8', body: liveBoardBody });
+    if (u.pathname === '/a-%E7%95%99%E6%A1%A3.html' || decodeURIComponent(u.pathname) === '/a-留档.html') {
+      if (failArchive) return r.fulfill({ status: 500, body: 'err' });
+      return r.fulfill({ contentType: 'text/html; charset=utf-8', body: archiveA });
+    }
+    if (u.pathname === '/b.html') return r.fulfill({ contentType: 'text/html; charset=utf-8', body: boardB });
+    if (u.pathname === '/_answers') return r.fulfill({ json: { answers: {} } });
+    return r.fulfill({ status: 404, body: '' });
+  });
+
+  await page.goto('https://search31-iso.test/a.html');
+  await page.locator('.ans-hist-panel .ans-hist-input').waitFor({ state: 'visible' });
+
+  // 1) 默认首屏不淹没（最多露 3 条最新问答，其余折叠），且决策卡 .otext 原文绝不折叠
+  assert.equal(await page.locator('.ans-hist-panel .ans-hist-item').count(), 3, '默认首屏只露最新 3 条问答，不淹没页面');
+  assert.equal(await page.locator('.ans-hist-panel .ans-hist-more').count(), 1, '超出 3 条时提供展开其余历史回答入口');
+  const otextState = await page.evaluate(() => {
+    const ob = document.querySelector('article.card[data-ack="ask-dec1"] .otext-b');
+    let inClosedDetails = false;
+    for (let p = ob; p; p = p.parentElement) {
+      if (p.tagName === 'DETAILS' && !p.open) inClosedDetails = true;
+    }
+    return { visible: !!(ob && ob.offsetHeight > 20), inClosedDetails, text: ob ? ob.textContent : '' };
+  });
+  assert.equal(otextState.visible, true, '决策卡原文 .otext 必须完整可见');
+  assert.equal(otextState.inClosedDetails, false, '决策卡原文 .otext 绝不能被折叠进 details');
+
+  // 2) 新增三条后，按关键词查「3万」「示例业务迁移」「并发」+ 留档「冷数据」，覆盖在做/已完成/已看回答正文，且不重复、不露内部路径、不被摘要覆盖、已读非完成
+  const input = page.locator('.ans-hist-panel .ans-hist-input');
+  for (const c of [
+    { kw: '3万', ack: 'r1214-3w', st: '在做', title: '自动压缩3万阈值是否合适', bodyNeed: '五次压缩后均在3.5万至6.8万之间' },
+    { kw: '示例业务迁移', ack: 'r1214-mig', st: '已完成', title: '四线与运维切换安排', bodyNeed: '四十路压测已全部达标' },
+    { kw: '并发', ack: 'r1214-conc', st: '已看回答', title: '网页端并发容量够不够', bodyNeed: '先把监控加上' },
+    { kw: '冷数据', ack: 'r1201-arch', st: '已看回答', title: '早期留档灰度答复', bodyNeed: '留档页冷数据同样支持全文关键词找回' }
+  ]) {
+    await input.fill(c.kw);
+    const items = page.locator('.ans-hist-panel .ans-hist-item');
+    assert.equal(await items.count(), 1, `搜 ${c.kw} 应命中唯一去重条目`);
+    const item = items.first();
+    assert.equal(await item.getAttribute('data-hist-key'), c.ack);
+    assert.equal(await item.locator('.ans-hist-st').innerText(), c.st, `${c.kw} 状态标签应为 ${c.st}（已读非完成）`);
+    assert.equal(await item.locator('.ans-hist-title').innerText(), c.title, '首屏按问题短标题展示');
+    const sumText = await item.locator('.ans-hist-kv').innerText();
+    assert.match(sumText, /最新结论：/);
+    assert.match(sumText, /已做：/);
+    assert.match(sumText, /剩余：/);
+    assert.doesNotMatch(sumText, /看过了回答:/, '不被机械摘要覆盖');
+
+    // 点击展开：核对原问、数据时间、完整分段依据（含并发对比表）与历史记录
+    await item.locator('summary.ans-hist-sum').click();
+    const detailText = await item.locator('.ans-hist-detail').innerText();
+    assert.match(detailText, /原问/);
+    assert.match(detailText, /数据时间/);
+    assert.match(detailText, /完整分段依据/);
+    assert.match(detailText, /历史记录/);
+    assert.ok(detailText.includes(c.bodyNeed), `展开详情应含完整依据/历史: ${c.bodyNeed}`);
+    assert.doesNotMatch(detailText + sumText, /\/Users\/|~\/\.status-board|\.gemini-task/, '绝不展示内部路径');
+    if (c.kw === '并发') {
+      assert.equal(await item.locator('table.ans-hist-tbl tr').count(), 2, '展开可见完整分段对比表');
+    }
+  }
+
+  // 3) 复用并联动台账 .rfind + 正则元字符与 XSS 转义安全
+  await input.fill('[3万]+');
+  assert.equal(await page.locator('.ans-hist-panel .ans-hist-item').count(), 1, '正则特殊字符字面量安全检索');
+  const ledgerRfindVal = await page.evaluate(() => {
+    const rf = document.querySelector('#fsx-ledger .rfind');
+    return rf ? rf.value : '';
+  });
+  assert.equal(ledgerRfindVal, '[3万]+', '与现有台账 .rfind 双向复用同步');
+  assert.equal(await page.evaluate(() => Boolean(window.__xss)), false, 'HTML/XSS 载荷严格转义不执行');
+
+  // 4) 原位自动刷新保草稿与焦点（搜索框焦点/选区 + 卡片草稿框文字均不丢失）
+  const cardNote = page.locator('article.card[data-ack="ask-dec1"] textarea.ans-note');
+  await cardNote.fill('明早八点前我再看一眼监控草稿');
+  await input.focus();
+  await page.evaluate(() => {
+    const el = document.querySelector('.ans-hist-panel .ans-hist-input');
+    el.setSelectionRange(1, 4);
+  });
+  liveBoardBody = buildBoardHtml('1797258099', threeNewRows + `
+    <div class="crow" data-status="doing" data-ack="r1214-new4" data-asked="1" data-origin="you" data-created="2026-12-14T22:25" data-upd="2026-12-14T22:25" data-eta="12-14" data-name="刷新新增第四问">
+      <span class="mk"></span><span class="txt"><b>刷新时新进来的问题？</b><span class="why">现状:含 [3万]+ 标记的新进展。下一步:继续观察。</span></span>
+    </div>`);
+  await page.evaluate(async () => {
+    const resp = await fetch('/a.html', { cache: 'no-store' });
+    const txt = await resp.text();
+    const doc = new DOMParser().parseFromString(txt, 'text/html');
+    // 触发真实可见页 visibilitychange 立即原位同步路径
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    return Boolean(doc);
+  });
+  await page.waitForFunction(() => document.querySelector('#freshness')?.getAttribute('data-gen') === '1797258099');
+  const afterRefresh = await page.evaluate(() => {
+    const inp = document.querySelector('.ans-hist-panel .ans-hist-input');
+    const ta = document.querySelector('article.card[data-ack="ask-dec1"] textarea.ans-note');
+    return {
+      focusedIsInput: document.activeElement === inp,
+      selStart: inp.selectionStart,
+      selEnd: inp.selectionEnd,
+      val: inp.value,
+      draft: ta ? ta.value : '',
+      hitCount: document.querySelectorAll('.ans-hist-panel .ans-hist-item').length
+    };
+  });
+  assert.equal(afterRefresh.focusedIsInput, true, '原位刷新后搜索输入框焦点保持');
+  assert.equal(afterRefresh.selStart, 1);
+  assert.equal(afterRefresh.selEnd, 4);
+  assert.equal(afterRefresh.val, '[3万]+');
+  assert.equal(afterRefresh.draft, '明早八点前我再看一眼监控草稿', '原位刷新后卡片未交草稿完整保留');
+  assert.equal(afterRefresh.hitCount, 2, '原位刷新后新行立刻纳入检索结果');
+
+  // 5) 跨板隔离、空数据与请求失败回归
+  failArchive = true;
+  await page.goto('https://search31-iso.test/b.html');
+  await page.locator('.ans-hist-panel .ans-hist-input').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('.ans-hist-panel .ans-hist-input').inputValue(), '', '跨板切换不串搜索词');
+  assert.equal(await page.locator('.ans-hist-panel .ans-hist-item').count(), 0, '空板默认零噪音且不串 A 板历史回答');
+  await page.locator('.ans-hist-panel .ans-hist-input').fill('示例业务迁移');
+  assert.equal(await page.locator('.ans-hist-panel .ans-hist-empty').count(), 1, '空板无命中显示友好空态且留档 500 不崩');
+  assert.deepEqual(pageErrors, []);
+});
+
 test('insert-cards 1214 #b192 原位增量同步要你的卡区：空→3、2→3、撤卡、换卡、五类卡型、合批拆批、草稿焦点滚动保活、提交可读与tab回前台', { timeout: 90000 }, async t => {
   const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
   const { playwright, css, stamp, md } = s;
@@ -4589,5 +4843,146 @@ ${cardsHtml}
   assert.equal(afterDyn.domIds[1], 'ask-d9', '无时间戳动态新卡优先于旧卡');
   assert.ok(afterDyn.fsVis.some(t => t.includes('动态新增无时间戳新卡9')));
   assert.ok(afterDyn.domIds.includes('ask-o1'), '旧卡1不丢');
+  assert.deepEqual(errors, []);
+});
+
+test('首屏进展跨日时钟:00:02 跑 ago(8) 归昨天 23:54 且跨日后 00:01 归今天', { timeout: 60000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, md } = s;
+  const fixedNow = new Date(2026, 11, 15, 0, 2, 0).getTime();
+  const ago = min => fixedNow - min * 60e3;
+  const makeBoard = recentMin => {
+    const at = ago(recentMin);
+    const row = `<div class="crow" data-status="doing" data-ack="r1215-cross" data-eta="${md(fixedNow + 864e5)}" data-you="wait"
+      data-fp0="${stamp(fixedNow - 5 * 864e5)}" data-upd="${stamp(at)}" data-txt-at="${stamp(at)}"><span class="mk"></span><span class="txt"><b>跨日验证事</b><span class="why">现状:跨日边界验证。</span></span></div>`;
+    return `<!doctype html><html lang="zh"><meta charset="utf-8"><title>跨日测试 状态板</title>
+    <link rel="stylesheet" href="/kit.css"><main class="wrap">
+      <p data-gen="${Math.floor(fixedNow / 1000)}">crossday</p>
+      <div class="zone"><h2>要你的</h2><span class="n">0 件</span></div>
+      <div class="empty" id="yours-empty">✅ 此刻没有需要他的</div>
+      <div class="zone"><h2>你交代的</h2></div>
+      <article class="card" data-ack="ledger"><div class="body"><div class="checks">${row}</div></div></article>
+      <div class="zone"><h2>排队中的活</h2></div>
+      <div class="empty" id="queue-empty">队列为空</div>
+    </main><script src="/kit.js"></script></html>`;
+  };
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const openWithClock = async (html, routePath) => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await page.addInitScript(fixed => {
+      const OrigDate = Date;
+      function FixedDate(...args) {
+        if (!(this instanceof FixedDate)) return new OrigDate(fixed).toString();
+        return args.length ? new OrigDate(...args) : new OrigDate(fixed);
+      }
+      FixedDate.prototype = OrigDate.prototype;
+      FixedDate.now = () => fixed;
+      FixedDate.parse = OrigDate.parse;
+      FixedDate.UTC = OrigDate.UTC;
+      window.Date = FixedDate;
+    }, fixedNow);
+    await page.route('**/*', route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+      if (pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+      if (pathname === routePath) return route.fulfill({ contentType: 'text/html', body: html });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(`https://crossday1215.test${routePath}`);
+    await page.locator('#fsx-host-digest').waitFor({ state: 'visible' });
+    return page;
+  };
+  const pYesterday = await openWithClock(makeBoard(8), '/yest.html');
+  assert.equal(await pYesterday.locator('.fsx-dg-say').textContent(), '没有等你的、也没有过了预计的事,最近一次进展在昨天 23:54。');
+  await pYesterday.close();
+  const pToday = await openWithClock(makeBoard(1), '/today.html');
+  assert.equal(await pToday.locator('.fsx-dg-say').textContent(), '没有等你的、也没有过了预计的事,最近一次进展在今天 00:01。');
+  await pToday.close();
+});
+
+test('orphan-guard 1215: 点记下后收卡零误报，未交长文保留中性提示、原问题全文且不按14天删', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, shell } = s;
+  const now = new Date(2026, 11, 15, 0, 15, 0).getTime();
+  const q1 = '运维 23:32 完整原问题：请确认是否按新方案切换生产配置并保留旧日志回滚窗口？';
+  const q2 = '投流未送长文完整原问题：请确认 Q4 投放预算分档阈值与异常熔断处理方式？';
+  const qOld = '30天前历史未送草稿完整原问题：超过14天的未送草稿仍不得自动删除？';
+  const card1 = `<article class="card" data-ack="ask-keep-ok" data-since="${stamp(now - 120e3)}"><div class="body"><div class="top"><h2 class="q">${q1}</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt" data-val="按新方案"><b>按新方案</b></div></div></span></div></div></div></article>`;
+  const card2 = `<article class="card" data-ack="ask-unsent-edit" data-since="${stamp(now - 60e3)}"><div class="body"><div class="top"><h2 class="q">${q2}</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt" data-val="分档执行"><b>分档执行</b></div></div></span></div></div></div></article>`;
+  let htmlVer = 1;
+  const v1 = shell(card1 + '\n' + card2, [], now).replace(/data-gen="[^"]+"/, 'data-gen="og-v1"');
+  const v2 = shell('', [], now + 15000).replace(/data-gen="[^"]+"/, 'data-gen="og-v2"');
+  const savedAnswers = {};
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/*', route => {
+    const u = new URL(route.request().url());
+    if (u.pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (u.pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (u.pathname === '/og.html') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: htmlVer === 1 ? v1 : v2 });
+    if (u.pathname === '/_answers') return route.fulfill({ json: { answers: savedAnswers } });
+    if (u.pathname === '/_answer') {
+      const data = JSON.parse(route.request().postData() || '{}');
+      if (data.id === 'ask-keep-ok') {
+        savedAnswers[data.id] = { choice: data.choice || '', note: data.note || '', ts: data.ts, keep: data.keep };
+        return route.fulfill({ json: { ok: true, answers: savedAnswers } });
+      }
+      return route.fulfill({ status: 500, json: { ok: false } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('https://orphanguard1215.test/og.html');
+  // 预置一条 30 天前草稿（验证不按 14 天删）
+  await page.evaluate(({ qOld, oldTs }) => {
+    localStorage.setItem('status-board-ans-draft:og.html', JSON.stringify({
+      'ask-old-30d': { note: '30天前未送出的长文仍应保留', choice: '先留着', q: qOld, t: oldTs }
+    }));
+  }, { qOld, oldTs: now - 30 * 864e5 });
+  await page.reload();
+  await page.locator('article.card[data-ack="ask-keep-ok"]').waitFor({ state: 'visible' });
+
+  // 1) 卡1 填字点「记下」收到 200 OK（无 sub，10 分钟内 cntd=false）
+  const c1 = page.locator('article.card[data-ack="ask-keep-ok"]');
+  await c1.locator('.ans-note').fill('先查日志再切，已确认无误');
+  await c1.locator('.ans-save').click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-keep-ok"] .ans-hint')?.textContent.includes('已记下'));
+
+  // 2) 卡2 填一段未送出的长文（不点记下，处于本地未确认态）
+  const unsentLong = '这是真正尚未送达服务端的长文回复：第一条请先核对 某店甲 店昨日对账差异，第二条确认回滚窗口不少于 24 小时，第三条不要自动触发全量发送。';
+  const c2 = page.locator('article.card[data-ack="ask-unsent-edit"]');
+  await c2.locator('.ans-note').fill(unsentLong);
+
+  // 3) 服务端收走两张卡并触发原位同步
+  delete savedAnswers['ask-keep-ok'];
+  htmlVer = 2;
+  await page.evaluate(() => {
+    if (typeof window.__reloadIfChanged === 'function') window.__reloadIfChanged(0, 'hint-only');
+    else document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('article.card[data-ack="ask-keep-ok"]').length === 0, { timeout: 8000 });
+
+  const res = await page.evaluate(() => {
+    const raw = JSON.parse(localStorage.getItem('status-board-ans-draft:og.html') || '{}');
+    const box = document.querySelector('.ans-orphans');
+    const head = box?.querySelector('.ans-orphan-h')?.textContent || '';
+    const qs = Array.from(box?.querySelectorAll('.ans-orphan-q') || []).map(el => el.textContent || '');
+    const vals = Array.from(box?.querySelectorAll('.ans-orphan-t') || []).map(el => el.value || '');
+    const btns = Array.from(box?.querySelectorAll('button') || []).map(el => el.textContent || '');
+    return { keys: Object.keys(raw).sort(), head, qs, vals, btns };
+  });
+  assert.equal(res.keys.includes('ask-keep-ok'), false, '点过记下且无本地新编辑的卡收卡后零误报，不写回 localStorage');
+  assert.equal(res.keys.includes('ask-unsent-edit'), true, '未送达长文必须保留在 localStorage');
+  assert.equal(res.keys.includes('ask-old-30d'), true, '超过14天的旧草稿不得被自动删除');
+  assert.match(res.head, /原卡已收起，送达情况待核对。文字保留在这里，无需复制重发/);
+  assert.doesNotMatch(res.head, /还没交出去|复制下来|丢掉/);
+  assert.equal(res.btns.length, 0, '旧版 ansOrphans 不再放误导性的复制或不要了按钮');
+  assert.ok(res.qs.some(t => t.includes(q2)), '未送长文的原问题全文原样保留');
+  assert.ok(res.qs.some(t => t.includes(qOld)), '30天前草稿的原问题全文原样保留');
+  assert.ok(res.vals.some(v => v.includes(unsentLong)), '未送长文正文完整可查');
+  assert.ok(res.vals.some(v => v.includes('30天前未送出的长文仍应保留')), '30天前草稿正文完整可查');
   assert.deepEqual(errors, []);
 });

@@ -1595,7 +1595,7 @@
       if (rec) {
         try { if (rec.tm) clearTimeout(rec.tm); } catch (_) {}
         try {
-          if (!rec.cntd && ((rec.note && rec.note.value.trim()) || rec.pick)) draftSet(rec);
+          if (!ansConfirmedOnServer(rec) && ((rec.note && rec.note.value.trim()) || rec.pick)) draftSet(rec);
         } catch (_) {}
         var idx = ANS_CARDS.indexOf(rec);
         if (idx >= 0) ANS_CARDS.splice(idx, 1);
@@ -3297,12 +3297,25 @@
       delete o[id]; draftPut(o, page);
     }
   }
+  function ansConfirmedOnServer(rec) {
+    if (!rec) return false;
+    var curChoice = rec.pick || '', curNote = (rec.note && rec.note.value.trim()) || '';
+    if (!curNote && !curChoice) return true;
+    if (rec.localEdit || rec.draftNeedsClick || rec.conflict || rec.saving || rec.submitting || rec.submitError || rec.retryInput || rec.linkSaving || rec.linkDraft || rec.clearDraft) return false;
+    var pairSig = ansSig(curChoice, curNote);
+    var curSig = pairSig + (rec.small ? smallSig(smallExcept(rec)) : '');
+    if (!rec.sent || curSig !== rec.sent) return false;
+    var srv = (typeof ANS === 'object' && ANS) ? ANS[rec.id] : null;
+    var srvMatch = !!(srv && typeof srv === 'object' && ansSig(String(srv.choice || ''), String(srv.note || '').trim()) === pairSig);
+    var baseMatch = !!(rec.baseLoaded && rec.baseSig === pairSig);
+    return srvMatch || baseMatch;
+  }
   function ansDraftRestore(page) {
-    var pg = page || ANS_PAGE, o = draftAll(pg), now = Date.now(), left = [], byId = {};
+    var pg = page || ANS_PAGE, o = draftAll(pg), left = [], byId = {};
     ANS_CARDS.forEach(function (rec) { if ((rec.page || ANS_PAGE) === pg) byId[rec.id] = rec; });
     Object.keys(o).forEach(function (id) {
       var d = o[id];
-      if (!d || typeof d.note !== 'string' || (!d.note.trim() && !d.choice) || now - (+d.t || 0) > DRAFT_DAYS * 864e5) { delete o[id]; return; }
+      if (!d || typeof d.note !== 'string' || (!d.note.trim() && !d.choice)) { delete o[id]; return; }
       var rec = byId[id];
       if (!rec) { left.push({ id: id, d: d, page: pg }); return; }
       // 否过什么、为什么：本地只补服务端未收到的输入，不能拿旧备份覆盖较新的回答或本页的新输入。
@@ -3332,22 +3345,14 @@
     var zy = document.getElementById(['zone-', '要你的'].join(''));
     if (!zy || !zy.parentNode) return;
     var box = ansEl('div'); box.classList.add('ans-orphans');
-    var h = ansEl('div', '你写了、还没交出去的字 ' + left.length + ' 段 —— 那张卡已经不在板上了(多半是这条线先收走了)。复制下来发给这条线,或者不要了就丢掉:');
+    var h = ansEl('div', '原卡已收起，送达情况待核对。文字保留在这里，无需复制重发（共 ' + left.length + ' 条）');
     h.classList.add('ans-orphan-h'); box.appendChild(h);
     left.forEach(function (x) {
       var row = ansEl('div'); row.classList.add('ans-orphan');
-      var t = ansEl('div', '〈' + (x.d.q || x.id) + '〉 · 写于 ' + ansWhen(new Date(+x.d.t).toISOString()));
+      var whenTxt = (+x.d.t > 0) ? (' · 写于 ' + ansWhen(new Date(+x.d.t).toISOString())) : '';
+      var t = ansEl('div', '〈' + (x.d.q || x.id) + '〉' + whenTxt);
       t.classList.add('ans-orphan-q'); row.appendChild(t);
       var ta = ansEl('textarea'); ta.classList.add('ans-orphan-t'); ta.value = [x.d.choice, x.d.note].filter(Boolean).join('\n'); ta.setAttribute('readonly', ''); ta.rows = 3; row.appendChild(ta);
-      var foot = ansEl('div'); foot.classList.add('ans-foot');
-      var cp = ansEl('button', '复制'); cp.type = 'button'; cp.classList.add('ans-save');
-      var tip = ansEl('span'); tip.classList.add('ans-hint');
-      cp.addEventListener('click', function () {
-        ansClip('〈' + (x.d.q || x.id) + '〉(卡 ' + x.id + ')我写的:\n' + ta.value).then(function (ok) { tip.textContent = ok ? '已复制,粘到这条线的对话里发出去' : '复制没成,在上面框里手动全选复制'; });
-      });
-      var dr = ansEl('button', '不要了'); dr.type = 'button'; dr.classList.add('ans-undo');
-      dr.addEventListener('click', function () { draftDrop(x.id, undefined, x.page); row.remove(); if (!box.querySelector('.ans-orphan')) box.remove(); });
-      foot.appendChild(cp); foot.appendChild(dr); foot.appendChild(tip); row.appendChild(foot);
       box.appendChild(row);
     });
     zy.parentNode.insertBefore(box, zy.nextSibling);
@@ -8031,4 +8036,1104 @@
     }
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+})();
+// 1214 #c01a 历史回答全文检索首屏面板（最小独立补丁：复用 .rfind 与现有回答存储，零侵入插卡、单框与排序）
+(function () {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+  var IDLE_SHOW = 3;
+  var MACHINE_CARD_RE = /^(?:stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-|yours-empty)/;
+  var PATH_SCRUB_RE = /(?:~|\/(?:Users|private|var|tmp|opt|etc|Volumes)|[A-Za-z]:\\)[^\s，,。;；:：、（）()「」『』“”"'<>]+|(?<![A-Za-z0-9_.-])(?:\.claude|\.status-board|\.gemini-task|worktrees)\/[^\s，,。;；:：、（）()「」『』“”"'<>]+/g;
+  var MAILBOX_ID_RE = /\s*#(?=[0-9]*[a-f])[0-9a-f]{4}(?![0-9A-Za-z])(?:\s*[（(]在它信箱[）)])?/g;
+  var HEX_HASH_RE = /(^|[^0-9A-Za-z_-])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9A-Za-z_-])(?:\s*在远端)?/g;
+  var SEEN_SUM_RE = /^(?:\d{1,2}-\d{1,2}\s*)?看过了回答\s*[:：]/;
+  var ACC_SUM_RE = /^(?:验收通过|都通过)\s*[:：]/;
+  var MECH_RES_RE = /^(?:你\s*(?:\d{1,2}-\d{1,2}\s*)?(?:\d{1,2}:\d{2}\s*)?(?:看过了回答|验收通过)(?:$|[\s；;，,。])|不用再验\s*[:：])/;
+  var RAW_QUOTE_RE = /^(?:你(?:说|问)\s*[·・]\s*\d{1,2}:\d{2}\s*[·・]\s*)?你的原话\s*[:：]/;
+  var TITLE_PRE_RE = /^(?:(?:\d{1,2}-\d{1,2}\s+)?(?:\d{1,2}:\d[\dx]\s+)?(?:你(?:问|说|交代|让|要求)(?:的)?\s*[:：]\s*)|你\s+(?:\d{1,2}-\d{1,2}\s+)?(?:\d{1,2}:\d[\dx]\s+)?(?:问|说|交代)\s*[:：]?\s*)/;
+  var TITLE_TAIL_RE = /\s*[（(]\d{1,2}-\d{1,2}(?:\s+[^）)]{0,16})?[）)]\s*$/;
+  var QUESTION_HINT_RE = /[?？]|(?:为什么|怎么|何时|什么时候|多少|够不够|能不能|是否|是不是|到哪了|什么情况)/;
+
+  function currentPageName() {
+    try {
+      var seg = decodeURIComponent((location.pathname || '').split('/').pop() || '');
+      return seg || 'index.html';
+    } catch (e) {
+      return 'index.html';
+    }
+  }
+
+  var PAGE_KEY = currentPageName();
+  var IS_HTTP = /^https?:$/i.test(location.protocol || '');
+  var STATE_BY_PAGE = Object.create(null);
+
+  function pageState() {
+    var pk = currentPageName();
+    if (!STATE_BY_PAGE[pk]) {
+      STATE_BY_PAGE[pk] = {
+        query: '',
+        filter: 'all',
+        showAllIdle: false,
+        openKeys: Object.create(null),
+        archiveDoc: null,
+        archiveFetched: false,
+        answersMap: Object.create(null),
+        answersFetched: false
+      };
+    }
+    return STATE_BY_PAGE[pk];
+  }
+
+  function scrubPaths(raw) {
+    if (!raw) return '';
+    return String(raw)
+      .replace(PATH_SCRUB_RE, '')
+      .replace(MAILBOX_ID_RE, '')
+      .replace(HEX_HASH_RE, '$1')
+      .replace(/[（(]\s*[、,，;；·\s]*[）)]/g, '')
+      .replace(/([（(])\s*[、,，;；·\s]+/g, '$1')
+      .replace(/[、,，;；·\s]+([）)])/g, '$1')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/^[\s、,，;；·]+|[\s、,，;；·]+$/g, '')
+      .trim();
+  }
+
+  function isMechSummary(txt) {
+    var t = String(txt || '').trim();
+    if (!t) return true;
+    return SEEN_SUM_RE.test(t) || ACC_SUM_RE.test(t) || MECH_RES_RE.test(t);
+  }
+
+  function mk(tag, cls, txt) {
+    var e = document.createElement(tag);
+    if (cls) e.classList.add(cls);
+    if (txt !== undefined && txt !== null) e.textContent = String(txt);
+    return e;
+  }
+
+  function textWithBreaks(el) {
+    if (!el) return '';
+    var parts = [];
+    function walk(n) {
+      if (!n) return;
+      if (n.nodeType === 3) {
+        parts.push(n.nodeValue || '');
+      } else if (n.nodeType === 1) {
+        if (n.tagName === 'BR') {
+          parts.push('\n');
+          return;
+        }
+        if (n.classList && (n.classList.contains('otext-copy') || n.classList.contains('machine-note'))) return;
+        for (var c = n.firstChild; c; c = c.nextSibling) walk(c);
+      }
+    }
+    walk(el);
+    return parts.join('').split('\n').map(function (ln) {
+      return ln.replace(/\s+/g, ' ').trim();
+    }).filter(Boolean).join('\n');
+  }
+
+  function deriveShortTitle(nameAttr, questionOrTitle) {
+    var nm = scrubPaths(nameAttr || '');
+    if (nm) return Array.from(nm).length > 28 ? Array.from(nm).slice(0, 28).join('') + '…' : nm;
+    var raw = scrubPaths(questionOrTitle || '')
+      .replace(TITLE_TAIL_RE, '').trim()
+      .replace(TITLE_PRE_RE, '').trim();
+    if (!raw) return '历史问题';
+    var chars = Array.from(raw);
+    if (chars.length <= 28) return raw;
+    var clauses = raw.split(/[。！？!?；;，,]/).map(function (x) { return x.trim(); }).filter(Boolean);
+    if (clauses.length && Array.from(clauses[0]).length >= 4 && Array.from(clauses[0]).length <= 28) {
+      return clauses[0];
+    }
+    return chars.slice(0, 28).join('') + '…';
+  }
+
+  function splitWhyColumns(whyText) {
+    var s = scrubPaths(whyText || '');
+    if (!s || RAW_QUOTE_RE.test(s)) return { conc: '', done: '', next: '' };
+    s = s.replace(/^\d{1,2}-\d{1,2}\s+\d{1,2}:\d[\dx]\s*/, '').trim();
+    s = s.replace(/(?:[。；;，,\s]|^)(?:要(?:不要)?你|球在谁)\s*[:：][^。；;]*$/, '').trim();
+    var nowPart = s, nextPart = '';
+    var mNext = /(?:^|[。；;\s])下一步\s*[:：]\s*(.+)$/.exec(s);
+    if (mNext) {
+      nowPart = s.slice(0, mNext.index).replace(/[\s。；;，,·]+$/g, '').trim();
+      nextPart = mNext[1].replace(/[\s。；;，,·]+$/g, '').trim();
+    }
+    nowPart = nowPart.replace(/^现状\s*[:：]\s*/, '').trim();
+    var sents = nowPart.split(/(?<=[。！？!?；;])\s*/).map(function (p) { return p.trim(); }).filter(Boolean);
+    if (!sents.length) return { conc: '', done: '', next: nextPart };
+    return {
+      conc: sents[0].replace(/[。；;\s]+$/, ''),
+      done: sents.slice(1).join(' ').trim(),
+      next: nextPart
+    };
+  }
+
+  function classifyRowState(row, openCard) {
+    var st = (row.getAttribute('data-status') || 'doing').trim();
+    if (st === 'todo' || st === 'doing' || st === 'blocked' || st === 'watch' || st === 'waiting-you') {
+      return 'doing';
+    }
+    if (openCard && openCard.getAttribute('data-done-state') === 'partial') {
+      return 'doing';
+    }
+    if (row.getAttribute('data-accept-at') || row.getAttribute('data-selfclosed')) {
+      return 'done';
+    }
+    if (row.getAttribute('data-answer-seen') === '1') {
+      return 'seen';
+    }
+    var sum0 = (row.getAttribute('data-sum') || '').trim();
+    if (SEEN_SUM_RE.test(sum0)) return 'seen';
+    var resEl = row.querySelector('.txt .res');
+    var resTxt = resEl ? (resEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+    if (MECH_RES_RE.test(resTxt) && resTxt.indexOf('看过了') >= 0) return 'seen';
+    return 'done';
+  }
+
+  function extractCardPayload(cd, answersMap) {
+    if (!cd || !cd.getAttribute) return null;
+    if (cd.getAttribute('data-proj-from') || cd.getAttribute('data-proj-page')) return null;
+    var cid = (cd.getAttribute('data-ack') || '').trim();
+    if (!cid || MACHINE_CARD_RE.test(cid)) return null;
+    var isPlaceholder = false;
+    Array.prototype.forEach.call(cd.querySelectorAll('.chips .chip'), function (c) {
+      if (/机器生成/.test(c.textContent || '')) isPlaceholder = true;
+    });
+    if (isPlaceholder) return null;
+
+    var isAsked = cd.getAttribute('data-asked') === '1';
+    var isAccept = cd.getAttribute('data-accept') === '1';
+    var doneState = cd.getAttribute('data-done-state') || '';
+    var leftAttr = scrubPaths(cd.getAttribute('data-left') || '');
+    var since = cd.getAttribute('data-since') || '';
+
+    var linkedRows = [];
+    (cd.getAttribute('data-accept-rows') || '').split(/\s+/).forEach(function (r) {
+      if (r && linkedRows.indexOf(r) < 0) linkedRows.push(r);
+    });
+    Array.prototype.forEach.call(cd.querySelectorAll('a[href^="#row-"]'), function (a) {
+      var rk = (a.getAttribute('href') || '').slice(5).trim();
+      if (rk && linkedRows.indexOf(rk) < 0) linkedRows.push(rk);
+    });
+
+    var qEl = cd.querySelector('h2.q');
+    var headline = qEl ? scrubPaths((qEl.textContent || '').replace(/\s+/g, ' ').trim()) : '';
+    headline = headline.replace(/^部分完成\s*[·・:：]\s*/, '').trim();
+
+    var origQ = '';
+    Array.prototype.forEach.call(cd.querySelectorAll('small'), function (sm) {
+      var st = (sm.textContent || '').replace(/\s+/g, ' ').trim();
+      var m = /^你问\s*[:：]\s*(.+)$/.exec(st);
+      if (m && !origQ) origQ = scrubPaths(m[1]);
+    });
+
+    var lvEl = cd.querySelector('small.live-proof');
+    var liveTxt = lvEl ? scrubPaths((lvEl.textContent || '').replace(/\s+/g, ' ').trim()) : '';
+
+    var basis = [];
+    var conclusion = headline;
+    var doneTxt = '';
+    var leftTxt = leftAttr;
+
+    var ansBox = cd.querySelector('.accept-ans');
+    if (ansBox) {
+      var heads = ansBox.querySelectorAll('.accept-got-h');
+      var paras = ansBox.querySelectorAll('p.accept-ans-p');
+      Array.prototype.forEach.call(paras, function (p, idx) {
+        var lbl = (heads[idx] ? (heads[idx].textContent || '').trim() : '') || (idx === 0 ? '回答' : '说明');
+        var ptxt = scrubPaths(textWithBreaks(p));
+        if (ptxt) {
+          basis.push({ label: lbl, text: ptxt });
+          if (idx === 0) {
+            var bEl = p.querySelector('b');
+            var firstS = bEl ? scrubPaths((bEl.textContent || '').replace(/\s+/g, ' ').trim()) : '';
+            if (firstS) {
+              conclusion = firstS.replace(/[。；;\s]+$/, '');
+              var rest = ptxt.indexOf(firstS) === 0 ? ptxt.slice(firstS.length).replace(/^[\s。；;\n]+/, '') : '';
+              if (rest && !doneTxt) doneTxt = rest.replace(/\n+/g, ' ');
+            }
+          }
+        }
+      });
+    }
+
+    Array.prototype.forEach.call(cd.querySelectorAll('table.accept-ans-t'), function (tbl) {
+      var rows = [];
+      Array.prototype.forEach.call(tbl.querySelectorAll('tr'), function (tr) {
+        var cells = [];
+        Array.prototype.forEach.call(tr.querySelectorAll('th, td'), function (cell) {
+          cells.push(scrubPaths((cell.textContent || '').replace(/\s+/g, ' ').trim()));
+        });
+        if (cells.some(Boolean)) rows.push(cells);
+      });
+      if (rows.length) basis.push({ label: '对比表', rows: rows });
+    });
+
+    var partsBox = cd.querySelector('.accept-parts');
+    if (partsBox) {
+      Array.prototype.forEach.call(partsBox.children, function (d) {
+        var b = d.querySelector('b');
+        var lbl = b ? (b.textContent || '').replace(/[:：\s]+$/, '').trim() : '依据';
+        var cloneTxt = (d.textContent || '').replace(/\s+/g, ' ').trim();
+        if (b) {
+          var bRaw = (b.textContent || '').replace(/\s+/g, ' ').trim();
+          if (cloneTxt.indexOf(bRaw) === 0) cloneTxt = cloneTxt.slice(bRaw.length).trim();
+        }
+        var val = scrubPaths(cloneTxt);
+        if (!val) return;
+        basis.push({ label: lbl || '依据', text: val });
+        if ((lbl === '已做' || lbl === '结论' || lbl === '结果') && !conclusion) conclusion = val;
+        else if ((lbl === '已核' || lbl === '核实') && !doneTxt) doneTxt = val;
+        else if ((lbl === '下一步' || lbl === '还差' || lbl === '剩余') && !leftTxt) leftTxt = val;
+      });
+    }
+
+    var gots = [];
+    Array.prototype.forEach.call(cd.querySelectorAll('li.accept-got-i'), function (li) {
+      var gt = scrubPaths((li.textContent || '').replace(/\s+/g, ' ').trim());
+      if (gt) gots.push(gt);
+    });
+    if (gots.length) {
+      var jGot = gots.join('；');
+      basis.push({ label: '已做核对', text: jGot });
+      if (!doneTxt) doneTxt = jGot;
+    }
+
+    var seeEl = cd.querySelector('.accept-see');
+    if (seeEl) {
+      var stxt = scrubPaths((seeEl.textContent || '').replace(/\s+/g, ' ').trim()).replace(/^去哪看\s*[:：]?\s*/, '');
+      if (stxt) basis.push({ label: '去哪看', text: stxt });
+    }
+
+    var howEl = cd.querySelector('.accept-how');
+    if (howEl) {
+      var hItems = [];
+      Array.prototype.forEach.call(howEl.querySelectorAll('li'), function (li) {
+        var ht = scrubPaths((li.textContent || '').replace(/\s+/g, ' ').trim());
+        if (ht) hItems.push(ht);
+      });
+      var hTxt = hItems.join(' · ') || scrubPaths((howEl.textContent || '').replace(/\s+/g, ' ').trim()).replace(/^怎么来的\s*[:：]?\s*/, '');
+      if (hTxt) basis.push({ label: '怎么来的', text: hTxt });
+    }
+
+    if (liveTxt) basis.push({ label: '线上验证', text: liveTxt });
+
+    // 只读摘录背景说明供检索（绝不移动、绝不折叠原决策卡上的 .otext DOM 节点）
+    if (!basis.length) {
+      Array.prototype.forEach.call(cd.querySelectorAll('.otext:not(.ocopy) .otext-b'), function (ob) {
+        var ot = scrubPaths(textWithBreaks(ob));
+        if (ot) basis.push({ label: '背景说明', text: ot });
+      });
+    }
+
+    var timeParts = [];
+    if (since) timeParts.push(since.replace('T', ' ').slice(0, 16));
+    if (liveTxt) timeParts.push(liveTxt);
+
+    var ansRec = answersMap && answersMap[cid] && typeof answersMap[cid] === 'object' ? answersMap[cid] : null;
+    var userReply = null;
+    if (ansRec && (ansRec.choice || ansRec.note)) {
+      userReply = {
+        choice: scrubPaths(ansRec.choice || ''),
+        note: scrubPaths(ansRec.note || ''),
+        ts: scrubPaths(ansRec.ts || '')
+      };
+    }
+
+    return {
+      cardAck: cid,
+      cardNode: cd,
+      linkedRows: linkedRows,
+      asked: isAsked,
+      accept: isAccept,
+      doneState: doneState,
+      conclusion: conclusion,
+      done: doneTxt,
+      left: leftTxt,
+      dataTime: timeParts.join(' · '),
+      question: origQ,
+      basis: basis,
+      ts: since,
+      userReply: userReply
+    };
+  }
+
+  function isLedgerCrow(r) {
+    if (!r || !r.getAttribute || !r.getAttribute('data-status')) return false;
+    if (r.closest && (r.closest('.fsx-blk') || r.closest('.fsx-dg-keep') || r.closest('.fsx-dg-rest') || r.closest('.ans-hist-panel'))) {
+      return false;
+    }
+    var cd = r.closest && r.closest('article.card');
+    if (cd) {
+      var cid = cd.getAttribute('data-ack') || '';
+      if (MACHINE_CARD_RE.test(cid)) return false;
+      if (cd.querySelector && cd.querySelector('.ans-note, .opts')) return false;
+    }
+    return true;
+  }
+
+  function parseStoredRecord(r) {
+    var raw = r.getAttribute('data-answer-record');
+    if (!raw) return null;
+    try {
+      var obj = JSON.parse(raw);
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function sanitizeBasisList(list) {
+    var out = [];
+    (Array.isArray(list) ? list : []).forEach(function (b) {
+      if (!b || typeof b !== 'object') return;
+      var lbl = scrubPaths(b.label || '依据') || '依据';
+      if (Array.isArray(b.rows)) {
+        var rows = b.rows.map(function (row) {
+          return Array.isArray(row) ? row.map(function (c) { return scrubPaths(c); }) : [];
+        }).filter(function (row) { return row.some(Boolean); });
+        if (rows.length) out.push({ label: lbl, rows: rows });
+      } else {
+        var txt = scrubPaths(b.text || '');
+        if (txt) out.push({ label: lbl, text: txt });
+      }
+    });
+    return out;
+  }
+
+  function extractRowDom(r, openCard) {
+    var ack = (r.getAttribute('data-ack') || '').trim();
+    var name = r.getAttribute('data-name') || '';
+    var asked = r.getAttribute('data-asked') === '1';
+    var seenAttr = r.getAttribute('data-answer-seen') === '1' || r.classList.contains('r-seen');
+    var live = scrubPaths(r.getAttribute('data-live') || '');
+    var etaWhat = scrubPaths(r.getAttribute('data-eta-what') || '');
+    var waitFor = scrubPaths(r.getAttribute('data-wait-for') || '');
+    var dataSum = scrubPaths(r.getAttribute('data-sum') || '');
+    var ts = r.getAttribute('data-txt-at') || r.getAttribute('data-upd') || r.getAttribute('data-created') || r.getAttribute('data-fp0') || '';
+
+    var bEl = r.querySelector('.txt > b') || r.querySelector('b');
+    var rawTitle = bEl ? scrubPaths((bEl.textContent || '').replace(/\s+/g, ' ').trim()) : '';
+
+    var whyEl = r.querySelector('.txt .why');
+    var resEl = r.querySelector('.txt .res');
+    var whyRaw = whyEl ? (whyEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+    whyRaw = whyRaw.replace(/\s*·\s*并进了\s*\d+\s*件\s*[:：][\s\S]*$/, '').trim();
+    var resRaw = resEl ? (resEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+
+    var mergedQs = [];
+    Array.prototype.forEach.call(r.querySelectorAll('[data-merge-items]'), function (mi) {
+      try {
+        var arr = JSON.parse(mi.getAttribute('data-merge-items') || '[]');
+        if (Array.isArray(arr)) {
+          arr.forEach(function (pair) {
+            if (Array.isArray(pair) && pair[1]) {
+              var mt = scrubPaths(pair[1]);
+              if (mt && mt.indexOf('【信箱') !== 0) mergedQs.push(mt);
+            }
+          });
+        }
+      } catch (e) {}
+    });
+
+    var cols = splitWhyColumns(whyRaw);
+    var resClean = scrubPaths(resRaw);
+    var state = classifyRowState(r, openCard ? openCard.cardNode : null);
+
+    var conclusion = '', doneTxt = '', leftTxt = '';
+    if (state === 'doing') {
+      conclusion = cols.conc;
+      doneTxt = cols.done;
+      leftTxt = cols.next || etaWhat || (waitFor ? waitFor.replace(/^日子\s*[:：]\s*/, '') : '');
+    } else {
+      if (!isMechSummary(dataSum)) conclusion = dataSum;
+      if (resClean && !isMechSummary(resClean)) {
+        if (!conclusion) conclusion = resClean;
+        else if (resClean !== conclusion) doneTxt = resClean;
+      }
+      if (!conclusion && cols.conc) conclusion = cols.conc;
+      if (!doneTxt && cols.done) doneTxt = cols.done;
+      if (state === 'seen' && etaWhat && !/交回答卡|挂卡/.test(etaWhat)) {
+        leftTxt = etaWhat;
+      }
+    }
+
+    var tParts = [];
+    if (ts) tParts.push(ts.replace('T', ' ').slice(0, 16));
+    if (live) tParts.push('线上读回 · ' + live);
+
+    var basis = [];
+    var cleanWhy = scrubPaths(whyRaw);
+    if (cleanWhy && !RAW_QUOTE_RE.test(cleanWhy)) basis.push({ label: '现状依据', text: cleanWhy });
+    if (resClean && !isMechSummary(resClean)) basis.push({ label: '结论记录', text: resClean });
+    if (live) basis.push({ label: '线上验证', text: live });
+
+    var isQuestionRow = Boolean(
+      asked ||
+      r.getAttribute('data-answer-seen') === '1' ||
+      SEEN_SUM_RE.test(dataSum) ||
+      (TITLE_PRE_RE.test(rawTitle) && rawTitle.slice(0, 16).indexOf('问') >= 0) ||
+      (r.getAttribute('data-origin') === 'you' && QUESTION_HINT_RE.test(rawTitle))
+    );
+
+    var fullQ = rawTitle;
+    if (mergedQs.length) {
+      var extraQ = mergedQs.filter(function (q) { return fullQ.indexOf(q) < 0; });
+      if (extraQ.length) fullQ = fullQ + '（追问：' + extraQ.join('；') + '）';
+    }
+
+    return {
+      ack: ack,
+      rowNode: r,
+      shortTitle: deriveShortTitle(name, rawTitle),
+      question: fullQ,
+      state: state,
+      seen: seenAttr || state === 'seen',
+      conclusion: conclusion,
+      done: doneTxt,
+      left: leftTxt,
+      dataTime: tParts.join(' · '),
+      basis: basis,
+      ts: ts,
+      isQuestionRow: isQuestionRow
+    };
+  }
+
+  function buildAnswerItems() {
+    var st = pageState();
+    var openCardsByRow = Object.create(null);
+    var orphanCards = [];
+
+    Array.prototype.forEach.call(document.querySelectorAll('article.card[data-ack]'), function (cd) {
+      var p = extractCardPayload(cd, st.answersMap);
+      if (!p) return;
+      if (p.linkedRows.length) {
+        p.linkedRows.forEach(function (rk) {
+          if (!openCardsByRow[rk] || p.asked) openCardsByRow[rk] = p;
+        });
+      } else if (p.asked || p.basis.length) {
+        orphanCards.push(p);
+      }
+    });
+
+    var mergedOrigByTarget = Object.create(null);
+    var archivedRows = [];
+    if (st.archiveDoc) {
+      Array.prototype.forEach.call(st.archiveDoc.querySelectorAll('.crow[data-ack]'), function (ar) {
+        var into = (ar.getAttribute('data-merged-into') || '').trim();
+        if (into) {
+          var origRaw = ar.getAttribute('data-merge-original') || '';
+          var tmpTxt = '';
+          if (origRaw) {
+            try {
+              var dp = new DOMParser().parseFromString(origRaw, 'text/html');
+              tmpTxt = scrubPaths((dp.body ? dp.body.textContent : '') || '');
+            } catch (e) {}
+          }
+          if (!tmpTxt) tmpTxt = scrubPaths((ar.textContent || '').replace(/\s+/g, ' ').trim());
+          if (tmpTxt) {
+            if (!mergedOrigByTarget[into]) mergedOrigByTarget[into] = [];
+            mergedOrigByTarget[into].push(tmpTxt);
+          }
+        } else if (ar.getAttribute('data-status')) {
+          archivedRows.push(ar);
+        }
+      });
+    }
+
+    var liveRows = [];
+    Array.prototype.forEach.call(document.querySelectorAll('.crow[data-ack]'), function (r) {
+      if (isLedgerCrow(r)) liveRows.push(r);
+    });
+
+    var itemsByKey = Object.create(null);
+    var orderedKeys = [];
+
+    function registerRow(r, isArchived, orderIdx) {
+      var rk = (r.getAttribute('data-ack') || '').trim();
+      if (!rk || itemsByKey[rk]) return;
+      var stored = parseStoredRecord(r);
+      var cardP = !isArchived ? openCardsByRow[rk] : null;
+      var dom = extractRowDom(r, cardP);
+
+      if (mergedOrigByTarget[rk]) {
+        mergedOrigByTarget[rk].forEach(function (mq) {
+          if (mq && dom.question.indexOf(mq) < 0) {
+            dom.question = (dom.question + ' ' + mq).trim();
+          }
+        });
+      }
+
+      if (!stored && !cardP && !dom.isQuestionRow && !dom.conclusion && !dom.basis.length) return;
+
+      var prevConc = stored ? scrubPaths(stored.conclusion || '') : '';
+      var cardConc = cardP ? scrubPaths(cardP.conclusion || '') : '';
+      var domConc = scrubPaths(dom.conclusion || '');
+      var conclusion = cardConc || (!isMechSummary(domConc) ? ((dom.state === 'seen' && prevConc && stored && stored.has_card_basis) ? prevConc : domConc) : '') || prevConc;
+
+      var doneTxt = (cardP && cardP.done) || (!isMechSummary(dom.done) && dom.done) || (stored && scrubPaths(stored.done || '')) || '';
+      var state = dom.state;
+      var leftTxt = '';
+      if (state === 'done' || (cardP && (cardP.doneState === 'done' || cardP.doneState === 'na') && !cardP.left)) {
+        leftTxt = '无';
+      } else {
+        var rawLeft = (cardP && cardP.left) || dom.left || (stored && scrubPaths(stored.left || '')) || '';
+        leftTxt = /^(?:[^，,。；;]{0,16})?(?:交回答卡|挂回答卡|挂卡)$/.test(rawLeft) ? '无' : rawLeft;
+      }
+
+      var cardBasis = cardP ? sanitizeBasisList(cardP.basis) : [];
+      var storedBasis = stored ? sanitizeBasisList(stored.basis) : [];
+      var domBasis = sanitizeBasisList(dom.basis);
+      var basis = cardBasis.length ? cardBasis.slice() : (storedBasis.length ? storedBasis.slice() : []);
+      var basisJoined = basis.map(function (b) { return b.text || ''; }).join(' ');
+      domBasis.forEach(function (db) {
+        if (db.text && basisJoined.indexOf(db.text) < 0) basis.push(db);
+      });
+
+      var question = scrubPaths((stored && stored.question) || (cardP && cardP.question) || dom.question || '');
+      if (dom.question && dom.question.length > question.length && dom.question.indexOf(question) >= 0) {
+        question = dom.question;
+      }
+      var shortTitle = dom.shortTitle && dom.shortTitle !== '历史问题'
+        ? dom.shortTitle
+        : deriveShortTitle('', (stored && stored.short_title) || question || conclusion);
+
+      var dataTime = scrubPaths((cardP && cardP.dataTime) || dom.dataTime || (stored && stored.data_time) || '');
+      var ts = (cardP && cardP.ts) || dom.ts || (stored && stored.ts) || '';
+
+      var history = [];
+      if (stored && Array.isArray(stored.history)) {
+        stored.history.forEach(function (h) {
+          if (!h || typeof h !== 'object') return;
+          history.push({
+            ts: scrubPaths(h.ts || ''),
+            conclusion: scrubPaths(h.conclusion || ''),
+            done: scrubPaths(h.done || ''),
+            left: scrubPaths(h.left || ''),
+            dataTime: scrubPaths(h.data_time || ''),
+            basis: sanitizeBasisList(h.basis),
+            userReply: h.user_reply && typeof h.user_reply === 'object' ? {
+              choice: scrubPaths(h.user_reply.choice || ''),
+              note: scrubPaths(h.user_reply.note || ''),
+              ts: scrubPaths(h.user_reply.ts || '')
+            } : null
+          });
+        });
+      }
+      if (cardP && cardP.userReply) {
+        history.push({
+          ts: cardP.userReply.ts || ts,
+          conclusion: conclusion,
+          done: doneTxt,
+          left: leftTxt,
+          dataTime: dataTime,
+          basis: [],
+          userReply: cardP.userReply
+        });
+      }
+      if (!history.length && (conclusion || doneTxt)) {
+        history.push({
+          ts: ts,
+          conclusion: conclusion,
+          done: doneTxt,
+          left: leftTxt,
+          dataTime: dataTime,
+          basis: []
+        });
+      }
+
+      itemsByKey[rk] = {
+        key: rk,
+        ack: rk,
+        shortTitle: shortTitle,
+        question: question,
+        state: state,
+        conclusion: conclusion || '处理中',
+        done: doneTxt || (state === 'done' ? conclusion : '推进核实中'),
+        left: leftTxt || (state === 'done' ? '无' : '无额外剩余项'),
+        dataTime: dataTime || (ts ? ts.replace('T', ' ').slice(0, 16) : '未记录时间'),
+        basis: basis,
+        history: history,
+        ts: ts,
+        isArchived: isArchived,
+        isQuestion: Boolean(stored || (cardP && cardP.asked) || dom.isQuestionRow),
+        rowNode: isArchived ? null : r,
+        cardNode: cardP ? cardP.cardNode : null,
+        orderIdx: orderIdx
+      };
+      orderedKeys.push(rk);
+    }
+
+    liveRows.forEach(function (r, idx) { registerRow(r, false, idx); });
+    archivedRows.forEach(function (r, idx) { registerRow(r, true, liveRows.length + idx); });
+
+    orphanCards.forEach(function (p, idx) {
+      var ck = p.cardAck || ('card-' + idx);
+      if (itemsByKey[ck]) return;
+      itemsByKey[ck] = {
+        key: ck,
+        ack: ck,
+        shortTitle: deriveShortTitle('', p.question || p.conclusion),
+        question: p.question || p.conclusion,
+        state: 'doing',
+        conclusion: p.conclusion || '待你查看',
+        done: p.done || '已整理卡面说明',
+        left: p.left || '等你查看确认',
+        dataTime: p.dataTime || '刚刚',
+        basis: sanitizeBasisList(p.basis),
+        history: p.userReply ? [{ ts: p.userReply.ts, conclusion: p.conclusion, done: p.done, left: p.left, userReply: p.userReply }] : [],
+        ts: p.ts || '',
+        isArchived: false,
+        isQuestion: true,
+        rowNode: null,
+        cardNode: p.cardNode,
+        orderIdx: liveRows.length + archivedRows.length + idx
+      };
+      orderedKeys.push(ck);
+    });
+
+    return orderedKeys.map(function (k) { return itemsByKey[k]; });
+  }
+
+  function searchableText(it) {
+    var out = [
+      it.ack,
+      it.shortTitle,
+      it.question,
+      it.conclusion,
+      it.done,
+      it.left,
+      it.dataTime
+    ];
+    (it.basis || []).forEach(function (b) {
+      out.push(b.label || '');
+      if (Array.isArray(b.rows)) {
+        b.rows.forEach(function (r) { out.push(r.join(' ')); });
+      } else {
+        out.push(b.text || '');
+      }
+    });
+    (it.history || []).forEach(function (h) {
+      out.push(h.conclusion || '', h.done || '', h.left || '', h.dataTime || '');
+      (h.basis || []).forEach(function (b) {
+        if (Array.isArray(b.rows)) b.rows.forEach(function (r) { out.push(r.join(' ')); });
+        else out.push(b.text || '');
+      });
+      if (h.userReply) out.push(h.userReply.choice || '', h.userReply.note || '');
+    });
+    return out.filter(Boolean).join('\n').toLowerCase();
+  }
+
+  function filterAndRank(items, query, stateFilter) {
+    var qNorm = String(query || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    var tokens = qNorm ? qNorm.split(' ').filter(Boolean) : [];
+    var scored = [];
+
+    items.forEach(function (it) {
+      if (stateFilter && stateFilter !== 'all' && it.state !== stateFilter) return;
+      if (!tokens.length) {
+        if (stateFilter === 'all' && !it.isQuestion) return;
+        scored.push({ score: it.isQuestion ? 10 : 1, ts: it.ts || '', ord: -it.orderIdx, it: it });
+        return;
+      }
+      var hay = searchableText(it);
+      for (var i = 0; i < tokens.length; i++) {
+        if (hay.indexOf(tokens[i]) < 0) return;
+      }
+      var sTitle = (it.shortTitle || '').toLowerCase();
+      var sConc = (it.conclusion || '').toLowerCase();
+      var sDone = ((it.done || '') + ' ' + (it.left || '')).toLowerCase();
+      var sBasis = (it.basis || []).map(function (b) {
+        return Array.isArray(b.rows) ? b.rows.map(function (r) { return r.join(' '); }).join(' ') : (b.text || '');
+      }).join(' ').toLowerCase();
+
+      var sc = it.isQuestion ? 10 : 0;
+      tokens.forEach(function (tok) {
+        if (sTitle.indexOf(tok) >= 0) sc += 30;
+        if (sConc.indexOf(tok) >= 0) sc += 24;
+        if (sBasis.indexOf(tok) >= 0 || sDone.indexOf(tok) >= 0) sc += 18;
+        else sc += 10;
+      });
+      scored.push({ score: sc, ts: it.ts || '', ord: -it.orderIdx, it: it });
+    });
+
+    scored.sort(function (a, b) {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.ts !== a.ts) return b.ts > a.ts ? 1 : -1;
+      return b.ord - a.ord;
+    });
+    return scored.map(function (x) { return x.it; });
+  }
+
+  function jumpToTarget(it) {
+    var target = it.cardNode && document.contains(it.cardNode) && !it.cardNode.classList.contains('partial-src-card')
+      ? it.cardNode
+      : (it.rowNode && document.contains(it.rowNode) ? it.rowNode : null);
+    if (!target) return;
+    for (var p = target.parentElement; p; p = p.parentElement) {
+      if (p.tagName === 'DETAILS') p.open = true;
+    }
+    target.classList.remove('r-hide');
+    try {
+      var rect = target.getBoundingClientRect();
+      var top = Math.max(0, rect.top + (window.pageYOffset || document.documentElement.scrollTop || 0) - 96);
+      window.scrollTo({ top: top, behavior: 'smooth' });
+    } catch (e) {
+      try { window.scrollTo(0, 0); } catch (_) {}
+    }
+  }
+
+  function renderItemNode(it, st) {
+    var det = mk('details', 'ans-hist-item');
+    det.setAttribute('data-hist-key', it.key);
+    det.setAttribute('data-hist-state', it.state);
+    if (st.openKeys[it.key]) det.open = true;
+    det.addEventListener('toggle', function () {
+      if (det.open) st.openKeys[it.key] = 1;
+      else delete st.openKeys[it.key];
+    });
+
+    var sum = mk('summary', 'ans-hist-sum');
+    var top = mk('div', 'ans-hist-top');
+    var badge = mk('span', 'ans-hist-st', it.state === 'doing' ? '在做' : it.state === 'seen' ? '已看回答' : '已完成');
+    if (it.state === 'doing') badge.classList.add('ans-hist-st-doing');
+    else if (it.state === 'seen') badge.classList.add('ans-hist-st-seen');
+    else badge.classList.add('ans-hist-st-done');
+    top.appendChild(badge);
+
+    top.appendChild(mk('span', 'ans-hist-title', it.shortTitle));
+    var shortWhen = (it.ts ? it.ts.replace('T', ' ').slice(5, 16) : '') || (it.isArchived ? '留档' : '');
+    if (shortWhen) top.appendChild(mk('span', 'ans-hist-when', shortWhen));
+    sum.appendChild(top);
+
+    var kv = mk('div', 'ans-hist-kv');
+    [
+      ['最新结论：', it.conclusion],
+      ['已做：', it.done],
+      ['剩余：', it.left]
+    ].forEach(function (pair) {
+      if (!pair[1]) return;
+      var row = mk('div', 'ans-hist-kv-row');
+      row.appendChild(mk('span', 'ans-hist-kv-k', pair[0]));
+      row.appendChild(mk('span', 'ans-hist-kv-v', pair[1]));
+      kv.appendChild(row);
+    });
+    sum.appendChild(kv);
+    det.appendChild(sum);
+
+    var body = mk('div', 'ans-hist-detail');
+
+    // 1. 原问
+    var secQ = mk('div', 'ans-hist-sec');
+    secQ.appendChild(mk('div', 'ans-hist-sec-h', '原问'));
+    secQ.appendChild(mk('div', 'ans-hist-sec-b', it.question || it.shortTitle));
+    body.appendChild(secQ);
+
+    // 2. 数据时间
+    var secT = mk('div', 'ans-hist-sec');
+    secT.appendChild(mk('div', 'ans-hist-sec-h', '数据时间'));
+    secT.appendChild(mk('div', 'ans-hist-sec-b', it.dataTime));
+    body.appendChild(secT);
+
+    // 3. 完整分段依据
+    var secB = mk('div', 'ans-hist-sec');
+    secB.appendChild(mk('div', 'ans-hist-sec-h', '完整分段依据'));
+    if (it.basis && it.basis.length) {
+      it.basis.forEach(function (b) {
+        var bWrap = mk('div', 'ans-hist-basis-item');
+        bWrap.appendChild(mk('div', 'ans-hist-basis-lbl', b.label || '依据'));
+        if (Array.isArray(b.rows) && b.rows.length) {
+          var tw = mk('div', 'ans-hist-tbl-wrap');
+          var tbl = mk('table', 'ans-hist-tbl');
+          var thead = document.createElement('thead');
+          var hr = document.createElement('tr');
+          b.rows[0].forEach(function (c) { hr.appendChild(mk('th', '', c)); });
+          thead.appendChild(hr);
+          tbl.appendChild(thead);
+          if (b.rows.length > 1) {
+            var tbody = document.createElement('tbody');
+            b.rows.slice(1).forEach(function (rCells) {
+              var tr = document.createElement('tr');
+              rCells.forEach(function (c) { tr.appendChild(mk('td', '', c)); });
+              tbody.appendChild(tr);
+            });
+            tbl.appendChild(tbody);
+          }
+          tw.appendChild(tbl);
+          bWrap.appendChild(tw);
+        } else {
+          bWrap.appendChild(mk('div', 'ans-hist-basis-txt', b.text || ''));
+        }
+        secB.appendChild(bWrap);
+      });
+    } else {
+      secB.appendChild(mk('div', 'ans-hist-sec-b', it.conclusion));
+    }
+    body.appendChild(secB);
+
+    // 4. 历史轮次与回复
+    var secH = mk('div', 'ans-hist-sec');
+    secH.appendChild(mk('div', 'ans-hist-sec-h', '历史记录'));
+    var hList = mk('div', 'ans-hist-hlist');
+    (it.history || []).forEach(function (h) {
+      var segs = [];
+      if (h.ts) segs.push(h.ts.replace('T', ' ').slice(0, 16));
+      if (h.conclusion) segs.push('结论：' + h.conclusion);
+      if (h.done && h.done !== h.conclusion) segs.push('已做：' + h.done);
+      if (h.left) segs.push('剩余：' + h.left);
+      if (h.userReply && (h.userReply.choice || h.userReply.note)) {
+        segs.push('你的回复：' + [h.userReply.choice, h.userReply.note].filter(Boolean).join(' · '));
+      }
+      if (segs.length) hList.appendChild(mk('div', 'ans-hist-hrow', segs.join(' ｜ ')));
+    });
+    secH.appendChild(hList);
+    body.appendChild(secH);
+
+    if ((it.cardNode && document.contains(it.cardNode)) || (it.rowNode && document.contains(it.rowNode))) {
+      var jump = mk('a', 'ans-hist-jump', it.cardNode && !it.cardNode.classList.contains('partial-src-card') ? '定位在挂卡片 →' : '定位台账原行 →');
+      jump.href = '#' + (it.ack ? 'row-' + it.ack : '');
+      jump.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        jumpToTarget(it);
+      });
+      body.appendChild(jump);
+    }
+
+    det.appendChild(body);
+    return det;
+  }
+
+  var panelEl = null, inputEl = null, clearBtn = null, countEl = null, listHost = null, pillsMap = Object.create(null);
+  var syncingRfind = false;
+
+  function syncOtherRfinds(val, sourceInput) {
+    if (syncingRfind) return;
+    syncingRfind = true;
+    try {
+      Array.prototype.forEach.call(document.querySelectorAll('.rfind'), function (other) {
+        if (other !== sourceInput && other.value !== val) {
+          other.value = val;
+          other.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      });
+    } finally {
+      syncingRfind = false;
+    }
+  }
+
+  function ensurePanel() {
+    var ledger = document.querySelector('#fsx-ledger');
+    var zy = document.getElementById(['zone-', '你交代的'].join(''));
+    var ye = document.querySelector('#yours-empty');
+    var fsx = document.getElementById(['fsx', 'host'].join('-'));
+    var zq = document.getElementById(['zone-', '要你的'].join(''));
+    var anchor = ledger || zy || null;
+    var hostParent = anchor && anchor.parentNode;
+    if (!hostParent && ye && ye.parentNode) {
+      hostParent = ye.parentNode;
+      anchor = ye.nextSibling;
+    } else if (!hostParent && fsx && fsx.parentNode) {
+      hostParent = fsx.parentNode;
+      anchor = fsx.nextSibling;
+    } else if (!hostParent && zq && zq.parentNode) {
+      hostParent = zq.parentNode;
+      anchor = zq.nextSibling;
+    }
+    if (!hostParent) return null;
+
+    if (!panelEl || !document.contains(panelEl)) {
+      panelEl = mk('section', 'ans-hist-panel');
+      panelEl.setAttribute('data-ans-hist-panel', '1');
+      var bar = mk('div', 'ans-hist-bar');
+      bar.appendChild(mk('span', 'ans-hist-label', '历史回答检索'));
+
+      inputEl = mk('input', 'rfind');
+      inputEl.type = 'search';
+      inputEl.classList.add('ans-hist-input');
+      inputEl.placeholder = '搜问题 / 回答正文 / 依据（已看 · 已完成 · 在做）';
+      inputEl.setAttribute('aria-label', '全文检索历史回答');
+      inputEl.value = pageState().query;
+
+      clearBtn = mk('button', 'ans-hist-clear', '清空');
+      clearBtn.type = 'button';
+      clearBtn.hidden = !inputEl.value;
+
+      var filters = mk('div', 'ans-hist-filters');
+      [
+        ['all', '全部'],
+        ['doing', '在做'],
+        ['seen', '已看回答'],
+        ['done', '已完成']
+      ].forEach(function (pair) {
+        var btn = mk('button', 'ans-hist-pill', pair[1]);
+        btn.type = 'button';
+        btn.setAttribute('data-hist-filter', pair[0]);
+        if (pageState().filter === pair[0]) btn.classList.add('ans-hist-pill-on');
+        btn.addEventListener('click', function () {
+          var st = pageState();
+          st.filter = st.filter === pair[0] && pair[0] !== 'all' ? 'all' : pair[0];
+          renderResults();
+        });
+        pillsMap[pair[0]] = btn;
+        filters.appendChild(btn);
+      });
+
+      countEl = mk('span', 'ans-hist-count', '');
+      listHost = mk('div', '');
+
+      inputEl.addEventListener('input', function () {
+        var st = pageState();
+        st.query = inputEl.value || '';
+        clearBtn.hidden = !st.query;
+        syncOtherRfinds(st.query, inputEl);
+        renderResults();
+      });
+      inputEl.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && inputEl.value) {
+          ev.preventDefault();
+          inputEl.value = '';
+          pageState().query = '';
+          clearBtn.hidden = true;
+          syncOtherRfinds('', inputEl);
+          renderResults();
+        }
+      });
+      clearBtn.addEventListener('click', function () {
+        inputEl.value = '';
+        pageState().query = '';
+        clearBtn.hidden = true;
+        syncOtherRfinds('', inputEl);
+        renderResults();
+        try { inputEl.focus(); } catch (e) {}
+      });
+
+      bar.appendChild(inputEl);
+      bar.appendChild(clearBtn);
+      bar.appendChild(filters);
+      bar.appendChild(countEl);
+      panelEl.appendChild(bar);
+      panelEl.appendChild(listHost);
+      hostParent.insertBefore(panelEl, anchor || null);
+    }
+    return panelEl;
+  }
+
+  function renderResults() {
+    if (!ensurePanel()) return;
+    var st = pageState();
+    Object.keys(pillsMap).forEach(function (k) {
+      pillsMap[k].classList.toggle('ans-hist-pill-on', st.filter === k);
+    });
+    if (inputEl && document.activeElement !== inputEl && inputEl.value !== st.query) {
+      inputEl.value = st.query;
+    }
+    if (clearBtn) clearBtn.hidden = !st.query;
+
+    var allItems = buildAnswerItems();
+    var activeSearch = Boolean(String(st.query || '').trim()) || st.filter !== 'all';
+    var matched = filterAndRank(allItems, st.query, st.filter);
+
+    listHost.textContent = '';
+    if (!activeSearch) {
+      var qCount = matched.length;
+      countEl.textContent = qCount ? ('共 ' + qCount + ' 条问答') : '';
+      if (!qCount) return;
+      var shown = st.showAllIdle ? matched : matched.slice(0, IDLE_SHOW);
+      var listEl = mk('div', 'ans-hist-list');
+      shown.forEach(function (it) { listEl.appendChild(renderItemNode(it, st)); });
+      listHost.appendChild(listEl);
+      if (matched.length > IDLE_SHOW) {
+        var moreBtn = mk('button', 'ans-hist-more', st.showAllIdle ? '收起其余历史回答 ▴' : ('展开其余 ' + (matched.length - IDLE_SHOW) + ' 条历史回答 ▸'));
+        moreBtn.type = 'button';
+        moreBtn.addEventListener('click', function () {
+          st.showAllIdle = !st.showAllIdle;
+          renderResults();
+        });
+        listHost.appendChild(moreBtn);
+      }
+      return;
+    }
+
+    countEl.textContent = '找到 ' + matched.length + ' 条';
+    if (!matched.length) {
+      listHost.appendChild(mk('div', 'ans-hist-empty', '没有匹配的历史回答，换个关键词或切换状态试试。'));
+      return;
+    }
+    var resList = mk('div', 'ans-hist-list');
+    matched.forEach(function (it) { resList.appendChild(renderItemNode(it, st)); });
+    listHost.appendChild(resList);
+  }
+
+  function loadAuxiliarySources() {
+    if (!IS_HTTP) return;
+    var pg = currentPageName();
+    if (!/\.html?$/i.test(pg) || pg === 'index.html' || /-留档\.html?$/i.test(pg)) return;
+    var st = pageState();
+    if (!st.archiveFetched) {
+      st.archiveFetched = true;
+      var archName = pg.replace(/\.html?$/i, '') + '-留档.html';
+      var archUrl = './' + encodeURIComponent(archName);
+      fetch(archUrl, { cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.text() : ''; })
+        .then(function (html) {
+          if (!html) return;
+          st.archiveDoc = new DOMParser().parseFromString(html, 'text/html');
+          renderResults();
+        })
+        .catch(function () {});
+    }
+    var ansUrl = '/_answers?page=' + encodeURIComponent(pg);
+    fetch(ansUrl, { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        if (j && j.answers && typeof j.answers === 'object' && !Array.isArray(j.answers)) {
+          st.answersMap = j.answers;
+          renderResults();
+        }
+      })
+      .catch(function () {});
+  }
+
+  document.addEventListener('input', function (ev) {
+    var t = ev && ev.target;
+    if (!t || !t.classList || !t.classList.contains('rfind') || t === inputEl || syncingRfind) return;
+    var st = pageState();
+    if (st.query !== (t.value || '')) {
+      st.query = t.value || '';
+      if (inputEl) inputEl.value = st.query;
+      if (clearBtn) clearBtn.hidden = !st.query;
+      renderResults();
+    }
+  });
+
+  document.addEventListener('click', function (ev) {
+    var t = ev && ev.target;
+    if (t && t.closest && t.closest('.rack')) {
+      setTimeout(renderResults, 0);
+    }
+  });
+
+  function refreshAll() {
+    try { renderResults(); } catch (e) {}
+  }
+
+  var prevFmt = window.__formatNumberedLists;
+  if (typeof prevFmt === 'function') {
+    window.__formatNumberedLists = function (root) {
+      var res = prevFmt(root);
+      if (!root || root === document) refreshAll();
+      return res;
+    };
+  }
+  window.__ansHistSearch = { refresh: refreshAll, reloadSources: loadAuxiliarySources };
+
+  function init() {
+    refreshAll();
+    loadAuxiliarySources();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
 })();

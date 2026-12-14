@@ -51,6 +51,7 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # 0928 cc控制报:别处 import 本文件要先设 PYTHONPATH,否则找不到 board_paths
 import board_paths as BP        # 落点表(缺省 = 本机现状);为 skill 化而抽出,见 board_paths.py
 import secret_redact as _SR     # 1113:凭据打码用全机共用的一份(正则与豁免只在 secret_redact.py 改,归 AI Harness;skill 包里一起带)
+import board_answer_search as BAS   # 1214 #c01a:历史回答结构化存储与跨状态全文检索独立模块
 # 依据: 负责人 11-13 14:40 卡 ask-1845f4d9 定机器直接收、不叫醒;BP._load 只读取 DEFAULTS 中登记的键。
 BP.DEFAULTS.setdefault("accept_autoclose", True)
 
@@ -18980,6 +18981,26 @@ def _answer_plan(a, p, s, why_rows, checks):
                 out = _board_text_attr(out, target, live=evidence)
     if not checks.items:
         out = _owe_answer_hook(a, s, out, _answer_page, notes)
+        if out != s:
+            _h_span, _e_span = _yours_zone_span(s)
+            _closing_card = next((c[0] for c in _yours_cards(s[_h_span.end():_e_span])
+                                  if _card_attr(c[0].split(">", 1)[0], "data-ack") == a.ack), "") if _h_span else ""
+            _ur_rec = _ar.get(a.ack) if isinstance(_ar.get(a.ack), dict) else (_his_click(_answer_page, a.ack) or None)
+            _targets = []
+            if _closing_card:
+                try:
+                    _rk_c = a.row or _answer_card_row(s, _closing_card, a.ack, None)
+                    if _rk_c:
+                        _targets.append(_rk_c)
+                except ValueError:
+                    pass
+                _targets.extend(_accept_batch_rows(s, a.ack))
+            if a.row:
+                _targets.append(a.row)
+            _targets.extend(why_rows.keys())
+            _ev_ts = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")
+            for _t_ack in dict.fromkeys(x for x in _targets if x):
+                out = BAS.record_answer_on_row(out, _t_ack, card_html=_closing_card, user_reply=_ur_rec, event_ts=_ev_ts)
     return _answer_page, out, notes
 
 
@@ -26711,6 +26732,18 @@ def cmd_row(a):
     # 收行已核过的原点击直接留版本；避免写盘后重读成后来才改的答案。
     settlement.update({key: rec for key, rec in cited_answers.items() if _production_answer(key[1], rec)})
     out, _owe_ev, _owe_say = (out, [], []) if _new else _owe_row_hook(p, s, out, a.ack, settlement, review=bool(_review))
+    _ans_ev_ts = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")
+    _hz_out, _ez_out = _yours_zone_span(out)
+    _live_cards_out = [c[0] for c in _yours_cards(out[_hz_out.end():_ez_out])] if _hz_out else []
+    for _t_row in dict.fromkeys(_batch or [a.ack]):
+        _linked_html = ""
+        for _lc in _live_cards_out:
+            _ltag = _lc.split(">", 1)[0]
+            if ('href="#row-%s"' % _t_row) in _lc or _t_row in (_card_attr(_ltag, "data-accept-rows") or "").split():
+                _linked_html = _lc
+                if _card_attr(_ltag, "data-asked") == "1":
+                    break
+        out = BAS.record_answer_on_row(out, _t_row, card_html=_linked_html, event_ts=_ans_ev_ts)
     if _new:
         out = _write_work_item(p, s, out, a.ack, _title, "row", source=getattr(a, "source", None), row=a.ack, cards=cards)
     else:
@@ -27726,6 +27759,45 @@ def cmd_parent(a):
     return _touch_child(p, "声明父板")
 
 
+def cmd_search(a):
+    """只读:跨已看(seen)、已完成(done)、在做(doing)与留档页全文检索历史回答。"""
+    p = os.path.abspath(_strip_file_scheme(a.path))
+    if not os.path.isfile(p):
+        sys.stderr.write("✗ 板文件不存在:%s\n" % p)
+        return 2
+    s = _read_board_path(p, errors="replace")
+    stem, ext = os.path.splitext(p)
+    arch_p = stem + "-留档" + (ext or ".html")
+    arch_s = _read_board_path(arch_p) if os.path.isfile(arch_p) else ""
+    try:
+        ans_map = _answers_load(os.path.basename(p))
+    except Exception:
+        ans_map = {}
+    states = [x.strip() for x in (a.state or "").split(",") if x.strip()] or None
+    hits = BAS.search_board_answers(s, query=a.query or "", archive_html=arch_s, answers_map=ans_map, states=states)
+    if getattr(a, "json", False):
+        print(json.dumps(hits, ensure_ascii=False, indent=2))
+        return 0
+    if not hits:
+        print("没有匹配的历史回答%s" % (("（关键词：%s）" % a.query) if a.query else ""))
+        return 0
+    st_label = {"doing": "在做", "seen": "已看回答", "done": "已完成"}
+    for it in hits:
+        st = st_label.get(it.get("state"), it.get("state") or "在做")
+        print("[%s] %s · %s" % (it.get("ack"), st, it.get("short_title") or ""))
+        if it.get("conclusion"):
+            print("  最新结论: %s" % it["conclusion"])
+        if it.get("done"):
+            print("  已做: %s" % it["done"])
+        if it.get("left"):
+            print("  剩余: %s" % it["left"])
+        if it.get("data_time"):
+            print("  数据时间: %s" % it["data_time"])
+        if it.get("question"):
+            print("  原问: %s" % it["question"])
+    return 0
+
+
 def cmd_rows(a):
     """只读,见 _rows_listing;给 --ack 时只印那一行的全文(_row_fulltext)。⛔ 纯读,有输出也退出 0;板不存在 / 行不存在 ⇒ 非 0。"""
     path = os.path.abspath(_strip_file_scheme(a.path))
@@ -28673,6 +28745,8 @@ def cmd_ask(a):
         card = _deep_stamp_html(card, local=lambda _: local_deep)
     out, n, _rmk = _ask_insert(replacement_src, head, end, body, kept, card, _row,
                                action=a.q if getattr(a, "do", False) else None)
+    if _row:
+        out = BAS.record_answer_on_row(out, _row, card_html=card, event_ts=datetime.datetime.now().strftime("%Y-%m-%dT%H:%M"))
     row_label = "(行 %s「%s」)" % (_row, _row_title_preview(s, _row)) if _row else ""
     def prepare_ask():
         if _imgs:
@@ -30559,6 +30633,7 @@ SKILL_FILES = [
     ("scripts/boards-server.py",      "boards-server.py"),
     ("scripts/boards-index.py",       "boards-index.py"),
     ("scripts/secret_redact.py",      "secret_redact.py"),   # 1113:board.py 打码 import 它
+    ("scripts/board_answer_search.py", "board_answer_search.py"),   # 1214 #c01a:历史回答全文检索模块
     ("scripts/board-kit/head.html",   "board-kit/head.html"),
     ("scripts/board-kit/kit.css",     "board-kit/kit.css"),
     ("scripts/board-kit/kit.js",      "board-kit/kit.js"),
@@ -37946,6 +38021,8 @@ var ticks = async function () { for (var i = 0; i < 8; i++) await tick(); };
                 json.dump({}, open(lf, "w"))
                 json.dump({}, open(os.path.join(sd, "pane-fetch.json"), "w"))
                 env = _st_home_env(dict(os.environ), hm)
+                for _k in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SUBAGENT"):
+                    env.pop(_k, None)
                 lg = os.path.join(hm, _SELFTEST_HOOK_STATE_DIR, "board-pane-check.log")
 
                 def runh(b):
@@ -38204,7 +38281,10 @@ console.log(JSON.stringify(out));
         if not hk:
             return False, ["找不到 hooks/board-pane-check.js"]
         src = io.open(hk, encoding="utf-8").read()
-        g = ["11-18 前后对比 old / new 再定要不要切换" in src, "const msg = kind === 'wrapped' || kind === 'bracket' ? null : oldMsg;" in src]
+        g = [
+            "11-18 前后对比 old / new 再定要不要切换" in src,
+            ("const candidateMsg = isCodex" in src and ": oldMsg;" in src and "const msg = isNonUserPrompt(kind) ? null : candidateMsg;" in src),
+        ]
         node = _sh.which("node")
         if not node:
             return all(g), g + ["没有 node,行为那一半没跑"]
@@ -38216,36 +38296,46 @@ console.log(JSON.stringify(out));
             sid = "cli-sess-1110-pane-test"
             mk, now = _pane_mark(sid), int(time.time())
             env = _st_home_env(dict(os.environ), d)
-            # 夹具必须独立于启动自检的宿主。否则从 Codex 运行时，无会话用例也会带入真实线程。
-            for key in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "CODEX_THREAD_ID"):
+            # 夹具必须独立于启动自检的宿主。否则从 Codex 运行时，无会话用例也会带入真实线程或 CODEX_SESSION_ID。
+            for key in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SUBAGENT"):
                 env.pop(key, None)
 
-            def run(last, pane, args):
+            def run(last, pane, args, run_env=None):
                 json.dump(last, open(os.path.join(sd, "last-fetch.json"), "w"))
                 json.dump(pane, open(os.path.join(sd, "pane-fetch.json"), "w"))
                 n0 = len(open(lg, encoding="utf-8").read().splitlines()) if os.path.exists(lg) else 0
-                r = _sp.run([node, hk] + args, capture_output=True, text=True, timeout=30, env=env, stdin=_sp.DEVNULL)   # 依据: 自检里跑一次钩子子进程,正常不到 1 秒;30 秒只防挂死
+                r = _sp.run([node, hk] + args, capture_output=True, text=True, timeout=30, env=(run_env or env), stdin=_sp.DEVNULL)   # 依据: 自检里跑一次钩子子进程,正常不到 1 秒;30 秒只防挂死
                 ls = open(lg, encoding="utf-8").read().splitlines() if os.path.exists(lg) else []
                 return r.stdout, (ls[n0:] or [""])[-1]
             A = ["--board", "x.html", "--session", sid]
-            o1, l1 = run({"x.html": now - 5}, {}, A)                                       # 老判活、新判不活 ⇒ 照老的不注入
-            o2, l2 = run({}, {mk: {"board": "x.html", "t": now - 5}}, A)                   # 老判死、新判活 ⇒ 照老的注入
-            o3, l3 = run({"x.html": now - 5}, {mk: {"board": "y.html", "t": now - 5}}, A)  # 本会话面板开的是别块
-            o4, l4 = run({"x.html": now - 5}, {mk: {"board": "x.html", "t": now - 5}}, A)  # 两边都活
-            o5, l5 = run({"x.html": now - 5}, {mk: {"board": "x.html", "t": now - 200}}, A)  # 新判法的记录过期
-            o6, l6 = run({}, {}, ["--board", "x.html"])                                    # 没有会话 id ⇒ 没标记
-            g += [o1 == "" and "old=open" in l1 and "new=none" in l1 and ("mark=%s" % mk) in l1 and "board=x.html" in l1,
-                  "navigate" in o2 and ("8777/x.html?s=%s" % mk) in o2 and "old=dead" in l2 and "new=open" in l2,
-                  o3 == "" and "new=other(y.html)" in l3 and "old=open" in l3,
-                  o4 == "" and "old=open new=open" in l4,
-                  o5 == "" and "new=none" in l5,
-                  "navigate" in o6 and "?s=" not in o6 and "new=nomark" in l6 and "mark=-" in l6]
-            env["CODEX_THREAD_ID"] = sid
-            oc, lc = run({}, {}, ["--board", "x.html"])
-            g.append("浏览器打开" in oc and "navigate" not in oc and ("8777/x.html?s=%s" % mk) in oc and ("mark=%s" % mk) in lc)
+            o1, l1 = run({"x.html": now - 5}, {}, A)                                       # Claude: 老判活、新判不活 ⇒ 照老的不注入
+            o2, l2 = run({}, {mk: {"board": "x.html", "t": now - 5}}, A)                   # Claude: 老判死、新判活 ⇒ 照老的注入
+            o3, l3 = run({"x.html": now - 5}, {mk: {"board": "y.html", "t": now - 5}}, A)  # Claude: 本会话面板开的是别块
+            o4, l4 = run({"x.html": now - 5}, {mk: {"board": "x.html", "t": now - 5}}, A)  # Claude: 两边都活
+            o5, l5 = run({"x.html": now - 5}, {mk: {"board": "x.html", "t": now - 200}}, A)  # Claude: 新判法的记录过期
+            o6, l6 = run({}, {}, ["--board", "x.html"])                                    # Claude: 没有会话 id ⇒ 没标记
+            g += [o1 == "" and "old=open" in l1 and "new=none" in l1 and ("mark=%s" % mk) in l1 and "board=x.html" in l1 and "mode=claude" in l1,
+                  "navigate" in o2 and ("8777/x.html?s=%s" % mk) in o2 and "old=dead" in l2 and "new=open" in l2 and "mode=claude" in l2,
+                  o3 == "" and "new=other(y.html)" in l3 and "old=open" in l3 and "mode=claude" in l3,
+                  o4 == "" and "old=open new=open" in l4 and "mode=claude" in l4,
+                  o5 == "" and "new=none" in l5 and "mode=claude" in l5,
+                  "navigate" in o6 and "?s=" not in o6 and "new=nomark" in l6 and "mark=-" in l6 and "mode=claude" in l6]
+            # Codex 反例（3bb34c16）：按线程 pane-fetch 判定并提示 open_in_codex
+            codex_env = dict(env, CODEX_THREAD_ID=sid)
+            oc1, lc1 = run({"x.html": now - 5}, {}, ["--board", "x.html"], run_env=codex_env)                  # Codex: old=open 但本线程 new=none ⇒ 仍提示 open_in_codex
+            oc2, lc2 = run({}, {mk: {"board": "x.html", "t": now - 5}}, ["--board", "x.html"], run_env=codex_env)  # Codex: old=dead 但本线程 new=open ⇒ 静默
+            oc3, lc3 = run({}, {mk: {"board": "y.html", "t": now - 5}}, ["--board", "x.html"], run_env=codex_env)  # Codex: 本线程在看别板 ⇒ silent(other-pane)
+            codex_sid_env = dict(env, CODEX_SESSION_ID=sid)
+            oc4, lc4 = run({}, {}, ["--board", "x.html"], run_env=codex_sid_env)                               # Codex: CODEX_SESSION_ID 同样走 codex 模式
+            g += [
+                "open_in_codex" in oc1 and "navigate" not in oc1 and ("8777/x.html?s=%s" % mk) in oc1 and "old=open" in lc1 and "new=none" in lc1 and ("mark=%s" % mk) in lc1 and "mode=codex" in lc1,
+                oc2 == "" and "old=dead" in lc2 and "new=open" in lc2 and "verdict=green(silent)" in lc2 and "mode=codex" in lc2,
+                oc3 == "" and "new=other(y.html)" in lc3 and "verdict=silent(other-pane)" in lc3 and "mode=codex" in lc3,
+                "open_in_codex" in oc4 and "navigate" not in oc4 and ("8777/x.html?s=%s" % mk) in oc4 and ("mark=%s" % mk) in lc4 and "mode=codex" in lc4,
+            ]
         finally:
             shutil.rmtree(d, ignore_errors=True)
-        return all(g), g + ([] if all(g) else [l1[-120:], l2[-120:], o2[-160:], l6[-120:], o6[-160:]])
+        return all(g), g + ([] if all(g) else [l1[-120:], l2[-120:], o2[-160:], l6[-120:], o6[-160:], lc1[-120:], oc1[-160:]])
 
     def _c_sel1105():
         # ⭐ 1105 选品四条:① 在做的行不论球在谁,24 小时没核就进名单;只等他的卡着行不列 ② --no-row 收链着行的卡 ⇒ 记时间、进名单 / lint;改字或 --checked 就消
@@ -54018,6 +54108,11 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_digest = sub.add_parser("digest", help="只读汇总各板未处理的卡、已追的行、满一天的机器回填")
     p_digest.add_argument("--all", action="store_true", required=True)
     p_digest.add_argument("--json", action="store_true", required=True)
+    p_srch = sub.add_parser("search", help="只读:按关键词全文检索本板已看、已完成、在做的历史回答与分段依据")
+    p_srch.add_argument("path", help="板文件")
+    p_srch.add_argument("query", nargs="?", default="", help="检索关键词(空格分词)")
+    p_srch.add_argument("--state", default="", help="按状态过滤(doing,seen,done)")
+    p_srch.add_argument("--json", action="store_true", help="输出结构化 JSON")
     p_rows = sub.add_parser("rows", help="⭐ 只读:一行一件列出「你交代的」没做完的行(编号 · 状态 · 预计 · 标题 · 为什么)和「要你的」里的卡 —— 找行编号 / 看某行写了什么用它,⛔ 别 grep 板 HTML(1020 省 token)")
     p_rows.add_argument("path", help="板文件")
     p_rows.add_argument("--done", action="store_true", help="连做完的一起列(只列编号和标题)")
@@ -54173,6 +54268,8 @@ def main():
         return cmd_yours(a)
     if a.cmd == "rows":            # 1020:纯读,同 doing
         return cmd_rows(a)
+    if a.cmd == "search":          # 1214 #c01a:纯读历史回答全文检索
+        return cmd_search(a)
     if a.cmd == "doing":           # 1009:纯读 —— 必须在下面任何会收敛副本 / 刷总览 / 登记归属的步骤之前就返回
         return cmd_doing(a)
     if a.cmd == "chat-watch":      # 1023 晚:后台定时跑,只改登记了群的行上那几个机器属性 —— 同样不收敛副本、不登记归属

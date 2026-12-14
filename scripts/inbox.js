@@ -299,7 +299,13 @@ function alertCommand(args, id) {
     encoding: 'utf8',
     timeout: ALERT_TIMEOUT_MS,
     killSignal: 'SIGKILL',
-    env: { ...process.env, CLAUDE_CODE_SESSION_ID: '', INBOX_ALERT_CHILD: id },
+    env: {
+      ...process.env,
+      CLAUDE_CODE_SESSION_ID: '',
+      CLAUDE_SESSION_ID: '',
+      CODEX_THREAD_ID: '',
+      INBOX_ALERT_CHILD: id,
+    },
   });
 }
 
@@ -805,9 +811,19 @@ function send() {
   const from = cliTitle || explicitFrom || '(未知线)';
   const fromLine = canonicalLine(from);
   const allowSelf = Boolean(alertId || isMachineFrom(from) || lineRegistry.isMachineSender(from) || process.argv.includes('--allow-self'));
-  const targetRes = to
+  let targetRes = to
     ? lineRegistry.resolveTarget(to, snap, { fromSessionId: senderSid, fromTitle: from, fromLine, allowSelf, strictDualActive: true })
     : { ok: false, target: null, errorCode: 'NOT_FOUND', near: [] };
+  // A sessionless scheduled sender can carry the bare owner line. Do not
+  // infer an owner from recency, an unknown CLI identity, or an explicit title.
+  if (targetRes.errorCode === 'AMBIGUOUS_TARGET' && !cli && !senderSid &&
+      explicitFrom && from === to && from === fromLine && askId) {
+    const primary = lineRegistry.resolveTarget(to, snap, { strictDualActive: true });
+    if (primary.ok && primary.matchedBy === 'dual-confirmed-primary' &&
+        primary.target?.line === fromLine && primary.target.sessionId) {
+      targetRes = primary;
+    }
+  }
   const resolved = targetRes.ok ? targetRes.target : null;
   const recipientScanMs = performance.now() - scanStart;
   if (!rawLine || !resolved) {
