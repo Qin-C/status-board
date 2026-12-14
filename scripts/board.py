@@ -11472,7 +11472,8 @@ def cmd_answers(a):
     if _REASK_CHK is not None and page is None:
         for _rl in _REASK_CHK.format_handoff_reask_hint(p, BP.state("board-server", "answers"), src=s):
             print(_rl)
-    _answers_shown_mark(items)
+    # trace31: 仅已定稿(not unsent)才记入 answers-shown；仅点「记下」未定稿的条目不写 shown，避免定稿后被 _wake_due 吞掉(ask-12d3ce53)
+    _answers_shown_mark([x for x in items if not x.get("unsent")])
     mk = getattr(a, "mark", None)
     if mk is None or mk is False:
         return 0
@@ -12643,7 +12644,13 @@ def _wake_due(ans_dir, shown, woken, now, *, expired=None, submitted=None, settl
                 submitted[page, k, ts] = (t, rec)
             if _answer_late_receipt(rec, closed.get((page, k)), exact.get((page, k, ts))):
                 continue
-            if rec.get("copied") or (shown.get(page) or {}).get(k) == ts or (woken.get(page) or {}).get(k) == ts:
+            explicit_sub = _ans_ts_epoch(rec.get("sub"))
+            # trace31: 先点「记下」写 ts 再点「交给这条线」写 sub（sub 严格晚于 ts，如 ask-12d3ce53）时，不被历史 keep 阶段的 shown 吞掉；
+            # 同刻提交(sub <= ts + 1)照旧尊重 shown 去重，不引起重复叫醒。
+            sub_after_keep = explicit_sub is not None and explicit_sub > t + 1
+            if rec.get("copied") or (woken.get(page) or {}).get(k) == ts:
+                continue
+            if not sub_after_keep and (shown.get(page) or {}).get(k) == ts:
                 continue
             if not fresh or now - t > WAKE_MAX_AGE_S:
                 if expired is not None:
@@ -15491,7 +15498,94 @@ def _answer_route_history_file():
     return BP.state("board-server", "answer-route-history.json")
 
 
-def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now):
+def _answer_settlement_entries(adir):
+    """trace31: 按 (page, id, ts) 保留每一版本的完整结案记录（含原话与 evidence.row），避免新版本覆盖旧版本。"""
+    log = Path(_answers_consumed_file(adir)).with_name("answer-settlements.jsonl")
+    by_ver = {}
+    try:
+        with log.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    entry = json.loads(line)
+                    page, cid = entry.get("page"), entry.get("id")
+                    ts = (entry.get("rec") or {}).get("ts")
+                    if page and cid and ts:
+                        by_ver[(page, cid, str(ts))] = entry
+                except (ValueError, AttributeError, KeyError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return by_ver
+
+
+def _card_feedback_trace(adir, page, card_id):
+    """trace31: 只读查询某张卡全部版本的定稿与最终回写轨迹（复用现有 answers / consumed / settlements / owe-ledger / route-history，不另造台账）。
+    保证每版原文(rec)与原行(row)独立保留、不被后续新版本覆盖；历史 evidence.row 为空时自动从 owe-ledger.jsonl 与活板链接还原原行映射。"""
+    by_ver = _answer_settlement_entries(adir)
+    observed = _launch_json_load(_answer_route_history_file())
+    obs_rec = observed.get(_answer_route_key(page, card_id)) or {}
+    obs_vers = obs_rec.get("versions") if isinstance(obs_rec.get("versions"), dict) else {}
+    # 从现有 owe-ledger.jsonl 索引历史原行映射（优先按 (board, card, answer_ts) 精确匹配，次之按 (board, card) 兜底）
+    owe_row_by_ts = {}
+    owe_row_by_card = None
+    try:
+        for ev in _owe_events():
+            if ev.get("board") == page and ev.get("card") == card_id and ev.get("row"):
+                if ev.get("answer_ts"):
+                    owe_row_by_ts.setdefault(str(ev["answer_ts"]), ev["row"])
+                if not owe_row_by_card:
+                    owe_row_by_card = ev["row"]
+    except Exception:
+        pass
+    live_row = None
+    try:
+        bpath = os.path.join(BP.web_root(), page)
+        if os.path.isfile(bpath):
+            _, _rlist = _owe_card_rows(_read_board_path(bpath), card_id)
+            if _rlist:
+                live_row = _rlist[0]
+    except OSError:
+        pass
+    records_by_ts = {}
+    # 1. answers-consumed.jsonl 历史版本（旧版原文不丢）
+    for e in _answers_consumed_tail(adir, n=None):
+        if e.get("page") == page and e.get("id") == card_id and isinstance(e.get("rec"), dict):
+            ts = str(e["rec"].get("ts") or "")
+            if ts:
+                records_by_ts.setdefault(ts, dict(e["rec"]))
+    # 2. answer-settlements.jsonl 逐版本结案
+    for (pg, cid, ts), entry in by_ver.items():
+        if pg == page and cid == card_id and isinstance(entry.get("rec"), dict):
+            records_by_ts.setdefault(ts, dict(entry["rec"]))
+    # 3. 当前未清 answers/<page>.json
+    cur = (_answers_load(page, adir) or {}).get(card_id)
+    if isinstance(cur, dict) and cur.get("ts"):
+        records_by_ts[str(cur["ts"])] = dict(cur)
+    out = []
+    for ts in sorted(records_by_ts):
+        rec = records_by_ts[ts]
+        st_entry = by_ver.get((page, card_id, ts))
+        ev = (st_entry or {}).get("evidence") if isinstance((st_entry or {}).get("evidence"), dict) else {}
+        v_obs = obs_vers.get(ts) if isinstance(obs_vers.get(ts), dict) else {}
+        row = (
+            ev.get("row")
+            or owe_row_by_ts.get(ts)
+            or v_obs.get("row")
+            or (obs_rec.get("row") if obs_rec.get("ts") == ts else None)
+            or owe_row_by_card
+            or live_row
+        )
+        out.append({
+            "page": page, "id": card_id, "ts": ts, "sub": rec.get("sub") or "",
+            "choice": str(rec.get("choice") or ""), "note": str(rec.get("note") or ""),
+            "row": row, "settled": bool(st_entry),
+            "closed_at": (st_entry or {}).get("closed_at"),
+            "result": ev.get("result") or "",
+        })
+    return out
+
+
+def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now, *, exact_entries=None):
     """按到窗时的活板入口判断，并保留此前逐版本观察到的归属与投递报错。"""
     if not waiting:
         return []
@@ -15543,9 +15637,28 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
             reason = "缺归属线"
         elif not entries or (not owner_board and board not in entries):
             reason = "找不到活板入口"
+        elif last.get("woken_ts") == ts:
+            reason = "已送达未回写"
+        elif last.get("shown_ts") == ts:
+            reason = "已读未办"
         else:
             reason = "无可投递会话"
-        route = dict(page=page, id=key, ts=ts, at=at, reason=reason, board=board, line=line)
+        # trace31: 各版本对应正确原行（按本版本结案记录 -> 本版本 observed.versions[ts] -> 当前活板卡链到的行，绝不跨版本借用旧行号）
+        resolved_row = None
+        ver_settle = (exact_entries or {}).get((page, key, ts))
+        if isinstance(ver_settle, dict) and isinstance(ver_settle.get("evidence"), dict):
+            resolved_row = ver_settle["evidence"].get("row")
+        if not resolved_row and isinstance(last.get("versions"), dict):
+            v_info = last["versions"].get(ts)
+            if isinstance(v_info, dict) and v_info.get("row"):
+                resolved_row = v_info.get("row")
+        if not resolved_row and board and board in boards:
+            _, _rlist = _owe_card_rows(boards[board], key)
+            resolved_row = _rlist[0] if _rlist else None
+        if (not resolved_row and isinstance(settlement.get("evidence"), dict)
+                and ((settlement.get("rec") or {}).get("ts") == ts or _answer_late_receipt(rec, settlement))):
+            resolved_row = settlement["evidence"].get("row")
+        route = dict(page=page, id=key, ts=ts, at=at, reason=reason, board=board, line=line, row=resolved_row)
         if not entries and index_failed:
             route["index_retry"] = sorted(index_failed)
         if error:
@@ -15624,28 +15737,39 @@ def _wake_answer_audit(adir, submitted, shown, woken, now, *, reviewed=None, obs
             counts["reviewed"] += 1
             continue
         counts["expected"] += 1
-        # 已显示的普通回答由该线处理。纯通过即使已显示，也仍要等收卡。
+        # trace31: 收信(woken)与已读(shown)不代完成；未结案的已定稿卡过窗后仍进入 waiting/routes（标「已送达未回写」/「已读未办」），直到结果回写收卡
         is_pass = rec.get("choice") in _ACCEPT_YES and not str(rec.get("note") or "").strip()
-        if (woken.get(page) or {}).get(key) == ts:
+        is_woken = (woken.get(page) or {}).get(key) == ts
+        is_shown = (shown.get(page) or {}).get(key) == ts and not is_pass
+        if is_woken:
             counts["delivered"] += 1
-        elif (shown.get(page) or {}).get(key) == ts and not is_pass:
+        elif is_shown:
             counts["shown"] += 1
         else:
             counts["pending"] += 1
-            f = _answers_file(page, adir)
-            try:
-                fresh = now - os.path.getmtime(f) <= WAKE_FRESH_S
-            except OSError:
-                fresh = False
-            if now - at > WAKE_MAX_AGE_S or not fresh:
-                waiting.append((at, page, key, ts))
+        f = _answers_file(page, adir)
+        try:
+            fresh = now - os.path.getmtime(f) <= WAKE_FRESH_S
+        except OSError:
+            fresh = False
+        if now - at > WAKE_MAX_AGE_S or not fresh:
+            if (is_woken or is_shown) and observed is not None:
+                rk = _answer_route_key(page, key)
+                obs_entry = dict(observed.get(rk)) if isinstance(observed.get(rk), dict) else {}
+                if is_woken:
+                    obs_entry["woken_ts"] = ts
+                if is_shown:
+                    obs_entry["shown_ts"] = ts
+                observed[rk] = obs_entry
+            waiting.append((at, page, key, ts))
     if late:
         _answer_settlement_append(adir, late)
     counts["collected"] = len(consumed) + len(late)
     counts["manual"] = len(waiting)
     oldest = min(waiting, default=None)
     observed = _launch_json_load(_answer_route_history_file()) if observed is None else observed
-    routes = _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now)
+    exact_entries = _answer_settlement_entries(adir)
+    routes = _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now, exact_entries=exact_entries)
     queue = {}
     for route in routes:
         if route["line"]:
@@ -15656,6 +15780,7 @@ def _wake_answer_audit(adir, submitted, shown, woken, now, *, reviewed=None, obs
     if oldest:
         _sweep_alert("answer-expired", "已交 %d 项超出自动叫醒窗口，请转人工：" % len(waiting)
                      + "\n" + "\n".join(_answer_route_message(route) for route in routes))
+    return routes
 
 
 REPLY_BOUNDARY_FROM = "状态板(机器:真人回复)"
@@ -15675,15 +15800,130 @@ def _reply_boundary_state_load():
         data = {}
     cards = data.get("cards") if isinstance(data.get("cards"), dict) else {}
     retry = data.get("retry") if isinstance(data.get("retry"), dict) else {}
-    return {"version": 1, "cards": dict(cards), "retry": dict(retry)}
+    approved_done = data.get("approved_done") if isinstance(data.get("approved_done"), dict) else {}
+    reminded = data.get("reminded") if isinstance(data.get("reminded"), dict) else {}
+    return {
+        "version": 1, "cards": dict(cards), "retry": dict(retry),
+        "approved_done": dict(approved_done), "reminded": dict(reminded),
+    }
 
 
 def _reply_boundary_state_save(state):
-    _launch_json_save(_reply_boundary_state_file(), {
+    payload = {
         "version": 1,
         "cards": state.get("cards") or {},
         "retry": state.get("retry") or {},
-    })
+    }
+    if state.get("approved_done"):
+        payload["approved_done"] = state["approved_done"]
+    if state.get("reminded"):
+        payload["reminded"] = state["reminded"]
+    _launch_json_save(_reply_boundary_state_file(), payload)
+
+
+def _approval_action_run(adir, page, card_id, rec, fn, *, action_kind="approve", row=None, now=None):
+    """trace31: 批准动作幂等执行守卫（复用 answer-settlements.jsonl 与 reply-boundary-state.json，不另造台账）。
+    核心不变量：
+      1. 动作完成前绝不写永久标记 —— fn() 失败、抛错或返回假值时释放锁且不落盘，合法重试不被误吞；
+      2. 仅在 fn() 明确成功后才落盘 approved_done[idem_key]，后续重复投递/换棒重放直接返回 duplicate_suppressed，绝不重放批准。
+    """
+    now = time.time() if now is None else now
+    ver = _reply_version_token(rec if isinstance(rec, dict) else {})
+    idem_key = "%s::%s::%s" % (page, card_id, ver)
+    ts = str((rec or {}).get("ts") or "")
+    lock_path = _reply_boundary_state_file() + ".lock"
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    with open(lock_path, "a") as fh:
+        BP.lock_fd(fh.fileno())
+        exact, closed = _answer_settlements(adir)
+        if _answer_late_receipt(rec or {}, closed.get((page, card_id)), exact.get((page, card_id, ts))):
+            return False, "already_settled", None
+        bstate = _reply_boundary_state_load()
+        if idem_key in bstate["approved_done"]:
+            return False, "duplicate_suppressed", None
+        result = fn()
+        if not result:
+            return False, "action_not_completed", result
+        bstate["approved_done"][idem_key] = {
+            "page": page, "id": card_id, "ts": ts, "ver": ver,
+            "action_kind": action_kind, "row": row, "at": now,
+        }
+        _reply_boundary_state_save(bstate)
+        return True, idem_key, result
+
+
+def _reconcile_owner_reminders(routes, bstate, now, *, send_fn=None, owner_resolver=None, sess_dir=None, cooldown_s=3600):
+    """trace31: 失败/漏派/已读未办/已送达未回写按真实责任线合并提醒并去重（复用 reply-boundary-state.json）。
+    绝不盲信 Path(board).stem 当收件人：每块板先经权威归属解析（_reply_boundary_owner / owner_resolver），
+    双活冲突、无主或解析失败一律跳过并记录 skipped，绝不写收件人错误的提醒。"""
+    if not routes:
+        return [], []
+    reminded = bstate.setdefault("reminded", {})
+    web = BP.web_root()
+    ctx = None
+    owner_cache = {}
+
+    def resolve_target(board_name):
+        if not board_name:
+            return None, "missing-board"
+        if board_name in owner_cache:
+            return owner_cache[board_name]
+        bpath = os.path.join(web, board_name)
+        src = ""
+        if os.path.isfile(bpath):
+            try:
+                src = _read_board_path(bpath)
+            except OSError:
+                src = ""
+        if owner_resolver is not None:
+            res = owner_resolver(board_name, bpath, src)
+            owner_cache[board_name] = res
+            return res
+        nonlocal ctx
+        if ctx is None:
+            ctx = _wake_ctx(sess_dir)
+        _sdir, live, state, writes = ctx
+        if not src:
+            owner_cache[board_name] = (None, "board-missing")
+            return owner_cache[board_name]
+        _sid, target, conflict = _reply_boundary_owner(board_name, bpath, src, state, writes, live, _sdir)
+        if conflict or not target:
+            owner_cache[board_name] = (None, conflict or "no-active-owner")
+            return owner_cache[board_name]
+        owner_cache[board_name] = (target, None)
+        return owner_cache[board_name]
+
+    by_target = {}
+    skipped = []
+    for r in routes:
+        board_name = r.get("board") or (r.get("page") if str(r.get("page") or "").endswith(".html") else None)
+        target, err_reason = resolve_target(board_name)
+        if err_reason or not target:
+            skipped.append({"board": board_name, "id": r.get("id"), "row": r.get("row"), "reason": err_reason or "no-active-owner"})
+            continue
+        by_target.setdefault(target, []).append(r)
+
+    sent = []
+    for target, items in sorted(by_target.items()):
+        items = sorted(items, key=lambda x: (x.get("page") or "", x.get("id") or "", x.get("ts") or ""))
+        sig_payload = [(x.get("page"), x.get("id"), x.get("ts"), x.get("row"), x.get("reason")) for x in items]
+        sig = hashlib.sha256(json.dumps([target, sig_payload], ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        prev = reminded.get(target)
+        if isinstance(prev, dict) and prev.get("sig") == sig and (now - float(prev.get("at") or 0)) < cooldown_s:
+            continue
+        summary = "；".join(
+            "%s/%s(原行:%s,%s)" % (x.get("page"), x.get("id"), x.get("row") or "无", x.get("reason") or "待核")
+            for x in items[:10]
+        )
+        text = "来源=%s｜责任线=%s｜事件=漏派或未回写提醒(合并%d条)｜%s" % (REPLY_BOUNDARY_FROM, target, len(items), summary)
+        if send_fn is not None:
+            ok, _err, _rc = send_fn(target, "知会", 2, text)
+        else:
+            ok, _err, _rc = _reply_boundary_inbox_send(target, "知会", 2, text)
+        if ok:
+            reminded[target] = {"sig": sig, "at": now, "count": len(items)}
+            sent.append({"target": target, "sig": sig, "count": len(items), "text": text})
+    return sent, skipped
 
 
 def _reply_boundary_retry_s():
@@ -16189,6 +16429,58 @@ def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_
     return dirty
 
 
+def _wake_clear_stale_baton(woken, sess_dir=None, *, closed=None):
+    """trace31: 换棒后旧棒收到过叫醒但仍开在板上未结案的条目，清掉旧 woken 标记让新棒接手重投。
+    复用与 _wake_lines_answers_impl 相同的子线/主线归属解析（子板走 _wake_pick_child，主板走 _wake_pick_sid + _reply_boundary_owner），
+    杜绝子线板误判换棒造成重复叫醒，且双活冲突时不清除。"""
+    sid_map = woken.get("__sid__")
+    if not isinstance(sid_map, dict) or not sid_map:
+        return False
+    _sdir, live, state, writes = _wake_ctx(sess_dir)
+    if not live:
+        return False
+    web = BP.web_root()
+    changed = False
+    for key, prev_sid in list(sid_map.items()):
+        if "::" not in key:
+            continue
+        page, cid = key.split("::", 1)
+        if closed and (page, cid) in closed:
+            sid_map.pop(key, None)
+            changed = True
+            continue
+        bpath = os.path.join(web, page)
+        if not os.path.isfile(bpath):
+            continue
+        try:
+            src = _read_board_path(bpath)
+        except OSError:
+            continue
+        if cid not in _reply_open_card_ids(src):
+            sid_map.pop(key, None)
+            changed = True
+            continue
+        parent = _child_parent_of(bpath)
+        if parent:
+            cur_sid, _cmode = _wake_pick_child(page, parent, state if isinstance(state, dict) else {}, writes, live,
+                                               _boundary_cached_titles(_sdir, live))
+            conflict = None
+        else:
+            cur_sid = _wake_pick_sid(page, state if isinstance(state, dict) else {}, writes, live)
+            _osid, _otgt, conflict = _reply_boundary_owner(page, bpath, src, state, writes, live, _sdir, reg_only=bool(cur_sid))
+            if _osid and _osid in live:
+                cur_sid = _osid
+        if conflict and str(conflict).startswith("dual-active-conflict"):
+            continue
+        if cur_sid and prev_sid and cur_sid != prev_sid:
+            if isinstance(woken.get(page), dict) and cid in woken[page]:
+                woken[page].pop(cid, None)
+                changed = True
+            sid_map.pop(key, None)
+            changed = True
+    return changed
+
+
 def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
     _reg_cache_tok = _LINE_REG_CACHE.set({})
     try:
@@ -16229,12 +16521,29 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
     _, closed = settlements
     consumed_keys = _reply_consumed_keys(adir)
     observed = _launch_json_load(_answer_route_history_file())
+    if not dry:
+        _wake_clear_stale_baton(woken, sess_dir=sess_dir, closed=closed)
     due = _wake_due(adir, shown, woken, now, expired=expired, submitted=submitted, settlements=settlements)
+    audit_routes = []
     if not dry:
         reviewed = _answer_reviewed_versions()
-        _wake_answer_audit(adir, submitted, shown, woken, now, reviewed=reviewed,
-                           observed=observed, settlements=settlements)
+        audit_routes = _wake_answer_audit(adir, submitted, shown, woken, now, reviewed=reviewed,
+                                          observed=observed, settlements=settlements) or []
         expired = [item for item in expired if item[1:] not in reviewed]
+        # trace31: 正常巡检入口仅对尚未由边界通知同 ts 送达的过窗/失败/已读未办/已送达未回写项做权威责任线合并去重提醒
+        if (audit_routes and os.environ.get("BOARD_RECONCILE_REMIND", "1") != "0"
+                and os.environ.get("BOARD_WAKE") != "0" and os.environ.get("BOARD_REPLY_BOUNDARY", "1") != "0"):
+            _cards_st = bstate.get("cards") if isinstance(bstate.get("cards"), dict) else {}
+            _need_rem = [
+                r for r in audit_routes
+                if not (isinstance(_cards_st.get("%s::%s" % (r.get("page"), r.get("id"))), dict)
+                        and _cards_st["%s::%s" % (r.get("page"), r.get("id"))].get("ts") == r.get("ts")
+                        and not _cards_st["%s::%s" % (r.get("page"), r.get("id"))].get("withdrawn"))
+            ]
+            if _need_rem:
+                _rem_sent, _rem_skip = _reconcile_owner_reminders(_need_rem, bstate, now, sess_dir=sess_dir)
+                if _rem_sent:
+                    bstate_dirty = True
     oldest_due = min(((_ans_ts_epoch(rec["ts"]), page, ack, rec["ts"])
                       for page, recs in due.items() for ack, rec in recs.items()), default=None)
     _sweep_progress("answers", oldest=min(expired + ([oldest_due] if oldest_due else []), default=[]))
@@ -16249,6 +16558,8 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
     tracked_boards = {v.get("board") for v in (bstate.get("cards") or {}).values() if isinstance(v, dict) and v.get("board")}
     if not due and not due_pass:
         if not tracked_boards:
+            if bstate_dirty and not dry:
+                _reply_boundary_state_save(bstate)
             if _late_dirty and not dry:
                 _wake_state_save(woken)
             return 0
@@ -16304,7 +16615,20 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
             for it in route_items:
                 key = _answer_route_key(it["page"], it["id"])
                 old = observed.get(key, {})
-                route = dict(board=bname, line=line, ts=it["ts"])
+                _, _rlist = _owe_card_rows(src, it["id"])
+                _row_id = _rlist[0] if _rlist else None
+                versions = dict(old.get("versions")) if isinstance(old.get("versions"), dict) else {}
+                if old.get("ts") and old.get("ts") not in versions:
+                    versions[old["ts"]] = {
+                        "board": old.get("board"), "line": old.get("line"),
+                        "row": old.get("row"), "ts": old.get("ts"),
+                    }
+                v_cur = dict(versions.get(it["ts"])) if isinstance(versions.get(it["ts"]), dict) else {}
+                v_cur.update(board=bname, line=line, ts=it["ts"])
+                if _row_id and not v_cur.get("row"):
+                    v_cur["row"] = _row_id
+                versions[it["ts"]] = v_cur
+                route = dict(board=bname, line=line, ts=it["ts"], row=_row_id or old.get("row"), versions=versions)
                 if old.get("ts") == it["ts"] and old.get("error"):
                     route["error"] = old["error"]
                 if route != old:
@@ -16480,6 +16804,8 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
             continue
         for x in items:
             woken.setdefault(x["page"], {})[x["id"]] = x["ts"]
+            if sid:
+                woken.setdefault("__sid__", {})["%s::%s" % (x["page"], x["id"])] = sid
         for k in keys:
             retry.pop(k, None)
         _answers_shown_mark(items)                    # 原文已经送进那条线 = 它看过了(answer 收卡要用)
@@ -20017,9 +20343,14 @@ def _answer_after_write(a, p, _answer_page, s, notes):
     if snapshot is None:
         snapshot = _answer_card_snapshot(s, _answer_page, a.ack, _answers_load(_answer_page),
                                          getattr(a, "_deep_answers", ()))
+    _resolved_tag, _resolved_rows = _owe_card_rows(s, a.ack, getattr(a, "row", None))
+    _resolved_row = getattr(a, "row", None) or (_resolved_rows[0] if _resolved_rows else None)
+    _ev_dict = dict(command="answer", card=a.ack, row=_resolved_row, answer=a.res,
+                    result=getattr(a, "why", None) or getattr(a, "sum", None) or a.res)
+    if len(_resolved_rows) > 1:
+        _ev_dict["rows"] = _resolved_rows
     _answer_settle(os.path.basename(p), snapshot,
-                   dict(command="answer", card=a.ack, row=getattr(a, "row", None), answer=a.res,
-                        result=getattr(a, "why", None) or getattr(a, "sum", None) or a.res),
+                   _ev_dict,
                    closed_at=getattr(a, "_settlement_at", None))
     _owe_append(getattr(a, "_owe_events", None))     # 1208 欠账:写盘成了才追加(没写成 ⇒ 板和账都没动)
     rec = snapshot.get((_answer_page, a.ack))
