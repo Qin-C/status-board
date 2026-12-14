@@ -12211,8 +12211,191 @@ def _find_codex_bin():
     return shutil.which("codex") or "codex"
 
 
-def _wake_send_codex(spec, text, timeout=3.0):
-    """按 inbox.js wakeCodex() 判据叫醒 Codex 线程：先 --resume --remote，失败退回只排队。"""
+_ONTIME_QUEUE_HEAD_RE = re.compile(r"^【要你做#[0-9a-f]{4}】[^\n]*【答应的钟点快到了】")
+_ONTIME_ITEM_LINE_RE = re.compile(r"^(\d+)\.\s+(\S+)\s+行\s+([^\s「」]+)")
+
+
+def _find_node_bin():
+    for cand in ("/opt/homebrew/bin/node", "/usr/local/bin/node"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("node") or "node"
+
+
+def _find_inbox_js():
+    for cand in (
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "inbox.js"),
+        os.path.expanduser("~/.claude/scripts/inbox.js"),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _codex_steer_rpc(payload, timeout=15.0, env=None):
+    """通过 inbox.js 公共一档入口(_codex-steer)调用 Codex daemon RPC。"""
+    inbox_js = _find_inbox_js()
+    if not inbox_js:
+        return {"ok": False, "state": "error", "err": "找不到公共一档入口 inbox.js"}
+    try:
+        p = subprocess.run(
+            [_find_node_bin(), inbox_js, "_codex-steer"],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "state": "timeout", "err": "公共一档 _codex-steer 超时(%.1fs)" % float(timeout)}
+    except Exception as e:
+        return {"ok": False, "state": "error", "err": "%s: %s" % (type(e).__name__, e)}
+    raw = (p.stdout or "").strip()
+    if raw:
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    data = json.loads(line)
+                    if isinstance(data, dict):
+                        return data
+                except ValueError:
+                    pass
+    detail = re.sub(r"\s+", " ", (p.stderr or p.stdout or ("退出码 %s" % p.returncode)).strip())
+    return {"ok": False, "state": "error", "err": detail or ("退出码 %s" % p.returncode)}
+
+
+def _codex_queue_item_text(item):
+    if not isinstance(item, dict):
+        return ""
+    inp = item.get("input")
+    if isinstance(inp, list):
+        parts = [c.get("text", "") for c in inp if isinstance(c, dict) and isinstance(c.get("text"), str)]
+        if parts:
+            return "\n".join(parts)
+    return item.get("text") if isinstance(item.get("text"), str) else ""
+
+
+def _is_board_ontime_queue_item(text):
+    return isinstance(text, str) and bool(_ONTIME_QUEUE_HEAD_RE.match(text.strip()))
+
+
+def _parse_ontime_blocks(text):
+    lines = (text or "").splitlines()
+    if not lines:
+        return "", [], ""
+    header = lines[0]
+    footer = ""
+    body = lines[1:]
+    if body and body[-1].startswith("做完了就直接交验收"):
+        footer = body[-1]
+        body = body[:-1]
+    blocks = []
+    cur_key, cur_lines = None, []
+    for ln in body:
+        m = _ONTIME_ITEM_LINE_RE.match(ln)
+        if m:
+            if cur_lines:
+                blocks.append((cur_key, cur_lines))
+            cur_key = (m.group(2), m.group(3))
+            cur_lines = [ln]
+        elif cur_lines:
+            cur_lines.append(ln)
+        elif ln.strip():
+            blocks.append((None, [ln]))
+    if cur_lines:
+        blocks.append((cur_key, cur_lines))
+    return header, blocks, footer
+
+
+def _merge_ontime_reminder_text(existing_text, new_text, merge_keys=None):
+    """合并同一事项的临期重提醒，保留同条中其它未处理事项并按新提醒更新文案。"""
+    _eh, old_blocks, _ef = _parse_ontime_blocks(existing_text)
+    new_h, new_blocks, new_f = _parse_ontime_blocks(new_text)
+    if not new_blocks:
+        return new_text
+    new_by_key = {k: ls for k, ls in new_blocks if k is not None}
+    explicit_keys = {(str(b), str(a)) for b, a in (merge_keys or ())}
+    merged, seen = [], set()
+    for k, ls in old_blocks:
+        if k is not None and (k in new_by_key or k in explicit_keys):
+            if k in new_by_key and k not in seen:
+                merged.append((k, new_by_key[k]))
+                seen.add(k)
+        else:
+            merged.append((k, ls))
+            if k is not None:
+                seen.add(k)
+    for k, ls in new_blocks:
+        if k is None or k not in seen:
+            merged.append((k, ls))
+            if k is not None:
+                seen.add(k)
+    header = re.sub(r"下面 \d+ 件", "下面 %d 件" % len(merged), new_h, count=1)
+    out = [header]
+    for idx, (_k, ls) in enumerate(merged, 1):
+        first = re.sub(r"^\d+\.", "%d." % idx, ls[0], count=1)
+        out.append(first)
+        out.extend(ls[1:])
+    if new_f:
+        out.append(new_f)
+    return "\n".join(out)
+
+
+def _codex_steer_merge_existing(socket_path, remote, sid, text, run_timeout, env, merge_keys, already_enqueued=False):
+    """仅对板级临期提醒做同事项合并与置顶，绝不改动人工输入或信箱投递项。"""
+    target_keys = {(str(b), str(a)) for b, a in (merge_keys or ())}
+    _, parsed_new, _ = _parse_ontime_blocks(text)
+    target_keys.update(k for k, _ in parsed_new if k is not None)
+    listed = _codex_steer_rpc(
+        {"socketPath": socket_path, "remote": remote, "threadId": sid,
+         "op": "queue-list", "timeoutMs": int(run_timeout * 1000)},
+        timeout=run_timeout, env=env,
+    )
+    if not listed.get("ok"):
+        return None
+    items = listed.get("items") or []
+    matches = []
+    for it in items:
+        it_id = it.get("id")
+        it_text = _codex_queue_item_text(it)
+        if not it_id or not _is_board_ontime_queue_item(it_text):
+            continue
+        _, blk, _ = _parse_ontime_blocks(it_text)
+        it_keys = {k for k, _ in blk if k is not None}
+        if (target_keys and (it_keys & target_keys)) or it_text.strip() == text.strip():
+            matches.append((it_id, it_text))
+    if not matches:
+        return False
+    if already_enqueued and len(matches) == 1:
+        reord = _codex_steer_rpc(
+            {"socketPath": socket_path, "remote": remote, "threadId": sid,
+             "op": "queue-reorder-front", "queuedSubmissionId": matches[0][0],
+             "timeoutMs": int(run_timeout * 1000)},
+            timeout=run_timeout, env=env,
+        )
+        return bool(reord.get("ok"))
+    base_id, base_text = matches[0]
+    merged_text = _merge_ontime_reminder_text(base_text, text, merge_keys=target_keys)
+    for extra_id, extra_text in matches[1:]:
+        merged_text = _merge_ontime_reminder_text(extra_text, merged_text, merge_keys=target_keys)
+    upd = _codex_steer_rpc(
+        {"socketPath": socket_path, "remote": remote, "threadId": sid,
+         "op": "queue-update", "queuedSubmissionId": base_id,
+         "text": merged_text, "moveToFront": True, "timeoutMs": int(run_timeout * 1000)},
+        timeout=run_timeout, env=env,
+    )
+    if not upd.get("ok"):
+        return None
+    for extra_id, _extra_text in matches[1:]:
+        _codex_steer_rpc(
+            {"socketPath": socket_path, "remote": remote, "threadId": sid,
+             "op": "queue-delete", "queuedSubmissionId": extra_id,
+             "timeoutMs": int(run_timeout * 1000)},
+            timeout=run_timeout, env=env,
+        )
+    return True
+
+
+def _wake_send_codex(spec, text, timeout=3.0, *, steer=False, merge_keys=None):
+    """叫醒 Codex 线程：普通提醒沿用 --resume --remote 退回只排队；临期提醒(steer=True)走 inbox.js 公共一档(_codex-steer)。"""
     parts = spec.split("|", 3)
     sid = parts[1] if len(parts) > 1 else ""
     remote = parts[2] if len(parts) > 2 else ""
@@ -12228,6 +12411,61 @@ def _wake_send_codex(spec, text, timeout=3.0):
         env["CODEX_HOME"] = codex_home
     run_timeout = max(float(timeout or 3.0), 15.0)
     socket_ok = (not socket_path) or os.path.exists(socket_path)
+    if steer:
+        steer_reason = ""
+        if socket_ok and (socket_path or remote):
+            res = _codex_steer_rpc(
+                {"socketPath": socket_path, "remote": remote, "threadId": sid,
+                 "text": text, "op": "steer", "timeoutMs": int(run_timeout * 1000)},
+                timeout=run_timeout, env=env,
+            )
+            if res.get("ok") and res.get("state") == "steered":
+                return ""
+            if res.get("state") == "idle" and remote:
+                try:
+                    p = subprocess.run(
+                        [codex_bin, "queue", "--thread", sid, "--message", text, "--resume", "--remote", remote],
+                        capture_output=True, text=True, timeout=run_timeout, env=env,
+                    )
+                    out = (p.stdout or "") + "\n" + (p.stderr or "")
+                    if p.returncode == 0 and "could not resume thread" not in out.lower():
+                        return ""
+                    if p.returncode == 0 and "could not resume thread" in out.lower():
+                        detail = re.sub(r"\s+", " ", (p.stderr or p.stdout or "").strip())
+                        _codex_steer_merge_existing(socket_path, remote, sid, text, run_timeout, env, merge_keys, already_enqueued=True)
+                        return "Codex 空闲线程 resume 失败，仅排队未送达(%s)" % detail
+                    steer_reason = re.sub(r"\s+", " ", (p.stderr or p.stdout or ("退出码 %s" % p.returncode)).strip())
+                except Exception as e:
+                    steer_reason = "%s: %s" % (type(e).__name__, e)
+            else:
+                steer_reason = res.get("err") or res.get("state") or "公共一档未送达"
+        else:
+            steer_reason = "daemon socket 不存在(%s)" % (socket_path or remote or "未配置")
+        if socket_ok and (socket_path or remote):
+            merged = _codex_steer_merge_existing(socket_path, remote, sid, text, run_timeout, env, merge_keys, already_enqueued=False)
+            if merged is True:
+                return "Codex 公共一档未送达(%s)，已合并同事项提醒并置顶排队(未送达)" % steer_reason
+        try:
+            fb = subprocess.run(
+                [codex_bin, "queue", "--thread", sid, "--message", text],
+                capture_output=True, text=True, timeout=run_timeout, env=env,
+            )
+            if fb.returncode == 0:
+                reordered = False
+                if socket_ok and (socket_path or remote):
+                    ro = _codex_steer_rpc(
+                        {"socketPath": socket_path, "remote": remote, "threadId": sid,
+                         "op": "queue-reorder-front", "matchText": text,
+                         "timeoutMs": int(run_timeout * 1000)},
+                        timeout=run_timeout, env=env,
+                    )
+                    reordered = bool(ro.get("ok"))
+                suffix = "并置顶(未送达)" if reordered else "(未送达)"
+                return "Codex 公共一档未送达(%s)，已退回排队%s" % (steer_reason, suffix)
+            detail = re.sub(r"\s+", " ", (fb.stderr or fb.stdout or ("退出码 %s" % fb.returncode)).strip())
+            return "Codex 公共一档未送达(%s)，退回排队也失败(%s)" % (steer_reason, detail)
+        except Exception as e:
+            return "Codex 公共一档未送达(%s)，退回排队也失败(%s: %s)" % (steer_reason, type(e).__name__, e)
     remote_reason = ""
     if socket_ok and remote:
         try:
@@ -24921,7 +25159,11 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
                 continue
             outcome = "✓ 投了信箱(%s)" % reason
         elif sid:
-            err = _wake_send(live[sid][0], live[sid][1], text)
+            if isinstance(live[sid][0], str) and live[sid][0].startswith("codex-queue|"):
+                merge_keys = [(os.path.basename(bp), f["ack"]) for bp, f, _h in items]
+                err = _wake_send_codex(live[sid][0], text, steer=True, merge_keys=merge_keys)
+            else:
+                err = _wake_send(live[sid][0], live[sid][1], text)
             outcome = "✓ 叫了"
         elif g["line"]:
             err = _chase_inbox(g["line"], "要你做#%s" % code, text)
