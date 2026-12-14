@@ -113,7 +113,7 @@ function buildCodexBoundaryOps(resolved, snap, line) {
       if (!socketOk) return { ok: true, queueItemId: null };
       const lr = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
       const own = lr.ok && Array.isArray(lr.items)
-        ? [...lr.items].reverse().find((it) => isOwnCodexQueueItem(it, line) || mailBoundary.isOwnFallbackQueueItem(it, line))
+        ? [...lr.items].reverse().find((it) => isOwnCodexQueueItem(it, line, sid) || mailBoundary.isOwnFallbackQueueItem(it, line, 'codex', sid))
         : null;
       return { ok: true, queueItemId: own?.id || null };
     },
@@ -1855,12 +1855,22 @@ function escapeRegExp(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function isOwnCodexQueueItem(item, line) {
+function isOwnCodexQueueItem(item, line, sessionId = '') {
   const txt = codexQueueItemText(item);
   const names = lineAlias.equivalentLineNames(line);
   if (!txt || !names.length) return false;
-  return names.some((nm) => new RegExp(`^【(?:信箱投递|信箱指路|信箱待读)】发给 ${escapeRegExp(nm)}(?:[:：]|\\(共\\s*\\d+\\s*封)`).test(txt))
-    || mailBoundary.isOwnFallbackQueueItem(item, line);
+  const sid = String(sessionId || '').trim();
+  if (sid) {
+    const markerRe = /\[target:([a-z0-9_-]+):([^\]]+)\]/ig;
+    let mm;
+    while ((mm = markerRe.exec(txt)) !== null) {
+      if (String(mm[1] || '').toLowerCase() !== 'codex' || String(mm[2] || '').trim() !== sid) {
+        return false;
+      }
+    }
+  }
+  return names.some((nm) => new RegExp(`^【(?:信箱投递|信箱指路|信箱待读|信箱到点|回执到了)】发给 ${escapeRegExp(nm)}(?:[:：]|\\s*\\[target:|\\(共\\s*\\d+\\s*封)`).test(txt))
+    || mailBoundary.isOwnFallbackQueueItem(item, line, 'codex', sid);
 }
 
 function codexQueueUrgencyRank(entry) {
@@ -1944,18 +1954,31 @@ function codexEntryIdentityKey(entry) {
   return `txt:${lineText}`;
 }
 
-function buildCodexShortPointer({ line, sessionId, box, newMsg, newLevel, now: nowOverride }) {
+function buildCodexShortPointer({ line, sessionId, targetTitle = '', targetEngine = 'codex', targetPlatform = '', box, newMsg, newLevel, now: nowOverride, snap = null }) {
   const t = Number.isFinite(nowOverride) ? nowOverride : now();
   const canonLine = canonicalLine(line);
   const safeBox = Array.isArray(box) ? box : [];
   const unreadMap = new Map();
+  const matchesTarget = (m) => {
+    if (!mailBoundary.isMessageForTarget(m, {
+      line: canonLine,
+      engine: targetEngine || 'codex',
+      sessionId: sessionId || '',
+      title: targetTitle || '',
+    })) return false;
+    if (m.toPlatform && targetPlatform && String(m.toPlatform).toLowerCase() !== String(targetPlatform).toLowerCase()) return false;
+    if (!m.toSessionId && m.toTitle && targetTitle && snap) {
+      return lineRegistry.isMessageForSession(m, { sessionId: sessionId || '', title: targetTitle }, snap);
+    }
+    return true;
+  };
   for (const m of safeBox) {
     if (!m || !m.id || m.readAt || m.withdrawnAt) continue;
-    if (m.toSessionId && sessionId && m.toSessionId !== sessionId) continue;
+    if (!matchesTarget(m)) continue;
     if (m.deliveryLevel === 3) continue;
     unreadMap.set(m.id, m);
   }
-  if (newMsg && !newMsg.readAt && !newMsg.withdrawnAt) {
+  if (newMsg && !newMsg.readAt && !newMsg.withdrawnAt && matchesTarget(newMsg)) {
     const copy = { ...newMsg, deliveryLevel: newLevel || newMsg.deliveryLevel || 2, steer: Boolean(newMsg.steer || newLevel === 1) };
     unreadMap.set(copy.id || '__new__', copy);
   }
@@ -2361,7 +2384,7 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
   const socketPath = resolved.wake?.socketPath ?? paths.socketPath ?? '';
   const codexHome = paths.codexHome || (socketPath ? path.dirname(path.dirname(socketPath)) : '');
   const locksDir = codexHome ? path.join(codexHome, 'thread-writer-locks') : '';
-  const busy = resolved.status === 'busy' || Boolean(locksDir && (fs.existsSync(path.join(locksDir, sid)) || fs.existsSync(path.join(locksDir, `${sid}.lock`))));
+  const busy = Boolean(opts.busy) || resolved.status === 'busy' || Boolean(locksDir && (fs.existsSync(path.join(locksDir, sid)) || fs.existsSync(path.join(locksDir, `${sid}.lock`))));
   const socketOk = lineRegistry.isSocketPresent(socketPath);
   if (probe) {
     if (busy) return { status: 'busy', sid };
@@ -2406,13 +2429,13 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
         const lr = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
         if (lr.ok && Array.isArray(lr.items)) {
           existingItems = lr.items;
-          if (line) ownItem = existingItems.find((it) => isOwnCodexQueueItem(it, line)) || null;
+          if (line) ownItem = existingItems.find((it) => isOwnCodexQueueItem(it, line, sid)) || null;
         }
       }
       // 队列里已有本程序排入的待发条目 ⇒ 更新为单条短指针(含实际未读数与急件优先级)，正文不再累计
       if (ownItem && socketOk) {
         const ptr = line
-          ? buildCodexShortPointer({ line, sessionId: sid, box, newMsg, newLevel: 1 })
+          ? buildCodexShortPointer({ line, sessionId: sid, targetTitle: resolved?.title, targetEngine: resolved?.engine, targetPlatform: resolved?.platform, box, newMsg, newLevel: 1 })
           : mergeCodexQueueBundle({ existingItem: ownItem, line, newMsg, newLevel: 1, newTextFallback: text, box });
         const ur = runCodexSteer({
           socketPath,
@@ -2450,7 +2473,7 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
         }
       }
       const fallbackQueueText = line
-        ? buildCodexShortPointer({ line, sessionId: sid, box, newMsg, newLevel: 1 }).text
+        ? buildCodexShortPointer({ line, sessionId: sid, targetTitle: resolved?.title, targetEngine: resolved?.engine, targetPlatform: resolved?.platform, box, newMsg, newLevel: 1 }).text
         : text;
       const fb = cp.spawnSync(bin, ['queue', '--thread', sid, '--message', fallbackQueueText], {
         encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL', env: spawnEnv,
@@ -2519,11 +2542,14 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
   if (shouldCheckMerge) {
     const lr = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
     if (lr.ok && Array.isArray(lr.items)) {
-      const ownItem = lr.items.find((it) => isOwnCodexQueueItem(it, line));
+      const ownItem = lr.items.find((it) => isOwnCodexQueueItem(it, line, sid));
       if (ownItem) {
         const ptr = buildCodexShortPointer({
           line,
           sessionId: sid,
+          targetTitle: resolved?.title,
+          targetEngine: resolved?.engine,
+          targetPlatform: resolved?.platform,
           box,
           newMsg,
           newLevel: opts.tier || 2,
@@ -2577,7 +2603,7 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
       if (!steer && busy && socketOk && line) {
         const lrAfter = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
         if (lrAfter.ok && Array.isArray(lrAfter.items)) {
-          const ownAfter = [...lrAfter.items].reverse().find((it) => isOwnCodexQueueItem(it, line));
+          const ownAfter = [...lrAfter.items].reverse().find((it) => isOwnCodexQueueItem(it, line, sid));
           queueItemId = ownAfter?.id || null;
         }
       }
@@ -2606,11 +2632,11 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
               || items[items.length - 1]
               || null;
             const ownItem = line
-              ? items.find((it) => it && it.id !== newItem?.id && isOwnCodexQueueItem(it, line))
+              ? items.find((it) => it && it.id !== newItem?.id && isOwnCodexQueueItem(it, line, sid))
               : null;
             if (ownItem && newItem) {
               const ptr = line
-                ? buildCodexShortPointer({ line, sessionId: sid, box, newMsg, newLevel: 1 })
+                ? buildCodexShortPointer({ line, sessionId: sid, targetTitle: resolved?.title, targetEngine: resolved?.engine, targetPlatform: resolved?.platform, box, newMsg, newLevel: 1 })
                 : mergeCodexQueueBundle({ existingItem: ownItem, line, newMsg, newLevel: 1, newTextFallback: text, box });
               const ur = runCodexSteer({
                 socketPath,
@@ -2640,7 +2666,7 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
                 }
               }
             } else if (newItem && line) {
-              const ptr = buildCodexShortPointer({ line, sessionId: sid, box, newMsg, newLevel: 1 });
+              const ptr = buildCodexShortPointer({ line, sessionId: sid, targetTitle: resolved?.title, targetEngine: resolved?.engine, targetPlatform: resolved?.platform, box, newMsg, newLevel: 1 });
               const ur = runCodexSteer({
                 socketPath,
                 remote,
@@ -2718,12 +2744,20 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
     encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL', env: spawnEnv,
   });
   if (fb.status === 0) {
+    let queueItemId = null;
+    if (socketOk && line) {
+      const lrAfter = runCodexSteer({ socketPath, remote, threadId: sid, op: 'queue-list', timeoutMs: qTimeout });
+      if (lrAfter.ok && Array.isArray(lrAfter.items)) {
+        const ownAfter = [...lrAfter.items].reverse().find((it) => isOwnCodexQueueItem(it, line, sid));
+        queueItemId = ownAfter?.id || null;
+      }
+    }
     return {
-      status: 'error',
+      status: busy ? 'sent' : 'error',
       sid,
       engine: 'codex',
-      queuedOnly: true,
-      err: `Codex daemon 不在(${remoteReason})，已退回只排队`,
+      ...(busy ? { queuedForTurnEnd: true } : { queuedOnly: true, err: `Codex daemon 不在(${remoteReason})，已退回只排队` }),
+      ...(queueItemId ? { queueItemId } : {}),
     };
   }
   return {
@@ -2745,7 +2779,7 @@ function wake(line, text, probe, registry, opts = {}) {
   }
   const pinClaudeTarget = Boolean(
     opts.resolved && resolved?.engine === 'claude' && resolved.sessionId
-    && (resolved.dualActive || resolved.matchedBy === 'exact-title' || resolved.matchedBy === 'normalized-title')
+    && (opts.pinTarget || resolved.dualActive || resolved.matchedBy === 'exact-title' || resolved.matchedBy === 'normalized-title')
   );
   const candidates = pinClaudeTarget
     ? [resolved.sessionId]
@@ -3084,7 +3118,18 @@ function executeReceiptWake(to, m, codes, mode, registry, plan, opts = {}) {
     hits = [steer ? '--level=1' : '--level=2'];
     why = [];
   }
-  const items = eligible.map(({ code, wakeKey }) => ({ code, from: fromLine, msg: m.id, at: t, wakeKey, ...(steer ? { steer: true } : {}) }));
+  const items = eligible.map(({ code, wakeKey }) => ({
+    code,
+    from: fromLine,
+    msg: m.id,
+    at: t,
+    wakeKey,
+    ...(steer ? { steer: true } : {}),
+    ...(m.toSessionId ? { toSessionId: m.toSessionId } : {}),
+    ...(m.toTitle ? { toTitle: m.toTitle } : {}),
+    ...(m.toEngine ? { toEngine: m.toEngine } : {}),
+    ...(m.toPlatform ? { toPlatform: m.toPlatform } : {}),
+  }));
   const snooze = () => {
     const list = (st.pending[to] ||= []);
     const seenKeys = new Set(list.map((x) => x.wakeKey || receiptWakeKey(to, lineOf(x.from), x.code)));
@@ -3133,14 +3178,116 @@ function receiptWake(to, m, codes, mode, registry, opts = {}) {
   if (!plan.waiting) return finalizeTier3Receipt(to, m, codes, plan);
   return executeReceiptWake(to, m, codes, mode, registry, plan, opts);
 }
+function messageTargetBucket(m) {
+  const sessionId = String(m?.toSessionId || '').trim();
+  const title = String(m?.toTitle || '').trim();
+  const version = lineRegistry.extractVersion(title) || '';
+  const engine = String(m?.toEngine || '').trim().toLowerCase();
+  const platform = String(m?.toPlatform || '').trim().toLowerCase();
+  const targeted = Boolean(sessionId || title || engine || platform);
+  const key = sessionId
+    ? `sid:${sessionId}`
+    : targeted
+      ? `spec:${lineRegistry.normalizeTitle(title)}|v:${version}|e:${engine}|p:${platform}`
+      : 'untargeted';
+  return { key, sessionId, title, version, engine, platform, targeted };
+}
+
+function resolveBucketTarget(line, bucket, snap) {
+  const allActive = Array.isArray(snap?.allActive) ? snap.allActive : [];
+  const canon = canonicalLine(line);
+  if (bucket.sessionId) {
+    const matched = allActive.find((s) =>
+      s &&
+      s.sessionId === bucket.sessionId &&
+      (!bucket.engine || String(s.engine || '').toLowerCase() === bucket.engine) &&
+      (!bucket.platform || !s.platform || String(s.platform || '').toLowerCase() === bucket.platform)
+    );
+    if (matched) return { resolved: matched, reason: null, delegateToWakeCmd: false };
+    return { resolved: null, reason: 'target-session-inactive', delegateToWakeCmd: false };
+  }
+  if (bucket.targeted) {
+    const candidates = allActive.filter((s) => {
+      if (!s || canonicalLine(s.line || s.title) !== canon) return false;
+      if (bucket.engine && String(s.engine || '').toLowerCase() !== bucket.engine) return false;
+      if (bucket.platform && s.platform && String(s.platform || '').toLowerCase() !== bucket.platform) return false;
+      if (bucket.version && lineRegistry.extractVersion(s.title) !== bucket.version) return false;
+      if (bucket.title && !bucket.version && lineRegistry.normalizeTitle(s.title) !== lineRegistry.normalizeTitle(bucket.title)) return false;
+      return true;
+    });
+    if (candidates.length === 1) return { resolved: candidates[0], reason: null, delegateToWakeCmd: false };
+    if (candidates.length > 1 && bucket.title) {
+      const exact = candidates.filter((s) => lineRegistry.normalizeTitle(s.title) === lineRegistry.normalizeTitle(bucket.title));
+      if (exact.length === 1) return { resolved: exact[0], reason: null, delegateToWakeCmd: false };
+    }
+    return { resolved: null, reason: candidates.length > 1 ? 'ambiguous-target' : 'target-not-found', delegateToWakeCmd: false };
+  }
+  const tRes = lineRegistry.resolveTarget(line, snap, { strictDualActive: true, allowSelf: true });
+  if (tRes.ok && tRes.target) return { resolved: tRes.target, reason: null, delegateToWakeCmd: false };
+  if (!tRes.ok && tRes.errorCode === 'DUAL_ACTIVE_CONFLICT') {
+    return { resolved: null, reason: 'dual-active-conflict', delegateToWakeCmd: false };
+  }
+  if (process.env.INBOX_WAKE_CMD) {
+    return { resolved: null, reason: null, delegateToWakeCmd: true };
+  }
+  return { resolved: null, reason: tRes.errorCode || 'target-not-found', delegateToWakeCmd: false };
+}
+
+function isCodexSessionBusy(resolved, snap) {
+  if (!resolved || resolved.engine !== 'codex') return false;
+  if (resolved.status === 'busy' || hasCodexWriterLock(resolved, snap?.codexPaths)) return true;
+  const socketPath = resolved?.wake?.socketPath ?? snap?.codexPaths?.socketPath ?? '';
+  const remote = resolved?.wake?.remote || snap?.codexPaths?.remote;
+  if (socketPath && lineRegistry.isSocketPresent(socketPath)) {
+    const probeRes = runCodexSteer({ socketPath, remote, threadId: resolved.sessionId, probeOnly: true });
+    if (probeRes.state === 'busy') return true;
+  }
+  return false;
+}
+
+function messageBelongsToBucket(m, bucket, resolved, snap, isPrimaryTarget) {
+  if (!m || m.withdrawnAt) return false;
+  const targetSid = resolved?.sessionId || bucket.sessionId || '';
+  const targetTitle = resolved?.title || bucket.title || '';
+  const targetEngine = resolved?.engine || bucket.engine || '';
+  const targetPlatform = resolved?.platform || bucket.platform || '';
+  if (m.toSessionId) {
+    return Boolean(targetSid && m.toSessionId === targetSid);
+  }
+  if (m.toEngine && targetEngine && String(m.toEngine).toLowerCase() !== String(targetEngine).toLowerCase()) {
+    return false;
+  }
+  if (m.toPlatform && targetPlatform && String(m.toPlatform).toLowerCase() !== String(targetPlatform).toLowerCase()) {
+    return false;
+  }
+  if (m.toTitle) {
+    const mVer = lineRegistry.extractVersion(m.toTitle);
+    const tVer = lineRegistry.extractVersion(targetTitle) || bucket.version;
+    if (mVer && tVer && mVer !== tVer) return false;
+    if (targetTitle && !lineRegistry.isMessageForSession(m, { sessionId: targetSid, title: targetTitle }, snap)) {
+      return false;
+    }
+    if (!targetTitle && bucket.title && lineRegistry.normalizeTitle(m.toTitle) !== lineRegistry.normalizeTitle(bucket.title)) {
+      return false;
+    }
+    return true;
+  }
+  if (bucket.targeted && !isPrimaryTarget) {
+    return false;
+  }
+  return true;
+}
+
 // 看门每轮:合并 / 正在跑而留下的回执,过了 10 分钟还没读 ⇒ 一次叫醒
-function receiptDue(dry) {
+function receiptDue(dry, snap = null) {
   const st = rwLoad(), t = now();
   let dirty = false;
+  let activeSnap = snap;
+  const getSnap = () => (activeSnap ||= registrySnap({ includeLiveStatus: true }));
   for (const to of Object.keys(st.pending)) {
     let box;
     try { box = readBox(to); } catch (e) { noteDueFailure(e); continue; }
-    const unreadById = new Map(unreadOf(box).map((m) => [m.id, m]));
+    const unreadById = new Map(unreadOf(box).filter((m) => !m.withdrawnAt).map((m) => [m.id, m]));
     const seenKeys = new Set();
     const left = (st.pending[to] || []).filter((x) => {
       const wakeKey = x.wakeKey || receiptWakeKey(to, lineOf(x.from), x.code);
@@ -3157,29 +3304,122 @@ function receiptDue(dry) {
     });
     if (left.length !== (st.pending[to] || []).length) { dirty = true; }
     if (!left.length) { delete st.pending[to]; dirty = true; continue; }
-    st.pending[to] = left;
-    if (st.last[to] && t - st.last[to] < MERGE_MS) continue;
-    const codes = [...new Set(left.map((x) => '#' + x.code))].join(' ');
-    if (dry) { console.log(`[dry] ${to} → 会因合并的回执 ${codes} 叫醒一次`); continue; }
-    const steer = left.some((x) => x.steer || isUrgentMessage(box.find((m) => m.id === x.msg)));
-    const r = wake(to, receiptWakeText(to, left), false, null, { steer });
-    if (r.status === 'busy') { console.log(`${to} → 回执 ${codes} 先不叫:正在跑`); continue; }
-    if (r.status === 'sent') {
-      for (const x of left) {
-        const wakeKey = x.wakeKey || receiptWakeKey(to, lineOf(x.from), x.code);
-        st.woken[wakeKey] = t;
-        rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'woken-merged', sid: r.sid });
-      }
-      st.last[to] = t; delete st.pending[to]; dirty = true;
-      receiptProblem(to, null);
-      console.log(`✓ ${to} → 因回执 ${codes} 叫醒了 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}`);
-      continue;
+
+    const buckets = new Map();
+    for (const x of left) {
+      const msg = unreadById.get(x.msg);
+      const b = messageTargetBucket(msg || x);
+      if (!buckets.has(b.key)) buckets.set(b.key, { bucket: b, items: [] });
+      buckets.get(b.key).items.push(x);
     }
-    for (const x of left) rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'merged-undeliverable', why: r.status });
-    receiptProblem(to, `${codes} 合并后仍叫不醒: ${r.status} ${r.err || ''}`);
-    if (r.status === 'error') continue;
-    delete st.pending[to]; dirty = true;
-    console.log(`✗ ${to} → 回执 ${codes} 叫不醒(${r.status}),留在信箱`);
+
+    const remainingPending = [];
+    for (const { bucket, items: bucketItems } of buckets.values()) {
+      const lastKey = bucket.targeted ? `${to}::${bucket.key}` : to;
+      if (st.last[lastKey] && t - st.last[lastKey] < MERGE_MS) {
+        remainingPending.push(...bucketItems);
+        continue;
+      }
+      const codes = [...new Set(bucketItems.map((x) => '#' + x.code))].join(' ');
+      if (dry) {
+        console.log(`[dry] ${to} → 会因合并的回执 ${codes} 叫醒一次`);
+        remainingPending.push(...bucketItems);
+        continue;
+      }
+      const currentSnap = getSnap();
+      const targetRes = resolveBucketTarget(to, bucket, currentSnap);
+      const resolved = targetRes.resolved;
+      const steer = bucketItems.some((x) => x.steer || isUrgentMessage(box.find((m) => m.id === x.msg)));
+      let r;
+      if (!resolved && !targetRes.delegateToWakeCmd) {
+        r = { status: 'dead', err: targetRes.reason || 'target-not-found' };
+      } else {
+        const firstMsg = unreadById.get(bucketItems[0].msg) || null;
+        const codexBusy = resolved?.engine === 'codex' && isCodexSessionBusy(resolved, currentSnap);
+        const wakePayloadText = (!steer && codexBusy)
+          ? buildCodexShortPointer({
+            line: to,
+            sessionId: resolved.sessionId,
+            targetTitle: resolved.title,
+            targetEngine: resolved.engine,
+            targetPlatform: resolved.platform,
+            box,
+            newMsg: firstMsg,
+            newLevel: 2,
+            now: t,
+            snap: currentSnap,
+          }).text
+          : receiptWakeText(to, bucketItems);
+        r = wake(to, wakePayloadText, false, currentSnap, {
+          ...(resolved ? { resolved, pinTarget: Boolean(bucket.targeted) } : {}),
+          steer,
+          busy: codexBusy,
+          tier: steer ? 1 : 2,
+          line: to,
+          msg: firstMsg,
+          box,
+        });
+      }
+      if (r.status === 'busy') {
+        console.log(`${to} → 回执 ${codes} 先不叫:正在跑`);
+        remainingPending.push(...bucketItems);
+        continue;
+      }
+      if ((r.status === 'sent' || r.queuedOnly) && (r.queuedForTurnEnd || r.queuedOnly || r.mergedPointerOnly)) {
+        const sid = r.sid || resolved?.sessionId || '';
+        for (const x of bucketItems) {
+          const msg = unreadById.get(x.msg);
+          if (msg && sid) {
+            try {
+              mailBoundary.enqueueTier2Busy({
+                line: to,
+                engine: 'codex',
+                sessionId: sid,
+                msg,
+                readBox,
+                writeBox,
+                now: t,
+                fallbackQueueItemId: r.queueItemId || null,
+              });
+            } catch (_) {}
+          }
+          rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'queued-turn-end', sid });
+        }
+        dirty = true;
+        receiptProblem(to, null);
+        continue;
+      }
+      if (r.status === 'sent') {
+        for (const x of bucketItems) {
+          const wakeKey = x.wakeKey || receiptWakeKey(to, lineOf(x.from), x.code);
+          st.woken[wakeKey] = t;
+          rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'woken-merged', sid: r.sid });
+        }
+        st.last[lastKey] = t;
+        if (lastKey !== to) st.last[to] = t;
+        dirty = true;
+        receiptProblem(to, null);
+        console.log(`✓ ${to} → 因回执 ${codes} 叫醒了 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}`);
+        continue;
+      }
+      for (const x of bucketItems) rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'merged-undeliverable', why: r.status });
+      receiptProblem(to, `${codes} 合并后仍叫不醒: ${r.status} ${r.err || ''}`);
+      if (r.status === 'error') {
+        remainingPending.push(...bucketItems);
+        continue;
+      }
+      dirty = true;
+      console.log(`✗ ${to} → 回执 ${codes} 叫不醒(${r.status}),留在信箱`);
+    }
+    if (!dry) {
+      if (remainingPending.length) {
+        if (remainingPending.length !== (st.pending[to] || []).length) dirty = true;
+        st.pending[to] = remainingPending;
+      } else {
+        delete st.pending[to];
+        dirty = true;
+      }
+    }
   }
   if (dirty && !dry) rwSave(st);
 }
@@ -3308,48 +3548,112 @@ function reconcileDeadlines(files, t) {
   }
 }
 
-function dueBox(line, box, hit, t, dry, senders) {
-  const unread = unreadOf(box), ids = hit.map((m) => '#' + m.ask).join(' ');
-  const activity = lineActivity(line);
-  if (activity.err) {
-    console.error(`${line} → ${ids} 到期,查不到平时活跃状态: ${activity.err};下一轮再查`);
-    return;
+function dueBoxBucket(line, box, hit, bucket, t, dry, senders, snap) {
+  const targetRes = resolveBucketTarget(line, bucket, snap);
+  const resolved = targetRes.resolved;
+  const lineSummary = (snap?.lines || []).find((l) => l && canonicalLine(l.line) === canonicalLine(line));
+  const isPrimaryTarget = Boolean(
+    !bucket.targeted ||
+    (resolved && lineSummary && resolved.sessionId && lineSummary.sessionId === resolved.sessionId && !lineSummary.dualActive)
+  );
+  const hitIdSet = new Set(hit.map((m) => m && m.id).filter(Boolean));
+  const seenUnreadIds = new Set();
+  const bucketUnread = [];
+  for (const m of unreadOf(box)) {
+    if (!m || m.withdrawnAt) continue;
+    if (m.id && seenUnreadIds.has(m.id)) continue;
+    if (!hitIdSet.has(m.id)) {
+      if (!resolved && !targetRes.delegateToWakeCmd) continue;
+      if (!messageBelongsToBucket(m, bucket, resolved, snap, isPrimaryTarget)) continue;
+    }
+    if (m.id) seenUnreadIds.add(m.id);
+    bucketUnread.push(m);
   }
-  if (!activity.active) {
-    const { lastSpoke, boards } = activity;
-    const reason = lastSpoke ? `最后发话 ${lastSpoke}` : boards.length ? '没有有效发话记录' : '没认出对应板';
-    if (!dry) {
-      const hitIds = new Set(hit.map((m) => m && m.id).filter(Boolean));
+  const ids = hit.map((m) => '#' + m.ask).join(' ');
+  const steer = hit.some(isUrgentMessage) || bucketUnread.some(isUrgentMessage);
+  let r;
+  if (!resolved && !targetRes.delegateToWakeCmd) {
+    r = { status: 'dead', err: targetRes.reason || 'target-not-found' };
+  } else {
+    const codexBusy = !dry && resolved?.engine === 'codex' && isCodexSessionBusy(resolved, snap);
+    const wakePayloadText = (!dry && !steer && codexBusy)
+      ? buildCodexShortPointer({
+        line,
+        sessionId: resolved.sessionId,
+        targetTitle: resolved.title,
+        targetEngine: resolved.engine,
+        targetPlatform: resolved.platform,
+        box,
+        newMsg: hit[0],
+        newLevel: 2,
+        now: t,
+        snap,
+      }).text
+      : wakeText(line, bucketUnread);
+    r = wake(line, wakePayloadText, dry, snap, {
+      ...(resolved ? { resolved, pinTarget: Boolean(bucket.targeted) } : {}),
+      steer,
+      busy: codexBusy,
+      tier: steer ? 1 : 2,
+      line,
+      msg: hit[0],
+      box,
+    });
+  }
+  if (r.status === 'busy') { console.log(`${line} → 先不叫:那条线正在跑(${ids} 到期;下一轮再看)`); return; }
+  if (r.status === 'sent' || r.queuedOnly || (dry && r.status === 'alive')) {
+    if (dry) { console.log(`[dry] ${line} → 会叫醒 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期,连同全部未读 ${bucketUnread.length} 条一起送进去`); return; }
+    const unreadIds = new Set(bucketUnread.map((m) => m && m.id).filter(Boolean));
+    if (r.queuedForTurnEnd || r.queuedOnly || r.mergedPointerOnly) {
+      const sid = r.sid || resolved?.sessionId || '';
       withBoxLock(line, () => {
         const latest = readBox(line);
         let dirty = false;
         for (const m of latest) {
-          if (!m || !hitIds.has(m.id) || m.readAt || m.dueAt) continue;
-          m.dueAt = t;
-          m.dueResult = 'idle';
-          dirty = true;
+          if (!m || m.readAt || m.withdrawnAt) continue;
+          if (hitIdSet.has(m.id)) {
+            m.dueAt = t; m.dueResult = 'queued-turn-end'; if (sid) m.dueWakeSid = sid;
+            m.deliveryState = 'enqueued';
+            if (r.queueItemId) m.codexQueueItemId = r.queueItemId;
+            dirty = true;
+          } else if (unreadIds.has(m.id) && m.deliveryLevel !== 3) {
+            m.deliveryState = m.deliveryState || 'enqueued';
+            if (r.queueItemId && !m.codexQueueItemId) m.codexQueueItemId = r.queueItemId;
+            dirty = true;
+          }
         }
         if (dirty) writeBox(line, latest);
       });
-      for (const m of hit) log('idle', m, line, { lastSpoke, boards });
+      if (sid) {
+        for (const um of bucketUnread) {
+          if (!um || um.deliveryLevel === 3) continue;
+          try {
+            mailBoundary.enqueueTier2Busy({
+              line,
+              engine: 'codex',
+              sessionId: sid,
+              msg: um,
+              readBox,
+              writeBox,
+              now: t,
+              fallbackQueueItemId: r.queueItemId || null,
+            });
+          } catch (_) {}
+        }
+      }
+      for (const m of hit) {
+        log('woken', m, line, { sid, queuedForTurnEnd: true, ...(r.queueItemId ? { queueItemId: r.queueItemId } : {}), lateMin: Math.round((t - m.by) / 60000) });
+      }
+      console.log(`✓ ${line} → 忙时已排短指针到 ${String(sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期(待读 ${bucketUnread.length} 条)`);
+      return;
     }
-    console.log(`${dry ? '[dry] ' : ''}${line} → ${ids} 到期: idle(${reason}),只留信箱`);
-    return;
-  }
-  const steer = hit.some(isUrgentMessage) || unread.some(isUrgentMessage);
-  const r = wake(line, wakeText(line, unread), dry, null, { steer });
-  if (r.status === 'busy') { console.log(`${line} → 先不叫:那条线正在跑(${ids} 到期;下一轮再看)`); return; }
-  if (r.status === 'sent' || (dry && r.status === 'alive')) {
-    if (dry) { console.log(`[dry] ${line} → 会叫醒 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期,连同全部未读 ${unread.length} 条一起送进去`); return; }
-    const hitIds = new Set(hit.map((m) => m && m.id).filter(Boolean));
-    const unreadIds = new Set(unread.map((m) => m && m.id).filter(Boolean));
     withBoxLock(line, () => {
       const latest = readBox(line);
       const otherUnread = [];
       let dirty = false;
       for (const m of latest) {
-        if (!m || m.readAt) continue;
-        if (hitIds.has(m.id)) {
+        if (!m || m.readAt || m.withdrawnAt) continue;
+        if (hitIdSet.has(m.id)) {
           m.dueAt = t; m.dueResult = 'woken'; m.dueWakeSid = r.sid; m.readAt = t;
           dirty = true;
         } else if (unreadIds.has(m.id)) {
@@ -3365,7 +3669,7 @@ function dueBox(line, box, hit, t, dry, senders) {
     for (const m of hit) {
       log('woken', m, line, { sid: r.sid, ...(r.steered ? { steered: true, turnId: r.turnId } : {}), lateMin: Math.round((t - m.by) / 60000) });
     }
-    console.log(`✓ ${line} → 叫醒了 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期,送进全部未读 ${unread.length} 条`);
+    console.log(`✓ ${line} → 叫醒了 ${String(r.sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期,送进全部未读 ${bucketUnread.length} 条`);
     return;
   }
 
@@ -3450,38 +3754,82 @@ function dueBox(line, box, hit, t, dry, senders) {
   console.log(`${dry ? '[dry]' : '✗'} ${line} → 叫不醒(${r.status}${r.err ? ':' + r.err : ''}):${outcomes.join('；')}`);
 }
 
+function dueBox(line, box, hit, t, dry, senders, snap = null) {
+  const ids = hit.map((m) => '#' + m.ask).join(' ');
+  const activity = lineActivity(line);
+  if (activity.err) {
+    console.error(`${line} → ${ids} 到期,查不到平时活跃状态: ${activity.err};下一轮再查`);
+    return;
+  }
+  if (!activity.active) {
+    const { lastSpoke, boards } = activity;
+    const reason = lastSpoke ? `最后发话 ${lastSpoke}` : boards.length ? '没有有效发话记录' : '没认出对应板';
+    if (!dry) {
+      const hitIds = new Set(hit.map((m) => m && m.id).filter(Boolean));
+      withBoxLock(line, () => {
+        const latest = readBox(line);
+        let dirty = false;
+        for (const m of latest) {
+          if (!m || !hitIds.has(m.id) || m.readAt || m.dueAt) continue;
+          m.dueAt = t;
+          m.dueResult = 'idle';
+          dirty = true;
+        }
+        if (dirty) writeBox(line, latest);
+      });
+      for (const m of hit) log('idle', m, line, { lastSpoke, boards });
+    }
+    console.log(`${dry ? '[dry] ' : ''}${line} → ${ids} 到期: idle(${reason}),只留信箱`);
+    return;
+  }
+  const activeSnap = snap || registrySnap({ includeLiveStatus: true });
+  const buckets = new Map();
+  for (const m of hit) {
+    const b = messageTargetBucket(m);
+    if (!buckets.has(b.key)) buckets.set(b.key, { bucket: b, hits: [] });
+    buckets.get(b.key).hits.push(m);
+  }
+  for (const { bucket, hits: bucketHits } of buckets.values()) {
+    const latestBox = dry ? box : readBox(line);
+    dueBoxBucket(line, latestBox, bucketHits, bucket, t, dry, senders, activeSnap);
+  }
+}
+
 function due() {
   const dry = dryRun, t = now(), senders = new Set();
+  const snap = registrySnap({ includeLiveStatus: true });
   let acted = 0;
   for (const f of boxFiles()) {
     const line = f.replace(/\.jsonl$/, '');
     try {
       const box = readBox(line);
-      const hit = box.filter((m) => isAsk(m) && !m.readAt && !m.dueAt && m.by <= t);
+      const hit = box.filter((m) => isAsk(m) && !m.readAt && !m.withdrawnAt && !m.dueAt && m.by <= t);
       if (!hit.length) continue;
       acted++;
-      dueBox(line, box, hit, t, dry, senders);
+      dueBox(line, box, hit, t, dry, senders, snap);
     } catch (e) { noteDueFailure(e); }
   }
   for (const back of senders) {
     try {
-      const sb = readBox(back), unread = unreadOf(sb);
-      const r = wake(back, wakeText(back, unread), false);
+      const sb = readBox(back), unread = unreadOf(sb).filter((m) => !m.withdrawnAt && !m.toSessionId && !m.toTitle);
+      const r = wake(back, wakeText(back, unread), false, snap);
       if (r.status !== 'sent') {
         console.log(`  发信线「${back}」没叫醒(${r.status}),知会留在它信箱里,下次醒来贴`);
         incident(`bounce-wake:${back}`, r.status === 'error' ? `${back} 退信已入箱，叫醒出错: ${r.err || r.status}` : null,
           { label: `${back} 退信叫醒` });
         continue;
       }
-      const sentIds = new Set(unread.map((m) => m && m.id).filter(Boolean));
-      withBoxLock(back, () => {
-        const latest = readBox(back);
-        const toMark = latest.filter((m) => m && !m.readAt && sentIds.has(m.id));
-        if (toMark.length) {
-          markRead(back, toMark, t, 'due');
-          writeBox(back, latest);
-        }
-      });
+      if (!r.queuedForTurnEnd && !r.queuedOnly && !r.mergedPointerOnly) {
+        const sentIds = new Set(unread.map((m) => m && m.id).filter(Boolean));
+        withBoxLock(back, () => {
+          const latest = readBox(back);
+          const toMark = latest.filter((m) => m && !m.readAt && !m.withdrawnAt && sentIds.has(m.id));
+          if (toMark.length) {
+            markRead(back, toMark, t, 'due');
+            writeBox(back, latest);
+          }
+        });
+      }
       incident(`bounce-wake:${back}`, null, { label: `${back} 退信叫醒` });
       console.log(`  ✓ 叫醒了发信线「${back}」`);
     } catch (e) { noteDueFailure(e); }
@@ -3496,17 +3844,19 @@ function due() {
         writeBox,
         rwLoad,
         rwSave,
+        queueOpsForSession: (eng, s) => (eng === 'codex' ? mailBoundary.createCodexQueueOps(s) : null),
         wakeTarget: ({ line: wLine, engine: wEngine, sessionId: wSid, text: wText, pending: wPending }) => {
-          const matched = (fbSnap.lines || []).find((x) =>
-            x && x.sessionId === wSid && (!wEngine || x.engine === wEngine)
-          ) || lineRegistry.resolveLine(wLine, fbSnap);
-          if (!matched) return { status: 'dead', err: 'target-not-found' };
+          const allActive = Array.isArray(fbSnap.allActive) ? fbSnap.allActive : (fbSnap.lines || []);
+          const matched = wSid
+            ? allActive.find((x) => x && x.sessionId === wSid && (!wEngine || x.engine === wEngine))
+            : lineRegistry.resolveLine(wLine, fbSnap);
+          if (!matched) return { status: 'dead', err: wSid ? 'target-session-inactive' : 'target-not-found' };
           const hasUrgent = Array.isArray(wPending) && wPending.some(isUrgentMessage);
           const isBusy = matched.engine === 'codex'
-            ? (matched.status === 'busy' || hasCodexWriterLock(matched, fbSnap.codexPaths))
+            ? isCodexSessionBusy(matched, fbSnap)
             : matched.status === 'busy';
           if (isBusy) return { status: 'busy', sid: matched.sessionId };
-          return wake(wLine, wText, false, fbSnap, { resolved: matched, steer: hasUrgent, line: wLine });
+          return wake(wLine, wText, false, fbSnap, { resolved: matched, pinTarget: true, steer: hasUrgent, line: wLine });
         },
       });
       const wokenLines = (Array.isArray(fbRes) ? fbRes : (fbRes?.results || [])).filter((x) => x && (x.action === 'woken' || x.status === 'woken' || x.status === 'sent')).map((x) => x.line).filter(Boolean);
@@ -3521,7 +3871,7 @@ function due() {
     } catch (_) { /* fail-open */ }
   }
   try {
-    receiptDue(dry);
+    receiptDue(dry, snap);
     incident('receipt-due', null, { label: '合并回执处理' });
   } catch (e) {
     if (!alertChanges.get('receipt-state')?.problem && !alertChanges.get('receipt-state-write')?.problem) {

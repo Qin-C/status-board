@@ -5186,3 +5186,161 @@ ${cardsHtml}
 
   assert.deepEqual(errors, []);
 });
+
+test('orphan31 版本精确比对单测: 选择/全文/单双换行/附件/打回项/旧签名格式', () => {
+  const ctx = { Object, Array, String, JSON };
+  load(ctx, ['draftParseLegacySig', 'draftNormalizeEntry', 'draftNormText', 'draftExtractAtts', 'draftNormExc', 'draftVersionsMatch']);
+  const base = {
+    choice: '按灰度',
+    note: '第一段说明\n\n第二段带截图〔图:snap-a.png〕',
+    except: [{ row: 'r2', note: '阈值需复核' }],
+  };
+  assert.equal(ctx.draftVersionsMatch({
+    choice: '按灰度',
+    note: '第一段说明\r\n\r\n第二段带截图〔图:snap-a.png〕',
+    except: [{ row: 'r2', note: '阈值需复核' }],
+  }, base, false), true);
+  assert.equal(ctx.draftVersionsMatch({ ...base, choice: '全量切' }, base, false), false, '选项不同必须判异');
+  assert.equal(ctx.draftVersionsMatch({ ...base, note: '第一段说明\n第二段带截图〔图:snap-a.png〕' }, base, false), false, '单双换行不同必须判异');
+  assert.equal(ctx.draftVersionsMatch({ ...base, note: '第一段说明\n\n第二段带截图〔图:snap-b.png〕' }, base, false), false, '附件不同必须判异');
+  assert.equal(ctx.draftVersionsMatch({ ...base, except: [{ row: 'r2', note: '改为不打回' }] }, base, false), false, '小修打回项不同必须判异');
+
+  const leg1 = ctx.draftNormalizeEntry({ sig: '按灰度\u0001第一段说明\n\n第二段带截图〔图:snap-a.png〕\u0002r2:阈值需复核', q: '旧签名题', t: 123 });
+  assert.equal(ctx.draftVersionsMatch(leg1, base, false), true, '旧分隔符签名无损还原匹配');
+  const legNoChoice = ctx.draftNormalizeEntry({ note: base.note, except: base.except, q: '无choice旧草稿', t: 123 });
+  assert.equal(ctx.draftVersionsMatch(legNoChoice, base, legNoChoice.choice === undefined), true, '无 choice 字段旧草稿按正文精确核对');
+});
+
+test('orphan31 浏览器对账与恢复: 严格区分已投信箱/已接手/已办完、未知自动重查、板上异稿不静默覆盖、真未交补交失败保留与幂等', { timeout: 90000 }, async t => {
+  const s = hf1205Setup(); if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const { playwright, css, stamp, shell } = s;
+  const now = new Date(2026, 11, 15, 0, 20, 0).getTime();
+  const mkLen = (p, n) => {
+    const f = '核对节点配置与回滚窗口参数，保留完整审计记录并按分阶段阈值观察稳定性。';
+    let out = p; while (out.length < n) out += f; return out.slice(0, n);
+  };
+  const n116 = mkLen('【示例-运维1】先切只读灰度观察，', 116);
+  const n249 = mkLen('【示例-运维2】保留双写校验；\n\n核对告警回执〔图:ops2.png〕，', 249);
+  const n440 = mkLen('【示例-运维3】分三步推进：\n1. 快照比对；\n2. 延迟校验；\n3. 回退开关。', 440);
+  const onBoardCard = `<article class="card" data-ack="ask-live-diff" data-since="${stamp(now - 120e3)}"><div class="body"><div class="top"><h2 class="q">板上并发卡片原题？</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt" data-val="方案A"><b>方案A</b></div><div class="opt" data-val="方案B"><b>方案B</b></div></div></span></div></div></div></article>`;
+  const boardHtml = shell(onBoardCard, [], now);
+
+  let serverOnline = false;
+  let failRecover = true;
+  const recoverPosts = [];
+  const seenDigests = new Set();
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/*', route => {
+    const u = new URL(route.request().url());
+    if (u.pathname === '/kit.js') return route.fulfill({ contentType: 'application/javascript', body: kit });
+    if (u.pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
+    if (u.pathname === '/ops-demo.html') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: boardHtml });
+    if (u.pathname === '/_answers') {
+      return route.fulfill({
+        json: {
+          answers: {
+            'ask-live-diff': { q: '板上并发卡片原题？', choice: '方案A', note: '服务端较新并发回复', ts: new Date(now + 60e3).toISOString(), sub: new Date(now + 60e3).toISOString() }
+          }
+        }
+      });
+    }
+    if (u.pathname === '/_answer') {
+      const body = JSON.parse(route.request().postData() || '{}');
+      if (body.orphan_check) {
+        if (!serverOnline) return route.fulfill({ status: 503, json: { ok: false } });
+        const items = body.orphan_check.map(it => {
+          if (it.id === 'ask-ops-1') return { id: it.id, status: 'confirmed_same', card_on_board: false, q: '灰度怎么切？', choice: it.choice, note: it.note, owner_line: '示例-运维线', progress: 'completed', picked_at: '2026-12-14T23:31:00+08:00', closed_at: '2026-12-14T23:40:00+08:00', destination: '示例-运维线 已办完 → 台账行 #r1（已完成）' };
+          if (it.id === 'ask-ops-2') return { id: it.id, status: 'confirmed_same', card_on_board: false, q: '双写怎么核？', choice: it.choice, note: it.note, owner_line: '示例-运维线', progress: 'received', picked_at: '2026-12-14T23:32:00+08:00', closed_at: '', destination: '示例-运维线 已收到并接手 → 台账行 #r2（当前：做着）' };
+          if (it.id === 'ask-ops-3') return { id: it.id, status: 'confirmed_same', card_on_board: false, q: '快照怎么排？', choice: it.choice, note: it.note, owner_line: '示例-运维线', progress: 'completed', picked_at: '2026-12-14T23:33:00+08:00', closed_at: '2026-12-14T23:45:00+08:00', destination: '示例-运维线 已办完 → 台账行 #r3（已完成）' };
+          return { id: it.id, status: 'unsubmitted_offboard', card_on_board: false, q: it.q || '真未交原题？', context: '原负责人：示例-运维线｜原卡已撤下，服务端无已收记录', owner_line: '示例-运维线' };
+        });
+        return route.fulfill({ json: { ok: true, orphan_support: true, page: 'ops-demo.html', owner_line: '示例-运维线', items, server_unpicked: [] } });
+      }
+      if (body.orphan_recover) {
+        recoverPosts.push(body.orphan_recover);
+        if (failRecover) {
+          return route.fulfill({ status: 503, json: { ok: false, results: body.orphan_recover.map(x => ({ id: x.id, ok: false, delivery_status: 'failed', error: '信箱暂不可用' })) } });
+        }
+        const results = body.orphan_recover.map(x => {
+          const dup = seenDigests.has(x.id);
+          seenDigests.add(x.id);
+          return { id: x.id, ok: true, duplicate: dup, delivery_status: 'delivered', q: x.q, choice: x.choice, note: x.note, target_line: '示例-运维线', progress: 'queued_inbox', picked_at: '2026-12-15T00:21:00+08:00', destination: '已投进 示例-运维线 信箱（待负责人实际接手）' };
+        });
+        return route.fulfill({ json: { ok: true, results } });
+      }
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('https://orphan31.test/ops-demo.html');
+  await page.evaluate(({ n116, n249, n440, oldTs }) => {
+    localStorage.setItem('status-board-ans-draft:ops-demo.html', JSON.stringify({
+      'ask-ops-1': { q: '灰度怎么切？', choice: '按灰度', note: n116, t: oldTs },
+      'ask-ops-2': { q: '双写怎么核？', choice: '保留双写', note: n249, t: oldTs },
+      'ask-ops-3': { q: '快照怎么排？', choice: '分三步', note: n440, t: oldTs },
+      'ask-real-unsub': { q: '真未交的20天前运维问题？', choice: '先补备份', note: '这条确实没点提交且超过14天仍须保留', ctx: '标签：要你拍 · 原卡选项：先补备份｜暂缓', t: oldTs },
+      'ask-live-diff': { q: '板上并发卡片原题？', choice: '方案B', note: '本地旧草稿不同内容不可被服务端较新时间直接删掉', t: oldTs },
+    }));
+  }, { n116, n249, n440, oldTs: now - 20 * 864e5 });
+  await page.reload();
+  await page.locator('article.card[data-ack="ask-live-diff"]').waitFor({ state: 'visible' });
+
+  // 1) 服务暂不可用(503) -> 明示待核对自动重查，不误删任何草稿；板上并发卡保留服务端文本并出 .ans-draft-diff 提示条
+  const pendingState = await page.evaluate(() => ({
+    pendingCls: !!document.querySelector('.ans-orphans.ans-orphans-pending'),
+    liveNote: document.querySelector('article.card[data-ack="ask-live-diff"] .ans-note')?.value || '',
+    diffBar: document.querySelector('article.card[data-ack="ask-live-diff"] .ans-draft-diff')?.textContent || '',
+  }));
+  assert.equal(pendingState.pendingCls, true, '503 未知状态明示待核对');
+  assert.equal(pendingState.liveNote, '服务端较新并发回复', '不静默覆盖服务端已有不同答复');
+  assert.match(pendingState.diffBar, /本地另存有一份不同版本的草稿/);
+
+  // 2) 服务恢复在线并触发 visibility/online 自动重查 -> 3 条已确认相同移入单行折叠 .ans-settled-fold，仅剩 1 条真未交留在 .ans-orphans
+  serverOnline = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForFunction(() => !!document.querySelector('.ans-settled-fold') && document.querySelectorAll('.ans-orphans .ans-orphan').length === 1);
+
+  const afterCheck = await page.evaluate(() => ({
+    settledOpen: document.querySelector('.ans-settled-fold')?.open,
+    settledSum: document.querySelector('.ans-settled-sum')?.textContent || '',
+    badges: Array.from(document.querySelectorAll('.ans-settled-badge')).map(e => e.textContent),
+    preTexts: Array.from(document.querySelectorAll('.ans-settled-ans-pre')).map(e => e.textContent),
+    orphanText: document.querySelector('.ans-orphans')?.textContent || '',
+    btnText: document.querySelector('.ans-orphan-one')?.textContent || '',
+    draftKeys: Object.keys(JSON.parse(localStorage.getItem('status-board-ans-draft:ops-demo.html') || '{}')).sort(),
+  }));
+  assert.equal(afterCheck.settledOpen, false, '已确认相同默认单行折叠不占首屏');
+  assert.match(afterCheck.settledSum, /已办完 2 条.*已接手 1 条/);
+  assert.ok(afterCheck.badges.includes('已办完') && afterCheck.badges.includes('已接手·处理中'));
+  assert.ok(afterCheck.preTexts.some(t => t.includes(n440)), '440 字长文完整保留不折丢');
+  assert.equal(afterCheck.btnText, '补交这条');
+  assert.match(afterCheck.orphanText, /真未交的20天前运维问题/);
+  assert.match(afterCheck.orphanText, /超过 14 天仍保留/);
+  assert.deepEqual(afterCheck.draftKeys, ['ask-live-diff', 'ask-real-unsub']);
+
+  // 3) 点击恢复但模拟失败 -> localStorage 必须保留 ask-real-unsub
+  await page.locator('.ans-orphan-one').click();
+  await page.waitForFunction(() => document.querySelector('.ans-orphans .ans-hint.ans-fail')?.textContent.includes('本地草稿已保留'));
+  const keysAfterFail = await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('status-board-ans-draft:ops-demo.html') || '{}')).sort());
+  assert.ok(keysAfterFail.includes('ask-real-unsub'), '补交失败后本地草稿必须保留至确认');
+
+  // 4) 故障恢复后再次点击恢复 -> 成功后清除 ask-real-unsub、.ans-orphans 消失、并入 .ans-settled-fold 且标为「已投信箱·待接手」而非已办完
+  failRecover = false;
+  await page.locator('.ans-orphan-one').click();
+  await page.waitForFunction(() => !document.querySelector('.ans-orphans'));
+  const finalCheck = await page.evaluate(() => ({
+    draftKeys: Object.keys(JSON.parse(localStorage.getItem('status-board-ans-draft:ops-demo.html') || '{}')).sort(),
+    settledSum: document.querySelector('.ans-settled-sum')?.textContent || '',
+    badges: Array.from(document.querySelectorAll('.ans-settled-badge')).map(e => e.textContent),
+  }));
+  assert.deepEqual(finalCheck.draftKeys, ['ask-live-diff']);
+  assert.match(finalCheck.settledSum, /已核对 4 条.*已投信箱·待接手 1 条/);
+  assert.ok(finalCheck.badges.includes('已投信箱·待接手'), '投进信箱严禁写成已接手或已办完');
+  assert.equal(recoverPosts.length, 2);
+  assert.deepEqual(errors, []);
+});

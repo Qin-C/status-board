@@ -11,6 +11,10 @@ import http.server, os, re, socketserver, sys, threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import board_paths as BP        # 落点表(缺省 = 本机现状),见 board_paths.py
+try:
+    import board_orphan_drafts as _orphan_drafts
+except ImportError:
+    _orphan_drafts = None
 
 # 0910(CI/AI Review #4658 查到,本线复现):串行 TCPServer + handler 无 timeout ⇒ 一个连上却不发完整请求行的客户端
 #   (浏览器预连接就会造出来)把整个 8777 卡死,进程活着、端口照常握手 ⇒ KeepAlive 救不了、板整页白「连续 N 次取不到」。
@@ -1996,6 +2000,59 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         f = self._ans_file(data.get("page"))
         if f is None:
             return self._send_bytes(400, b'{"error":"bad page"}')
+        if "orphan_check" in data or "orphan_recover" in data or "orphan_discard_unpicked" in data or "orphan_lookup" in data:
+            if _orphan_drafts is None:
+                return self._send_bytes(503, b'{"error":"orphan draft module unavailable"}')
+            raw_page = data.get("page")
+            if _orphan_drafts.canonical_page(raw_page) is None:
+                return self._send_bytes(400, b'{"error":"bad page"}')
+            try:
+                if "orphan_lookup" in data:
+                    lk = data.get("orphan_lookup")
+                    if not isinstance(lk, dict):
+                        return self._send_bytes(400, b'{"error":"bad orphan_lookup"}')
+                    res = _orphan_drafts.lookup_page_recoveries(
+                        raw_page,
+                        recovery_id=lk.get("recovery_id") or None,
+                        card_id=lk.get("id") or None,
+                        ans_dir=self.ANS_DIR,
+                        include_unconfirmed=bool(lk.get("include_unconfirmed")),
+                    )
+                    return self._send_bytes(200, json.dumps(res, ensure_ascii=False).encode("utf-8"))
+                if "orphan_check" in data:
+                    if not isinstance(data.get("orphan_check"), list):
+                        return self._send_bytes(400, b'{"error":"bad orphan_check"}')
+                    res = _orphan_drafts.reconcile_page_drafts(
+                        raw_page,
+                        data["orphan_check"],
+                        ans_dir=self.ANS_DIR,
+                        web_root=ROOT,
+                        include_server_unpicked=bool(data.get("include_server_unpicked", True)),
+                    )
+                    return self._send_bytes(200, json.dumps(res, ensure_ascii=False).encode("utf-8"))
+                rec_items = data.get("orphan_recover")
+                disc_ids = data.get("orphan_discard_unpicked")
+                if rec_items is not None and not isinstance(rec_items, list):
+                    return self._send_bytes(400, b'{"error":"bad orphan_recover"}')
+                if disc_ids is not None and not isinstance(disc_ids, list):
+                    return self._send_bytes(400, b'{"error":"bad orphan_discard_unpicked"}')
+                res = _orphan_drafts.recover_page_drafts(
+                    raw_page,
+                    rec_items or [],
+                    ans_dir=self.ANS_DIR,
+                    web_root=ROOT,
+                    discard_unpicked_ids=disc_ids,
+                )
+                any_ok = (
+                    bool(res.get("ok"))
+                    or any(isinstance(r, dict) and r.get("ok") for r in (res.get("results") or []))
+                    or bool(res.get("discarded"))
+                )
+                return self._send_bytes(200 if any_ok else 503, json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            except ValueError as exc:
+                return self._send_bytes(400, json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8"))
+            except OSError as exc:
+                return self._ans_error(f, exc)
         def as_text(value):
             return str(value) if value is not None else ""
 

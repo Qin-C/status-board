@@ -147,6 +147,34 @@ function targetKey(line, engine, sessionId) {
   return `${l}::${normalizeEngine(engine)}:${s}`;
 }
 
+function extractTitleVersion(title) {
+  let s = String(title || '').trim();
+  while (true) {
+    const next = s.replace(/\s*[（(][^（）()]*[）)]\s*$/, '').trim();
+    if (next === s) break;
+    s = next;
+  }
+  const m = /(?:^|\s)(v[0-9]+(?:\.[0-9]+)*)$/i.exec(s);
+  return m ? m[1].toLowerCase() : '';
+}
+
+function isMessageForTarget(m, { line = '', engine = '', sessionId = '', title = '' } = {}) {
+  if (!m) return false;
+  const sid = String(sessionId || '').trim();
+  if (m.toSessionId && sid && m.toSessionId !== sid) return false;
+  const eng = engine ? normalizeEngine(engine) : '';
+  if (m.toEngine && eng && normalizeEngine(m.toEngine) !== eng) return false;
+  if (m.toTitle) {
+    const canon = canonicalLine(line);
+    const msgLine = canonicalLine(m.toTitle);
+    if (canon && msgLine && msgLine !== canon) return false;
+    const msgVer = extractTitleVersion(m.toTitle);
+    const targetVer = extractTitleVersion(title);
+    if (msgVer && targetVer && msgVer !== targetVer) return false;
+  }
+  return true;
+}
+
 function sha256(str) {
   return createHash('sha256').update(String(str || ''), 'utf8').digest('hex');
 }
@@ -1082,19 +1110,20 @@ function narrowBlockCandidates(candidates, parsedBlock, queueItemId) {
   return { msg: null, ambiguous: true, candidates: pool };
 }
 
-function matchInboxBlockToMessage(parsedBlock, box, queueItemId) {
+function matchInboxBlockToMessage(parsedBlock, box, queueItemId, targetCtx = null) {
+  const targetFilter = (m) => !targetCtx?.sessionId || isMessageForTarget(m, targetCtx);
   const tag = parsedBlock.tag;
   const askMatch = ASK_TAG.exec(tag);
   if (askMatch) {
     const code = askMatch[1].toLowerCase();
-    const candidates = box.filter((m) => m && String(m.ask || '').toLowerCase() === code);
+    const candidates = box.filter((m) => m && targetFilter(m) && String(m.ask || '').toLowerCase() === code);
     return narrowBlockCandidates(candidates, parsedBlock, queueItemId);
   }
 
   if (RECEIPT_TAG.test(tag)) {
     const codes = extractHashCodes(tag);
     const candidates = box.filter((m) => {
-      if (!m || !isReceiptMsg(m)) return false;
+      if (!m || !targetFilter(m) || !isReceiptMsg(m)) return false;
       if (codes.length) {
         const mCodes = extractReceiptCodes(m);
         return codes.every((c) => mCodes.includes(c));
@@ -1106,7 +1135,7 @@ function matchInboxBlockToMessage(parsedBlock, box, queueItemId) {
 
   // 知会 / 急 等普通信件
   const candidates = box.filter((m) => {
-    if (!m) return false;
+    if (!m || !targetFilter(m)) return false;
     if (tag && String(m.tag || '') !== tag) return false;
     if (parsedBlock.from && m.from !== parsedBlock.from && canonicalLine(m.from) !== canonicalLine(parsedBlock.from)) return false;
     if (parsedBlock.sentStamp && stamp(m.at) !== parsedBlock.sentStamp) return false;
@@ -1123,8 +1152,10 @@ function matchInboxBlockToMessage(parsedBlock, box, queueItemId) {
  * 将单条机器提醒拆解并逐个关联到信箱记录；只要有任何未知/未关联/歧义/声明数矛盾/被外部更新的子项即返回 ok:false。
  * 同时精确记录重复子项（duplicateEntries）与合并编号，供只读诊断与可控迁移使用。
  */
-function linkReminderEntries(classified, { line, box, entry } = {}) {
+function linkReminderEntries(classified, { line, box, entry, engine = '', sessionId = '' } = {}) {
   const safeBox = Array.isArray(box) ? box : [];
+  const targetCtx = { line, engine, sessionId };
+  const targetBox = sessionId ? safeBox.filter((m) => isMessageForTarget(m, targetCtx)) : safeBox;
   const txt = classified.exactText || '';
   const linked = [];
   const duplicateEntries = [];
@@ -1157,7 +1188,7 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
       return { ok: false, keepReason: 'unknown-entries', entries: [], codes: [], duplicateEntries: [] };
     }
     for (const code of codes) {
-      const matches = safeBox.filter((m) => m && isReceiptMsg(m) && extractReceiptCodes(m).includes(code));
+      const matches = targetBox.filter((m) => m && isReceiptMsg(m) && extractReceiptCodes(m).includes(code));
       if (!matches.length) {
         return { ok: false, keepReason: 'unlinked-entry', detail: `#${code}`, entries: linked, codes, duplicateEntries };
       }
@@ -1194,13 +1225,13 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
         addLinked(isAskMsg(m) ? 'ask' : isReceiptMsg(m) ? 'receipt' : 'notice', null, m);
       }
     }
-    for (const m of safeBox) {
+    for (const m of targetBox) {
       if (m && m.codexQueueItemId === classified.id) {
         addLinked(isAskMsg(m) ? 'ask' : isReceiptMsg(m) ? 'receipt' : 'notice', null, m);
       }
     }
     for (const code of codes) {
-      const matched = safeBox.filter((m) =>
+      const matched = targetBox.filter((m) =>
         m && (String(m.ask || '').toLowerCase() === code || (isReceiptMsg(m) && extractReceiptCodes(m).includes(code)))
       );
       if (!matched.length) {
@@ -1281,7 +1312,7 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i];
     const parsed = parseInboxBlockHeader(block);
-    const matchRes = matchInboxBlockToMessage(parsed, safeBox, classified.id);
+    const matchRes = matchInboxBlockToMessage(parsed, targetBox, classified.id, targetCtx);
     if (matchRes.ambiguous) {
       return {
         ok: false,
@@ -1309,7 +1340,7 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
   }
 
   // 合并进来的所有 codexQueueItemId 引用记录也必须全部关联并核验，杜绝半批误删
-  for (const m of safeBox) {
+  for (const m of targetBox) {
     if (m && m.codexQueueItemId === classified.id) {
       const subKind = isAskMsg(m) ? 'ask' : isReceiptMsg(m) ? 'receipt' : 'notice';
       const subCodes = [];
@@ -1327,7 +1358,7 @@ function linkReminderEntries(classified, { line, box, entry } = {}) {
   for (const ptr of recognizedPointers) {
     for (const code of extractHashCodes(ptr)) {
       allCodes.add(code);
-      const matched = safeBox.filter((m) =>
+      const matched = targetBox.filter((m) =>
         m && (String(m.ask || '').toLowerCase() === code || (isReceiptMsg(m) && extractReceiptCodes(m).includes(code)))
       );
       if (!matched.length) {
@@ -1429,7 +1460,9 @@ function verifyEntryProcessed(subEntry, ctx = {}) {
       const senderBox = readSibling(senderLine);
       const rcpt = senderBox.find((r) =>
         r &&
+        !r.withdrawnAt &&
         canonicalLine(r.from) === line &&
+        (!m.toSessionId || !r.fromSessionId || r.fromSessionId === m.toSessionId) &&
         Number(r.at || 0) >= Number(m.at || 0) &&
         isReceiptMsg(r) &&
         extractReceiptCodes(r).includes(code)
@@ -2493,7 +2526,7 @@ function reconcileCodexQueueResiduals({
         continue;
       }
 
-      const linked = linkReminderEntries(c, { line, box, entry });
+      const linked = linkReminderEntries(c, { line, box, entry, engine: eng, sessionId });
       if (!linked.ok) {
         kept.push({
           id: c.id,
@@ -2519,7 +2552,34 @@ function reconcileCodexQueueResiduals({
         if (v.processed) {
           evidences.push(v.evidence);
         } else {
-          unresolved.push({ msgId: sub.msg?.id || null, code: sub.code || null, reason: v.reason });
+          unresolved.push({ msgId: sub.msg?.id || null, code: sub.code || null, reason: v.reason, msg: sub.msg });
+        }
+      }
+
+      // 短指针（inbox-fallback）本身不含正文；若目标会话在信箱中已无任何未读二档信件且所有关联条目均已读/已撤回/已闭环，
+      // 则在可控出队边界可安全消除过时指针，避免轮末再出过时提醒。
+      if (c.kind === 'inbox-fallback' && unresolved.length > 0) {
+        const allReadOrWithdrawn = unresolved.every((u) => u.msg && (u.msg.withdrawnAt || (!isAskMsg(u.msg) && u.msg.readAt)));
+        const targetUnreadNow = box.filter((m) => {
+          if (!m || m.readAt || m.withdrawnAt || m.deliveryLevel === 3) return false;
+          if (!isMessageForTarget(m, { line, engine: eng, sessionId })) return false;
+          if (isAskMsg(m)) {
+            const av = verifyEntryProcessed({ kind: 'ask', code: m.ask, msg: m }, {
+              line,
+              inboxDir: resolvedInboxDir,
+              boardsDir: resolvedBoardsDir,
+              readSiblingBox,
+              evidenceChecker,
+            });
+            if (av.processed) return false;
+          }
+          return true;
+        });
+        if (allReadOrWithdrawn && targetUnreadNow.length === 0) {
+          for (const u of unresolved) {
+            evidences.push(`pointer-read:${u.msgId || 'none'}`);
+          }
+          unresolved.length = 0;
         }
       }
 
@@ -2635,6 +2695,7 @@ function reconcileCodexQueueResiduals({
           m &&
           !m.readAt &&
           !m.withdrawnAt &&
+          isMessageForTarget(m, { line, engine: eng, sessionId }) &&
           (String(m.ask || '').toLowerCase() === code || (isReceiptMsg(m) && extractReceiptCodes(m).includes(code)))
         )
       );
@@ -3163,7 +3224,7 @@ function collectPendingTier2(box, entry, key, sessionId = '', ctx = {}) {
     // 可信机器失败/未完成/失联/确认待接手回执不受 3 档埋没，下次安全工具边界即可见
     if (failNotice.isTrustedFailureNotice(m, ownCtx)) return true;
     if (m.deliveryLevel === 3) return false;
-    if (m.toSessionId && sessionId && m.toSessionId !== sessionId) return false;
+    if (!isMessageForTarget(m, { line: ownCtx.line, engine: ctx.engine || entry?.engine || '', sessionId })) return false;
     if (pendingSet.has(m.id) || pendingRcptMsgSet.has(m.id)) return true;
     // 自愈路径：状态文件丢失/损坏时，仍可从 box 中认出属于该会话且未送达的 1/2 档入队信件
     if ((m.deliveryLevel === 1 || m.deliveryLevel === 2) && m.deliveryState === 'enqueued' && (!m.targetKey || m.targetKey === key)) {
@@ -3805,4 +3866,5 @@ module.exports = {
   acknowledgeDelivered,
   acknowledgeLineDelivered,
   flushFallbackWakes,
+  isMessageForTarget,
 };
