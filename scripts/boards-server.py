@@ -2111,6 +2111,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 os.replace(tmp, f)
             except (OSError, ValueError) as exc:
                 return self._ans_error(f, exc)
+        if (isinstance(data.get("submit"), list) or data.get("clear") or data.get("sub")
+                or (data.get("id") and isinstance(cur.get(cut(data.get("id"), 80)), dict)
+                    and cur[cut(data.get("id"), 80)].get("sub"))):
+            _WAKE_EVENT.set()
         out = {"answers": _ans_split(cur, _page_mtime(data.get("page")))[0]}   # 同 GET:上一版的回答不回给页面(否则「交给这条线」把旧的也算成交了)
         if isinstance(data.get("submit"), list):
             out["submitted"] = n_sub                       # 1028:交了几题,调用方可以核「交的 = 发的」
@@ -4024,6 +4028,9 @@ def _autoclose_tick(now, reported):
     return {"autoclose_pending": len(deferred), "autoclose_oldest": oldest, "autoclose_errors": errors}
 
 
+_WAKE_EVENT = threading.Event()
+
+
 def _wake_loop():
     """⭐ 1026(负责人 18:43 批「先试」):他在板上交了回答 ⇒ 1 分钟内叫醒那条线开着的会话。判谁该叫、怎么叫全在
     `board.py wake-lines`(一条回答只叫一次,记 ~/.status-board/board-wake.log);这里只每 30 秒看一眼答案目录,
@@ -4042,7 +4049,17 @@ def _wake_loop():
     ok_ts, fails = state["ok_ts"], state["fails"]
     pending_alarm = None
     status = state["status"]
-    time.sleep(25)
+    try:
+        start_delay = max(0.0, float(os.environ.get("BOARDS_WAKE_START_DELAY", "25")))
+    except ValueError:
+        start_delay = 25.0
+    try:
+        poll_s = max(0.1, float(os.environ.get("BOARDS_WAKE_POLL_S", "30")))
+    except ValueError:
+        poll_s = 30.0
+    if start_delay > 0:
+        _WAKE_EVENT.wait(start_delay)
+    _WAKE_EVENT.clear()
     while True:
         notices = {}
         autoclose = {}
@@ -4114,7 +4131,8 @@ def _wake_loop():
             names = _ANSWER_ERRORS.copy()
             if _wake_alarm(exe, len(names), "、".join(sorted(names)), kind="answers"):
                 _ANSWER_ERRORS.difference_update(names)
-        time.sleep(30)
+        _WAKE_EVENT.wait(poll_s)
+        _WAKE_EVENT.clear()
 
 
 if __name__ == "__main__":

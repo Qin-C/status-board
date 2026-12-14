@@ -15024,7 +15024,315 @@ def _wake_answer_audit(adir, submitted, shown, woken, now, *, reviewed=None, obs
                      + "\n" + "\n".join(_answer_route_message(route) for route in routes))
 
 
+REPLY_BOUNDARY_FROM = "状态板(机器:真人回复)"
+REPLY_BOUNDARY_STATE_FILE = "reply-boundary-state.json"
+REPLY_BOUNDARY_RETRY_S = 60
+_REPLY_URGENT_CHOICE_RE = re.compile(r"急停|打回|不通过|接着做|暂停|先停|止损|退回|重做|驳回|撤回|立刻停|马上停")
+_REPLY_URGENT_NOTE_RE = re.compile(r"(?:^|[\s，,。！!；;：:])(急停|打回|立刻停|马上停|先停一下|先别推|先别动|紧急停止)(?:$|[\s，,。！!；;：:])")
 
+
+def _reply_boundary_state_file():
+    return BP.state("board-server", REPLY_BOUNDARY_STATE_FILE)
+
+
+def _reply_boundary_state_load():
+    data = _launch_json_load(_reply_boundary_state_file())
+    if not isinstance(data, dict):
+        data = {}
+    cards = data.get("cards") if isinstance(data.get("cards"), dict) else {}
+    retry = data.get("retry") if isinstance(data.get("retry"), dict) else {}
+    return {"version": 1, "cards": dict(cards), "retry": dict(retry)}
+
+
+def _reply_boundary_state_save(state):
+    _launch_json_save(_reply_boundary_state_file(), {
+        "version": 1,
+        "cards": state.get("cards") or {},
+        "retry": state.get("retry") or {},
+    })
+
+
+def _reply_boundary_retry_s():
+    try:
+        return max(0.0, float(os.environ.get("BOARD_REPLY_BOUNDARY_RETRY_S", REPLY_BOUNDARY_RETRY_S)))
+    except ValueError:
+        return float(REPLY_BOUNDARY_RETRY_S)
+
+
+def _reply_version_token(rec_or_item):
+    ts = str(rec_or_item.get("ts") or "")
+    choice = str(rec_or_item.get("choice") or "").strip()
+    note = str(rec_or_item.get("note") or "").strip()
+    hist = rec_or_item.get("history")
+    hist_len = len(hist) if isinstance(hist, list) else 0
+    note_digest = hashlib.sha256(note.encode("utf-8")).hexdigest()[:12] if note else ""
+    raw = json.dumps([ts, choice, bool(note), hist_len, note_digest], ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _reply_open_card_ids(src):
+    head, end = _yours_zone_span(src)
+    if not head:
+        return set()
+    ids = set()
+    for c in _yours_cards(src[head.end():end]):
+        tag = c.group(0).split(">", 1)[0]
+        for attr in ("data-ack", "data-ask"):
+            m = re.search(r'\b%s="([^"]+)"' % attr, tag)
+            if m:
+                ids.add(m.group(1))
+    return ids
+
+
+def _reply_is_urgent(item, src=None):
+    choice = str(item.get("choice") or "").strip()
+    if choice and _REPLY_URGENT_CHOICE_RE.search(choice):
+        return True
+    note = str(item.get("note") or "").strip()
+    if note and _REPLY_URGENT_NOTE_RE.search(note):
+        return True
+    if src and item.get("kind") == "card":
+        acard = _accept_card(src, item["id"])
+        if acard and not choice and note:
+            return True
+        head, end = _yours_zone_span(src)
+        if head:
+            for c in _yours_cards(src[head.end():end]):
+                block = c.group(0)
+                tag = block.split(">", 1)[0]
+                if (re.search(r'\bdata-a(?:ck|sk)="%s"' % re.escape(item["id"]), tag)
+                        and (re.search(r'\bdata-urgent="1"', tag) or "【急】" in block or "急停" in str(item.get("title") or ""))):
+                    return True
+    return False
+
+
+def _reply_consumed_keys(adir):
+    keys = set()
+    try:
+        with open(_answers_consumed_file(adir), encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    entry = json.loads(line)
+                    if entry.get("page") and entry.get("id"):
+                        keys.add((entry["page"], entry["id"]))
+                except (ValueError, AttributeError):
+                    pass
+    except OSError:
+        pass
+    return keys
+
+
+def _reply_boundary_owner(bname, bpath, src, state, writes, live, sdir):
+    """动态核对当前归属完整会话名；双活冲突时不盲发，返回 (sid, target_title, conflict_reason)。"""
+    titles = _wake_live_titles(sdir, live)
+    sessions = _registry_sessions(include_archived=False)
+    owner_live = _wake_owner_live(live, titles, sessions)
+    if _child_parent_of(bpath):
+        sid, _cmode = _wake_pick_child(bname, _child_parent_of(bpath), state if isinstance(state, dict) else {}, writes, owner_live, titles)
+        if not sid:
+            return None, None, "no-active-owner"
+        target = str(titles.get(sid) or "").strip() or Path(bname).stem
+        return sid, target, None
+    line = _accept_owner(bpath, src, sessions) or _accept_owner_fallback(bname, state, writes, owner_live, sdir)
+    if line:
+        norm_line = _TITLE_VER_RE.sub("", str(line)).strip()
+        active_sids = []
+        active_titles = []
+        reg_by_sid = {}
+        for d in sessions:
+            if d.get("isArchived") or _scheduled_session(d):
+                continue
+            t = str(d.get("title") or "").strip()
+            if _TITLE_VER_RE.sub("", t).strip() == norm_line:
+                for s in (d.get("sessionId"), d.get("cliSessionId")):
+                    if s:
+                        reg_by_sid[s] = t
+        for s in sorted(owner_live):
+            t = str(titles.get(s) or reg_by_sid.get(s) or "").strip()
+            base = _TITLE_VER_RE.sub("", t).strip()
+            if base == norm_line or s in reg_by_sid:
+                active_sids.append(s)
+                active_titles.append(t or s[:8])
+        if len(active_sids) > 1:
+            return None, None, "dual-active-conflict:%s" % ",".join(sorted(active_titles))
+        if len(active_sids) == 1:
+            sid = active_sids[0]
+            target = str(titles.get(sid) or reg_by_sid.get(sid) or line).strip()
+            return sid, target, None
+    sid = _wake_pick_sid(bname, state if isinstance(state, dict) else {}, writes, owner_live)
+    if not sid:
+        return None, None, "no-active-owner"
+    target = str(titles.get(sid) or line or Path(bname).stem).strip()
+    return sid, target, None
+
+
+def _reply_boundary_inbox_js():
+    env_path = os.environ.get("BOARD_INBOX_JS", "").strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+    for cand in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "inbox.js"),
+                 os.path.expanduser("~/.claude/scripts/inbox.js")):
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _reply_boundary_inbox_send(target, tag, level, text, *, timeout=20.0):
+    inbox_js = _reply_boundary_inbox_js()
+    if not inbox_js:
+        return False, "找不到 inbox.js", 127
+    argv = [_node_bin(), inbox_js, "send", "--to", target, "--tag", tag, "--level", str(level),
+            "--from", REPLY_BOUNDARY_FROM, "--text", text]
+    if tag == "知会":
+        argv.append("--fyi")
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e), 1
+    if r.returncode == 0:
+        return True, "", 0
+    detail = re.sub(r"\s+", " ", ((r.stderr or "") + " " + (r.stdout or "")).strip())[:200]
+    if r.returncode == 2:
+        return False, "目标/双活冲突(%s)" % (detail or "exit 2"), 2
+    return False, detail or ("inbox.js 退出 %d" % r.returncode), r.returncode
+
+
+def _reply_boundary_text(bname, events, unhandled_count, *, urgent=False):
+    """构造仅含元数据的边界通知正文：只带来源、板名、卡号、答复版本/时间、事件类型、未处理数，绝不带真人原话。"""
+    kinds = []
+    for ev in events:
+        if ev["event"] not in kinds:
+            kinds.append(ev["event"])
+    ev_label = "/".join(kinds)
+    if len(events) > 1:
+        ev_label = "%s(合并%d条)" % (ev_label, len(events))
+    cards_part = ",".join(
+        "%s(%s v:%s)" % (ev["id"], ev["event"], ev["ver"][:8])
+        for ev in events[:12]
+    )
+    if len(events) > 12:
+        cards_part += "等%d项" % len(events)
+    latest_ts = max((str(ev.get("ts") or "") for ev in events), default="")
+    return ("来源=%s｜板名=%s｜事件=%s｜卡号=%s｜答复时间=%s｜未处理数=%d"
+            % (REPLY_BOUNDARY_FROM, bname, ev_label, cards_part, latest_ts or "-", unhandled_count))
+
+
+def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
+                               state, writes, live, sdir, bstate, now, *, dry=False, deadline=None,
+                               only_urgent=False, only_withdraw=False):
+    """板侧真人回复中途边界通知：复用 inbox.js send，按真实卡状态与版本去重，不写 woken/shown，保留待办直到 answer。"""
+    if os.environ.get("BOARD_REPLY_BOUNDARY", "1") == "0" or dry:
+        return False
+    if _wake_time_left(deadline) <= 0:
+        return False
+    sid, target, conflict = _reply_boundary_owner(bname, bpath, src, state, writes, live, sdir)
+    cards_state = bstate["cards"]
+    retry_state = bstate["retry"]
+    open_ids = _reply_open_card_ids(src)
+    dirty = False
+    events = []
+    submitted_items = [x for x in pend if not x.get("unsent", x.get("draft")) and not x.get("copied")]
+    unhandled_count = len(submitted_items)
+    current_keys = set()
+
+    if not only_withdraw:
+        for x in submitted_items:
+            page, cid = x["page"], x["id"]
+            k = "%s::%s" % (page, cid)
+            current_keys.add(k)
+            rec = (raw_ans.get(page) or {}).get(cid) if isinstance(raw_ans.get(page), dict) else None
+            if rec is not None and not _production_answer(cid, rec):
+                continue
+            if (page, cid) in closed:
+                continue
+            ver = _reply_version_token(rec if isinstance(rec, dict) else x)
+            urgent = _reply_is_urgent(x, src)
+            if only_urgent and not urgent:
+                continue
+            prev = cards_state.get(k)
+            if (isinstance(prev, dict) and prev.get("ver") == ver and not prev.get("withdrawn")
+                    and sid and prev.get("sid") == sid and prev.get("target") == target):
+                continue
+            if isinstance(prev, dict) and not prev.get("withdrawn") and prev.get("ver") != ver:
+                ev_name = "急停/打回(修订)" if urgent else "修订"
+            elif isinstance(prev, dict) and prev.get("withdrawn"):
+                ev_name = "急停/打回(重交)" if urgent else "重新提交"
+            else:
+                ev_name = "急停/打回" if urgent else "真人回复"
+            events.append({
+                "key": k, "board": bname, "page": page, "id": cid,
+                "ver": ver, "ts": str(x.get("ts") or ""), "urgent": urgent,
+                "withdrawn": False, "event": ev_name,
+            })
+
+    # 撤回检测：已通知过的卡仍开在板上、未被 answer 收掉，但答案已被清空/撤回
+    if not only_urgent:
+        for k, prev in list(cards_state.items()):
+            if not isinstance(prev, dict) or prev.get("board") != bname:
+                continue
+            page, cid = prev.get("page"), prev.get("id")
+            if not page or not cid or k in current_keys:
+                continue
+            if (page, cid) in consumed_keys or (page, cid) in closed or (open_ids and cid not in open_ids):
+                cards_state.pop(k, None)
+                dirty = True
+                continue
+            rec = (raw_ans.get(page) or {}).get(cid) if isinstance(raw_ans.get(page), dict) else None
+            still_submitted = isinstance(rec, dict) and _production_answer(cid, rec) and _ans_submitted(rec, now)
+            if still_submitted:
+                continue
+            base_ver = str(prev.get("ver") or "")
+            w_ver = base_ver if base_ver.startswith("withdrawn:") else ("withdrawn:%s" % base_ver)
+            if prev.get("withdrawn") and prev.get("ver") == w_ver and sid and prev.get("sid") == sid and prev.get("target") == target:
+                continue
+            events.append({
+                "key": k, "board": bname, "page": page, "id": cid,
+                "ver": w_ver, "ts": datetime.datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
+                "urgent": bool(prev.get("urgent")), "withdrawn": True, "event": "撤回",
+            })
+
+    if not events:
+        return dirty
+    if conflict:
+        _wake_log("✗ 边界通知暂缓(%s) board=%s count=%d" % (conflict, bname, len(events)))
+        return dirty
+
+    retry_s = _reply_boundary_retry_s()
+    urgent_events = [e for e in events if e["urgent"]]
+    normal_events = [e for e in events if not e["urgent"]]
+    batches = []
+    if urgent_events:
+        batches.append(("急", 1, urgent_events))
+    if normal_events:
+        batches.append(("知会", 2, normal_events))
+
+    for tag, level, batch in batches:
+        if _wake_time_left(deadline) <= 0:
+            break
+        batch_sig = "%s|%s|%s" % (bname, tag, ",".join(sorted("%s@%s" % (e["key"], e["ver"]) for e in batch)))
+        last_fail = float(retry_state.get(batch_sig) or 0)
+        if last_fail and now - last_fail < retry_s:
+            continue
+        text = _reply_boundary_text(bname, batch, unhandled_count, urgent=(level == 1))
+        ok, err, rc = _reply_boundary_inbox_send(target, tag, level, text)
+        _wake_log("%s board=%s to=%s tag=%s level=%d count=%d%s" % (
+            "✓ 边界通知" if ok else "✗ 边界通知失败",
+            bname, target, tag, level, len(batch),
+            (" (%s)" % err) if err else "",
+        ))
+        if not ok:
+            retry_state[batch_sig] = now
+            dirty = True
+            continue
+        retry_state.pop(batch_sig, None)
+        for ev in batch:
+            cards_state[ev["key"]] = {
+                "board": bname, "page": ev["page"], "id": ev["id"],
+                "ver": ev["ver"], "ts": ev["ts"], "sid": sid, "target": target,
+                "urgent": ev["urgent"], "withdrawn": ev["withdrawn"], "sent_at": now,
+            }
+        dirty = True
+    return dirty
 
 
 def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
@@ -15039,6 +15347,8 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
         woken = {}
     shown = shown if isinstance(shown, dict) else {}
     woken = woken if isinstance(woken, dict) else {}
+    bstate = _reply_boundary_state_load()
+    bstate_dirty = False
     retry = woken.get("__retry__") if isinstance(woken.get("__retry__"), dict) else {}
     woken["__retry__"] = retry = {k: v for k, v in retry.items() if now - float(v or 0) < WAKE_MAX_AGE_S}
     try:                                              # 1115 大扫除 D4:收卡后补的字单独一路扫(不受 WAKE_MAX_AGE_S 限制,上限 7 天;出错不挡下面转回答)
@@ -15055,6 +15365,7 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
     submitted = {}
     settlements = _answer_settlements(adir)
     _, closed = settlements
+    consumed_keys = _reply_consumed_keys(adir)
     observed = _launch_json_load(_answer_route_history_file())
     due = _wake_due(adir, shown, woken, now, expired=expired, submitted=submitted, settlements=settlements)
     if not dry:
@@ -15073,11 +15384,13 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
     due_pass = {pg: {k: r for k, r in recs.items() if str(r.get("choice") or "") in _ACCEPT_YES}
                 for pg, recs in _wake_due(adir, {}, woken, now, settlements=settlements).items()}
     due_pass = {pg: v for pg, v in due_pass.items() if v}
+    tracked_boards = {v.get("board") for v in (bstate.get("cards") or {}).values() if isinstance(v, dict) and v.get("board")}
     if not due and not due_pass:
-        if _late_dirty and not dry:
-            _wake_state_save(woken)
-        return 0
-    due_any = sorted(set(due) | set(due_pass))
+        if not tracked_boards:
+            if _late_dirty and not dry:
+                _wake_state_save(woken)
+            return 0
+    due_any = sorted(set(due) | set(due_pass) | tracked_boards)
     web = BP.web_root()
     boards = {}                                       # 板文件名 → 板路径(boards-web 里的硬链)
     for pg in due_any:
@@ -15114,7 +15427,8 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
             src = _read_board_path(bpath)
         except OSError:
             continue
-        pend = _answers_pending(src, bname, _answers_map(bpath, src), now=now)
+        raw_ans = _answers_map(bpath, src)
+        pend = _answers_pending(src, bname, raw_ans, now=now)
         present = {(it["page"], it["id"]) for it in pend}
         for page, records in detached.get(bname, {}).items():
             pend.extend(it for it in _proposal_answer_items(page, records, now)
@@ -15163,7 +15477,15 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
         # 1115 大扫除 D4:C7 原来在这里只看 due(30 分钟内的回答)⇒ 挪到上面 _accept_late_sweep 单独一路(7 天内都看)
         items = [x for x in pend if not x.get("unsent", x["draft"]) and x["id"] in (due.get(x["page"]) or {})]
         if not items:
+            if not dry and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
+                                                      state, writes, live, _sdir, bstate, now, deadline=deadline, only_withdraw=True):
+                bstate_dirty = True
             continue
+        # 急停/打回优先走一档边界通知（仅在存在活跃 busy 会话时触发，空闲仍走既有叫醒路径且不额外查 _accept_owner）
+        if (not dry and any(v[2] == "busy" for v in live.values())
+                and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
+                                               state, writes, live, _sdir, bstate, now, deadline=deadline, only_urgent=True)):
+            bstate_dirty = True
         # ⭐ 1026 晚负责人(个人助理板 21:46:16 / 21:46:26 两张卡各叫醒一次):「你应该等我所有的回复完啊」
         #   ⇒ 这块板上还有他在写、没交的 ⇒ 这一轮不叫(不记 woken),等他点右下角「交给这条线」或那几条停手到点算交,再一起叫。
         #   草稿最多 10 分钟就算交(ANS_SUB_NOTE_S),所以最多晚 10 分钟,不会一直憋着。
@@ -15216,10 +15538,36 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
             sid, _cmode = _wake_pick_child(bname, _child_parent_of(bpath), state if isinstance(state, dict) else {}, writes, live,
                                            _wake_live_titles(_sdir, live))
             via = bname if _cmode == "parent" else None
+        if not sid and not via:
+            _osid, _otgt, _oconf = _reply_boundary_owner(bname, bpath, src, state, writes, live, _sdir)
+            if _osid and _osid in live:
+                sid = _osid
         if sid and live[sid][2] == "busy":
+            if not dry and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
+                                                      state, writes, live, _sdir, bstate, now, deadline=deadline):
+                bstate_dirty = True
             if dry:
                 print("%s → 先不叫:那条线正在跑(它这一轮收尾前自己会再查板)" % bname)
             continue
+        if not dry:
+            if len(live) > 1:
+                _bsid, _btgt, _bconf = _reply_boundary_owner(bname, bpath, src, state, writes, live, _sdir)
+                if _bconf and _bconf.startswith("dual-active-conflict"):
+                    _wake_log("✗ 双活冲突不盲发 board=%s (%s)" % (bname, _bconf))
+                    continue
+            # 同版本已通过边界通知送达当前归属会话的条目不重复叫醒（原回答仍保留直到 answer）
+            _deduped = []
+            for x in items:
+                _bk = "%s::%s" % (x["page"], x["id"])
+                _rec = (raw_ans.get(x["page"]) or {}).get(x["id"]) if isinstance(raw_ans.get(x["page"]), dict) else None
+                _bver = _reply_version_token(_rec if isinstance(_rec, dict) else x)
+                _bprev = (bstate.get("cards") or {}).get(_bk)
+                if isinstance(_bprev, dict) and _bprev.get("ver") == _bver and not _bprev.get("withdrawn") and sid and _bprev.get("sid") == sid:
+                    continue
+                _deduped.append(x)
+            items = _deduped
+            if not items:
+                continue
         what = " ".join("%s/%s" % (x["page"], x["id"]) for x in items)
         keys = ["%s::%s::%s" % (x["page"], x["id"], x["ts"]) for x in items]
         if not dry and all(now - float(retry.get(k) or 0) < WAKE_RETRY_S for k in keys):
@@ -15249,6 +15597,8 @@ def _wake_lines_answers(dry=False, sess_dir=None, now=None, *, deadline=None):
             retry.pop(k, None)
         _answers_shown_mark(items)                    # 原文已经送进那条线 = 它看过了(answer 收卡要用)
     if not dry:
+        if bstate_dirty:
+            _reply_boundary_state_save(bstate)
         if observed_changed:
             current = {_answer_route_key(page, key) for page, key, _ in submitted}
             _launch_json_save(_answer_route_history_file(), {k: v for k, v in observed.items() if k in current})

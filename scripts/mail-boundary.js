@@ -36,8 +36,8 @@ const DEFAULT_BOUNDARY_CAP = 1500;
 const DEFAULT_ITEM_CAP = 300;
 // 依据: 与 inbox.js 知会短摘预算对齐，普通知会单条边界展示封顶 120 字，防长文撑爆钩子上下文。
 const DEFAULT_FYI_CAP = 120;
-// 依据: 跨进程文件锁等待上限 5s，匹配钩子 5s 超时预算且防并发丢写。
-const LOCK_WAIT_MS = 5000;
+// 依据: 跨进程文件锁等待上限 20s，须大于 LOCK_STALE_MS(15s) 以确保异常陈旧锁可被回收，并覆盖高负载下 4 并发发件依次执行队列 RPC 的排队耗时(12-14 实测 >5s 误报超时)。
+const LOCK_WAIT_MS = 20000;
 // 依据: 进程异常退出后 15s 自动回收陈旧锁，避免永久死锁。
 const LOCK_STALE_MS = 15000;
 // 依据: 持锁退避步长 15ms，在 5s 预算内兼顾低 CPU 占用与低并发延迟。
