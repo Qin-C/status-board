@@ -31,7 +31,7 @@ try {
 }
 
 const TRUSTED_MACHINE_FROM_RE = /(?:[（(]机器|^(?:codex-run|gemini-app-run|gemini-web-run|agent-run|dispatch-failure-reconcile|sink-ledger|patrol|持续故障看门|派活巡检|状态板)(?:\b|[（(:/_\-\s]|$))/i;
-const ROUTING_HEADER_TARGET_RE = /^\s*【[^】\r\n]{1,24}】\s*发给\s*([^:：\n(\[（【]{1,40})/;
+const ROUTING_HEADER_TARGET_RE = /^\s*(?:【[^】\r\n]{1,24}】\s*发给\s*([^:：\n(\[（【]{1,40})|发给\s*([^:：\n(\[（【]{1,40})(?:\([^)\r\n]{1,24}\)|（[^）\r\n]{1,24}）)?\s*[:：])/;
 const URGENT_TAG_RE = /^急(?:#[0-9a-f]{4})?$/i;
 const URGENT_LINE1_HEAD_RE = /^\s*【急(?:[^】\r\n]*)】/;
 
@@ -101,6 +101,12 @@ const DIGEST_QUOTED_ITEM_RE = /^(\s*\d+[.、)]\s+[^\r\n]*?(?:[·•—–-]\s*)?
 const ENGINE_SPEC_RE = /(?:引擎|engine|model)\s*[:=：]?\s*[A-Za-z0-9._/-]+/gi;
 const ENGINE_OR_MODEL_NAME_RE = /^(?:gemini-\d[a-z0-9.-]*|claude-(?:opus|sonnet|haiku|\d)[a-z0-9.-]*|gpt-\d[a-z0-9.-]*|o[1-9](?:-[a-z0-9.-]+)?|agy|codex|qwen\d[a-z0-9.-]*|deepseek-[a-z0-9.-]+)$/i;
 const SAFE_RUN_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/;
+
+const PR_WAIT_SENDER_RE = /^pr-wait(?:\s|[-_（(]|$)/i;
+const PR_WAIT_REF_RE = /\b([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+#\d+)\b/;
+const PR_WAIT_EXIT_RE = /(?:后台\s*pr-wait\s*退|pr-wait\s*退)\s*(\d+)(?!\d)/i;
+const PR_WAIT_FAIL_STATUS_RE = /^(?:FAILURE|FAIL|FAILED|ERROR|TIMED_OUT|ACTION_REQUIRED|CANCELLED|CANCELED|STARTUP_FAILURE|STALE)$/i;
+const PR_WAIT_PASS_STATUS_RE = /^(?:SUCCESS|PASS|PASSED|SKIPPED|NEUTRAL|OK)$/i;
 
 const TASK_KEY_PATTERNS = [
   /(?:任务|task|run|job|demand)[_\s-]?(?:id|key|name)?\s*[:=：]\s*([A-Za-z0-9][A-Za-z0-9._-]{2,64})/i,
@@ -175,7 +181,7 @@ function extractRoutingHeaderTarget(text) {
   const firstLine = String(text || '').split(/\r?\n/)[0] || '';
   const m = ROUTING_HEADER_TARGET_RE.exec(firstLine);
   if (!m) return '';
-  return String(m[1] || '').trim();
+  return String(m[1] || m[2] || '').trim();
 }
 
 /**
@@ -228,12 +234,152 @@ function isAuthorizedUrgent(m, ctx = {}) {
   return false;
 }
 
-function extractTaskKey(m) {
-  if (!m) return '';
+function isPrWaitSender(from) {
+  return PR_WAIT_SENDER_RE.test(String(from || '').trim());
+}
+
+function extractAskCode(m) {
+  if (!m || typeof m !== 'object') return '';
+  const rawAsk = String(m.ask || '').trim();
+  if (/^[0-9a-f]{4}$/i.test(rawAsk)) return rawAsk.toLowerCase();
+  const tagMatch = /#([0-9a-f]{4})(?![0-9a-f])/i.exec(String(m.tag || ''));
+  if (tagMatch) return tagMatch[1].toLowerCase();
+  const firstLine = String(m.text || '').split(/\r?\n/)[0] || '';
+  const headMatch = /【(?:要你做|急|回执)#([0-9a-f]{4})】/i.exec(firstLine);
+  if (headMatch) return headMatch[1].toLowerCase();
+  return '';
+}
+
+function parsePrWaitDetails(m) {
+  const text = String(m?.text || '');
+  const lines = text.split(/\r?\n/);
+  const askCode = extractAskCode(m);
+  let prRef = '';
+  let exitCode = null;
+  const failedChecks = [];
+  const failedSet = new Set();
+  const nonPassLines = [];
+  let headline = '';
+
+  const pushFailed = (rawName) => {
+    const name = String(rawName || '').replace(/^\[pr-wait\]\s+failed\s+/i, '').trim();
+    if (name && !failedSet.has(name)) {
+      failedSet.add(name);
+      failedChecks.push(name);
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (!headline && !rawLine.includes('\t') && !/^\[pr-wait\] failed /i.test(line)) {
+      const stripped = line
+        .replace(/^(?:【(?:知会|回执[^】]*|急[^】]*|要你做[^】]*)】\s*)?(?:发给\s*[^:：\n]{1,30}[:：]\s*)?/, '')
+        .trim() || line;
+      headline = stripped.replace(/[。:：]+$/, '').trim();
+    }
+    if (!prRef) {
+      const refMatch = PR_WAIT_REF_RE.exec(line);
+      if (refMatch) prRef = refMatch[1];
+    }
+
+    if (rawLine.includes('\t')) {
+      const parts = rawLine.split('\t').map((p) => p.trim());
+      const status = parts[1] || '';
+      if (PR_WAIT_FAIL_STATUS_RE.test(status)) {
+        pushFailed(parts[0]);
+        nonPassLines.push(line);
+        continue;
+      }
+      if (PR_WAIT_PASS_STATUS_RE.test(status)) {
+        continue;
+      }
+    } else {
+      const prefixMatch = /^\[pr-wait\]\s+failed\s+(.+)$/i.exec(line);
+      if (prefixMatch) {
+        let rest = prefixMatch[1].trim();
+        rest = rest.replace(/\s+https?:\/\/\S+$/i, '').trim();
+        const tailTokenMatch = /^(.*?)\s+([A-Z_]+)$/.exec(rest);
+        if (tailTokenMatch && PR_WAIT_PASS_STATUS_RE.test(tailTokenMatch[2])) {
+          continue;
+        }
+        if (tailTokenMatch && PR_WAIT_FAIL_STATUS_RE.test(tailTokenMatch[2])) {
+          pushFailed(tailTokenMatch[1]);
+        } else {
+          pushFailed(rest);
+        }
+        nonPassLines.push(line);
+        continue;
+      }
+      const spacedRowMatch = /^(.+?)\s{2,}([A-Z_]+)(?:\s{2,}https?:\/\/\S+)?$/.exec(line);
+      if (spacedRowMatch) {
+        if (PR_WAIT_FAIL_STATUS_RE.test(spacedRowMatch[2])) {
+          pushFailed(spacedRowMatch[1]);
+          nonPassLines.push(line);
+          continue;
+        }
+        if (PR_WAIT_PASS_STATUS_RE.test(spacedRowMatch[2])) {
+          continue;
+        }
+      }
+    }
+
+    if (exitCode === null) {
+      const exitMatch = PR_WAIT_EXIT_RE.exec(line);
+      if (exitMatch) exitCode = Number(exitMatch[1]);
+    }
+    nonPassLines.push(line);
+  }
+
+  return {
+    prRef,
+    askCode,
+    exitCode,
+    failedChecks,
+    headline,
+    nonPassText: nonPassLines.join('\n'),
+  };
+}
+
+function buildPrWaitSummary(info) {
+  // 先写失败原因，避免长标题或成功项挤掉真正的检查名。截断沿用机器摘要预算。
+  const label = [info.askCode && `#${info.askCode}`, info.prRef].filter(Boolean).join(' ');
+  const checks = info.failedChecks.join('；');
+  const why = checks ? `失败检查 ${checks}` : '检查未通过，未提供失败项名称';
+  return compactSummary(`${label} ${why}`.trim(), 120);
+}
+
+// 退 6 表示检查未通过。退 11 是等待审查回应，其他退出原因仍按既有规则分类，
+// 不能仅凭非零把它们全部升级为新的“失败待接手”。
+function prWaitCheckInfo(m) {
+  if (!isTrustedMachineSender(m?.from) || !isPrWaitSender(m.from)) return null;
+  const info = parsePrWaitDetails(m);
+  if (info.exitCode !== null && info.exitCode !== 6 && info.exitCode !== 0) return null;
+  return info;
+}
+
+function extractTaskKeyDetail(m, pw = prWaitCheckInfo(m)) {
+  if (!m) return { taskKey: '', source: 'none' };
   for (const field of ['taskKey', 'taskId', 'runId', 'demandId', 'jobId']) {
     if (m[field] && String(m[field]).trim()) {
-      return String(m[field]).trim().toLowerCase();
+      return { taskKey: String(m[field]).trim().toLowerCase(), source: 'field' };
     }
+  }
+  if (pw && pw.exitCode !== 0 && (pw.exitCode === 6 || pw.failedChecks.length)) {
+    if (pw.prRef && pw.askCode) {
+      return { taskKey: `pr-wait:${pw.prRef.toLowerCase()}#${pw.askCode}`, source: 'pr-wait' };
+    }
+    if (pw.prRef) {
+      return { taskKey: `pr-wait:${pw.prRef.toLowerCase()}`, source: 'pr-wait' };
+    }
+    if (pw.askCode) {
+      return { taskKey: `pr-wait:#${pw.askCode}`, source: 'pr-wait' };
+    }
+    if (m.id && String(m.id).trim()) {
+      return { taskKey: `msg-${String(m.id).trim().toLowerCase()}`, source: 'msg-id-fallback' };
+    }
+    return { taskKey: '', source: 'none' };
   }
   const text = String(m.text || '');
   const scrubbed = text.replace(ENGINE_SPEC_RE, ' ');
@@ -245,14 +391,21 @@ function extractTaskKey(m) {
       if (hit[1]) {
         const cand = String(hit[1]).trim().toLowerCase();
         if (cand && !ENGINE_OR_MODEL_NAME_RE.test(cand)) {
-          return cand;
+          return { taskKey: cand, source: 'text' };
         }
       }
       if (hit[0] === '') gre.lastIndex += 1;
     }
   }
-  if (m.ask) return `ask-${String(m.ask).trim().toLowerCase()}`;
-  return m.id ? `msg-${String(m.id).trim().toLowerCase()}` : '';
+  if (m.ask) return { taskKey: `ask-${String(m.ask).trim().toLowerCase()}`, source: 'ask' };
+  if (m.id && String(m.id).trim()) {
+    return { taskKey: `msg-${String(m.id).trim().toLowerCase()}`, source: 'msg-id-fallback' };
+  }
+  return { taskKey: '', source: 'none' };
+}
+
+function extractTaskKey(m) {
+  return extractTaskKeyDetail(m).taskKey;
 }
 
 function extractTakeoverOwner(m, fallbackLine) {
@@ -325,11 +478,15 @@ function classifyMessage(m, ctx = {}) {
       blockReason: own.reason,
       trustedMachine: false,
       taskKey: '',
+      taskKeySource: 'none',
     };
   }
 
   const trustedMachine = isTrustedMachineSender(m.from);
-  const taskKey = extractTaskKey(m);
+  const prWaitInfo = prWaitCheckInfo(m);
+  const taskKeyDetail = extractTaskKeyDetail(m, prWaitInfo);
+  const taskKey = taskKeyDetail.taskKey;
+  const taskKeySource = taskKeyDetail.source;
   const text = String(m.text || '');
   const metaOutcome = String(m.outcome || m.status || m.handoffState || '').trim().toLowerCase();
   const rawExit = m.exitCode ?? m.rc ?? m.app_exit_code;
@@ -339,7 +496,7 @@ function classifyMessage(m, ctx = {}) {
 
   // 先剥离括号内的转派/上轮原因（如「(上一轮 partial 转派)」「(上一轮 partial 退出码 8 转派)」），
   // 防止新回执正文或括号引用旧轮 partial / 非零退出码时污染当前 ok 判定。
-  const textWithoutTransferReason = text.replace(TRANSFER_REASON_PAREN_RE, '');
+  const textWithoutTransferReason = (prWaitInfo ? prWaitInfo.nonPassText : text).replace(TRANSFER_REASON_PAREN_RE, '');
   // 仅在可信合并提醒中隔离引用追问/原文行，保留结构化状态、非零退出码与非引用失败正文
   const isDigestReminder = Boolean(trustedMachine && isTrustedDigestReminder(m, textWithoutTransferReason));
   const textForSignalScan = isDigestReminder
@@ -349,13 +506,16 @@ function classifyMessage(m, ctx = {}) {
   const hasExplicitOkOutcome = Boolean(metaOutcome && SUCCESS_OUTCOMES.has(metaOutcome) && !FAILURE_OUTCOMES.has(metaOutcome));
   const hasOkHeadline = HEADLINE_OK_RE.test(headlineFirstLine);
   const headlineExitSource = hasOkHeadline ? headlineFirstLine.replace(NO_APP_ROUTE_PAREN_RE, ' ') : headlineFirstLine;
-  const textExitSource = (metaExitCode === 0 || hasExplicitOkOutcome)
+  const textExitSource = (metaExitCode === 0 || hasExplicitOkOutcome || (prWaitInfo && prWaitInfo.exitCode === 0))
     ? ''
     : (hasOkHeadline ? headlineExitSource : textForSignalScan);
   const textExitMatch = textExitSource ? NONZERO_EXIT_RE.exec(textExitSource) : null;
+  const prWaitNonZeroExit = (prWaitInfo && prWaitInfo.exitCode !== null && prWaitInfo.exitCode !== 0)
+    ? prWaitInfo.exitCode
+    : null;
   const exitCode = (metaExitCode !== null && metaExitCode !== 0)
     ? metaExitCode
-    : (textExitMatch ? Number(textExitMatch[1]) : null);
+    : (prWaitNonZeroExit !== null ? prWaitNonZeroExit : (textExitMatch ? Number(textExitMatch[1]) : null));
 
   const deliveryVerifiedOnly = Boolean(
     m.deliveryVerifiedOnly ||
@@ -379,9 +539,11 @@ function classifyMessage(m, ctx = {}) {
   if (trustedMachine) {
     if (metaOutcome && FAILURE_OUTCOMES.has(metaOutcome)) {
       failureKind = metaOutcome;
+    } else if (prWaitInfo && prWaitInfo.exitCode !== 0 && prWaitInfo.failedChecks.length > 0) {
+      failureKind = 'failed';
     } else if (exitCode !== null && exitCode !== 0) {
       failureKind = exitCode === 8 ? 'partial' : exitCode === 7 ? 'lost' : 'failed';
-    } else if (!isExplicitOkHeadline) {
+    } else if (!isExplicitOkHeadline && !(prWaitInfo && prWaitInfo.exitCode === 0)) {
       for (const pat of FAILURE_TEXT_PATTERNS) {
         if (pat.re.test(textForFailureScan)) {
           failureKind = pat.kind;
@@ -397,13 +559,14 @@ function classifyMessage(m, ctx = {}) {
       ? `${failureKind}(exit=${exitCode})`
       : failureKind;
     const takeoverOwner = extractTakeoverOwner(m, own.line || ctx.line);
-    const summary = compactSummary(text, 120);
+    const summary = prWaitInfo ? buildPrWaitSummary(prWaitInfo) : compactSummary(text, 120);
     return {
       isFailure: true,
       isResolution: false,
       blocked: false,
       trustedMachine: true,
       taskKey,
+      taskKeySource,
       failureKind,
       exitCode,
       statusLabel,
@@ -436,6 +599,7 @@ function classifyMessage(m, ctx = {}) {
       blocked: false,
       trustedMachine,
       taskKey,
+      taskKeySource,
       resolutionEvidence: String(evidence),
       resolvedBy: String(m.from || 'system'),
     };
@@ -447,6 +611,7 @@ function classifyMessage(m, ctx = {}) {
     blocked: false,
     trustedMachine,
     taskKey,
+    taskKeySource,
   };
 }
 
@@ -636,6 +801,95 @@ function doesRunMatchTaskKey(taskKey, runName, meta) {
 }
 
 /**
+ * 严格核验 msg-<id> fallback 身份：
+ * 仅在可信机器失败通知、确由本消息 id 触发 fallback（非显式 taskKey/正则任务名）、
+ * 线与会话归属一致、且能从原消息唯一核对授权运行目录与轮次（且与账面 runName/round 一致）时，
+ * 才允许返回准确 run 身份参与验收；绝不泛放行 msg- 前缀或略过明确任务名校验。
+ */
+function verifyMsgIdFallbackRunIdentity({
+  taskKey = '',
+  line = '',
+  sessionId = '',
+  entrySessionId = '',
+  message = null,
+  trackedMsgIds = null,
+  expectedRunName = '',
+  expectedRound = null,
+  ioOpts = {},
+} = {}) {
+  const tk = String(taskKey || '').trim().toLowerCase();
+  if (!tk.startsWith('msg-') || tk.length <= 4) {
+    return { ok: false, reason: 'not-msg-fallback-key' };
+  }
+  const canonLine = canonicalLine(line);
+  if (!canonLine) return { ok: false, reason: 'missing-line' };
+  if (!message || typeof message !== 'object' || message.withdrawnAt) {
+    return { ok: false, reason: 'missing-source-message' };
+  }
+  const msgId = String(message.id || '').trim().toLowerCase();
+  if (!msgId || tk !== `msg-${msgId}`) {
+    return { ok: false, reason: 'msg-fallback-id-mismatch' };
+  }
+  if (Array.isArray(trackedMsgIds)) {
+    const uniqTracked = [...new Set(trackedMsgIds.map((id) => String(id || '').trim().toLowerCase()).filter(Boolean))];
+    if (uniqTracked.length !== 1 || uniqTracked[0] !== msgId) {
+      return { ok: false, reason: 'msg-fallback-tracked-id-mismatch' };
+    }
+  }
+
+  const reqSid = String(sessionId || '').trim();
+  const entSid = String(entrySessionId || '').trim();
+  const msgSid = String(message.toSessionId || message.targetSid || '').trim();
+  if (reqSid && entSid && reqSid !== entSid) {
+    return { ok: false, reason: 'entry-session-mismatch' };
+  }
+  if (reqSid && msgSid && reqSid !== msgSid) {
+    return { ok: false, reason: 'message-session-mismatch' };
+  }
+  if (entSid && msgSid && entSid !== msgSid) {
+    return { ok: false, reason: 'entry-message-session-mismatch' };
+  }
+  const checkSid = reqSid || entSid;
+  const expectedSid = msgSid || entSid || reqSid;
+
+  const own = verifyTargetOwnership(message, { line: canonLine, sessionId: checkSid });
+  if (!own.ok) return { ok: false, reason: own.reason || 'target-ownership-failed' };
+  if (!isTrustedMachineSender(message.from)) {
+    return { ok: false, reason: 'untrusted-sender' };
+  }
+  const cls = classifyMessage(message, { line: canonLine, sessionId: checkSid });
+  if (cls.blocked || !cls.trustedMachine || !cls.isFailure) {
+    return { ok: false, reason: 'not-trusted-failure-message' };
+  }
+  if (cls.taskKeySource !== 'msg-id-fallback' || cls.taskKey !== tk) {
+    return { ok: false, reason: 'not-msg-id-fallback' };
+  }
+
+  const msgRefs = extractAuthorizedRunRefs(message, ioOpts);
+  if (msgRefs.length === 0) return { ok: false, reason: 'no-authorized-run-ref' };
+  if (msgRefs.length > 1) return { ok: false, reason: 'ambiguous-run-refs' };
+  const uniqueRef = msgRefs[0];
+
+  const expRun = String(expectedRunName || '').trim();
+  if (expRun && expRun !== uniqueRef.runName) {
+    return { ok: false, reason: 'expected-run-mismatch' };
+  }
+  if (expectedRound !== null && expectedRound !== undefined && String(expectedRound).trim() !== '') {
+    const expRd = Number(expectedRound);
+    if (!Number.isInteger(expRd) || expRd < 1 || expRd !== uniqueRef.round) {
+      return { ok: false, reason: 'expected-round-mismatch' };
+    }
+  }
+
+  return {
+    ok: true,
+    runName: uniqueRef.runName,
+    round: uniqueRef.round,
+    expectedSid,
+  };
+}
+
+/**
  * 核验指定任务的真实 codex-runs meta.json 验收销项凭证（可复用只读入口）：
  * - 严格限制在当前授权 runsRoot 内，拒绝任意路径、.. 穿越与任何层级软链；
  * - 严禁 readdir/opendir 扫全盘；
@@ -644,12 +898,16 @@ function doesRunMatchTaskKey(taskKey, runName, meta) {
  */
 function resolveRunAcceptClosure({
   line,
+  sessionId = '',
+  entrySessionId = '',
   taskKey = '',
   runName = '',
   round = 1,
+  expectedRound = null,
   runRefs = null,
   text = '',
   message = null,
+  trackedMsgIds = null,
   failureAt = 0,
   env = process.env,
   homeDir,
@@ -661,6 +919,10 @@ function resolveRunAcceptClosure({
   if (!canonLine) return { closed: false, reason: 'missing-line' };
 
   const ioOpts = { env, homeDir, inboxDir, ledgerPath, runsRoot };
+  const normalizedTaskKey = String(taskKey || '').trim().toLowerCase();
+  let effectiveTaskKey = taskKey;
+  let verifiedMsgFallback = null;
+
   const candidates = [];
   const seen = new Set();
   const pushRef = (rn, rd) => {
@@ -673,13 +935,33 @@ function resolveRunAcceptClosure({
     }
   };
 
-  if (runName) pushRef(runName, round);
-  if (Array.isArray(runRefs)) {
-    for (const ref of runRefs) if (ref) pushRef(ref.runName, ref.round);
-  }
-  if (!candidates.length && (message || text)) {
-    for (const ref of extractAuthorizedRunRefs(message || text, ioOpts)) {
-      pushRef(ref.runName, ref.round);
+  if (normalizedTaskKey.startsWith('msg-')) {
+    verifiedMsgFallback = verifyMsgIdFallbackRunIdentity({
+      taskKey: normalizedTaskKey,
+      line: canonLine,
+      sessionId,
+      entrySessionId,
+      message,
+      trackedMsgIds,
+      expectedRunName: runName,
+      expectedRound,
+      ioOpts,
+    });
+    if (verifiedMsgFallback.ok) {
+      effectiveTaskKey = verifiedMsgFallback.runName;
+      pushRef(verifiedMsgFallback.runName, verifiedMsgFallback.round);
+    } else {
+      return { closed: false, reason: verifiedMsgFallback.reason || 'task-key-mismatch' };
+    }
+  } else {
+    if (runName) pushRef(runName, round);
+    if (Array.isArray(runRefs)) {
+      for (const ref of runRefs) if (ref) pushRef(ref.runName, ref.round);
+    }
+    if (!candidates.length && (message || text)) {
+      for (const ref of extractAuthorizedRunRefs(message || text, ioOpts)) {
+        pushRef(ref.runName, ref.round);
+      }
     }
   }
   if (!candidates.length) {
@@ -745,13 +1027,19 @@ function resolveRunAcceptClosure({
       lastReason = 'meta-round-mismatch';
       continue;
     }
-    if (!doesRunMatchTaskKey(taskKey, ref.runName, meta)) {
+    if (!doesRunMatchTaskKey(effectiveTaskKey, ref.runName, meta)) {
       lastReason = 'task-key-mismatch';
       continue;
     }
     const metaLine = canonicalLine(meta.line || '');
     if (!metaLine || metaLine !== canonLine) {
       return { closed: false, reason: 'line-mismatch' };
+    }
+    if (verifiedMsgFallback && verifiedMsgFallback.ok) {
+      const metaOwnerSid = String(meta.owner_session || meta.session || '').trim();
+      if (metaOwnerSid && verifiedMsgFallback.expectedSid && metaOwnerSid !== verifiedMsgFallback.expectedSid) {
+        return { closed: false, reason: 'owner-session-mismatch' };
+      }
     }
 
     const accept = meta.accept;
@@ -947,7 +1235,26 @@ function syncBoxWithLedger({
     if (c.isFailure) {
       failureMetaByMsgId.set(m.id, c);
       const msgRefs = recordMsgRunRefs(key, m);
-      const topRef = msgRefs.length ? [...msgRefs].sort((a, b) => b.round - a.round)[0] : null;
+      const isMsgFallback = c.taskKeySource === 'msg-id-fallback';
+      const topRef = isMsgFallback
+        ? (msgRefs.length === 1 ? msgRefs[0] : null)
+        : (msgRefs.length ? [...msgRefs].sort((a, b) => b.round - a.round)[0] : null);
+      // 仅修已在跟踪、来源可唯一对上的旧提醒。保留到达和提醒次数，不重放已读历史。
+      if (c.taskKeySource === 'pr-wait' && m.id && isUnreadMsg === false && !ledger.entries[key]) {
+        const priorKey = ledgerKey(canonLine, extractTaskKeyDetail(m, null).taskKey);
+        const prior = ledger.entries[priorKey];
+        if (prior?.state === 'unresolved' && prior.origin === 'live-unread' &&
+            prior.latestMsgId === m.id && prior.sourceMsgIds?.length === 1 &&
+            prior.sourceMsgIds[0] === m.id &&
+            (!prior.targetSessionId || !sessionId || prior.targetSessionId === sessionId) &&
+            (!prior.trackedSessionId || !sessionId || prior.trackedSessionId === sessionId)) {
+          ledger.entries[key] = { ...prior, key, taskKey: c.taskKey, summary: c.summary,
+            statusLabel: c.statusLabel, failureKind: c.failureKind, exitCode: c.exitCode,
+            fingerprint: c.fingerprint, lastUpdatedAt: now };
+          delete ledger.entries[priorKey];
+          dirty = true;
+        }
+      }
       const existing = ledger.entries[key];
       if (existing && existing.state === 'resolved' && Number(existing.resolvedAt || 0) >= msgAt) {
         // 已被更新的接手/成功回执或真实 accept 覆盖的陈旧失败 ⇒ 抑制
@@ -988,7 +1295,10 @@ function syncBoxWithLedger({
         // 重投去重：仅当发现未见过的新未读 msgId 时递增 deliveryCount
         const seenIds = Array.isArray(existing.sourceMsgIds) ? existing.sourceMsgIds : [];
         const isNewDelivery = Boolean(isUnreadMsg && m.id && !seenIds.includes(m.id));
-        if (topRef && (!existing.runName || (existing.runName === topRef.runName && topRef.round > Number(existing.runRound || 0)))) {
+        if (
+          topRef &&
+          (!existing.runName || (!isMsgFallback && existing.runName === topRef.runName && topRef.round > Number(existing.runRound || 0)))
+        ) {
           existing.runName = topRef.runName;
           existing.runRound = topRef.round;
           dirty = true;
@@ -1001,7 +1311,7 @@ function syncBoxWithLedger({
           existing.deliveryCount = seenIds.length;
           existing.latestMsgId = m.id;
           existing.lastFailureAt = Math.max(Number(existing.lastFailureAt || 0), msgAt);
-          if (topRef) {
+          if (topRef && (!isMsgFallback || !existing.runName)) {
             existing.runName = topRef.runName;
             existing.runRound = Math.max(Number(existing.runRound || 0), topRef.round);
           }
@@ -1091,10 +1401,19 @@ function syncBoxWithLedger({
       candidateRefs.push(...extractAuthorizedRunRefs(entry.summary, ioOpts));
     }
     if (candidateRefs.length > 0) {
+      const sourceMessage = trackedIds.length === 1 ? (boxMsgById.get(trackedIds[0]) || null) : null;
+      const hasEntryRound = entry.runRound !== undefined && entry.runRound !== null && String(entry.runRound).trim() !== '';
       const closure = resolveRunAcceptClosure({
         line: canonLine,
+        sessionId,
+        entrySessionId: entry.targetSessionId || entry.trackedSessionId || '',
         taskKey: entry.taskKey,
+        runName: entry.runName || '',
+        round: entry.runName ? Number(entry.runRound || 1) : 1,
+        expectedRound: hasEntryRound ? Number(entry.runRound) : null,
         runRefs: candidateRefs,
+        message: sourceMessage,
+        trackedMsgIds: trackedIds,
         failureAt: Number(entry.lastFailureAt || entry.firstSeenAt || 0),
         ...ioOpts,
       });

@@ -566,6 +566,12 @@ class _WriteChecks:
         if check not in self.deferred:
             self.deferred.append(check)
 
+    def has_hard(self):
+        """当前模式下是否存在会阻断写入的检查项（strict/trial 下任意项阻断；软写入下仅 hard 阻断）。"""
+        if _board_strict() or _IN_TRIAL.get():
+            return bool(self.items)
+        return any(_soft_write_class(k) == "hard" for k, _ in self.items)
+
     def board(self, path):
         self.stage = "board-path"
         self.defer("板内的卡和关联行（板路径可用后）")
@@ -27544,7 +27550,7 @@ def cmd_row(a):
                 checks.add("self-close-waiting",
                            "条件 d 不满足：行 %s 现状含「%s」，不能 --self-close。"
                            "请改用 --review 挂验收卡：%s\n  ⇒ 什么都没写。" % (a.ack, _bd, _sc_review_cmd2))
-        if not checks.items:
+        if not checks.has_hard():
             a.status, a._selftest_done = 'done', True
             _sc_sum = re.sub(r"\s+", " ", str(getattr(a, "sum", None) or "")).strip()
             _sc_tested = re.sub(r"\s+", " ", str(_tested or "")).strip()
@@ -27808,8 +27814,11 @@ def cmd_row(a):
         if reason := getattr(a, "push_why", None):
             out = _board_text_attr(out, a.ack, eta_reason=reason)
         if _self_close:
-            _sc_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
             _sca, _scb, _scz = _row_span(out, a.ack)
+            _sc_fact = _row_facts(out[_sca:_scb], out[_scb:_scz])
+            if _sc_fact.get("st") != "done" or not _sc_tested or not _sc_sum:
+                raise ValueError("自收状态未构造完整（未标 done 或缺少测试/总结），拒绝半成品写入。")
+            _sc_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
             out = out[:_sca] + _attr_set(_attr_set(out[_sca:_scb], "data-selfclosed", _sc_iso), "data-selfclose-tested", _sc_tested) + out[_scb:]
             notes.append("后台改动自收（测试:%s），不挂验收卡" % _sc_tested)
         if _asked_arg:                                   # 1117 你问的:行上记 data-asked="1"(--new 新行 / 已有行补标 / 送回答时顺手标)
