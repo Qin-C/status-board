@@ -2086,6 +2086,42 @@ def _merge_conflict_version(holder_rec, entry):
     existing.append(entry)
 
 
+# send37: isolate handled_in_chat old drafts
+def _is_handled_old_draft(rec):
+    return (
+        isinstance(rec, dict)
+        and bool(rec.get("handled_in_chat"))
+        and not rec.get("queued")
+        and not rec.get("sub")
+    )
+
+
+def _should_isolate_handled_draft(existing_d, req_q, req_ts, old_official):
+    """已核销(handled_in_chat)旧稿在无新正式答复时，不得挡住同卡新问题(不同 q 且非更旧时间戳)的自动保存或发送。"""
+    if old_official or not _is_handled_old_draft(existing_d):
+        return False
+    ex_ts = str(existing_d.get("ts") or "").strip()
+    new_ts = str(req_ts or "").strip()
+    if not _ans_ts_sec(new_ts) or (ex_ts and _ts_compare(new_ts, ex_ts) <= 0):
+        return False
+    try:
+        reviewed = float(existing_d.get("reviewed_at") or 0)
+        if reviewed > 1e11:
+            reviewed /= 1000
+    except (ValueError, TypeError):
+        return False
+    if _ans_ts_sec(new_ts) <= reviewed or any(
+            (_ans_ts_sec(entry.get("ts")) or 0) > reviewed
+            for entry in existing_d.get("conflicts") or [] if isinstance(entry, dict)):
+        # Previously persisted UI flags must not hide edits made after review.
+        return False
+    ex_q = str(existing_d.get("q") or "").strip()
+    new_q = str(req_q or "").strip()
+    if not new_q:
+        return False
+    return new_q != ex_q
+
+
 def _ans_split(ans, pm):
     fresh, prev = {}, {}
     for k, v in (ans or {}).items():
@@ -2302,6 +2338,18 @@ def _merge_legacy_board_drafts(page_name, cur, drafts, pm, *, ans_dir=None, web_
     - 若隔离 drafts 已有不同内容的新稿，保留新稿为主稿并将旧稿记入 conflicts 保全两版。
     """
     merged = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (drafts or {}).items()}
+    for item in merged.values():
+        if isinstance(item, dict) and item.get("handled_in_chat"):
+            # A former conflict response persisted the read-only review flag.
+            try:
+                cutoff = float(item.get("reviewed_at") or 0)
+                if cutoff > 1e11:
+                    cutoff /= 1000
+                if any((_ans_ts_sec(v.get("ts")) or 0) > cutoff for v in [item] + (item.get("conflicts") or [])):
+                    item.pop("handled_in_chat", None)
+                    item.pop("reviewed_at", None)
+            except (TypeError, ValueError, AttributeError):
+                item.pop("handled_in_chat", None)
     # An owner can acknowledge an exact draft snapshot handled in chat. Keep
     # the full history on disk. A single edit invalidates this presentation flag.
     if pm is None and ans_dir and merged:
@@ -2703,6 +2751,29 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def _drafts_file(self, page):
         n = BP.answers_file_name(page)
         return os.path.join(self._drafts_dir(), n) if n else None
+
+    def _handled_drafts_archive_dir(self):
+        return os.path.join(os.path.dirname(os.path.abspath(self.ANS_DIR)), "drafts-handled-archive")
+
+    def _handled_drafts_archive_file(self, page):
+        n = BP.answers_file_name(page)
+        return os.path.join(self._handled_drafts_archive_dir(), n) if n else None
+
+    def _archive_handled_draft(self, page, k, existing_d, json):
+        af = self._handled_drafts_archive_file(page)
+        if not af or not isinstance(existing_d, dict):
+            return
+        import copy
+        arch = self._drafts_load(af, json)
+        bucket = arch.get(k)
+        if not isinstance(bucket, list):
+            bucket = []
+            arch[k] = bucket
+        snap = copy.deepcopy(existing_d)
+        if snap in bucket:
+            return
+        bucket.append(snap)
+        self._atomic_save_json(af, arch, json)
 
     @contextlib.contextmanager
     def _state_lock(self):
@@ -3225,6 +3296,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         "drafts": eff_drafts,
                     }, ensure_ascii=False).encode("utf-8"))
                 existing_d = eff_drafts.get(k)
+                old_official_b2 = isinstance(cur.get(k), dict) and _ans_is_submitted(cur.get(k), pm)
+                req_ts_b2 = cut(data.get("ts"), 40).strip() or _now_iso_utc()
+                if _should_isolate_handled_draft(existing_d, data.get("q"), req_ts_b2, old_official_b2):
+                    try:
+                        self._archive_handled_draft(raw_page, k, existing_d, json)
+                    except (OSError, ValueError) as exc:
+                        return self._ans_error(df, exc)
+                    existing_d = None
                 cand_d = _build_draft_record(k, existing_d, cur.get(k), intent == "queue")
                 has_draft_ts = "draft_ts" in data
                 req_draft_ts = cut(data.get("draft_ts"), 40).strip()
@@ -3387,7 +3466,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             official = _official_board_answers(cur, pm)[0]
             eff_drafts, legacy_only_ids = _eff_drafts(cur, drafts)
             old = cur.get(k)
+            old_official = isinstance(old, dict) and _ans_is_submitted(old, pm)
             existing_d = eff_drafts.get(k)
+            if _should_isolate_handled_draft(existing_d, cand.get("q"), send_ts, old_official):
+                try:
+                    self._archive_handled_draft(raw_page, k, existing_d, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(df, exc)
+                existing_d = None
             if "except" not in cand:
                 if isinstance(existing_d, dict) and isinstance(existing_d.get("except"), list):
                     cand["except"] = list(existing_d["except"])
@@ -3400,8 +3486,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             ) or (old.get("sug") if isinstance(old, dict) else "")
             if _sug:
                 cand["sug"] = _sug
-
-            old_official = isinstance(old, dict) and _ans_is_submitted(old, pm)
             # 1) 同版重试幂等：不重复写历史、不重复唤醒
             if old_official:
                 cand_key = _ans_content_key(cand)

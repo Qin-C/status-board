@@ -7041,7 +7041,10 @@ function createDirectHarness(opts = {}) {
     'ansHasContent',
     'ansIsExactSent',
     'ansIsQueuedReady',
+    'reviewedDraftMatch',
+    'ansAdoptDrafts',
     'ansDirectRiskText',
+    'ansDirectPassKind',
     'ansIsDirectPassCard',
     'ansDirectDraftState',
     'ansCanDirectPass',
@@ -7100,6 +7103,7 @@ function createDirectHarness(opts = {}) {
     ANS_DRAFTS: {},
     ANS_DRAFTS_OWN: {},
     ANS_DRAFTS_P: {},
+    CHAT_DRAFTS: Object.create(null),
     ANS_PROP: {},
     ANS_LINK: {},
     ANS_PROP_PEND: {},
@@ -7496,7 +7500,7 @@ test('all excluded card types (auth, Q&A, reject, partial, small, drop, payment/
     { id: 'ex-todo', title: '特殊授权卡', acceptTodo: '需要你手工授权 token' },
     { id: 'ex-auth', title: '权限审批卡', auth: true },
     { id: 'ex-qa', title: '普通问答卡', accept: false, options: ['通过', '不通过'] },
-    { id: 'ex-asked', title: '你问的问题', asked: true, options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
+    { id: 'ex-asked-biz', title: '你问的业务动作卡', asked: true, options: [{ label: '同意执行', val: '通过' }, { label: '暂不执行', val: '不通过' }] },
     { id: 'ex-partial', title: '部分完成验收', doneState: 'partial', left: '还剩接口未联调' },
     { id: 'ex-small', title: '小修批量验收', small: true, options: ['都通过'] },
     { id: 'ex-drop', title: '建议不做', drop: true, options: ['同意不做', '接着做'] },
@@ -7652,6 +7656,226 @@ test('Playwright narrow-column (460px/485px) & desktop (1280px) zero-jump + real
     await browser.close();
     server.close();
   }
+});
+
+
+// read37:asked-direct-tests
+test('read37: standard data-asked=1 data-accept=1 card (including partial) shows「看过了」+「一点即发」and 1 click sends choice=「通过」', async () => {
+  const h = createDirectHarness();
+  const cFull = h.addCard({
+    id: 'ask-full-1',
+    title: '一条五星不够',
+    asked: true,
+    options: [
+      { label: '看过了', val: '通过' },
+      { label: '没答到点上', val: '不通过' },
+    ],
+  });
+  const cPartial = h.addCard({
+    id: 'ask-partial-1',
+    title: '收音机能搜到，但旁边的方框是灰的，点不了',
+    asked: true,
+    doneState: 'partial',
+    left: '等平台处理调价申请。',
+    partialBadge: true,
+    options: [
+      { label: '看过了', val: '通过' },
+      { label: '没答到点上', val: '不通过' },
+    ],
+  });
+
+  for (const [label, c] of [['full', cFull], ['partial', cPartial]]) {
+    const passEl = c.rec.opts[0].el;
+    const passB = passEl.querySelector('b');
+    const badge = passB.querySelector('[data-direct-pass-badge="1"]');
+    assert.equal(passEl.getAttribute('data-direct-pass'), '1', `${label} asked card must enable data-direct-pass`);
+    assert.equal(passEl.getAttribute('data-direct-pass-kind'), 'asked', `${label} asked card kind must be asked`);
+    assert.ok(badge, `${label} asked card must render inline一点即发 badge beside看过了`);
+    assert.equal(badge.textContent, '一点即发');
+    assert.ok(passB.textContent.includes('看过了'), `${label} label must keep 看过了`);
+    assert.ok(passB.textContent.includes('一点即发'), `${label} label must show 一点即发`);
+    assert.ok(!passB.textContent.includes('直接通过'), `${label} label must never become 直接通过`);
+    assert.equal(c.rec.opts[1].el.getAttribute('data-direct-pass'), null, `${label} reject opt must never direct-pass`);
+  }
+
+  // Click full asked card once -> exactly 1 send with choice === '通过'
+  cFull.rec.opts[0].el.dispatchEvent({ type: 'mousedown' });
+  cFull.rec.opts[0].el.click();
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Click partial asked card once -> exactly 1 send with choice === '通过'
+  cPartial.rec.opts[0].el.dispatchEvent({ type: 'mousedown' });
+  cPartial.rec.opts[0].el.click();
+  await new Promise((r) => setTimeout(r, 25));
+
+  const sends = h.requests.filter((r) => r.intent === 'send');
+  assert.equal(sends.length, 2, '1 click on full + 1 click on partial asked card must send 2 requests');
+  assert.equal(sends[0].id, 'ask-full-1');
+  assert.equal(sends[0].choice, '通过');
+  assert.equal(sends[0].note, '');
+  assert.equal(sends[1].id, 'ask-partial-1');
+  assert.equal(sends[1].choice, '通过');
+  assert.equal(sends[1].note, '');
+
+  // After sending, badge must disappear and label must revert cleanly to「看过了」
+  assert.equal(cFull.rec.opts[0].el.getAttribute('data-direct-pass'), null);
+  assert.equal(cFull.rec.opts[0].el.querySelector('b').textContent, '看过了');
+  assert.equal(cPartial.rec.opts[0].el.getAttribute('data-direct-pass'), null);
+  assert.equal(cPartial.rec.opts[0].el.querySelector('b').textContent, '看过了');
+});
+
+test('read37: asked card blocks direct-send on note, image/att, voice/IME, conflict, uncertain, auth, business action, reject, and ack-only', async () => {
+  const h = createDirectHarness();
+
+  // 1. Dynamic gates on otherwise eligible asked card
+  const dyn = h.addCard({
+    id: 'ask-dyn-1',
+    title: '普通回答卡动态门禁测试',
+    asked: true,
+    options: [
+      { label: '看过了', val: '通过' },
+      { label: '没答到点上', val: '不通过' },
+    ],
+  });
+  const passEl = dyn.rec.opts[0].el;
+  assert.equal(passEl.getAttribute('data-direct-pass'), '1');
+
+  // Supplement note
+  dyn.rec.note.value = '补一句追问';
+  h.ctx.ansPaintDirectPass(dyn.rec);
+  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'note text must block direct-send');
+  assert.equal(passEl.querySelector('b').textContent, '看过了', 'blocked asked card must revert to plain 看过了');
+  dyn.rec.note.value = '';
+
+  // Image / attachment
+  dyn.rec.attachments = ['shot-1.png'];
+  h.ctx.ansPaintDirectPass(dyn.rec);
+  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'attachment must block direct-send');
+  dyn.rec.attachments = [];
+
+  // Voice / IME composing
+  dyn.rec.voiceInputActive = true;
+  h.ctx.ansPaintDirectPass(dyn.rec);
+  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'voice input must block direct-send');
+  dyn.rec.voiceInputActive = false;
+
+  dyn.rec.composing = true;
+  h.ctx.ansPaintDirectPass(dyn.rec);
+  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'IME composing must block direct-send');
+  dyn.rec.composing = false;
+
+  // Conflict
+  dyn.rec.conflict = { id: 'ask-dyn-1', note: '远程冲突' };
+  h.ctx.ansPaintDirectPass(dyn.rec);
+  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'conflict must block direct-send');
+  dyn.rec.conflict = null;
+
+  // Uncertain boot / recovery
+  dyn.rec.draftUncertain = true;
+  h.ctx.ansPaintDirectPass(dyn.rec);
+  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'uncertain draft must block direct-send');
+  dyn.rec.draftUncertain = false;
+
+  // Clicking reject「没答到点上」never direct-sends
+  h.ctx.ansPaintDirectPass(dyn.rec);
+  assert.equal(passEl.getAttribute('data-direct-pass'), '1');
+  dyn.rec.opts[1].el.click();
+
+  // 2. Static exclusions on asked cards: auth, business action, accept-todo, non-standard opt, ack-only
+  const excluded = [
+    { id: 'ask-ex-auth', title: '需要授权 token 才能继续', asked: true, auth: true, options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
+    { id: 'ask-ex-todo', title: '文书定稿回答', asked: true, acceptTodo: '还要你做：问欣恬确认', options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
+    { id: 'ask-ex-pay', title: '这笔付款 500 美元已核对', asked: true, options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
+    { id: 'ask-ex-biz', title: '是否批准执行调价动作', asked: true, options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
+    { id: 'ask-ex-opt', title: '自定义选项回答卡', asked: true, options: [{ label: '同意按A方案', val: '通过' }, { label: '不同意', val: '不通过' }] },
+    { id: 'ask-ex-ackonly', title: '仅标已看过卡片', asked: true, options: [{ label: '仅标已看过', val: '通过' }] },
+    { id: 'ask-ex-noaccept', title: '非验收提问卡', accept: false, asked: true, options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
+  ];
+  for (const cfg of excluded) {
+    const c = h.addCard(cfg);
+    const opt0 = c.rec.opts[0].el;
+    assert.equal(opt0.getAttribute('data-direct-pass'), null, `${cfg.id} must not allow direct-send`);
+    assert.equal(opt0.querySelector('[data-direct-pass-badge="1"]'), null, `${cfg.id} must not show 一点即发 badge`);
+    opt0.click();
+  }
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0, 'no blocked/excluded/reject click may direct-send');
+});
+
+test('read37: cleared/reviewed chat history (handled_in_chat) does NOT falsely block direct-send, while newer unreviewed draft still blocks', async () => {
+  const h = createDirectHarness();
+  const pg = h.ctx.ANS_PAGE;
+
+  // Simulate server sending a handled_in_chat draft history, adopted into CHAT_DRAFTS
+  h.ctx.ansAdoptDrafts({
+    'ask-hist-1': {
+      choice: '',
+      note: '旧的一句补充',
+      handled_in_chat: true,
+      reviewed_at: 2000,
+    },
+  }, pg);
+
+  // Stale matching localStorage entry from before reviewed_at (t <= 2000)
+  h.localStorage.setItem(h.ctx.DRAFT_KEY, JSON.stringify({
+    'ask-hist-1': { choice: '', note: '旧的一句补充', t: 1500 },
+  }));
+
+  const c = h.addCard({
+    id: 'ask-hist-1',
+    title: '历史已核销的普通回答卡',
+    asked: true,
+    options: [
+      { label: '看过了', val: '通过' },
+      { label: '没答到点上', val: '不通过' },
+    ],
+  });
+  const passEl = c.rec.opts[0].el;
+  assert.equal(passEl.getAttribute('data-direct-pass'), '1', 'handled_in_chat history must not falsely block direct-send');
+  assert.ok(passEl.querySelector('[data-direct-pass-badge="1"]'), 'badge must still show when only cleared history exists');
+
+  // If a NEWER or DIFFERENT local draft exists (t > reviewed_at), it MUST block direct-send
+  h.localStorage.setItem(h.ctx.DRAFT_KEY, JSON.stringify({
+    'ask-hist-1': { choice: '', note: '旧的一句补充', t: 3000 },
+  }));
+  h.ctx.ansPaintDirectPass(c.rec);
+  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'newer local draft after reviewed_at must block direct-send');
+
+  // Restore cleared history -> direct-send works again and sends choice === '通过'
+  h.localStorage.setItem(h.ctx.DRAFT_KEY, JSON.stringify({
+    'ask-hist-1': { choice: '', note: '旧的一句补充', t: 1500 },
+  }));
+  h.ctx.ansPaintDirectPass(c.rec);
+  assert.equal(passEl.getAttribute('data-direct-pass'), '1');
+  passEl.dispatchEvent({ type: 'mousedown' });
+  passEl.click();
+  await new Promise((r) => setTimeout(r, 25));
+
+  const sends = h.requests.filter((r) => r.intent === 'send' && r.id === 'ask-hist-1');
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].choice, '通过');
+});
+
+test('read37: ordinary full acceptance「直接通过」remains intact and ordinary partial acceptance stays excluded', async () => {
+  const h = createDirectHarness();
+  const cAcc = h.addCard({ id: 'acc-keep-1', title: '普通验收保留测试' });
+  const cAccPartial = h.addCard({ id: 'acc-keep-partial', title: '普通验收部分完成', doneState: 'partial', left: '还差收尾' });
+
+  assert.equal(cAcc.rec.opts[0].el.getAttribute('data-direct-pass'), '1');
+  assert.equal(cAcc.rec.opts[0].el.getAttribute('data-direct-pass-kind'), 'accept');
+  assert.equal(cAcc.rec.opts[0].el.querySelector('b').textContent, '直接通过');
+
+  assert.equal(cAccPartial.rec.opts[0].el.getAttribute('data-direct-pass'), null);
+  assert.equal(cAccPartial.rec.opts[0].el.querySelector('b').textContent, '通过');
+
+  cAcc.rec.opts[0].el.dispatchEvent({ type: 'mousedown' });
+  cAcc.rec.opts[0].el.click();
+  await new Promise((r) => setTimeout(r, 25));
+  const sends = h.requests.filter((r) => r.intent === 'send');
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].id, 'acc-keep-1');
+  assert.equal(sends[0].choice, '通过');
 });
 
 })();

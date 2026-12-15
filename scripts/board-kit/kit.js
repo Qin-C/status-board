@@ -5221,7 +5221,9 @@
   }
   /* direct35:#1c67 */
   var ANS_DIRECT_BOOT = Object.create(null);
-  var ANS_DIRECT_RISK_RE = /(?:付款|支付|打款|转账|扣款|充值|续费|结账|结算|下单|购买|买单|开票|报销|退款|提现|汇款|刷卡|删除|清空|销毁|注销|永久移除|删库|删表|清理数据|卸载|强制覆盖|rm\s+-rf|对外发|外发|群发|发给客户|发给外部|发邮件|发送邮件|发飞书|发微信|发消息给|发布上线|正式发布|推送生产|推到生产|公开可见|特殊授权|需要授权|授权确认|授权给|权限审批|审批通过|高危|不可逆|签字确认|盖章)/i;
+  /* read37:asked-direct */
+  var ANS_DIRECT_RISK_RE = /(?:付款|支付|打款|转账|扣款|充值|续费|结账|结算|下单|购买|买单|开票|报销|退款|提现|汇款|刷卡|删除|清空|销毁|注销|永久移除|删库|删表|清理数据|卸载|强制覆盖|rm\s+-rf|对外发|外发|群发|发给客户|发给外部|发邮件|发送邮件|发飞书|发微信|发消息给|发布上线|正式发布|推送生产|推到生产|公开可见|特殊授权|需要授权|授权确认|授权给|权限审批|审批通过|批准业务|批准执行|同意执行|确认执行|授权执行|业务审批|高危|不可逆|签字确认|盖章)/i;
+  var ANS_DIRECT_ASKED_REJECT_RE = /^(?:没答到点上|没看懂|还没答完|继续追问|再补一下|暂?不通过|打回|退回|重做|继续改)(?:[（(][^）)]*[）)])?$/;
   var ANS_DIRECT_STD_OPT_RE = /^(?:(?:直接|验收)?通过|暂?不通过|打回|退回|重做|继续改)(?:[（(][^）)]*[）)])?$/;
   var ANS_UNSENT_HINT = null;
   var ANS_UNSENT_JUMP_IDX = 0;
@@ -5248,44 +5250,67 @@
     return parts.join(' ');
   }
 
-  function ansIsDirectPassCard(rec) {
-    if (!rec || !rec.cd || !rec.cd.getAttribute) return false;
+  function ansDirectPassKind(rec) {
+    if (!rec || !rec.cd || !rec.cd.getAttribute) return '';
     var cd = rec.cd;
-    if (cd.getAttribute('data-accept') !== '1') return false;
-    if (cd.getAttribute('data-asked') === '1') return false;
-    if (cd.getAttribute('data-drop') === '1') return false;
-    if (rec.small || cd.getAttribute('data-small')) return false;
-    if (cd.getAttribute('data-do-card') === '1') return false;
-    if (rec.lq || cd.getAttribute('data-deep-q')) return false;
-    var ds = String(cd.getAttribute('data-done-state') || '').trim().toLowerCase();
-    if (ds === 'partial') return false;
-    if (String(cd.getAttribute('data-left') || '').trim()) return false;
-    if (cd.querySelector && cd.querySelector('.done-state.ds-partial')) return false;
-    if (typeof isPartialProgressInDoc === 'function' && isPartialProgressInDoc(cd)) return false;
-    if (cd.querySelector && cd.querySelector('.accept-todo')) return false;
-    if (cd.getAttribute('data-ask-to')) return false;
-    if (cd.querySelector && cd.querySelector('.otext.ocopy, .ocopy')) return false;
+    if (cd.getAttribute('data-accept') !== '1') return '';
+    var isAsked = cd.getAttribute('data-asked') === '1';
+    if (cd.getAttribute('data-drop') === '1') return '';
+    if (rec.small || cd.getAttribute('data-small')) return '';
+    if (cd.getAttribute('data-do-card') === '1') return '';
+    if (rec.lq || cd.getAttribute('data-deep-q')) return '';
+    if (!isAsked) {
+      var ds = String(cd.getAttribute('data-done-state') || '').trim().toLowerCase();
+      if (ds === 'partial') return '';
+      if (String(cd.getAttribute('data-left') || '').trim()) return '';
+      if (cd.querySelector && cd.querySelector('.done-state.ds-partial')) return '';
+      if (typeof isPartialProgressInDoc === 'function' && isPartialProgressInDoc(cd)) return '';
+    }
+    if (cd.querySelector && cd.querySelector('.accept-todo')) return '';
+    if (cd.getAttribute('data-ask-to')) return '';
+    if (cd.querySelector && cd.querySelector('.otext.ocopy, .ocopy')) return '';
     if (
       cd.getAttribute('data-auth') === '1' ||
       cd.getAttribute('data-special-auth') === '1' ||
       cd.getAttribute('data-confirm') === '1' ||
       cd.getAttribute('data-sensitive') === '1' ||
       cd.getAttribute('data-no-direct-pass') === '1'
-    ) return false;
-    if (!Array.isArray(rec.opts) || !rec.opts.length) return false;
+    ) return '';
+    if (!Array.isArray(rec.opts) || !rec.opts.length) return '';
     var hasPass = false;
+    if (isAsked) {
+      for (var j = 0; j < rec.opts.length; j++) {
+        var ao = rec.opts[j];
+        if (!ao || !ao.title) return '';
+        var aLab = rec.lab && rec.lab[ao.title] ? String(rec.lab[ao.title]).trim() : '';
+        if (ao.title === '通过') {
+          if (aLab !== '看过了') return '';
+          hasPass = true;
+        } else {
+          if (!ANS_DIRECT_STD_OPT_RE.test(ao.title)) return '';
+          if (aLab && !ANS_DIRECT_ASKED_REJECT_RE.test(aLab)) return '';
+        }
+      }
+      if (!hasPass) return '';
+      if (ANS_DIRECT_RISK_RE.test(ansDirectRiskText(cd, rec))) return '';
+      return 'asked';
+    }
     for (var i = 0; i < rec.opts.length; i++) {
       var o = rec.opts[i];
-      if (!o || !o.title) return false;
+      if (!o || !o.title) return '';
       if (o.title === '通过') hasPass = true;
-      if (!ANS_DIRECT_STD_OPT_RE.test(o.title)) return false;
+      if (!ANS_DIRECT_STD_OPT_RE.test(o.title)) return '';
       var customLab = rec.lab && rec.lab[o.title];
-      if (customLab && !ANS_DIRECT_STD_OPT_RE.test(String(customLab))) return false;
-      if (o.title === '通过' && customLab && customLab !== '通过' && customLab !== '直接通过') return false;
+      if (customLab && !ANS_DIRECT_STD_OPT_RE.test(String(customLab))) return '';
+      if (o.title === '通过' && customLab && customLab !== '通过' && customLab !== '直接通过') return '';
     }
-    if (!hasPass) return false;
-    if (ANS_DIRECT_RISK_RE.test(ansDirectRiskText(cd, rec))) return false;
-    return true;
+    if (!hasPass) return '';
+    if (ANS_DIRECT_RISK_RE.test(ansDirectRiskText(cd, rec))) return '';
+    return 'accept';
+  }
+
+  function ansIsDirectPassCard(rec) {
+    return !!ansDirectPassKind(rec);
   }
 
   function ansDirectDraftState(rec) {
@@ -5296,7 +5321,7 @@
     if (rec.page && typeof ANS_DRAFTS_P === 'object' && ANS_DRAFTS_P && ANS_DRAFTS_P[rec.page]) srvDraft = ANS_DRAFTS_P[rec.page][rec.id] || null;
     else if (typeof ANS_DRAFTS_OWN === 'object' && ANS_DRAFTS_OWN && ANS_DRAFTS_OWN[rec.id]) srvDraft = ANS_DRAFTS_OWN[rec.id];
     else if (typeof ANS_DRAFTS === 'object' && ANS_DRAFTS && ANS_DRAFTS[rec.id]) srvDraft = ANS_DRAFTS[rec.id];
-    if (srvDraft && typeof srvDraft === 'object') {
+    if (srvDraft && typeof srvDraft === 'object' && srvDraft.handled_in_chat !== true) {
       if (Array.isArray(srvDraft.conflicts) && srvDraft.conflicts.length) out.hasConflict = true;
       if (Array.isArray(srvDraft.attachments) && srvDraft.attachments.length) out.hasAtt = true;
       if (
@@ -5319,14 +5344,42 @@
             if (!ld) {
               out.uncertain = true;
             } else {
-              if (Array.isArray(ld.attachments) && ld.attachments.length) out.hasAtt = true;
-              if (
-                String(ld.choice || '') ||
-                String(ld.note || '').trim() ||
-                (Array.isArray(ld.except) && ld.except.length) ||
-                ld.queued ||
-                out.hasAtt
-              ) out.hasDraft = true;
+              var isReviewedLocal = false;
+              if (ld.handled_in_chat === true) {
+                isReviewedLocal = true;
+              } else if (typeof CHAT_DRAFTS === 'object' && CHAT_DRAFTS && CHAT_DRAFTS[pg]) {
+                var histories = CHAT_DRAFTS[pg];
+                var historic = histories[rec.id];
+                if (
+                  historic &&
+                  (!historic.reviewed_at || (ld.t && +ld.t <= +historic.reviewed_at)) &&
+                  typeof reviewedDraftMatch === 'function' &&
+                  reviewedDraftMatch(pg, rec.id, ld)
+                ) {
+                  isReviewedLocal = true;
+                } else if (
+                  !rec.localEdit &&
+                  ld.note &&
+                  Object.keys(histories).some(function (other) {
+                    var old = histories[other];
+                    return old && ld.t && old.reviewed_at && +ld.t <= +old.reviewed_at &&
+                      other !== rec.id && old.q && rec.q && old.q !== rec.q &&
+                      old.note === ld.note && !ld.queued && !ld.sub && !ld.choice && !ld.except;
+                  })
+                ) {
+                  isReviewedLocal = true;
+                }
+              }
+              if (!isReviewedLocal) {
+                if (Array.isArray(ld.attachments) && ld.attachments.length) out.hasAtt = true;
+                if (
+                  String(ld.choice || '') ||
+                  String(ld.note || '').trim() ||
+                  (Array.isArray(ld.except) && ld.except.length) ||
+                  ld.queued ||
+                  out.hasAtt
+                ) out.hasDraft = true;
+              }
             }
           }
         }
@@ -5388,27 +5441,67 @@
     var b = passOpt.el.querySelector ? passOpt.el.querySelector('b') : null;
     var target = b || passOpt.el;
     if (passOpt.origLabel === undefined) {
-      var rawLab = String(target.textContent || '通过').trim();
+      var labFromMap = (rec.lab && rec.lab['通过']) ? String(rec.lab['通过']).trim() : '';
+      var rawLab = labFromMap || String(target.textContent || '通过').trim();
       passOpt.origLabel = (rawLab === '直接通过') ? '通过' : (rawLab || '通过');
     }
-    var isDirectCard = ansIsDirectPassCard(rec);
-    if (isDirectCard) {
+    var kind = ansDirectPassKind(rec);
+    if (kind) {
       if (passOpt.el.style) passOpt.el.style.minWidth = '160px';
       if (target.style) target.style.whiteSpace = 'nowrap';
     }
-    var canDirect = ansCanDirectPass(rec);
-    if (canDirect) {
+    var canDirect = kind ? ansCanDirectPass(rec) : false;
+    if (canDirect && kind === 'asked') {
+      var origAsked = passOpt.origLabel || '看过了';
+      var existingBadge = target.querySelector ? target.querySelector('[data-direct-pass-badge="1"]') : null;
+      if (!existingBadge) {
+        target.textContent = origAsked;
+        var badge = (typeof ansEl === 'function')
+          ? ansEl('span', '一点即发')
+          : (typeof document !== 'undefined' && document.createElement ? document.createElement('span') : null);
+        if (badge) {
+          if (badge.textContent !== '一点即发') badge.textContent = '一点即发';
+          if (badge.setAttribute) badge.setAttribute('data-direct-pass-badge', '1');
+          if (badge.style) {
+            badge.style.display = 'inline-block';
+            badge.style.marginLeft = '6px';
+            badge.style.padding = '0 6px';
+            badge.style.borderRadius = '999px';
+            badge.style.border = '1px solid var(--signal, #2563eb)';
+            badge.style.background = 'var(--signal-soft, rgba(37,99,235,.08))';
+            badge.style.color = 'var(--signal, #2563eb)';
+            badge.style.fontSize = '11px';
+            badge.style.lineHeight = '17px';
+            badge.style.fontWeight = '600';
+            badge.style.verticalAlign = '1px';
+            badge.style.whiteSpace = 'nowrap';
+          }
+          if (target.appendChild) target.appendChild(badge);
+        } else {
+          target.textContent = origAsked + ' · 一点即发';
+        }
+      }
+      if (passOpt.el.setAttribute) {
+        passOpt.el.setAttribute('data-direct-pass', '1');
+        passOpt.el.setAttribute('data-direct-pass-kind', 'asked');
+        passOpt.el.setAttribute('data-val', '通过');
+        passOpt.el.setAttribute('aria-label', origAsked + '，一点即发');
+      }
+    } else if (canDirect) {
       if (target.textContent !== '直接通过') target.textContent = '直接通过';
       if (passOpt.el.setAttribute) {
         passOpt.el.setAttribute('data-direct-pass', '1');
+        passOpt.el.setAttribute('data-direct-pass-kind', 'accept');
         passOpt.el.setAttribute('data-val', '通过');
         passOpt.el.setAttribute('aria-label', '直接通过');
       }
     } else {
-      var orig = passOpt.origLabel || '通过';
-      if (target.textContent !== orig) target.textContent = orig;
+      var orig = passOpt.origLabel || (kind === 'asked' ? '看过了' : '通过');
+      var oldBadge = target.querySelector ? target.querySelector('[data-direct-pass-badge="1"]') : null;
+      if (oldBadge || target.textContent !== orig) target.textContent = orig;
       if (passOpt.el.removeAttribute) {
         passOpt.el.removeAttribute('data-direct-pass');
+        passOpt.el.removeAttribute('data-direct-pass-kind');
         passOpt.el.removeAttribute('aria-label');
       }
     }
