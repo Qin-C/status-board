@@ -3739,6 +3739,7 @@
   var ANS = {}, ANS_CARDS = [], ANS_CHAIN = Promise.resolve(), ANS_JUST = null;
   // 1110 子线投影:ANS = 本板那份(ANS_OWN)+ 投影卡各自子板那份(ANS_P[子板])合起来的视图,只经 ansAdopt 改
   var ANS_OWN = {}, ANS_P = {}, ANS_DRAFTS = {}, ANS_DRAFTS_OWN = {}, ANS_DRAFTS_P = {}, ANS_LAST_RESP = Object.create(null);
+  var ANS_PRIOR_OWN = {}, ANS_PRIOR_P = {}, ANS_REPL_OWN = {}, ANS_REPL_P = {};
   var PROJ_IDS = {}, PROJ_ROWS = {}, PROJ_GEN = {}, PROJ_SIG = null, PROJ_VIS = false, LINK_TICK = false, DRAFT_LEFT = {};
   var PROJ_TICK = 60000;   // 依据: 与同侪条 paintPeers 同一 60 秒节奏(名单 / 子板变了只提示换页,不必更勤)
   var ANS_MACHINE = /^(stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-|yours-empty)/;
@@ -3813,6 +3814,26 @@
     ANS_WRITE_EPOCH[pg] = (ANS_WRITE_EPOCH[pg] || 0) + 1;
     return ANS_WRITE_EPOCH[pg];
   }
+  function ansNormPageName(page) {
+    var raw = String(page || '').trim();
+    if (!raw) return '';
+    try { raw = decodeURIComponent(raw); } catch (e) {}
+    var idx = raw.lastIndexOf('/');
+    return (idx >= 0 ? raw.slice(idx + 1) : raw).trim();
+  }
+  function ansAdoptPriorEvidence(j, page) {
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return;
+    var isChild = !!(page && ansNormPageName(page) !== ansNormPageName(ANS_PAGE));
+    var pr = (j.prior_replies && typeof j.prior_replies === 'object' && !Array.isArray(j.prior_replies)) ? j.prior_replies : null;
+    var rp = (j.card_replacements && typeof j.card_replacements === 'object' && !Array.isArray(j.card_replacements)) ? j.card_replacements : null;
+    if (isChild) {
+      ANS_PRIOR_P[page] = pr || {};
+      ANS_REPL_P[page] = rp || {};
+    } else {
+      ANS_PRIOR_OWN = pr || {};
+      ANS_REPL_OWN = rp || {};
+    }
+  }
   function ansFetchRemote(page, onDone) {
     if (!HTTP) return Promise.resolve({ stale: false, j: null });
     var pg = page || ANS_PAGE;
@@ -3822,6 +3843,7 @@
       .then(function (r) { return r.ok ? r.json() : null; }, function () { return null; })
       .then(function (j) {
         var stale = (seq !== ANS_FETCH_SEQ[pg]) || (writeEpoch !== (ANS_WRITE_EPOCH[pg] || 0));
+        if (!stale && j && typeof j === 'object') ansAdoptPriorEvidence(j, pg);
         var res = { stale: stale, j: stale ? null : j };
         if (onDone) onDone(res);
         return res;
@@ -5653,6 +5675,233 @@
       ANS_UNSENT_HINT.setAttribute('data-unsent-target', String(first.id || ''));
     }
   }
+  function ansParseWorkSource(raw, fallbackPage) {
+    var s = String(raw || '').trim();
+    if (!s) return null;
+    var hashIdx = s.lastIndexOf('#');
+    if (hashIdx < 0) return null;
+    var boardPart = s.slice(0, hashIdx).trim();
+    var idPart = s.slice(hashIdx + 1).trim();
+    if (!idPart) return null;
+    var board = boardPart ? ansNormPageName(boardPart) : ansNormPageName(fallbackPage);
+    if (!board) return null;
+    return { board: board, id: idPart };
+  }
+  function ansResolveOriginCardId(rec) {
+    if (!rec || !rec.cd) return null;
+    var cardPage = ansNormPageName(rec.page || ANS_PAGE);
+    if (!cardPage) return null;
+    var rawWs = rec.cd.getAttribute ? (rec.cd.getAttribute('data-work-source') || '') : '';
+    if (rawWs && rawWs.trim()) {
+      var parsed = ansParseWorkSource(rawWs, cardPage);
+      if (!parsed || parsed.board !== cardPage || parsed.id === rec.id) return null;
+      return parsed.id;
+    }
+    var rawRep = rec.cd.getAttribute ? (rec.cd.getAttribute('data-replaces') || '').trim() : '';
+    if (rawRep && rawRep !== rec.id) return rawRep;
+    var isChild = !!(rec.page && ansNormPageName(rec.page) !== ansNormPageName(ANS_PAGE));
+    var replMap = isChild ? (ANS_REPL_P[rec.page] || {}) : ANS_REPL_OWN;
+    var srvRep = replMap && typeof replMap[rec.id] === 'string' ? replMap[rec.id].trim() : '';
+    if (srvRep && srvRep !== rec.id) return srvRep;
+    if (!isChild && typeof document !== 'undefined' && document.querySelectorAll && rec.cd.querySelectorAll) {
+      var rowIds = [];
+      Array.prototype.forEach.call(rec.cd.querySelectorAll('a[href^="#row-"]'), function (a) {
+        var href = a.getAttribute('href') || '';
+        var rid = href.slice(5).trim();
+        if (rid && rowIds.indexOf(rid) < 0) rowIds.push(rid);
+      });
+      var accRows = (rec.cd.getAttribute('data-accept-rows') || '').trim();
+      if (accRows) {
+        accRows.split(/\s+/).forEach(function (rid) {
+          if (rid && rowIds.indexOf(rid) < 0) rowIds.push(rid);
+        });
+      }
+      if (rowIds.length === 1) {
+        var found = [];
+        rowIds.forEach(function (rid) {
+          Array.prototype.forEach.call(document.querySelectorAll('.crow'), function (rowEl) {
+            if (!rowEl || !rowEl.getAttribute) return;
+            if (rowEl.getAttribute('data-ack') !== rid) return;
+            if (rowEl.getAttribute('data-proj-page') || rowEl.getAttribute('data-proj-from')) return;
+            var rws = ansParseWorkSource(rowEl.getAttribute('data-work-source') || '', cardPage);
+            if (!rws) return;
+            var key = rws.board + '#' + rws.id;
+            if (found.indexOf(key) < 0) found.push(key);
+          });
+        });
+        if (found.length === 1) {
+          var only = ansParseWorkSource(found[0], cardPage);
+          if (only && only.board === cardPage && only.id !== rec.id) return only.id;
+        }
+      }
+    }
+    return null;
+  }
+  function ansIsOfficialReplyRec(a) {
+    if (!a || typeof a !== 'object') return false;
+    if (a.source === 'test') return false;
+    if (!ansSubbed(a)) return false;
+    var c = String(a.choice || '').trim();
+    var n = String(a.note || '').trim();
+    var exc = Array.isArray(a.except) ? a.except.filter(function (x) { return String(x || '').trim(); }) : [];
+    return !!(c || n || exc.length);
+  }
+  function ansFormatReplyText(a, lab) {
+    var c = String((a && a.choice) || '').trim();
+    var n = String((a && a.note) || '').trim();
+    var exc = Array.isArray(a && a.except) ? a.except.map(function (x) { return String(x || '').trim(); }).filter(Boolean) : [];
+    var choiceLab = c ? ((lab && lab[c]) || c) : '';
+    var parts = [];
+    if (choiceLab) parts.push('选了「' + choiceLab + '」');
+    if (exc.length) parts.push('例外：' + exc.join('、'));
+    if (n) parts.push(n);
+    var full = parts.join('\n');
+    var flat = ansFlat(parts.join(' · '));
+    var maxSum = 48;
+    var truncated = flat.length > maxSum || full.indexOf('\n') >= 0;
+    var summary = flat.length > maxSum ? (flat.slice(0, maxSum) + '…') : flat;
+    return { full: full, summary: summary, truncated: truncated };
+  }
+  function ansHandoffMeta(a, fromPrior) {
+    if (fromPrior) {
+      var st = String((a && a.handoff) || 'unknown');
+      var at = (a && a.handoff_at) ? ansWhen(a.handoff_at) : '';
+      if (st === 'replied') return { state: 'replied', label: '已有回复' + (at ? ' ' + at : ''), tone: 'ok' };
+      if (st === 'settled') return { state: 'settled', label: '已接手' + (at ? ' ' + at : ''), tone: 'ok' };
+      if (st === 'copied') return { state: 'copied', label: '已接手' + (at ? ' ' + at : ''), tone: 'ok' };
+      return { state: 'unknown', label: '未见接手证据', tone: 'unknown' };
+    }
+    var stage = ansSentStage(a);
+    if (stage === 'replied') return { state: 'replied', label: '已有回复', tone: 'ok' };
+    if (stage === 'copied') return { state: 'copied', label: '已接手' + (a && a.copied ? ' ' + ansWhen(a.copied, true) : ''), tone: 'ok' };
+    if (stage === 'sent') return { state: 'unclaimed', label: '未接手', tone: 'wait' };
+    return { state: 'unknown', label: '未见接手证据', tone: 'unknown' };
+  }
+  function ansResolvePriorReply(rec) {
+    if (!rec) return null;
+    var isChild = !!(rec.page && ansNormPageName(rec.page) !== ansNormPageName(ANS_PAGE));
+    var pageAns = isChild ? (ANS_P[rec.page] || {}) : ANS_OWN;
+    var pagePrior = isChild ? (ANS_PRIOR_P[rec.page] || {}) : ANS_PRIOR_OWN;
+    var sameA = pageAns && pageAns[rec.id];
+    if (ansIsOfficialReplyRec(sameA)) {
+      var srvDraft = (typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null;
+      var srvDraftHasBody = !!(srvDraft && typeof srvDraft === 'object' && (String(srvDraft.choice || '').trim() || String(srvDraft.note || '').trim() || (Array.isArray(srvDraft.except) && srvDraft.except.length)));
+      var exactInInput = !srvDraftHasBody && !rec.queued && ansIsExactSent(rec);
+      if (!exactInInput) {
+        var fmtSame = ansFormatReplyText(sameA, rec.lab);
+        return {
+          kind: 'same',
+          sourceId: rec.id,
+          tag: '上次正式回复',
+          when: ansWhen(sameA.sub || sameA.ts),
+          handoff: ansHandoffMeta(sameA, false),
+          full: fmtSame.full,
+          summary: fmtSame.summary,
+          truncated: fmtSame.truncated
+        };
+      }
+    }
+    var originId = ansResolveOriginCardId(rec);
+    if (originId) {
+      var origA = pageAns && pageAns[originId];
+      if (ansIsOfficialReplyRec(origA)) {
+        var fmtOrigA = ansFormatReplyText(origA, null);
+        return {
+          kind: 'origin',
+          sourceId: originId,
+          tag: '上次正式回复（原卡）',
+          when: ansWhen(origA.sub || origA.ts),
+          handoff: ansHandoffMeta(origA, false),
+          full: fmtOrigA.full,
+          summary: fmtOrigA.summary,
+          truncated: fmtOrigA.truncated
+        };
+      }
+      var origP = pagePrior && pagePrior[originId];
+      if (ansIsOfficialReplyRec(origP)) {
+        var fmtOrigP = ansFormatReplyText(origP, null);
+        return {
+          kind: 'origin',
+          sourceId: originId,
+          tag: '上次正式回复（原卡）',
+          when: ansWhen(origP.sub || origP.ts),
+          handoff: ansHandoffMeta(origP, true),
+          full: fmtOrigP.full,
+          summary: fmtOrigP.summary,
+          truncated: fmtOrigP.truncated
+        };
+      }
+    }
+    return null;
+  }
+  function ansPaintPriorReply(rec) {
+    if (!rec || !rec.box) return;
+    var info = ansResolvePriorReply(rec);
+    if (!info) {
+      if (rec.priorBar) {
+        rec.priorBar.hidden = true;
+        rec.priorSig = '';
+      }
+      return;
+    }
+    if (!rec.priorBar) {
+      var bar = ansEl('div');
+      bar.classList.add('ans-prior-reply');
+      bar.setAttribute('data-prior-reply', '1');
+      var row = ansEl('div');
+      row.classList.add('ans-prior-row');
+      var tagEl = ansEl('span'); tagEl.classList.add('ans-prior-tag');
+      var timeEl = ansEl('span'); timeEl.classList.add('ans-prior-time');
+      var hoEl = ansEl('span'); hoEl.classList.add('ans-prior-handoff');
+      var sumEl = ansEl('span'); sumEl.classList.add('ans-prior-sum');
+      var togBtn = ansEl('button', '看完整'); togBtn.type = 'button'; togBtn.classList.add('ans-prior-toggle');
+      togBtn.setAttribute('aria-expanded', 'false');
+      var fullEl = ansEl('div'); fullEl.classList.add('ans-prior-full'); fullEl.hidden = true;
+      togBtn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var nextOpen = !!fullEl.hidden;
+        fullEl.hidden = !nextOpen;
+        togBtn.textContent = nextOpen ? '收起' : '看完整';
+        togBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+        rec.priorExpanded = nextOpen;
+        rec.priorExpandedSig = rec.priorSig || '';
+      });
+      row.appendChild(tagEl);
+      row.appendChild(timeEl);
+      row.appendChild(hoEl);
+      row.appendChild(sumEl);
+      row.appendChild(togBtn);
+      bar.appendChild(row);
+      bar.appendChild(fullEl);
+      rec.box.appendChild(bar);
+      rec.priorBar = bar;
+      rec.priorEls = { tag: tagEl, time: timeEl, handoff: hoEl, sum: sumEl, toggle: togBtn, full: fullEl };
+    }
+    var sig = JSON.stringify([info.kind, info.sourceId, info.when, info.handoff.state, info.handoff.label, info.full]);
+    if (sig !== rec.priorSig) {
+      rec.priorSig = sig;
+      var els = rec.priorEls;
+      rec.priorBar.setAttribute('data-prior-kind', info.kind);
+      rec.priorBar.setAttribute('data-prior-source', info.sourceId);
+      rec.priorBar.setAttribute('data-prior-handoff', info.handoff.state);
+      els.tag.textContent = info.tag;
+      els.time.textContent = info.when || '';
+      els.handoff.textContent = info.handoff.label;
+      els.handoff.classList.remove('ans-prior-handoff-ok', 'ans-prior-handoff-wait', 'ans-prior-handoff-unknown');
+      if (info.handoff.tone === 'ok') els.handoff.classList.add('ans-prior-handoff-ok');
+      else if (info.handoff.tone === 'wait') els.handoff.classList.add('ans-prior-handoff-wait');
+      else els.handoff.classList.add('ans-prior-handoff-unknown');
+      els.sum.textContent = info.summary;
+      els.sum.title = info.full;
+      els.full.textContent = info.full;
+      var keepOpen = !!(rec.priorExpanded && rec.priorExpandedSig === sig);
+      els.full.hidden = !keepOpen;
+      els.toggle.textContent = keepOpen ? '收起' : '看完整';
+      els.toggle.setAttribute('aria-expanded', keepOpen ? 'true' : 'false');
+    }
+    rec.priorBar.hidden = false;
+  }
   function ansPaintButtons(rec) {
     if (!rec) return;
     if (rec.sendBtn) rec.sendBtn.textContent = '保存并发送';
@@ -5662,6 +5911,7 @@
       var hasUnsentDraft = !!(srvDraftHasBody || (rec.draftTsRaw && ansHasContent(rec)) || rec.queued || (rec.localEdit && ansHasContent(rec) && !ansIsExactSent(rec)));
       rec.discardBtn.hidden = !hasUnsentDraft;
     }
+    if (typeof ansPaintPriorReply === 'function') ansPaintPriorReply(rec);
     if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec);
     if (typeof ansPaintUnsentHint === 'function') ansPaintUnsentHint();
   }

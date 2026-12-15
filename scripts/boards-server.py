@@ -2328,6 +2328,205 @@ def _load_board_settled_info(page_name, ans_dir):
     return info
 
 
+_PRIOR_JSONL_CACHE = {}
+
+
+def _read_jsonl_by_page_cached(path):
+    """只读缓存 jsonl 按规范化单板名分组，文件 mtime/size 变动即刷新。"""
+    import json, urllib.parse
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        _PRIOR_JSONL_CACHE.pop(path, None)
+        return {}
+    cached = _PRIOR_JSONL_CACHE.get(path)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    by_page = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                epg = os.path.basename(urllib.parse.unquote(str(entry.get("page") or ""))).strip()
+                if epg:
+                    by_page.setdefault(epg, []).append(entry)
+    except OSError:
+        _PRIOR_JSONL_CACHE.pop(path, None)
+        return {}
+    _PRIOR_JSONL_CACHE[path] = (sig, by_page)
+    return by_page
+
+
+def _load_board_prior_replies(page_name, ans_dir):
+    """只读加载本板已消费/已结案的正式用户回复与同板换卡关系，严格单板作用域、无证据不猜接手。"""
+    import urllib.parse
+    pg = os.path.basename(urllib.parse.unquote(str(page_name or ""))).strip()
+    if not pg or not ans_dir:
+        return {}, {}
+    # 每次轮询只返回当前板有明确引用的答复，不把整本历史发给浏览器。
+    import html, re
+    if pg in (".", "..") or not pg.endswith(".html"):
+        return {}, {}
+    try:
+        with open(os.path.join(ROOT, pg), encoding="utf-8") as fh:
+            markup = fh.read()
+    except (OSError, UnicodeError):
+        return {}, {}
+    active = set(re.findall(r'<article\b[^>]*?\bdata-ack="([^"]+)"', markup))
+    wanted = set(re.findall(r'\bdata-replaces="([^"]+)"', markup))
+    for source in re.findall(r'\bdata-work-source="([^"]+)"', markup):
+        board, sep, cid = html.unescape(source).rpartition("#")
+        if sep and urllib.parse.unquote(board) in ("", pg):
+            wanted.add(cid)
+    if not active and not wanted:
+        return {}, {}
+    sdir = os.path.dirname(os.path.abspath(ans_dir))
+    consumed_entries = _read_jsonl_by_page_cached(os.path.join(sdir, "answers-consumed.jsonl")).get(pg, ())
+    settled_entries = _read_jsonl_by_page_cached(os.path.join(sdir, "answer-settlements.jsonl")).get(pg, ())
+
+    def _clean_official(cid, rec):
+        if not isinstance(rec, dict) or rec.get("source") == "test":
+            return None
+        if not _ans_is_submitted(rec, None):
+            return None
+        choice = str(rec.get("choice") or "").strip()
+        if str(cid).startswith("row.") and choice == "没选":
+            choice = ""
+        note = str(rec.get("note") or "").strip()
+        raw_exc = rec.get("except")
+        exc = [str(x).strip() for x in raw_exc if str(x).strip()] if isinstance(raw_exc, list) else []
+        if not (choice or note or exc):
+            return None
+        ts_str = str(rec.get("ts") or "").strip()
+        sub_str = str(rec.get("sub") or "").strip()
+        copied_str = str(rec.get("copied") or "").strip()
+        reply_raw = rec.get("reply_at") or rec.get("replied") or ""
+        if not reply_raw and isinstance(rec.get("reply"), str) and rec.get("reply").strip():
+            reply_raw = "1"
+        reply_str = str(reply_raw or "").strip()
+        order_sec = _ans_ts_sec(sub_str) or _ans_ts_sec(ts_str) or _ans_ts_sec(copied_str) or 0.0
+        return {
+            "choice": choice,
+            "note": note,
+            "except": exc,
+            "ts": ts_str,
+            "sub": sub_str,
+            "copied": copied_str,
+            "reply_str": reply_str,
+            "order_sec": order_sec,
+            "sig": (choice, note, tuple(exc)),
+        }
+
+    replacements = {}
+    for entry in consumed_entries:
+        rep = entry.get("replaced_by")
+        cid = str(entry.get("id") or "").strip()
+        if isinstance(rep, str) and rep in active and cid and cid != rep:
+            replacements[rep] = cid if replacements.get(rep, cid) == cid else None
+    replacements = {k: v for k, v in replacements.items() if v}
+    wanted.update(replacements.values())
+    if not wanted:
+        return {}, {}
+    settled_entries = [e for e in settled_entries if str(e.get("id")) in wanted]
+    consumed_entries = [e for e in consumed_entries if str(e.get("id")) in wanted]
+    # 先索引同板结案证据（仅当与该回复同版本或同内容时才认已收口，避免拿旧结案冒充新回复已接手）
+    settled_by_id = {}
+    for e in settled_entries:
+        cid = str(e.get("id") or "").strip()
+        if not cid:
+            continue
+        rec = e.get("rec") if isinstance(e.get("rec"), dict) else None
+        closed_at = str(e.get("closed_at") or "").strip()
+        ev = e.get("evidence")
+        has_ev = bool(closed_at or (isinstance(ev, dict) and any(ev.values())))
+        if not has_ev:
+            continue
+        settled_by_id.setdefault(cid, []).append((rec, closed_at))
+
+    def _find_settlement_at(cid, clean):
+        for srec, closed_at in reversed(settled_by_id.get(cid, ())):
+            if not isinstance(srec, dict):
+                continue
+            sc = _clean_official(cid, srec)
+            if not sc:
+                continue
+            if sc["sub"] == clean["sub"] and sc["sig"] == clean["sig"]:
+                return closed_at
+        return None
+
+    prior = {}
+    def _consider(cid, rec, source, settled_at=None):
+        clean = _clean_official(cid, rec)
+        if not clean:
+            return
+        sat = settled_at if settled_at is not None else _find_settlement_at(cid, clean)
+        if clean["reply_str"]:
+            handoff = "replied"
+            handoff_at = clean["reply_str"] if clean["reply_str"] != "1" else ""
+        elif sat is not None:
+            handoff = "settled"
+            handoff_at = sat
+        elif clean["copied"]:
+            handoff = "copied"
+            handoff_at = clean["copied"]
+        else:
+            handoff = "unknown"
+            handoff_at = ""
+        rank = {"replied": 3, "settled": 2, "copied": 1, "unknown": 0}[handoff]
+        cand = {
+            "choice": clean["choice"],
+            "note": clean["note"],
+            "except": clean["except"],
+            "ts": clean["ts"],
+            "sub": clean["sub"],
+            "copied": clean["copied"],
+            "handoff": handoff,
+            "handoff_at": handoff_at,
+            "source": source,
+            "_order": clean["order_sec"],
+            "_rank": rank,
+        }
+        cur = prior.get(cid)
+        if cur is None or (cand["_order"], cand["_rank"]) >= (cur["_order"], cur["_rank"]):
+            prior[cid] = cand
+
+    for e in consumed_entries:
+        cid = str(e.get("id") or "").strip()
+        if not cid:
+            continue
+        rec = e.get("rec")
+        if isinstance(rec, dict):
+            _consider(cid, rec, "consumed")
+
+    for e in settled_entries:
+        cid = str(e.get("id") or "").strip()
+        if not cid:
+            continue
+        rec = e.get("rec") if isinstance(e.get("rec"), dict) else None
+        closed_at = str(e.get("closed_at") or "").strip()
+        ev = e.get("evidence")
+        has_ev = bool(closed_at or (isinstance(ev, dict) and any(ev.values())))
+        if rec is not None and has_ev:
+            _consider(cid, rec, "settlement", settled_at=closed_at)
+
+    out_prior = {}
+    for cid, item in prior.items():
+        clean_item = {k: v for k, v in item.items() if not k.startswith("_")}
+        if not clean_item["except"]:
+            clean_item.pop("except", None)
+        out_prior[cid] = clean_item
+    return out_prior, replacements
+
+
 def _merge_legacy_board_drafts(page_name, cur, drafts, pm, *, ans_dir=None, web_root=None):
     """状态板页(pm is None)将旧版 answers 中仍有效的未发在板答复/keep 回灌为未发草稿视图。
 
@@ -2868,6 +3067,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             out["mtime"] = int(pm * 1000)
         if prev:
             out["prev"] = prev
+        if pm is None:
+            prior_replies, card_replacements = _load_board_prior_replies(raw_page, self.ANS_DIR)
+            if prior_replies:
+                out["prior_replies"] = prior_replies
+            if card_replacements:
+                out["card_replacements"] = card_replacements
         return self._send_bytes(200, json.dumps(out, ensure_ascii=False).encode("utf-8"))
 
     def _pane_handoff_get(self):

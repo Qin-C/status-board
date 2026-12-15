@@ -1535,3 +1535,18 @@ html.hbar-lift-fab .ans-subfab{bottom:var(--hbar-lift-fab,58px)}
 .chase-grp-sub{font-size:13px;line-height:1.5;color:var(--ink-2)}
 .chase-grp-l{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
 .chase-grp-l>.chase-grp-m{min-width:0;max-width:100%;margin:0;box-shadow:none}
+
+/* 同卡与原卡正式回复 */
+.ans-prior-reply{container-type:inline-size;min-width:0;margin-top:6px;padding:5px 8px;border:1px solid rgba(15,23,42,.12);border-radius:6px;background:rgba(248,250,252,.92);font-size:12px;line-height:1.45;color:#334155}
+.ans-prior-row{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:nowrap}
+.ans-prior-tag{flex:0 0 auto;font-weight:600;color:#0f172a;white-space:nowrap}
+.ans-prior-time{flex:0 0 auto;color:#64748b;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ans-prior-handoff{flex:0 0 auto;padding:1px 6px;border-radius:999px;font-size:11px;line-height:1.35;white-space:nowrap;border:1px solid rgba(100,116,139,.25);background:#f1f5f9;color:#475569}
+.ans-prior-handoff-ok{background:#ecfdf5;border-color:#a7f3d0;color:#047857}
+.ans-prior-handoff-wait{background:#fffbeb;border-color:#fde68a;color:#b45309}
+.ans-prior-handoff-unknown{background:#f8fafc;border-color:#cbd5e1;color:#64748b}
+.ans-prior-sum{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#1e293b}
+.ans-prior-toggle{flex:0 0 auto;border:0;background:transparent;color:#2563eb;font-size:12px;line-height:1.2;padding:0 2px;cursor:pointer;white-space:nowrap}
+@container (max-width:550px){.ans-prior-row{flex-wrap:wrap}.ans-prior-sum{flex-basis:65%}}
+.ans-prior-toggle:hover{text-decoration:underline}
+.ans-prior-full{margin-top:5px;padding-top:5px;border-top:1px dashed rgba(15,23,42,.14);white-space:pre-wrap;word-break:break-word;color:#0f172a}
