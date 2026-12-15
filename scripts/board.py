@@ -12916,6 +12916,13 @@ def _find_codex_bin():
 
 _ONTIME_QUEUE_HEAD_RE = re.compile(r"^【要你做#[0-9a-f]{4}】[^\n]*【答应的钟点快到了】")
 _ONTIME_ITEM_LINE_RE = re.compile(r"^(\d+)\.\s+(\S+)\s+行\s+([^\s「」]+)")
+# queue37-ce76-reconcile
+_ONTIME_BLOCK_CLOCK_RE = re.compile(r"答应\s+(\d{2}:\d{2})(?:\(上次改到\s+(\d{2}:\d{2})\))?")
+_ONTIME_BLOCK_PATH_RE = re.compile(r"\brow\s+(?:'([^']+)'|\"([^\"]+)\"|(\S+))\s+--ack\b")
+_CODEX_QUEUE_IMMUTABLE_STATES = frozenset({
+    "delivered", "sent", "completed", "done", "running",
+    "in_progress", "dispatched", "executing", "active", "history",
+})
 
 
 def _find_node_bin():
@@ -13008,12 +13015,98 @@ def _parse_ontime_blocks(text):
     return header, blocks, footer
 
 
+def _codex_queue_item_mutable(item):
+    """判断 Codex 队列项是否允许选择性修改/撤回；已送达、执行中、历史项或无 id 一律保留不碰。"""
+    if not isinstance(item, dict):
+        return False, "invalid_item"
+    if not item.get("id"):
+        return False, "missing_id"
+    if item.get("delivered") or item.get("deliveredAt") or item.get("history") or item.get("isHistory"):
+        return False, "delivered_or_history"
+    state = str(item.get("status") or item.get("state") or "").strip().lower()
+    if state in _CODEX_QUEUE_IMMUTABLE_STATES:
+        return False, "immutable_state:%s" % state
+    parts = item.get("input")
+    if parts is not None and (not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict) or parts[0].get("type", "text") != "text"):
+        return False, "mixed_input"
+    text = _codex_queue_item_text(item)
+    if not _is_board_ontime_queue_item(text):
+        return False, "not_reminder"
+    head, blocks, foot = _parse_ontime_blocks(text)
+    if not foot or not blocks or any(not key or len(lines) != 2 or not lines[1].strip().startswith("赶不上:python3 ~/.claude/scripts/board.py row ") for key, lines in blocks):
+        return False, "mixed_message"
+    return True, ""
+
+
+def _parse_ontime_block_promise(lines):
+    """从单条临期提醒块首行提取 (原承诺钟点, 当前目标钟点)；解析不出返回 (None, None)。"""
+    if not lines:
+        return None, None
+    m = _ONTIME_BLOCK_CLOCK_RE.search(lines[0] or "")
+    if not m:
+        return None, None
+    promise = m.group(1)
+    due = m.group(2) or promise
+    return promise, due
+
+
+def _parse_ontime_block_board_path(lines):
+    """从提醒块命令行里提取完整板路径（若有），用于同名板消歧。"""
+    for ln in (lines or ())[1:]:
+        m = _ONTIME_BLOCK_PATH_RE.search(ln or "")
+        if m:
+            return m.group(1) or m.group(2) or m.group(3)
+    return None
+
+
+def _render_ontime_blocks(header, blocks, footer):
+    """按保留块重排编号与计数，不改动 header/footer 语义。"""
+    count = sum(1 for k, _ in blocks if k is not None) or len(blocks)
+    new_h = re.sub(r"下面 \d+ 件", "下面 %d 件" % count, header or "", count=1)
+    out = [new_h] if new_h else []
+    idx = 0
+    for k, ls in blocks:
+        if k is not None:
+            idx += 1
+            first = re.sub(r"^\d+\.", "%d." % idx, ls[0], count=1)
+            out.append(first)
+            out.extend(ls[1:])
+        else:
+            out.extend(ls)
+    if footer:
+        out.append(footer)
+    return "\n".join(out)
+
+
+def _dedup_ontime_blocks(blocks):
+    """同板同行同承诺去重：保留同 (板, 行, 原承诺, 当前目标钟点) 的最新一条，不动其它行或无法识别块。"""
+    last_pos = {}
+    sigs = []
+    for i, (k, ls) in enumerate(blocks):
+        if k is None:
+            sigs.append(None)
+            continue
+        q_promise, q_due = _parse_ontime_block_promise(ls)
+        sig = (k[0], k[1], q_promise, q_due) if q_due else None
+        sigs.append(sig)
+        if sig is not None:
+            last_pos[sig] = i
+    out = []
+    for i, blk in enumerate(blocks):
+        sig = sigs[i]
+        if sig is not None and last_pos.get(sig) != i:
+            continue
+        out.append(blk)
+    return out
+
+
 def _merge_ontime_reminder_text(existing_text, new_text, merge_keys=None):
     """合并同一事项的临期重提醒，保留同条中其它未处理事项并按新提醒更新文案。"""
     _eh, old_blocks, _ef = _parse_ontime_blocks(existing_text)
     new_h, new_blocks, new_f = _parse_ontime_blocks(new_text)
     if not new_blocks:
         return new_text
+    new_blocks = _dedup_ontime_blocks(new_blocks)
     new_by_key = {k: ls for k, ls in new_blocks if k is not None}
     explicit_keys = {(str(b), str(a)) for b, a in (merge_keys or ())}
     merged, seen = [], set()
@@ -13031,19 +13124,12 @@ def _merge_ontime_reminder_text(existing_text, new_text, merge_keys=None):
             merged.append((k, ls))
             if k is not None:
                 seen.add(k)
-    header = re.sub(r"下面 \d+ 件", "下面 %d 件" % len(merged), new_h, count=1)
-    out = [header]
-    for idx, (_k, ls) in enumerate(merged, 1):
-        first = re.sub(r"^\d+\.", "%d." % idx, ls[0], count=1)
-        out.append(first)
-        out.extend(ls[1:])
-    if new_f:
-        out.append(new_f)
-    return "\n".join(out)
+    merged = _dedup_ontime_blocks(merged)
+    return _render_ontime_blocks(new_h, merged, new_f)
 
 
 def _codex_steer_merge_existing(socket_path, remote, sid, text, run_timeout, env, merge_keys, already_enqueued=False):
-    """仅对板级临期提醒做同事项合并与置顶，绝不改动人工输入或信箱投递项。"""
+    """仅对板级可修改临期提醒做同事项合并与置顶，绝不改动人工输入、信箱投递或已送达历史。"""
     target_keys = {(str(b), str(a)) for b, a in (merge_keys or ())}
     _, parsed_new, _ = _parse_ontime_blocks(text)
     target_keys.update(k for k, _ in parsed_new if k is not None)
@@ -13057,9 +13143,12 @@ def _codex_steer_merge_existing(socket_path, remote, sid, text, run_timeout, env
     items = listed.get("items") or []
     matches = []
     for it in items:
+        mutable, _reason = _codex_queue_item_mutable(it)
+        if not mutable:
+            continue
         it_id = it.get("id")
         it_text = _codex_queue_item_text(it)
-        if not it_id or not _is_board_ontime_queue_item(it_text):
+        if not _is_board_ontime_queue_item(it_text):
             continue
         _, blk, _ = _parse_ontime_blocks(it_text)
         it_keys = {k for k, _ in blk if k is not None}
@@ -13097,6 +13186,176 @@ def _codex_steer_merge_existing(socket_path, remote, sid, text, run_timeout, env
     return True
 
 
+def _codex_steer_reconcile_stale_ontime(socket_path, remote, sid, row_states, run_timeout, env, *, by_path=None):
+    """核对 Codex 待投队列中的板级临期提醒：选择性撤回已改期/失效旧钟点并做同板同行同承诺去重。
+    边界护栏：
+    - 仅逐项调用 queue-update / queue-delete，绝不整队替换或清空队列；
+    - 绝不触碰用户消息、非临期通知、别板/别行、已送达或执行中历史项；
+    - 凡缺 id、格式不可解析、同名板歧义或 RPC 不支持/失败导致无法安全选择性撤回的项，原样保留并记录明确边界原因。"""
+    result = {"ok": True, "updated": 0, "deleted": 0, "stale_removed": 0, "deduped": 0, "preserved": []}
+    listed = _codex_steer_rpc(
+        {"socketPath": socket_path, "remote": remote, "threadId": sid,
+         "op": "queue-list", "timeoutMs": int(run_timeout * 1000)},
+        timeout=run_timeout, env=env,
+    )
+    if not listed.get("ok"):
+        result["ok"] = False
+        result["preserved"].append({"id": None, "reason": "queue_list_failed"})
+        return result
+    items = listed.get("items") or []
+    seen_promises = set()
+    by_path = by_path or {}
+    for it in items:
+        it_text = _codex_queue_item_text(it)
+        if not _is_board_ontime_queue_item(it_text):
+            continue
+        mutable, mut_reason = _codex_queue_item_mutable(it)
+        if not mutable:
+            result["preserved"].append({"id": it.get("id") if isinstance(it, dict) else None, "reason": mut_reason})
+            continue
+        it_id = it.get("id")
+        header, blocks, footer = _parse_ontime_blocks(it_text)
+        if not blocks:
+            result["preserved"].append({"id": it_id, "reason": "unparseable_item"})
+            continue
+        kept_blocks = []
+        changed = False
+        item_stale = 0
+        item_dedup = 0
+        for k, ls in blocks:
+            if k is None:
+                kept_blocks.append((k, ls))
+                result["preserved"].append({"id": it_id, "reason": "unparseable_block"})
+                continue
+            q_promise, q_due = _parse_ontime_block_promise(ls)
+            if not q_due:
+                kept_blocks.append((k, ls))
+                result["preserved"].append({"id": it_id, "key": k, "reason": "unparseable_clock"})
+                continue
+            bp_hint = _parse_ontime_block_board_path(ls)
+            st = by_path.get((bp_hint, k[1])) if bp_hint else None
+            if st is None:
+                st = row_states.get(k)
+            if st is None:
+                # 别板/未扫描到的行：无法核对，原样保留
+                kept_blocks.append((k, ls))
+                continue
+            if st.get("ambiguous"):
+                kept_blocks.append((k, ls))
+                result["preserved"].append({"id": it_id, "key": k, "reason": "ambiguous_board_basename"})
+                continue
+            is_stale = (
+                (not st.get("open"))
+                or bool(st.get("handed_off"))
+                or bool(st.get("paused"))
+                or (not st.get("due"))
+                or (q_due != st.get("due"))
+                or (st.get("ontime") == "ok" and st.get("ontime_for") == q_due)
+            )
+            if is_stale:
+                changed = True
+                item_stale += 1
+                continue
+            dedup_sig = (st.get("board_path") or k[0], k[1], q_promise, q_due)
+            if dedup_sig in seen_promises:
+                changed = True
+                item_dedup += 1
+                continue
+            seen_promises.add(dedup_sig)
+            kept_blocks.append((k, ls))
+        if not changed:
+            continue
+        if kept_blocks:
+            new_text = _render_ontime_blocks(header, kept_blocks, footer)
+            upd = _codex_steer_rpc(
+                {"socketPath": socket_path, "remote": remote, "threadId": sid,
+                 "op": "queue-update", "queuedSubmissionId": it_id,
+                 "text": new_text, "moveToFront": False, "timeoutMs": int(run_timeout * 1000)},
+                timeout=run_timeout, env=env,
+            )
+            if upd.get("ok"):
+                result["updated"] += 1
+                result["stale_removed"] += item_stale
+                result["deduped"] += item_dedup
+            else:
+                result["preserved"].append({"id": it_id, "reason": "queue_update_failed"})
+        else:
+            dlt = _codex_steer_rpc(
+                {"socketPath": socket_path, "remote": remote, "threadId": sid,
+                 "op": "queue-delete", "queuedSubmissionId": it_id,
+                 "timeoutMs": int(run_timeout * 1000)},
+                timeout=run_timeout, env=env,
+            )
+            if dlt.get("ok"):
+                result["deleted"] += 1
+                result["stale_removed"] += item_stale
+                result["deduped"] += item_dedup
+            else:
+                result["preserved"].append({"id": it_id, "reason": "queue_delete_failed"})
+    return result
+
+
+def _codex_steer_prune_delivered(socket_path, remote, sid, text, run_timeout, env, merge_keys=None):
+    """steer 直达成功后，选择性清理待投队列里同板同行同承诺的残留副本，避免二次投递。
+    失败或无法安全选择性撤回时静默保留，不影响本次已送达结果。"""
+    _, delivered_blocks, _ = _parse_ontime_blocks(text)
+    delivered_sigs = set()
+    for k, ls in delivered_blocks:
+        if k is None:
+            continue
+        q_promise, q_due = _parse_ontime_block_promise(ls)
+        if q_due:
+            delivered_sigs.add((k[0], k[1], q_promise, q_due))
+    if not delivered_sigs:
+        return
+    listed = _codex_steer_rpc(
+        {"socketPath": socket_path, "remote": remote, "threadId": sid,
+         "op": "queue-list", "timeoutMs": int(run_timeout * 1000)},
+        timeout=run_timeout, env=env,
+    )
+    if not listed.get("ok"):
+        return
+    for it in (listed.get("items") or []):
+        it_text = _codex_queue_item_text(it)
+        if not _is_board_ontime_queue_item(it_text):
+            continue
+        mutable, _reason = _codex_queue_item_mutable(it)
+        if not mutable:
+            continue
+        it_id = it.get("id")
+        header, blocks, footer = _parse_ontime_blocks(it_text)
+        if not blocks:
+            continue
+        kept_blocks = []
+        changed = False
+        for k, ls in blocks:
+            if k is None:
+                kept_blocks.append((k, ls))
+                continue
+            q_promise, q_due = _parse_ontime_block_promise(ls)
+            if q_due and (k[0], k[1], q_promise, q_due) in delivered_sigs:
+                changed = True
+                continue
+            kept_blocks.append((k, ls))
+        if not changed:
+            continue
+        if kept_blocks:
+            new_text = _render_ontime_blocks(header, kept_blocks, footer)
+            _codex_steer_rpc(
+                {"socketPath": socket_path, "remote": remote, "threadId": sid,
+                 "op": "queue-update", "queuedSubmissionId": it_id,
+                 "text": new_text, "moveToFront": False, "timeoutMs": int(run_timeout * 1000)},
+                timeout=run_timeout, env=env,
+            )
+        else:
+            _codex_steer_rpc(
+                {"socketPath": socket_path, "remote": remote, "threadId": sid,
+                 "op": "queue-delete", "queuedSubmissionId": it_id,
+                 "timeoutMs": int(run_timeout * 1000)},
+                timeout=run_timeout, env=env,
+            )
+
+
 def _wake_send_codex(spec, text, timeout=3.0, *, steer=False, merge_keys=None):
     """叫醒 Codex 线程：普通提醒沿用 --resume --remote 退回只排队；临期提醒(steer=True)走 inbox.js 公共一档(_codex-steer)。"""
     parts = spec.split("|", 3)
@@ -13123,6 +13382,7 @@ def _wake_send_codex(spec, text, timeout=3.0, *, steer=False, merge_keys=None):
                 timeout=run_timeout, env=env,
             )
             if res.get("ok") and res.get("state") == "steered":
+                _codex_steer_prune_delivered(socket_path, remote, sid, text, run_timeout, env, merge_keys=merge_keys)
                 return ""
             if res.get("state") == "idle" and remote:
                 try:
@@ -18291,7 +18551,7 @@ def _row_apply(src, ack, say=None, status=None, eta=None, you=None, act=None, wa
         _new_left = _remaining_text(say)
         _n1 = 0 if _new_left and _new_left != _old_left else (_n0 + 1 if _eta_pushed(attr("data-eta"), new_eta) else _n0)
         tag2 = _attr_set(tag2, "data-eta-n", str(_n1)) if _n1 else re.sub(r'\s+data-eta-n="[^"]*"', "", tag2)
-        origin = (attr("data-eta-original") or (attr("data-eta") if not _n0 else None)) if _n1 else None
+        origin = (attr("data-eta-original") or (attr("data-eta") if not _n0 else None)) if _n1 else (attr("data-eta-original") if attr("data-eta-at-day") else None)
         tag2 = _attr_set(tag2, "data-eta-original", origin)
         tag2 = _attr_set(tag2, "data-eta", new_eta)
         tag2 = _attr_set(tag2, "data-you", new_you)
@@ -27359,7 +27619,7 @@ def _tried_row_apply(out, a, notes, old_fact=None):
     elif untried:
         tag = _attr_set(_attr_set(tag, "data-untried", _clause(untried, 80)), "data-tried", None)
         notes.append("行和卡顶挂「没在真入口试过」牌子(之后补 --tried 自动摘)")
-    promise_attrs = ("data-eta-at", "data-eta-at-set", "data-eta-at-new", "data-eta-at-new-due", "data-ontime", "data-ontime-for", "data-ontime-why", "data-ontime-at")
+    promise_attrs = ("data-eta-at", "data-eta-at-day", "data-eta-at-set", "data-eta-at-new", "data-eta-at-new-due", "data-ontime", "data-ontime-for", "data-ontime-why", "data-ontime-at")
     if at:
         if push_day := _promise_push_day(attr, old_fact, at, a.eta, getattr(a, "push_why", None), now):
             tag = _attr_set(tag, "data-eta-push-day", push_day)
@@ -27379,12 +27639,23 @@ def _tried_row_apply(out, a, notes, old_fact=None):
         due = attr("data-eta-at-new") or promise
         if kind == "miss":
             new_due = _next_promise_clock(now, new)
-            if push_day := _promise_push_day(attr, old_fact, new, new_due.strftime("%m-%d"),
+            new_day = new_due.strftime("%m-%d")
+            if push_day := _promise_push_day(attr, old_fact, new, new_day,
                                              getattr(a, "push_why", None), now):
                 tag = _attr_set(tag, "data-eta-push-day", push_day)
+            old_eta = attr("data-eta")
+            if old_eta and new_day != old_eta:
+                if not attr("data-eta-at-day"):
+                    tag = _attr_set(tag, "data-eta-at-day", old_eta)
+                if not attr("data-eta-original"):
+                    tag = _attr_set(tag, "data-eta-original", old_eta)
+                tag = _attr_set(tag, "data-eta", new_day)
             tag = _attr_set(tag, "data-eta-at-new", new)
             tag = _attr_set(tag, "data-eta-at-new-due", new_due.isoformat(timespec="minutes"))
-            notes.append("赶不上答应的 %s:原钟点留着,新钟点 %s" % (promise, new))
+            if old_eta and new_day != old_eta:
+                notes.append("赶不上答应的 %s %s:旧日钟点留历史,改到 %s %s" % (attr("data-eta-at-day") or old_eta, promise, new_day, new))
+            else:
+                notes.append("赶不上答应的 %s:原钟点留着,新钟点 %s" % (promise, new))
         else:
             notes.append("记下赶得上 %s;到点还没交验收他首屏标红" % due)
         tag = _attr_set(_attr_set(_attr_set(tag, "data-ontime", kind), "data-ontime-for", due), "data-ontime-at", stamp)
@@ -27435,6 +27706,20 @@ def _ontime_text(line, items, code):
     return "\n".join(out)
 
 
+def _ontime_promise_key(bp, ack, f, attrs, hit):
+    """同板同行同承诺去重键：包含预计日、原承诺钟点、当前目标钟点与改期/设定戳，新承诺自然生成新键。"""
+    promise, due, _left = hit
+    eta_raw = str((f or {}).get("eta_raw") or "")
+    ver = str((attrs or {}).get("data-eta-at-new-due") or (attrs or {}).get("data-eta-at-set") or "")
+    return "%s|%s|%s|%s|%s|%s" % (bp, ack, eta_raw, promise, due, ver)
+
+
+def _ontime_already_woken(woken, bp, ack, f, attrs, hit):
+    """成功送达仍按板、行、当天限一次；入队失败不算送达，跨日按新日期重算。"""
+    key = "%s|%s" % (bp, ack)
+    return key in woken or any(k.startswith(key + "|") for k in woken)
+
+
 def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=None):
     """答应的钟点前 ONTIME_WARN_MIN 分钟叫醒(见上面 1208 那段)。送达复用到点该追那条路。返回叫了 / 投了几条线。"""
     now = time.time() if now is None else now
@@ -27448,8 +27733,10 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
     woken = _launch_json_load(state_path) if not dry else {}
     today = now_dt.date().isoformat()
     woken = {k: v for k, v in woken.items() if isinstance(v, str) and v.startswith(today)}
-    legacy_woken = {key.rsplit("|", 1)[0] for key in woken if re.search(r"\|\d{2}:\d{2}$", key)}
     groups, ctx = {}, None
+    row_states, row_states_by_path = {}, {}
+    scanned_boards = []
+    pending_checks = {}
     for bp in sorted(set(all_boards() if boards is None else boards)):
         if _wake_time_left(deadline) <= 0:
             return 0                                   # 没扫完不记时间,下一轮从头
@@ -27457,54 +27744,134 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
             src = _read_board_path(bp)
         except (OSError, UnicodeError):
             continue
-        if ("data-eta-at=" not in src or _derived_copy(os.path.basename(bp)) or _ASK_BOARD_STATE.search(src)
+        if (_derived_copy(os.path.basename(bp)) or _ASK_BOARD_STATE.search(src)
                 or re.search(r"<title>[^<]*[（(]已退场[）)]</title>", src)):
-            continue                                   # 同到点该追:派生副本 / 问答板 / 退场的板不叫
+            continue
+        tracked = {key.split("|")[2] for key in woken if key.startswith("recheck|%s|" % bp)}
+        if "data-eta-at=" not in src and not tracked:
+            continue
         facts = (_yours_zone_rows(src, today=now_dt.date()) or {}).get("facts", [])
-        if _board_paused(facts, now_dt, src=src):
-            continue                                   # 暂停的线叫不醒(同到点该追)
+        paused = _board_paused(facts, now_dt, src=src)
+        bname = os.path.basename(bp)
         due = []
+        has_eta_at = "data-eta-at=" in src
         for f in facts:
-            if not f.get("ack"):
+            ack = f.get("ack")
+            if not ack or (not f.get("open") and ack not in tracked):
                 continue
             try:
-                ra, rb, _ = _row_span(src, f["ack"])
+                ra, rb, _ = _row_span(src, ack)
             except ValueError:
                 continue
             tag = src[ra:rb]
             attrs = {n: _html_unescape_attr(m.group(1)) for n in ("data-eta-at", "data-eta-at-new", "data-eta-at-new-due", "data-eta-at-set", "data-ontime", "data-ontime-for", "data-ontime-at")
                      if (m := _row_attr_pattern(n).search(tag))}
+            st_rec = {
+                "board_path": bp,
+                "open": bool(f.get("open")),
+                "handed_off": f.get("you") in ROW_YOU_MINE,
+                "paused": bool(paused),
+                "promise": attrs.get("data-eta-at"),
+                "due": attrs.get("data-eta-at-new") or attrs.get("data-eta-at"),
+                "ontime": attrs.get("data-ontime"),
+                "ontime_for": attrs.get("data-ontime-for"),
+            }
+            change = max(attrs.get("data-ontime-at") or "", attrs.get("data-eta-at-set") or "")
+            if (change.startswith(today) or ack in tracked) and not paused and not dry:
+                check_key = "recheck|%s|%s|%s|%s" % (bp, ack, change, st_rec["due"])
+                if check_key not in woken:
+                    pending_checks.setdefault(bp, []).append(check_key)
+            row_states_by_path[(bp, ack)] = st_rec
+            rk = (bname, ack)
+            if rk in row_states and row_states[rk].get("board_path") != bp:
+                row_states[rk] = {"ambiguous": True}
+            else:
+                row_states[rk] = st_rec
+            if paused or not has_eta_at:
+                continue
             hit = _ontime_due(attrs, f, now_dt)
             if hit:
-                key = "%s|%s" % (bp, f["ack"])
-                event = ("ontime", bp, f["ack"], f.get("eta_raw"), hit[0], hit[1],
+                key = _ontime_promise_key(bp, ack, f, attrs, hit)
+                event = ("ontime", bp, ack, f.get("eta_raw"), hit[0], hit[1],
                          attrs.get("data-eta-at-new-due"), attrs.get("data-eta-at-set"))
-                due.append((f, hit, key, event))
-        if not due:
-            continue
-        if ctx is None:
-            sdir, live, st, writes = _wake_ctx(sess_dir)
-            titles = _wake_live_titles(sdir, live)
-            sessions = _registry_sessions(include_archived=True)
-            ctx = _wake_owner_live(live, titles, sessions), st, writes, titles, sessions
+                due.append((f, attrs, hit, key, event))
+        scanned_boards.append((bp, src, due))
+
+    # 延迟初始化会话上下文：有到期项或非 dry 扫描到板时，核对 Codex 待投队列中的旧钟点提醒
+    has_any_due = any(due for _bp, _src, due in scanned_boards)
+    if has_any_due or pending_checks:
+        sdir, live, st, writes = _wake_ctx(sess_dir)
+        titles = _wake_live_titles(sdir, live)
+        sessions = _registry_sessions(include_archived=True)
+        ctx = _wake_owner_live(live, titles, sessions), st, writes, titles, sessions
+
+    reconcile_sids = {}
+    if ctx is not None:
         live, st, writes, titles, sessions = ctx
-        if _child_parent_of(bp):
-            sid, mode = _wake_pick_child(os.path.basename(bp), _child_parent_of(bp), st, writes, live, titles)
-            line = None if mode == "parent" else (_accept_owner(bp, src) or None)
-        else:
-            sid, line = _wake_chase_owner(bp, src, st, writes, live, titles, sessions)
-        if not line and sid:
-            line = _TITLE_VER_RE.sub('', titles.get(sid, '')).strip() or None
-        g = groups.setdefault(line or sid or bp, dict(line=line, sid=sid, items=[]))
-        g["items"] += [(bp, f, hit, key, event) for f, hit, key, event in due]
+        has_codex_live = any(
+            isinstance(v[0], str) and v[0].startswith("codex-queue|")
+            for v in live.values()
+        )
+        for bp, src, due in scanned_boards:
+            if not due and (bp not in pending_checks or not has_codex_live):
+                continue
+            if _child_parent_of(bp):
+                sid, mode = _wake_pick_child(os.path.basename(bp), _child_parent_of(bp), st, writes, live, titles)
+                line = None if mode == "parent" else (_accept_owner(bp, src) or None)
+            else:
+                sid, line = _wake_chase_owner(bp, src, st, writes, live, titles, sessions)
+            if not line and sid:
+                line = _TITLE_VER_RE.sub('', titles.get(sid, '')).strip() or None
+            if (not dry) and sid and sid in live:
+                spec = live[sid][0]
+                if isinstance(spec, str) and spec.startswith("codex-queue|"):
+                    if bp in pending_checks:
+                        reconcile_sids.setdefault(sid, []).extend(pending_checks[bp])
+            if due:
+                g = groups.setdefault(line or sid or bp, dict(line=line, sid=sid, items=[]))
+                g["items"] += [(bp, f, attrs, hit, key, event) for f, attrs, hit, key, event in due]
+
+    if (not dry) and reconcile_sids and ctx is not None:
+        live = ctx[0]
+        for sid in sorted(reconcile_sids):
+            if _wake_time_left(deadline) <= 0:
+                break
+            spec = live[sid][0]
+            parts = spec.split("|", 3)
+            c_sid = parts[1] if len(parts) > 1 else ""
+            remote = parts[2] if len(parts) > 2 else ""
+            socket_path = parts[3] if len(parts) > 3 else ""
+            if not c_sid:
+                continue
+            socket_ok = (not socket_path) or os.path.exists(socket_path)
+            if not (socket_ok and (socket_path or remote)):
+                continue
+            codex_home = os.environ.get("CODEX_HOME") or (
+                os.path.dirname(os.path.dirname(socket_path)) if socket_path else ""
+            )
+            env = os.environ.copy()
+            if codex_home:
+                env["CODEX_HOME"] = codex_home
+            rec = _codex_steer_reconcile_stale_ontime(
+                socket_path, remote, c_sid, row_states, 3.0, env, by_path=row_states_by_path
+            )
+            if rec.get("ok") and not any(i["reason"].endswith("_failed") for i in rec["preserved"]):
+                woken.update(dict.fromkeys(reconcile_sids[sid], now_dt.isoformat(timespec="minutes")))
+            if rec.get("updated") or rec.get("deleted") or rec.get("preserved"):
+                _wake_log(
+                    "↻ 答应的钟点队列核对 sid=%s 更新=%d 撤回=%d 去重=%d 保留边界=%d"
+                    % (c_sid[:8], rec.get("updated", 0), rec.get("deleted", 0),
+                       rec.get("deduped", 0), len(rec.get("preserved") or ()))
+                )
+
     n = 0
     for name, g in groups.items():
         active, reason = _wake_machine_activity((bp for bp, *_ in g["items"]), now)
-        due = [(bp, f, hit, key, event) for bp, f, hit, key, event in g["items"]
-               if key not in woken and key not in legacy_woken]
+        due = [(bp, f, attrs, hit, key, event) for bp, f, attrs, hit, key, event in g["items"]
+               if not _ontime_already_woken(woken, bp, f["ack"], f, attrs, hit)]
         if not due:
             continue
-        items = [(bp, f, hit) for bp, f, hit, _key, _event in due]
+        items = [(bp, f, hit) for bp, f, _attrs, hit, _key, _event in due]
         code = hashlib.sha1(("ontime|%s|%s" % (name, now_dt.isoformat(timespec="minutes"))).encode("utf-8")).hexdigest()[:4]
         text = _ontime_text(g["line"], items, code)
         what = " ".join("%s/%s" % (os.path.basename(bp), f["ack"]) for bp, f, _h in items)
@@ -27516,7 +27883,7 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
             print("答应的钟点 %s → %s (%s%s):%s" % (name, route, reason, mail, what))
             continue
         if not active:
-            events = {event: (bp, f, hit) for bp, f, hit, _, event in due}
+            events = {event: (bp, f, hit) for bp, f, _attrs, hit, _, event in due}
             err = _wake_idle_mail(g["line"], lambda pending: _ontime_text(g["line"], pending, code), today, events=events)
             if err is None:
                 continue
@@ -27540,8 +27907,9 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
             continue
         n += 1
         if active:
-            for _bp, _f, _h, key, _event in due:
+            for _bp, _f, _attrs, _h, key, _event in due:
                 woken[key] = now_dt.isoformat(timespec="minutes")
+                woken["%s|%s" % (_bp, _f["ack"])] = woken[key]
     if not dry:
         try:
             _launch_json_save(state_path, woken)

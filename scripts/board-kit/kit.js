@@ -233,13 +233,17 @@
     var m = /^(\d{1,2}):(\d{2})$/.exec((r.getAttribute('data-eta-at') || '').trim());
     var em = /^(\d{1,2})-(\d{1,2})$/.exec((r.getAttribute('data-eta') || '').trim()), day = (m && em) ? mdDate(em[1], em[2], 'near') : null;
     if (day === null) return null;
+    var origRaw = (r.getAttribute('data-eta-at-day') || '').trim();
+    var om = /^(\d{1,2})-(\d{1,2})$/.exec(origRaw), origDay = om ? mdDate(om[1], om[2], 'near') : day;
+    if (origDay === null) origDay = day;
     var neu = (r.getAttribute('data-eta-at-new') || '').trim();
     var nm = /^(\d{1,2}):(\d{2})$/.exec(neu), pad = function (h, mi) { return (h.length < 2 ? '0' + h : h) + ':' + mi; };
-    var due = new Date(day).setHours(+m[1], +m[2], 0, 0);
-    var newDue = null;
+    var due = new Date(origDay).setHours(+m[1], +m[2], 0, 0);
+    var newDue = null, hasNewDue = false;
     if (nm) {
       // 新承诺的日期以改口当时为准。旧行只有赶不上记录时，沿用那个时间戳。
       newDue = stampMs(r.getAttribute('data-eta-at-new-due'));
+      hasNewDue = newDue !== null;
       if (newDue === null) {
         var amended = r.getAttribute('data-ontime') === 'miss' ? stampMs(r.getAttribute('data-ontime-at')) : null;
         var anchor = new Date(amended === null ? day : amended);
@@ -247,14 +251,22 @@
         if (amended !== null && newDue < amended) newDue = anchor.setDate(anchor.getDate() + 1);
       }
     }
-    return { at: pad(m[1], m[2]), neu: nm ? pad(nm[1], nm[2]) : '', due: due, neuDue: newDue };
+    var origMd = fmtMD(origDay), newMd = newDue !== null ? fmtMD(newDue) : '';
+    var crossDay = !!(nm && hasNewDue && newMd && origMd !== newMd);
+    return { at: pad(m[1], m[2]), neu: nm ? pad(nm[1], nm[2]) : '', due: due, neuDue: newDue, origMd: origMd, newMd: newMd, crossDay: crossDay };
   }
   // 答应的钟点现在算哪一种:null(没答应 / 球在他身上 / 已收)· ok · moved(说过赶不上、新钟点没到)· late(过了,改过的按新钟点)
   function promiseState(r, f, now) {
     f = f || rowFacts(r); now = now || Date.now(); var p = promiseOf(r);
     if (!p || !f.open || BALL_HIS[f.you || '']) return null;
-    if (p.neu && now < p.neuDue) return { kind: 'moved', p: p, label: '原定 ' + p.at + (now >= p.due ? ' 已过' : '') + ',改到 ' + p.neu };
-    if (p.neu) return { kind: 'late', p: p, label: '过了答应的时刻 ' + p.neu + '(原定 ' + p.at + ')' };
+    if (p.neu && now < p.neuDue) {
+      if (p.crossDay) return { kind: 'moved', p: p, label: '改到 ' + p.newMd + ' ' + p.neu };
+      return { kind: 'moved', p: p, label: '原定 ' + p.at + (now >= p.due ? ' 已过' : '') + ',改到 ' + p.neu };
+    }
+    if (p.neu) {
+      if (p.crossDay) return { kind: 'late', p: p, label: '过了答应的时刻 ' + p.newMd + ' ' + p.neu };
+      return { kind: 'late', p: p, label: '过了答应的时刻 ' + p.neu + '(原定 ' + p.at + ')' };
+    }
     if (now >= p.due) return { kind: 'late', p: p, label: '过了答应的时刻 ' + p.at };
     return { kind: 'ok', p: p, label: '答应 ' + p.at };
   }
@@ -273,13 +285,16 @@
         var s = document.createElement('span'); s.classList.add('tried-mark'); s.textContent = '没在真入口试过';
         s.title = '改了,还没在真入口用过一遍' + (un ? '。为什么:' + un : ''); host.insertBefore(s, at);
       }
-      var ps = promiseOf(r) ? promiseState(r, null, now) : null, p = promiseOf(r);
+      var p = promiseOf(r), ps = p ? promiseState(r, null, now) : null;
       if (p) {
         var c = document.createElement('span'); c.classList.add('promise-mark');
         if (ps && ps.kind === 'late') c.classList.add('promise-late');
         if (ps && ps.kind === 'moved') c.classList.add('promise-moved');
-        c.textContent = ps ? ps.label : '答应 ' + p.at + (p.neu ? ',改到 ' + p.neu : '');
-        var ow = r.getAttribute('data-ontime-why'); if (ow) c.title = '赶不上:' + ow;
+        c.textContent = ps ? ps.label : (p.crossDay ? '改到 ' + p.newMd + ' ' + p.neu : '答应 ' + p.at + (p.neu ? ',改到 ' + p.neu : ''));
+        var ow = r.getAttribute('data-ontime-why'), tips = [];
+        if (p.crossDay) tips.push('原定 ' + p.origMd + ' ' + p.at);
+        if (ow) tips.push('赶不上:' + ow);
+        if (tips.length) c.title = tips.join(' · ');
         host.insertBefore(c, at);
       }
     });
