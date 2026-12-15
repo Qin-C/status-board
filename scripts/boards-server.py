@@ -2599,6 +2599,63 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
         ct = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}[ext]
         return self._send_bytes(200, open(f, "rb").read(), ct)
 
+    @staticmethod
+    def _csp_source_allows_local_script(tok):
+        if tok in ("'self'", "*", "http:"):
+            return True
+        if tok.startswith("'") or tok.endswith(":"):
+            return False
+        return bool(re.fullmatch(
+            r"(?:http://)?(?:127\.0\.0\.1|\[::1\]|(?:[a-z0-9-]+\.)*localhost)(?::(?:\d+|\*))?/?",
+            tok,
+        ))
+
+    @classmethod
+    def _csp_blocks_external_scripts(cls, body):
+        """检测 HTML 是否通过 <meta http-equiv="Content-Security-Policy"> 禁止加载同源外链脚本。"""
+        if not body or b"http-equiv" not in body.lower():
+            return False
+        from html.parser import HTMLParser
+        policies = []
+
+        class _MetaCSP(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                if tag != "meta":
+                    return
+                seen = {}
+                for k, v in attrs:
+                    kl = (k or "").lower()
+                    if kl not in seen:
+                        seen[kl] = v
+                if (seen.get("http-equiv") or "").strip().lower() == "content-security-policy":
+                    content = seen.get("content")
+                    if content is not None:
+                        policies.extend(content.split(","))
+
+        _MetaCSP().feed(body.decode("utf-8", errors="ignore"))
+        for policy in policies:
+            directives = {}
+            for raw in policy.split(";"):
+                parts = raw.strip().split()
+                if not parts:
+                    continue
+                name = parts[0].lower()
+                if name not in directives:
+                    directives[name] = [p.lower() for p in parts[1:]]
+            if "script-src-elem" in directives:
+                sources = directives["script-src-elem"]
+            elif "script-src" in directives:
+                sources = directives["script-src"]
+            elif "default-src" in directives:
+                sources = directives["default-src"]
+            else:
+                continue
+            if not sources or "'strict-dynamic'" in sources:
+                return True
+            if not any(cls._csp_source_allows_local_script(tok) for tok in sources):
+                return True
+        return False
+
     def _html_with_saver(self):
         """GET 一个 .html ⇒ 原样加上存图脚本的 <script> 再发;不是 html ⇒ None(交给父类照常发)。"""
         import urllib.parse
@@ -2616,6 +2673,9 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
             return True
         except OSError:
             self.send_error(503)
+            return True
+        if self._csp_blocks_external_scripts(body):
+            self._send_bytes(200, body, "text/html; charset=utf-8")
             return True
         if os.path.dirname(f) == os.path.join(ROOT, "proposals"):
             try:

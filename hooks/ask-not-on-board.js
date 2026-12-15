@@ -105,15 +105,8 @@ function askCards(ask, board, onMatch = () => {}) {   // 收尾框这一问指�
   return [fresh[0].id];
 }
 function wrapRec(sid) { return path.join(DIR, String(sid).replace(/[^\w-]/g, '') + '.wrap.json'); }
-// 1027(Harness 判读 stop 第 17 次:他还在板上写、没交,模型被迫清了提问框)⇒ 只认交了的回答,与 board.py _ans_submitted / _ans_kept 同一条:
-//   点了「交给这条线」(sub)或「记下」(keep)且不早于最后一次改;没点的,停手到点(只点选项 1 分钟 / 写了字 10 分钟)也算;读不懂时间的老记录算交。
-function counted(a, now) {
-  if (!a || typeof a !== 'object') return !!a;
-  const t = Date.parse(a.ts || ''); if (isNaN(t)) return true;
-  const s = Date.parse(a.sub || ''), k = Date.parse(a.keep || '');
-  if ((!isNaN(s) && s >= t) || (!isNaN(k) && k >= t)) return true;
-  return (now || Date.now()) - t >= (String(a.note || '').trim() ? 600e3 : 60e3);
-}
+// 失焦保存或长时间未编辑不算回答，不催收未发送的卡。
+const { isSubmittedBoardAnswer: counted } = require('./own-board');
 function answered(board, id) {
   try { const a = JSON.parse(fs.readFileSync(path.join(ANS_DIR, encodeURIComponent(board) + '.json'), 'utf8')); return !!(a && a[id]) && counted(a[id]); } catch (_) { return false; }
 }

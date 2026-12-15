@@ -730,4 +730,29 @@ function recheck(file, { report = true, throwOnError = true } = {}) {
   }
 }
 
-module.exports = { readBoardSnapshot, ownBoard, recheck, isRetiredBoard, boardRetirementCheck, reportBoardIssue, drainBoardIssues, readBoardStopState, alarmWording, BOARD_PY, BOARD_RUN, boardProgram };
+// 12-15 板卡只有点发送才交。停留时间、失焦、语音暂停、keep 均不能代替用户提交。
+// 独立方案页用自己的提交逻辑。拒绝 Date.parse 对越界日期的自动进位与非日期的宽松猜测。
+function boardStamp(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  const s = String(value).trim();
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    const ms = n >= 1e12 ? n : n * 1000;
+    return ms > 0 && Number.isFinite(new Date(ms).getTime()) ? BigInt(Math.round(ms * 1000)) : null;
+  }
+  const m = /^(\d{4})-(\d\d)-(\d\d)[T ]([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.(\d{1,6}))?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?$/.exec(s);
+  if (!m || +m[2] < 1 || +m[2] > 12 || +m[3] < 1 ||
+      +m[3] > new Date(Date.UTC(+m[1], +m[2], 0)).getUTCDate()) return null;
+  const ms = Date.parse(s.replace(/\.\d+/, ''));
+  return Number.isFinite(ms) ? BigInt(ms) * 1000n + BigInt((m[5] || '').padEnd(6, '0')) : null;
+}
+
+function isSubmittedBoardAnswer(rec) {
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return false;
+  if (rec.queued === true || (rec.intent != null && rec.intent !== 'send')) return false;
+  const ts = boardStamp(rec.ts);
+  const sub = boardStamp(rec.sub);
+  return ts !== null && sub !== null && sub >= ts;
+}
+
+module.exports = { isSubmittedBoardAnswer, readBoardSnapshot, ownBoard, recheck, isRetiredBoard, boardRetirementCheck, reportBoardIssue, drainBoardIssues, readBoardStopState, alarmWording, BOARD_PY, BOARD_RUN, boardProgram };
