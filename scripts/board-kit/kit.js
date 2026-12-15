@@ -3600,17 +3600,36 @@
     var baseMatch = !!(rec.baseLoaded && rec.baseSig === pairSig && (!rec.small || !(curExc && curExc.length)));
     return srvMatch || baseMatch;
   }
+  function ansMountInFlow(rec, el) {
+    if (!rec || !rec.cd || !el) return;
+    var box = rec.box || rec.cd.querySelector('.ans-box');
+    var body = rec.cd.querySelector('.body');
+    if (box && box.parentNode && box.parentNode !== rec.cd) {
+      var ph = box.previousElementSibling;
+      var target = (ph && ph.classList && ph.classList.contains('ans-dock-ph')) ? ph : box;
+      box.parentNode.insertBefore(el, target);
+      return;
+    }
+    if (box) {
+      box.insertBefore(el, box.firstChild);
+      return;
+    }
+    if (body) {
+      body.appendChild(el);
+      return;
+    }
+    rec.cd.appendChild(el);
+  }
   function paintOnBoardDraftDiff(rec, d, page) {
     if (!rec || !rec.cd) return;
     var old = rec.cd.querySelector('.ans-draft-diff:not([data-conflict-panel])');
     if (old) old.remove();
     if (!d) return;
     var bar = ansEl('div'); bar.classList.add('ans-draft-diff'); bar.setAttribute('data-draft-diff', '1');
-    var expNote = (Date.now() - (+d.t || 0) > DRAFT_DAYS * 864e5 && +d.t > 0) ? '（超过 14 天未自动删）' : '';
     var fullLocal = [d.choice ? '【选项】' + d.choice : '', draftNormText(d.note)].filter(Boolean).join('\n');
     var preview = fullLocal.replace(/\s+/g, ' ');
     if (preview.length > 72) preview = preview.slice(0, 72) + '…';
-    var txt = ansEl('span', '本地另存有一份不同版本的草稿' + expNote + '，未静默覆盖当前回答：' + preview);
+    var txt = ansEl('span', '本地另存有一份不同版本的草稿，未静默覆盖当前回答：' + preview);
     txt.classList.add('ans-draft-diff-t'); bar.appendChild(txt);
     var srv = ANS[rec.id];
     var fullSrv = srv ? [srv.choice ? '【选项】' + srv.choice : '', draftNormText(srv.note)].filter(Boolean).join('\n') : '';
@@ -3627,6 +3646,7 @@
       }
       bar.appendChild(det);
     }
+    var foot = ansEl('div'); foot.classList.add('ans-foot');
     var useBtn = ansEl('button', '填入这份草稿'); useBtn.type = 'button'; useBtn.classList.add('ans-draft-diff-use');
     useBtn.addEventListener('click', function () {
       if (d.choice !== undefined) rec.pick = d.choice;
@@ -3648,17 +3668,16 @@
       ansPaintOpts(rec);
       if (typeof ansPaintButtons === 'function') ansPaintButtons(rec);
       bar.remove();
-      ansHint(rec, '已填入本地草稿（未自动发送），核对后点「稍后一起发」或「立即发送」');
+      ansHint(rec, '已存草稿，未发送 · 核对后点「保存并发送」');
     });
     var dropBtn = ansEl('button', '保留当前并清理旧草稿'); dropBtn.type = 'button'; dropBtn.classList.add('ans-draft-diff-drop');
     dropBtn.addEventListener('click', function () {
       var o = draftAll(page); delete o[rec.id]; draftPut(o, page);
       bar.remove();
     });
-    bar.appendChild(useBtn); bar.appendChild(dropBtn);
-    var anchor = (rec.note && rec.note.parentNode === rec.cd) ? rec.note : rec.cd.lastChild;
-    if (anchor && anchor.parentNode === rec.cd) rec.cd.insertBefore(bar, anchor);
-    else rec.cd.appendChild(bar);
+    foot.appendChild(useBtn); foot.appendChild(dropBtn);
+    bar.appendChild(foot);
+    ansMountInFlow(rec, bar);
   }
   function orphanEnsureState(page) {
     var pg = draftPageId(page);
@@ -3890,7 +3909,7 @@
       return Promise.resolve(false);
     }
     if (!HTTP || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
-      var offMsg = '当前离线，草稿已保留（未自动发送），联网后可再点「立即发送」';
+      var offMsg = '当前离线，草稿已保留（未自动发送），联网后可再点「保存并发送」';
       st.itemErrs[id] = offMsg;
       if (hintEl) { hintEl.classList.add('ans-fail'); hintEl.textContent = offMsg; }
       return Promise.resolve(false);
@@ -3979,7 +3998,7 @@
         if (out && out.status === 409) {
           if (j && j.answers && typeof ansAdopt === 'function') ansAdopt(j.answers, pg);
           if (j && j.drafts && typeof ansAdoptDrafts === 'function') ansAdoptDrafts(j.drafts, pg);
-          var confMsg = '服务端已有更新版本，本地草稿已保留（未覆盖），核对后可再点「立即发送」';
+          var confMsg = '服务端已有更新版本，本地草稿已保留（未覆盖），核对后可再点「保存并发送」';
           st.itemErrs[id] = confMsg;
           if (hintEl) { hintEl.classList.add('ans-fail'); hintEl.textContent = confMsg; }
           return false;
@@ -3992,7 +4011,7 @@
         var lateOk = !!(ansRec && ansRec.copied && lateFu && typeof lateFu === 'object' && draftNormText(lateFu.note) === draftNormText(note));
         var ansOk = ansRec ? (lateOk || (typeof ansSubbed === 'function' ? ansSubbed(ansRec) : !!ansRec.sub) || !!ansRec.copied) : !!(j && j.ok);
         if (!out || !out.okHttp || !j || !ansOk) {
-          var failMsg = '发送未确认成功，本地草稿已保留（未自动重发），可稍后再点「立即发送」';
+          var failMsg = '发送未确认成功，本地草稿已保留（未自动重发），可稍后再点「保存并发送」';
           st.itemErrs[id] = failMsg;
           if (hintEl) { hintEl.classList.add('ans-fail'); hintEl.textContent = failMsg; }
           return false;
@@ -4212,7 +4231,7 @@
       if (typeof ansPaintButtons === 'function') ansPaintButtons(rec);
       // 否过恢复时沿用自动保存：恢复草稿绝不自动发送，需用户显式点击。
       rec.draftNeedsClick = true;
-      ansHint(rec, rec.queued ? '已恢复并保留在待发批次 · 点右下角「交给这条线」一起发' : '上次写的草稿已找回（未自动发送）· 可点「稍后一起发」或「立即发送」');
+      ansHint(rec, rec.queued ? '已恢复旧待发条目 · 点右下角「交给这条线」一起发' : '已存草稿，未发送 · 核对后点「保存并发送」');
     });
     Object.keys(srvDraftMap).forEach(function (id) {
       if (byId[id]) return;
@@ -4220,7 +4239,7 @@
       if (!sd || typeof sd !== 'object') return;
       if (left.some(function (x) { return x.id === id; })) return;
       var norm = draftNormalizeEntry({ q: sd.q || id, choice: sd.choice, note: sd.note || '', except: sd.except, t: sd.ts ? (Date.parse(sd.ts) || 0) : 0, queued: !!sd.queued, draftTsRaw: sd.ts || '' });
-      if (norm) left.push({ id: id, d: norm, page: pg });
+      if (norm) left.push({ id: id, d: norm, page: pg, fromServerDraft: true });
     });
     if (fetchFailed) {
       var watch = draftReadJsonMap(draftWatchKey(pg));
@@ -4272,7 +4291,7 @@
       if (!x || !x.id || !x.d) return false;
       var pg = draftPageId(x.page), st = ORPHAN_STATE[pg];
       var info = st && st.items && st.items[x.id];
-      if (st && st.status === 'ready' && !x.fromServerUnpicked) {
+      if (st && st.status === 'ready' && !x.fromServerUnpicked && !x.fromServerDraft) {
         if (!info || info.status === 'confirmed_same' || info.status === 'submitted_followup' || info.card_on_board) return false;
       }
       var srv = offboardSrvAnswer(pg, x.id);
@@ -4297,7 +4316,7 @@
       ? ('原卡已收起，未发草稿保留在原题下（暂未联网核对，刷新不丢，可继续编辑或显式发送 · 共 ' + visible.length + ' 条）')
       : (anyChecking
         ? ('原卡已收起，未发草稿保留在原题下（后台核对中，可直接编辑或显式发送 · 共 ' + visible.length + ' 条）')
-        : ('原卡已收起，未发草稿保留在原题下（可继续编辑后点「立即发送」交给原行，不会自动发送 · 共 ' + visible.length + ' 条）'));
+        : ('原卡已收起，未发草稿保留在原题下（可继续编辑后点「保存并发送」交给原行，不会自动发送 · 共 ' + visible.length + ' 条）'));
     // 后台核对完成时若用户正在原题草稿内编辑，仅原地移除已核对同版项并更新标题，不打断焦点或覆盖输入。
     if (existing && document.activeElement && existing.contains(document.activeElement)) {
       var keepIds = Object.create(null);
@@ -4346,9 +4365,6 @@
       }
       if (owner) {
         var ow = ansEl('span', '原负责人：' + owner); ow.classList.add('ans-orphan-owner'); head.appendChild(ow);
-      }
-      if (+x.d.t > 0 && (Date.now() - (+x.d.t) > DRAFT_DAYS * 864e5)) {
-        var exp = ansEl('span', '超过 14 天仍保留'); exp.classList.add('ans-orphan-owner'); head.appendChild(exp);
       }
       row.appendChild(head);
       var whenTxt = (+x.d.t > 0) ? (' · 写于 ' + ansWhen(new Date(+x.d.t).toISOString())) : '';
@@ -4420,14 +4436,14 @@
       ta.classList.add('ans-note');
       ta.rows = 3;
       ta.value = curNote;
-      ta.placeholder = '原卡已收起，可在此继续编辑文字，确认后点「立即发送」交给原行';
+      ta.placeholder = '原卡已收起，可在此继续编辑文字，确认后点「保存并发送」交给原行';
       ta.addEventListener('input', function () {
         curNote = ta.value;
         persistDraft();
       });
       row.appendChild(ta);
       var foot = ansEl('div'); foot.classList.add('ans-foot');
-      var sendBtn = ansEl('button', '立即发送');
+      var sendBtn = ansEl('button', '保存并发送');
       sendBtn.type = 'button';
       sendBtn.classList.add('ans-save');
       sendBtn.setAttribute('data-offboard-send', '1');
@@ -4505,16 +4521,11 @@
   }
   function ansPaintButtons(rec) {
     if (!rec) return;
-    var queued = ansIsQueuedReady(rec);
-    if (rec.queueBtn) {
-      rec.queueBtn.textContent = queued ? '已加入批次（移出）' : '稍后一起发';
-      rec.queueBtn.setAttribute('aria-pressed', queued ? 'true' : 'false');
-      if (queued) rec.queueBtn.classList.add('ans-on'); else rec.queueBtn.classList.remove('ans-on');
-    }
-    if (rec.sendBtn) rec.sendBtn.textContent = '立即发送';
+    if (rec.sendBtn) rec.sendBtn.textContent = '保存并发送';
     if (rec.discardBtn) {
       var srvDraft = (typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null;
-      var hasUnsentDraft = !!(srvDraft || rec.draftTsRaw || rec.queued || (rec.localEdit && ansHasContent(rec) && !ansIsExactSent(rec)));
+      var srvDraftHasBody = !!(srvDraft && typeof srvDraft === 'object' && (String(srvDraft.choice || '') || String(srvDraft.note || '').trim() || (Array.isArray(srvDraft.except) && srvDraft.except.length)));
+      var hasUnsentDraft = !!(srvDraftHasBody || (rec.draftTsRaw && ansHasContent(rec)) || rec.queued || (rec.localEdit && ansHasContent(rec) && !ansIsExactSent(rec)));
       rec.discardBtn.hidden = !hasUnsentDraft;
     }
   }
@@ -4558,8 +4569,11 @@
       }
       rec.sent = ansSig(choice, note) + (rec.small ? smallPaint(rec, a, true) : ''); rec.skip = null; rec.subSig = (!ef.via && ansSubbed(a)) ? rec.sent : null;
       var said = choice ? ((rec.lab && rec.lab[choice]) || choice) + (note ? '(另有补充)' : '') : (note.length > 20 ? note.slice(0, 20) + '…' : note);
+      var fullSent = [choice ? ((rec.lab && rec.lab[choice]) || choice) : '', note].filter(Boolean).join('\n');
       var hasNewDraft = !!(srvDraft || (rec.localEdit && ansHasContent(rec) && !ansIsExactSent(rec)) || rec.queued);
       rec.mark.textContent = '你 ' + ansWhen(a.sub || a.ts) + (ef.via ? (cnt ? ' 答了(在' + ef.via + ')' : ' 在' + ef.via + '答了(还没发给 AI)') : cnt ? ' 已发原文' : ' 已存(未发)') + ':' + said;
+      rec.mark.title = fullSent || rec.mark.textContent;
+      rec.head.setAttribute('data-sent-full', fullSent);
       var tail = [];
       if (a.copied) tail.push('这条线已处理 · ' + ansWhen(a.copied, true));
       if (hasNewDraft) tail.push(ansIsQueuedReady(rec) ? '新稿已加入批次（未发）' : '框内有未发新稿');
@@ -4584,10 +4598,13 @@
         if (typeof ansBaseSync === 'function') ansBaseSync(rec, null);
       }
       rec.sent = null; rec.subSig = null;
-      var dSaid = dc2 ? ((rec.lab && rec.lab[dc2]) || dc2) + (dn2 ? '(另有补充)' : '') : (dn2.length > 20 ? dn2.slice(0, 20) + '…' : dn2);
-      rec.mark.textContent = (ansIsQueuedReady(rec) ? '已加入批次（未发） ' : '草稿已存（未发） ') + ansWhen(srvDraft.ts) + ':' + dSaid;
+      // 草稿正文已在原框，不重复写到标题/状态条；仅在发送区固定状态位提示未发草稿
+      rec.mark.textContent = ''; rec.mark.title = ''; rec.head.removeAttribute('data-sent-full');
       rec.copied.textContent = ''; rec.copied.hidden = true;
-      rec.head.hidden = false;
+      rec.head.hidden = true;
+      if (rec.hint && !rec.hint.textContent && !rec.submitError && !rec.conflict) {
+        ansHint(rec, ansIsQueuedReady(rec) ? '旧待发条目 · 点右下角「交给这条线」一起发' : ('已存草稿，未发送 · ' + ansWhen(srvDraft.ts, true)));
+      }
     } else if (ANS_PROP[rec.id]) {
       var pn = ansPropPend(rec.id);
       if (pn) rec.cd.classList.remove('ans-done'); else rec.cd.classList.add('ans-done');
@@ -4788,6 +4805,7 @@
   //   ⇒ 每张卡只「记下」;右下角浮一个「交给这条线(N 条)」,点了先把框里没存的字存下(同一条串行链),再把整块板记下的一次交掉
   //   (伺服 /_answer {submit:[…]} 由伺服盖交的时间)。连着方案页的卡把那一题也一起交。没有没交的就不出这个按钮。
   var ANS_FAB = null;
+  var ANS_SESSION_SENT = Object.create(null);
   function ansUnsub() {
     return (ANS_CARDS || []).filter(function (rec) {
       if (rec.submitError || rec.linkDraft) return true;
@@ -5091,7 +5109,7 @@
     var choice = String((srv && srv.choice) || ''), note = String((srv && srv.note) || '').trim();
     var preview = (choice ? ((rec.lab && rec.lab[choice]) || choice) + (note ? ' · ' : '') : '') + (note.length > 24 ? note.slice(0, 24) + '…' : note);
     var when = srv && (srv.sub || srv.ts) ? ansWhen(srv.sub || srv.ts, true) : '刚才';
-    return '检测到其他地方刚更新了这条回复（' + when + (preview ? '：' + preview : '') + '），已保留双版，未自动覆盖。核对后再点「用本地这版覆盖」或「记下」确认，或点「采用服务器这版」';
+    return '检测到其他地方刚更新了这条回复（' + when + (preview ? '：' + preview : '') + '），已保留双版，未自动覆盖。核对后点「发送本地版本」或「采用服务器这版」';
   }
   function ansPaintConflict(rec) {
     if (!rec || !rec.cd) return;
@@ -5112,12 +5130,14 @@
     var sPre = ansEl('pre', '【服务器版本' + (srvWhen ? ' · ' + srvWhen : '') + ' · ' + srvStatus + '】\n' + srvText); sPre.classList.add('ans-settled-ans-pre'); sPre.setAttribute('data-conflict-server', '1');
     panel.appendChild(lPre); panel.appendChild(sPre);
     var foot = ansEl('div'); foot.classList.add('ans-foot');
-    var useLocalBtn = ansEl('button', '用本地这版覆盖'); useLocalBtn.type = 'button'; useLocalBtn.classList.add('ans-draft-diff-use'); useLocalBtn.setAttribute('data-conflict-use-local', '1');
+    var useLocalBtn = ansEl('button', '发送本地版本'); useLocalBtn.type = 'button'; useLocalBtn.classList.add('ans-draft-diff-use'); useLocalBtn.setAttribute('data-conflict-use-local', '1');
+    useLocalBtn.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
     useLocalBtn.addEventListener('click', function () {
       if (rec.conflict) { rec.conflict.fromExplicit = true; rec.conflict.warnedAt = 0; }
-      ansSave(rec, true, false, true);
+      ansSave(rec, true, 'send');
     });
     var useSrvBtn = ansEl('button', '采用服务器这版'); useSrvBtn.type = 'button'; useSrvBtn.classList.add('ans-draft-diff-drop'); useSrvBtn.setAttribute('data-conflict-use-server', '1');
+    useSrvBtn.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
     useSrvBtn.addEventListener('click', function () {
       rec.conflict = null;
       rec.localEdit = false;
@@ -5134,9 +5154,7 @@
     });
     foot.appendChild(useLocalBtn); foot.appendChild(useSrvBtn);
     panel.appendChild(foot);
-    var anchor = (rec.note && rec.note.parentNode === rec.cd) ? rec.note : rec.cd.lastChild;
-    if (anchor && anchor.parentNode === rec.cd) rec.cd.insertBefore(panel, anchor);
-    else rec.cd.appendChild(panel);
+    ansMountInFlow(rec, panel);
   }
   function ansMarkConflict(rec, srv, fromExplicit) {
     var srvChoice = String((srv && srv.choice) || ''), srvNote = String((srv && srv.note) || '').trim();
@@ -5228,7 +5246,7 @@
     if (!choice && !note && !(exc && exc.length)) {
       var old = curAnsMap[rec.id], oldDraft = curDraftMap[rec.id];
       if (rec.clearDraft) return rec.clearDraft;
-      if (rec.localEdit && (oldDraft || rec.draftTsRaw)) return ansDiscardDraft(rec);
+      if (rec.localEdit && (oldDraft || rec.draftTsRaw)) return ansDiscardDraft(rec, true);
       if (old) ansHint(rec, '空的没记;想收回已发内容点上面的「撤回」');
       rec.localEdit = false;
       rec.queued = false; rec.queuedSig = null;
@@ -5273,7 +5291,7 @@
       return rec.saving || Promise.resolve(true);
     }
     if (rec.conflict && !explicit) {
-      if (typeof ansPaintConflict === 'function') ansPaintConflict(rec);
+      if (typeof ansPaintConflict === 'function' && (!rec.cd || !rec.cd.querySelector('.ans-draft-diff[data-conflict-panel]'))) ansPaintConflict(rec);
       ansHint(rec, ansConflictMsg(rec, rec.conflict.srv), true);
       return Promise.resolve('conflict');
     }
@@ -5375,6 +5393,7 @@
       if (isSend) {
         if (typeof ansBaseSync === 'function') ansBaseSync(rec, answer);
         ansAdopt(map, rec.page); ANS_JUST = null;
+        if (typeof ANS_SESSION_SENT === 'object' && ANS_SESSION_SENT) ANS_SESSION_SENT[rec.id] = 1;
         rec.sent = sig; rec.subSig = sig;
         rec.draftTsRaw = '';
         rec.draftSig = null;
@@ -5401,9 +5420,9 @@
         }
         ansPaintCard(rec, typing || rec.localEdit || lateFuAccepted);
         if (lateFuAccepted) {
-          ansHint(rec, '原卡已收，补充文字已记下 ' + ansWhen(ts, true) + ' · 待原线核看（未自动执行）' + handoffTail);
+          ansHint(rec, '已发送 ' + ansWhen(ts, true) + ' · 原卡已收，补充已留存' + handoffTail);
         } else {
-          ansHint(rec, '已发送 ' + ansWhen(ts, true) + ' · 新回复已逐条入待办（不自动执行）' + handoffTail);
+          ansHint(rec, '已发送 ' + ansWhen(ts, true) + handoffTail);
         }
       } else {
         // draft / queue：绝不写入正式 answers，仅更新草稿与入批状态；若期间已有更新的编辑或发送，则不覆盖新状态与提示
@@ -5437,7 +5456,7 @@
         ansPaintCard(rec, typing || rec.localEdit);
         ansHint(rec, (isQueue
           ? '已加入待发批次 ' + ansWhen(ts, true) + ' · 点右下角「交给这条线」一起发送（再改字会自动退出批次）'
-          : '草稿已自动保存 ' + ansWhen(ts, true) + ' · 未发送（点「稍后一起发」或「立即发送」）') + handoffTail);
+          : '已存草稿，未发送 · ' + ansWhen(ts, true)) + handoffTail);
       }
       if (!choice && rec.opts.length && rec.cd.getAttribute('data-ask-to') && ansSaysSend(note)) {
         var go = null; rec.opts.forEach(function (o) { if (!go && /发/.test(o.title) && !/再改|别发|不发/.test(o.title)) go = o.title; });
@@ -5450,7 +5469,7 @@
     rec.saving = saving; rec.savingSig = sig; rec.savingIntent = intent;
     return saving;
   }
-  function ansDiscardDraft(rec) {
+  function ansDiscardDraft(rec, silent) {
     clearTimeout(rec.tm);
     if (rec.clearDraft) return rec.clearDraft;
     var prevDraftTs = rec.draftTsRaw || '';
@@ -5481,7 +5500,7 @@
       if (map && Object.keys(map).length) ansAdopt(map, rec.page);
       draftDrop(rec.id, undefined, rec.page);
       ansPaintCard(rec, false);
-      ansHint(rec, '已丢弃未发草稿');
+      ansHint(rec, silent ? '' : '已丢弃未发草稿');
       ansRefresh();
       return true;
     }).finally(function () { rec.clearDraft = null; });
@@ -5508,6 +5527,7 @@
       if (typeof ansBaseSync === 'function') ansBaseSync(rec, null);
       if (typeof window !== 'undefined' && typeof ansSubmitState === 'function') ansSubmitState(rec, false);
       ansAdopt(map, rec.page); ANS_JUST = null;   // 撤回之后剪贴板里那段已经不准了 ⇒ 板顶不再写「已复制 N 件」
+      if (typeof ANS_SESSION_SENT === 'object' && ANS_SESSION_SENT) delete ANS_SESSION_SENT[rec.id];
       if (typeof draftWatchDrop === 'function') draftWatchDrop(rec.id, rec.page);
       var left = rec.note.value.trim();
       if (!left) { rec.pick = undefined; rec.autoOther = false; }
@@ -5560,7 +5580,7 @@
     try { ansFab(); } catch (e) {}
     if (title === '') {
       try { rec.note.focus(); } catch (e) {}
-      if (!rec.note.value.trim()) { ansHint(rec, '写在下面的框里；写完点「稍后一起发」或「立即发送」'); return; }
+      if (!rec.note.value.trim()) { ansHint(rec, '写在下面的框里；写完点「保存并发送」'); return; }
     }
     return ansSave(rec, false, 'draft');
   }
@@ -5670,7 +5690,7 @@
     var cd = rec.cd; rec.small = true; rec.back = {}; rec.smallRows = []; rec.smallUi = [];
     if (rec.other) rec.other.style.display = 'none';
     rec.note.style.display = 'none';
-    // 小修卡同样支持自动存草稿、「稍后一起发」与「立即发送」，保留 .ans-foot 按钮可见
+    // 小修卡同样支持自动存草稿与唯一主操作「保存并发送」，保留 .ans-foot 按钮可见（不再单独入批）
     Array.prototype.forEach.call(cd.querySelectorAll('.accept-small-i'), function (it) {
       var k = it.getAttribute('data-row') || ''; if (!k) return;
       rec.smallRows.push(k);
@@ -5686,7 +5706,7 @@
         rec.queued = false; rec.queuedSig = null;
         if (typeof ansPaintButtons === 'function') ansPaintButtons(rec);
         try { ansFab(); } catch (e) {}
-        if (box.hidden) { box.hidden = false; btn.classList.add('on'); btn.textContent = '不打回了'; try { ta.focus(); } catch (e) {} ansHint(rec, '写一句哪里不对;写完后点「稍后一起发」或「立即发送」'); }
+        if (box.hidden) { box.hidden = false; btn.classList.add('on'); btn.textContent = '不打回了'; try { ta.focus(); } catch (e) {} ansHint(rec, '写一句哪里不对；写完点「保存并发送」'); }
         else { box.hidden = true; ta.value = ''; delete rec.back[k]; btn.classList.remove('on'); btn.textContent = '打回'; rec.localEdit = true; rec.localRev = (rec.localRev || 0) + 1; if (typeof draftSet === 'function') draftSet(rec); saveDraft(); }
       });
       ta.addEventListener('input', function () {
@@ -5779,7 +5799,7 @@
     // 1113 晚负责人改主意:验收卡就是首屏那一行点进来看的「细节卡」⇒ 不再折成一行(原先 8aad25d0 折起来)
     var rec = { cd: cd, id: cd.getAttribute('data-ack'), q: ansFlat(qel ? qel.textContent : '').slice(0, 400), opts: [], other: null, pick: undefined, autoOther: false, sent: null, skip: null, tm: null,
                 lq: cd.getAttribute('data-deep-q') || '', lpage: cd.getAttribute('data-deep-page') || '' };
-    // 卡头那枚标记:「你 MM-DD HH:MM 答了:…」+「撤回」;没答时整条藏着
+    // 发送区固定状态行（原卡头 .ans-head 移入发送区底部，不在标题下新增块，防止点击选项后页面跳动）
     rec.head = ansEl('div'); rec.head.classList.add('ans-head'); rec.head.hidden = true;
     rec.mark = ansEl('span'); rec.mark.classList.add('ans-mark'); rec.head.appendChild(rec.mark);
     rec.copied = ansEl('span'); rec.copied.classList.add('ans-copied'); rec.copied.hidden = true; rec.head.appendChild(rec.copied);
@@ -5788,7 +5808,6 @@
     undo.addEventListener('click', function () { ansUndo(rec); });
     rec.head.appendChild(undo);
     var inner = cd.querySelector('.body') || cd;
-    if (qel && qel.parentNode) qel.parentNode.insertBefore(rec.head, qel); else inner.insertBefore(rec.head, inner.firstChild);
     if (cd.getAttribute('data-accept') === '1' && qel) {
       try {
         doneStateMark(cd, qel);
@@ -5804,11 +5823,11 @@
     //   不填照旧提交,填了随通过 / 不通过一起存给这条线。
     //   否过什么、为什么:⛔ 否过新增「部分通过 / 有条件通过」第三档按钮 —— 保留通过 / 不通过二选一,
     //     不破坏自动收卡与叫醒路由语义;介于通过与不通过之间的说明统一走可选补充框。
-    var box = ansEl('div'); box.classList.add('ans-box');
+    var box = ansEl('div'); box.classList.add('ans-box'); rec.box = box;
     var isAcceptNote = cd.getAttribute('data-accept') === '1' && !cd.getAttribute('data-small');
     if (isAcceptNote) {
       box.classList.add('ans-box-accept');
-      var accLab = ansEl('label', '附一段补充（可选）：输入与选项只自动存草稿，不默认不通过；确认后点「稍后一起发」或「立即发送」');
+      var accLab = ansEl('label', '补充说明（可选）');
       accLab.classList.add('ans-accept-lab');
       box.appendChild(accLab);
     }
@@ -5820,16 +5839,19 @@
     rec.note.setAttribute('aria-label', rec.note.placeholder);
     box.appendChild(rec.note);
     var foot = ansEl('div'); foot.classList.add('ans-foot');
-    var queueBtn = ansEl('button', '稍后一起发'); queueBtn.classList.add('ans-draft-diff-use'); queueBtn.type = 'button'; queueBtn.setAttribute('data-ans-action', 'queue'); queueBtn.setAttribute('aria-pressed', 'false'); rec.queueBtn = queueBtn;
-    var sendBtn = ansEl('button', '立即发送'); sendBtn.classList.add('ans-save'); sendBtn.type = 'button'; sendBtn.setAttribute('data-ans-action', 'send'); rec.sendBtn = sendBtn; rec.saveBtn = sendBtn;
+    rec.queueBtn = null;
+    var sendBtn = ansEl('button', '保存并发送'); sendBtn.classList.add('ans-save'); sendBtn.type = 'button'; sendBtn.setAttribute('data-ans-action', 'send'); rec.sendBtn = sendBtn; rec.saveBtn = sendBtn;
+    var footStatus = ansEl('div'); footStatus.classList.add('ans-foot-status');
     var discardBtn = ansEl('button', '丢弃草稿'); discardBtn.classList.add('ans-undo'); discardBtn.type = 'button'; discardBtn.setAttribute('data-ans-action', 'discard'); discardBtn.hidden = true; rec.discardBtn = discardBtn;
-    foot.appendChild(queueBtn);
+    rec.hint = ansEl('span'); rec.hint.classList.add('ans-hint'); rec.hint.setAttribute('aria-live', 'polite');
+    footStatus.appendChild(rec.hint);
+    footStatus.appendChild(discardBtn);
     foot.appendChild(sendBtn);
-    foot.appendChild(discardBtn);
-    rec.hint = ansEl('span'); rec.hint.classList.add('ans-hint'); rec.hint.setAttribute('aria-live', 'polite'); foot.appendChild(rec.hint);
+    foot.appendChild(footStatus);
     box.appendChild(foot);
+    box.appendChild(rec.head);
     rec.note.addEventListener('keydown', function (ev) {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') { ev.preventDefault(); queueBtn.click(); }
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') { ev.preventDefault(); }
     });
     if (opts) {
       opts.setAttribute('role', 'radiogroup');
@@ -5849,19 +5871,6 @@
     } else {
       (cd.querySelector('.checks') || inner).appendChild(box);
     }
-    queueBtn.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
-    queueBtn.addEventListener('click', function () {
-      clearTimeout(rec.tm);
-      if (typeof ansIsQueuedReady === 'function' && ansIsQueuedReady(rec)) {
-        rec.queued = false; rec.queuedSig = null;
-        if (typeof draftSet === 'function') draftSet(rec);
-        ansSave(rec, true, 'draft');
-        ansRefresh();
-        return;
-      }
-      if (!ansHasContent(rec)) { ansHint(rec, opts ? '先点一个选项,或在框里写一段' : '先在框里写一段'); return; }
-      ansSave(rec, true, 'queue');
-    });
     sendBtn.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
     sendBtn.addEventListener('click', function () {
       clearTimeout(rec.tm);
@@ -8208,28 +8217,38 @@
     watch.sort(function (a, b) { return (a.f.eta || 9e15) - (b.f.eta || 9e15); });   // 日子近的在前
     idle.sort(function (a, b) { return (a.mv.t || 0) - (b.mv.t || 0); });
     var openCards = YOURS_ORDER.filter(function (cd) { return !isYoursPlaceholder(cd) && !cd.classList.contains('ans-done'); });
+    var shownCards = YOURS_ORDER.filter(function (cd) {
+      if (isYoursPlaceholder(cd)) return false;
+      if (!cd.classList.contains('ans-done')) return true;
+      return !!(typeof ANS_SESSION_SENT === 'object' && ANS_SESSION_SENT && ANS_SESSION_SENT[cd.getAttribute('data-ack') || '']);
+    });
     // ⭐ 1114 第 3 步(负责人 11-14 00:0x 批「照做」):首屏只留「要你做的」一块 —— 验收卡本来就是「要你的」区里的一种卡,
     //   不再另起「待你验收」一块;验收的那几件行首带「待验收」小标签,和普通卡按 YOURS_ORDER 同一套顺序混排。
     var yoursLive = openCards;
+    var yoursShown = shownCards;
     if (classified) {
       var representatives = new Set(Object.values(classified).filter(function (d) { return d[0] === 'duplicate'; })
         .map(function (d) { return d[1]; }));
-      var seenActions = new Set();
-      yoursLive = openCards.filter(function (card) {
-        var linked = new Set((card.getAttribute('data-accept-rows') || '').split(/\s+/).filter(Boolean));
-        card.querySelectorAll('a[href^="#row-"]').forEach(function (a) { linked.add(a.getAttribute('href').slice(5)); });
-        if (linked.size !== 1 || card.getAttribute('data-proj-from')) return true;
-        var ack = linked.values().next().value, decision = classified[ack];
-        var key = decision && decision[0] === 'duplicate' ? decision[1] : ack;
-        var title = card.querySelector('h2.q');
-        if (!representatives.has(key) || !title) return true;
-        var choices = Array.from(card.querySelectorAll('.opt'), function (el) { return el.textContent.trim(); });
-        key = JSON.stringify([key, title.textContent.trim(), choices,
-          card.getAttribute('data-accept'), card.getAttribute('data-asked'), card.getAttribute('data-drop')]);
-        if (seenActions.has(key)) return false;
-        seenActions.add(key);
-        return true;
-      });
+      var dedupYours = function (arr) {
+        var seenActions = new Set();
+        return arr.filter(function (card) {
+          var linked = new Set((card.getAttribute('data-accept-rows') || '').split(/\s+/).filter(Boolean));
+          card.querySelectorAll('a[href^="#row-"]').forEach(function (a) { linked.add(a.getAttribute('href').slice(5)); });
+          if (linked.size !== 1 || card.getAttribute('data-proj-from')) return true;
+          var ack = linked.values().next().value, decision = classified[ack];
+          var key = decision && decision[0] === 'duplicate' ? decision[1] : ack;
+          var title = card.querySelector('h2.q');
+          if (!representatives.has(key) || !title) return true;
+          var choices = Array.from(card.querySelectorAll('.opt'), function (el) { return el.textContent.trim(); });
+          key = JSON.stringify([key, title.textContent.trim(), choices,
+            card.getAttribute('data-accept'), card.getAttribute('data-asked'), card.getAttribute('data-drop')]);
+          if (seenActions.has(key)) return false;
+          seenActions.add(key);
+          return true;
+        });
+      };
+      yoursLive = dedupYours(openCards);
+      yoursShown = dedupYours(shownCards);
     }
     var nYours = yoursLive.length;
     var HOST = ['fsx', 'host'].join('-'), LED = ['fsx', 'ledger'].join('-'), FS_SHOW = 3;
@@ -8370,9 +8389,17 @@
     //   否过:把助手挪进 paintFirstScreen —— ACC_GRP_SIG 要跨重画留着,挪进去每次重画都清零、每次都重排卡,他打字的补充框会丢焦点。
     if (typeof accGroups === 'function') try { accG = accGroups(YOURS_ORDER.filter(function (cd) { return !isYoursPlaceholder(cd); }), now); accGroupDom(accG); accBoardBar(accG); } catch (e) { try { console.warn('accGroups', e); } catch (_) {} }
     // 先照旧一张卡一行(按卡数,不按行数 —— 1116 定的),再把同一批的几行换成一行组卡行;没有组 ⇒ 与改前逐行相同。
-    var perCard = yoursLive.map(function (cd) { return cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd); });
+    var perCard = yoursShown.map(function (cd) {
+      var ln = cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd);
+      if (cd.classList.contains('ans-done')) {
+        ln.classList.add('fsx-row-sent');
+        var m = ln.querySelector('.fsx-meta');
+        if (m) { m.classList.remove('fsx-m-red', 'fsx-m-amber', 'fsx-m-teal'); m.classList.add('fsx-m-green'); m.textContent = '已发送'; }
+      }
+      return ln;
+    });
     var b1Lines = [];
-    yoursLive.forEach(function (cd, i) {
+    yoursShown.forEach(function (cd, i) {
       var g = accG.byCard.get(cd);
       if (g) { if (!g.lined) { g.lined = true; b1Lines.push(accGroupLine(g, g.cards.filter(function (c) { return yoursLive.indexOf(c) >= 0; }).length)); } return; }
       b1Lines.push(perCard[i]);
@@ -8384,7 +8411,7 @@
       : '拍板、动手或验收;点一件跳到那张卡';
     var b1 = block('you', b1Lines.length, '要你做的', b1Note,
       b1Lines, '此刻没有要你做的。', 'red', nYours > 0, nYours);
-    if (!nYours) b1.hidden = true;
+    if (!b1Lines.length) b1.hidden = true;
     function accGroupLine(g, live) {   // live = 这批里还没答的张数;答了一部分 ⇒ 标题后写「还剩 N 件」
       var hours = Math.max(0, (now - g.first) / 36e5);
       var tone = hours >= ACCEPT_RED_HOURS ? 'red' : hours >= ACCEPT_AMBER_HOURS ? 'amber' : '';

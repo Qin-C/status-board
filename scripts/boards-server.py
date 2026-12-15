@@ -4839,6 +4839,18 @@ def _wake_notices(result):
     return notices
 
 
+def _wake_defer_s(result):
+    best = None
+    for line in (result.stderr or "").splitlines():
+        if line.startswith("WAKE_DEFER "):
+            try:
+                val = max(1.0, float(line.removeprefix("WAKE_DEFER ").strip()))
+            except ValueError:
+                continue
+            best = val if best is None else min(best, val)
+    return best
+
+
 def _wake_result(result, wake_logs=()):
     """用子进程实际报告和未清的队列核对本轮。空队列也只代表本轮跑完。"""
     output = (result.stdout + "\n" + result.stderr).splitlines()
@@ -5415,6 +5427,7 @@ def _wake_loop():
     CHASE_TICK_S = BP.CHASE_TICK_S   # 1115 大扫除 C3:与 board.py 共用 board_paths 那一份
     last_chase = 0.0
     scanned_answers = {}
+    next_defer_at = 0.0
     autoclose_hints = set()
     state = _wake_health_load()   # 11-28:连续失败轮数与最后成功时间落盘,页面据此决定写「约 1 分钟接手」还是如实说叫醒故障
     ok_ts, fails = state["ok_ts"], state["fails"]
@@ -5438,8 +5451,9 @@ def _wake_loop():
             now = time.time()
             changes = _wake_answer_changes(adir, now)
             due = now - last_chase >= WAKE_IDLE_TICK_S
+            defer_due = bool(next_defer_at and now >= next_defer_at)
             refresh_pending = _pending_count("wake-touch-pending.json")
-            if due or any(scanned_answers.get(name) != version for name, version in changes.items()) or refresh_pending:
+            if due or defer_due or any(scanned_answers.get(name) != version for name, version in changes.items()) or refresh_pending:
                 if due:
                     last_chase = now
                 import subprocess
@@ -5452,6 +5466,8 @@ def _wake_loop():
                 cursor = _wake_log_cursor()
                 r = subprocess.run([_child_python(), exe, "wake-lines"], capture_output=True, text=True, timeout=WAKE_CHILD_TIMEOUT_S)
                 notices = _wake_notices(r)
+                defer_s = _wake_defer_s(r)
+                next_defer_at = (time.time() + defer_s) if defer_s is not None else 0.0
                 # 12-07：让到点和回答先跑完原有预算，再沿独立刷新游标补队列。
                 # 否过复用 wake-lines 的剩余秒数，忙时会反复开工再被掐掉。
                 refresh_errors = []
@@ -5502,7 +5518,10 @@ def _wake_loop():
             names = _ANSWER_ERRORS.copy()
             if _wake_alarm(exe, len(names), "、".join(sorted(names)), kind="answers"):
                 _ANSWER_ERRORS.difference_update(names)
-        _WAKE_EVENT.wait(poll_s)
+        wait_s = poll_s
+        if next_defer_at:
+            wait_s = min(poll_s, max(0.2, next_defer_at - time.time()))
+        _WAKE_EVENT.wait(wait_s)
         _WAKE_EVENT.clear()
 
 

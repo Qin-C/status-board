@@ -16424,7 +16424,7 @@ def _reply_boundary_text(bname, events, unhandled_count, *, urgent=False):
 
 def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
                                state, writes, live, sdir, bstate, now, *, dry=False, deadline=None,
-                               only_urgent=False, only_withdraw=False):
+                               only_urgent=False, only_withdraw=False, woken=None, shown=None):
     """板侧真人回复中途边界通知：复用 inbox.js send，按真实卡状态与版本去重，不写 woken/shown，保留待办直到 answer。"""
     if os.environ.get("BOARD_REPLY_BOUNDARY", "1") == "0" or dry:
         return False
@@ -16449,6 +16449,20 @@ def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_
             if rec is not None and not _production_answer(cid, rec):
                 continue
             if (page, cid) in closed:
+                continue
+            ts = str((rec.get("ts") if isinstance(rec, dict) else x.get("ts")) or "")
+            woken_sid = (woken.get("__sid__") or {}).get(k) if isinstance(woken, dict) else None
+            already_woken = bool(
+                isinstance(woken, dict) and ts and (woken.get(page) or {}).get(cid) == ts
+                and (not sid or not woken_sid or woken_sid == sid)
+            )
+            t_ep = _ans_ts_epoch(ts)
+            exp_sub = _ans_ts_epoch(rec.get("sub")) if isinstance(rec, dict) else None
+            sub_after_keep = bool(exp_sub is not None and t_ep is not None and exp_sub > t_ep + 1)
+            already_shown = bool(
+                isinstance(shown, dict) and ts and not sub_after_keep and (shown.get(page) or {}).get(cid) == ts
+            )
+            if already_woken or already_shown:
                 continue
             ver = _reply_version_token(rec if isinstance(rec, dict) else x)
             urgent = _reply_is_urgent(x, src)
@@ -16704,6 +16718,7 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
                 detached.setdefault(board, {}).setdefault(page, {})[key] = rec
     _sdir, live, state, writes = _wake_ctx(sess_dir)
     observed_changed = False
+    defer_s = None
     for bname in _sweep_order("answers", boards):
         if _wake_time_left(deadline) <= 0:
             break
@@ -16777,13 +16792,15 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
         items = [x for x in pend if not x.get("unsent", x["draft"]) and x["id"] in (due.get(x["page"]) or {})]
         if not items:
             if not dry and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
-                                                      state, writes, live, _sdir, bstate, now, deadline=deadline, only_withdraw=True):
+                                                      state, writes, live, _sdir, bstate, now, deadline=deadline, only_withdraw=True,
+                                                      woken=woken, shown=shown):
                 bstate_dirty = True
             continue
         # 急停/打回优先走一档边界通知（仅在存在活跃 busy 会话时触发，空闲仍走既有叫醒路径且不额外查 _accept_owner）
         if (not dry and (any(v[2] == "busy" for v in live.values()) or _line_registry_has_busy(_sdir))
                 and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
-                                               state, writes, live, _sdir, bstate, now, deadline=deadline, only_urgent=True)):
+                                               state, writes, live, _sdir, bstate, now, deadline=deadline, only_urgent=True,
+                                               woken=woken, shown=shown)):
             bstate_dirty = True
         # ⭐ 1026 晚负责人(个人助理板 21:46:16 / 21:46:26 两张卡各叫醒一次):「你应该等我所有的回复完啊」
         #   ⇒ 这块板上还有他在写、没交的 ⇒ 这一轮不叫(不记 woken),等他点右下角「交给这条线」或那几条停手到点算交,再一起叫。
@@ -16796,6 +16813,8 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
         newest = max([os.path.getmtime(_answers_file(pg, adir)) for pg in {x["page"] for x in items}
                       if os.path.exists(_answers_file(pg, adir))] or [0])
         if now - newest < WAKE_SETTLE_S:
+            rem = max(1.0, WAKE_SETTLE_S - (now - newest))
+            defer_s = rem if defer_s is None else min(defer_s, rem)
             if dry:
                 print("%s → 先不叫:%d 秒前刚交,等满 %d 秒把连着交的并成一条" % (bname, int(now - newest), WAKE_SETTLE_S))
             continue
@@ -16810,6 +16829,9 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
         _young = [x for x in items if x['acceptance'] and not (x.get('choice') in _ACCEPT_YES and not str(x.get('note') or '').strip())
                   and not _accept_settled(x, now)]
         if _young:
+            rems = [max(1.0, ACCEPT_GRACE_S - (now - t_y)) for y in _young if (t_y := _ans_ts_epoch(y.get("ts"))) is not None]
+            rem = max(rems) if rems else float(ACCEPT_GRACE_S)
+            defer_s = rem if defer_s is None else min(defer_s, rem)
             if dry:
                 print("%s → 先不叫:验收卡上的回答刚改过,等满 %d 秒(他可能还在补)" % (bname, ACCEPT_GRACE_S))
             continue
@@ -16820,6 +16842,9 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
             for x in items:
                 _pq = x['acceptance'] and x.get('choice') in _ACCEPT_YES and not str(x.get('note') or '').strip()
                 if _pq and not _accept_quiet(x, now):
+                    t_pq = _ans_ts_epoch(x.get("ts"))
+                    rem = max(1.0, ACCEPT_GRACE_S - (now - t_pq)) if t_pq is not None else float(ACCEPT_GRACE_S)
+                    defer_s = rem if defer_s is None else min(defer_s, rem)
                     continue                                 # 刚点通过:等满一分半(他可能还要写补充),这一轮不收也不叫
                 _already_tried = (x['page'], x['id']) in tried_pass_ids
                 accepted = (_accept_pass(bpath, x['id'], x['choice'], x.get('note', ''), owner=owner, deadline=deadline)
@@ -16850,12 +16875,14 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
                     # 严格注册表/切换证据已确认主会话但该主会话不在当前 live 中（含已签新主忙/闲且旧主唯一活动）：
                     # 绝不投旧主，改走边界通知投给已签新主。
                     if not dry and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
-                                                              state, writes, live, _sdir, bstate, now, deadline=deadline):
+                                                              state, writes, live, _sdir, bstate, now, deadline=deadline,
+                                                              woken=woken, shown=shown):
                         bstate_dirty = True
                     continue
         if sid and live[sid][2] == "busy":
             if not dry and _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
-                                                      state, writes, live, _sdir, bstate, now, deadline=deadline):
+                                                      state, writes, live, _sdir, bstate, now, deadline=deadline,
+                                                      woken=woken, shown=shown):
                 bstate_dirty = True
             if dry:
                 print("%s → 先不叫:那条线正在跑(它这一轮收尾前自己会再查板)" % bname)
@@ -16871,12 +16898,14 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
                         sid = _bsid
                         if live[sid][2] == "busy":
                             if _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
-                                                          state, writes, live, _sdir, bstate, now, deadline=deadline):
+                                                          state, writes, live, _sdir, bstate, now, deadline=deadline,
+                                                          woken=woken, shown=shown):
                                 bstate_dirty = True
                             continue
                     else:
                         if _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_keys, closed,
-                                                      state, writes, live, _sdir, bstate, now, deadline=deadline):
+                                                      state, writes, live, _sdir, bstate, now, deadline=deadline,
+                                                      woken=woken, shown=shown):
                             bstate_dirty = True
                         continue
             # 同版本已通过边界通知送达当前归属会话的条目不重复叫醒（原回答仍保留直到 answer）
@@ -16929,6 +16958,9 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
             current = {_answer_route_key(page, key) for page, key, _ in submitted}
             _launch_json_save(_answer_route_history_file(), {k: v for k, v in observed.items() if k in current})
         _wake_state_save(woken)
+        if defer_s is not None:
+            _defer_i = int(defer_s) + (1 if defer_s > int(defer_s) else 0)
+            print("WAKE_DEFER %d" % max(1, _defer_i), file=sys.stderr)
     return 0
 
 
@@ -20173,7 +20205,7 @@ def _answer_plan(a, p, s, why_rows, checks):
     _uv = None if getattr(a, "force", False) else _answer_unseen(_answer_page, a.ack, _ar.get(a.ack))
     if _uv is not None and not _ans_card_submitted(_uv):
         checks.add("answer-in-progress", "✗ 他在这张卡上还在写、没点发送(上次改于 %s)—— 未显式发送的草稿不授权照办,也不能收卡。\n"
-            "   ⇒ 他点「立即发送」或「发送已选」后,`board.py answers %s` 会列出来,那时再办再收。\n"
+            "   ⇒ 他点「保存并发送」或提交已加入的旧批次后,`board.py answers %s` 会列出来,那时再办再收。\n"
             "   ⇒ 确定这张卡跟他写的无关、现在就要收 ⇒ 加 --force。\n   ⇒ 什么都没写。"
             % (_ans_when(_uv.get("ts")), __import__("shlex").quote(p)))
     elif _uv is not None:
@@ -39632,7 +39664,7 @@ console.log(JSON.stringify([a.n===1 && a.why==='群里有新回复要重判 1 �
              "ansPost(body, rec.page)" in kj and ("ansPost({ id: rec.id, clear: true }, rec.page)" in kj or ("ansPost({ id: rec.id, clear: true" in kj and ", rec.page)" in kj[kj.find("ansPost({ id: rec.id, clear: true"):kj.find("ansPost({ id: rec.id, clear: true") + 260])),
              # 子板提交按下方 Node 用例的 sub2/subd 验收，核对目标页和回写结果。
              "zoneOf.set(cd, " in kj and ".then(projStart, projStart)" in kj,
-             "'去回答 ↓', 'red', null, goCard); return projTag(ln, cd);\n    }" in kj and "return cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd);" in kj and "var ps = projSub(it.r.getAttribute('data-ack') || '');" in kj,
+             "'去回答 ↓', 'red', null, goCard); return projTag(ln, cd);\n    }" in kj and "var ln = cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd);" in kj and "return ln;" in kj and "var ps = projSub(it.r.getAttribute('data-ack') || '');" in kj,
              "(it.pj ? '子线在做 · ' : '') + ago(it.mv)" in kj and "mv: projMv(r, mv), pj: !!(PROJ_ROWS || {})[" in kj,
              ".chip.proj-from{" in kc and ".fsx-proj{" in kc,
              "/此刻没有/.test(zt.textContent || '') && c.real > 0 && typeof PROJ_IDS === 'object' && Object.keys(PROJ_IDS).length" in kj]
@@ -43589,7 +43621,7 @@ console.log(JSON.stringify(out));
             ("⛔ 卡挂出来以前的回答不算", "stampMs(rec.cd.getAttribute('data-since'))" in fn and "(since !== null && t < since)) return;" in fn),
             ("卡上的回答取到以后才去取", (lambda pf: 0 <= pf < ia.find("ansRefresh()") and pf < ia.find("ansPropFetch()"))(ia.find("fetch('/_answers?page='") if "fetch('/_answers?page='" in ia else ia.find("ansFetchRemote(ANS_PAGE"))),
             ("画成已答:卡头一句、不给撤回", "} else if (ANS_PROP[rec.id]) {" in _kit_js and "' 已在方案页答了'" in _kit_js and "if (rec.undo) rec.undo.hidden = true;" in _kit_js),
-            ("选项和补充框收起", ".card.ans-viaprop .opts,.card.ans-viaprop .ans-box,.card.ans-viaprop .vz-action{display:none}" in css),
+            ("选项和补充框收起", ".card.ans-viaprop .opts,.card.ans-viaprop .ans-box > :not(.ans-head),.card.ans-viaprop .vz-action{display:none}" in css),
             ("排序也当已答(1115:排序 1029 起停用、死代码删了 ⇒ 钉 ansOrder 是空壳,谁都不挪)", "  function ansOrder() {" in _kit_js and _kit_js[_kit_js.find("  function ansOrder() {"):_kit_js.find("  function ansTocNote() {")].rstrip().endswith("return;\n  }")),
             ("⛔ 不进「复制这 N 件」", "ANS_PROP" not in _kit_js[_kit_js.find("  function ansBar() {"):_kit_js.find("  // 卡里指向方案页(proposals/…)的链接")] or _kit_js.find("  function ansBar() {") < 0)) if not v]
         return not bad, ("对不上:" + "、".join(bad)) if bad else ""
@@ -43750,7 +43782,7 @@ console.log(JSON.stringify(out));
                 and "ANS_SEND_YES.test(t) && !ANS_SEND_NO.test(t)" in hp), (fn[j - 200:j + 200], hp[:300])
 
     def _cd_submit1026():
-        # ⭐ 1026 / 1215 显式发送:旧版 kit 验既有约束;新版显式发送 kit(intent + 稍后一起发/立即发送)验新协议与方案页隔离
+        # ⭐ 1026 / 1215 显式发送:旧版 kit 验既有约束;新版显式发送 kit(intent + 保存并发送)验新协议与方案页隔离
         i0 = _kit_js.find("\n  function ansBuild(cd) {")
         fb = _kit_js[i0:_kit_js.find("\n  function ansOrder() {", i0)] if i0 >= 0 else ""
         i1 = _kit_js.find("\n  function ansSave(rec, explicit, submit, keep) {")
@@ -43760,9 +43792,9 @@ console.log(JSON.stringify(out));
         except OSError:
             srv = ""
         hold = (_wake_hold([{"draft": False}, {"draft": True}, {"draft": True}]), _wake_hold([{"draft": False}]), _wake_hold([]))
-        if "intent" in _kit_js and ("稍后一起发" in _kit_js or "立即发送" in _kit_js):
+        if "intent" in _kit_js and "保存并发送" in _kit_js:
             return (all(w in _kit_js for w in ("draft", "queue", "send", "discard"))
-                    and ("稍后一起发" in _kit_js and "立即发送" in _kit_js)
+                    and ("保存并发送" in _kit_js and "ansSave(rec, true, 'send')" in _kit_js and "function ansIsQueuedReady(" in _kit_js)
                     and "function ansSubbed(" in _kit_js
                     and ".ans-subfab" in _kit.get("kit.css", "")
                     and hold == (2, 0, 0) and "held = _wake_hold(pend)\n        if held:" in _wake_lines_src()
@@ -44467,7 +44499,7 @@ const submit = eval(grab('projSubmitPages') + grab('ansSubmitAll') + '\nansSubmi
             g.append(len(once_msgs) == 1 and "预计日推了 2 次" in once_msgs[0] and sent == once_msgs
                      and once_board == src and once_state.get(_stuck_wake_key(p, "once")) == "2026-11-18")
             srv = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"), encoding="utf-8").read()
-            g.append("due = now - last_chase >= WAKE_IDLE_TICK_S" in srv and "if due or any(" in srv)   # 11-28:空闲 3 分钟实跑一轮(叫醒健康不过期)
+            g.append("due = now - last_chase >= WAKE_IDLE_TICK_S" in srv and "if due or defer_due or any(" in srv and "defer_due = bool(next_defer_at and now >= next_defer_at)" in srv)   # 11-28:空闲 3 分钟实跑一轮(叫醒健康不过期)
             return all(g), "got=%s" % [i for i, x in enumerate(g) if not x]
         finally:
             globals().update(saved); back()
@@ -45122,11 +45154,11 @@ console.log(JSON.stringify(cards.map(function (card) { return card.verify(); }))
         iso = lambda t: datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec='seconds')
         T1, T2, T3 = base, base + 20, base + 30
         t1, t2, t3 = iso(T1), iso(T2), iso(T3)
-        new_kit = ("intent" in kj and ("稍后一起发" in kj or "立即发送" in kj))
+        new_kit = ("intent" in kj and "保存并发送" in kj)
         g = {}
         got, recs = {}, {}
         if new_kit:
-            g['k显式发送协议'] = all(w in kj for w in ('draft', 'queue', 'send', 'discard')) and '稍后一起发' in kj and '立即发送' in kj
+            g['k显式发送协议'] = all(w in kj for w in ('draft', 'queue', 'send', 'discard')) and '保存并发送' in kj and "ansSave(rec, true, 'send')" in kj and "function ansIsQueuedReady(" in kj
             recs = {
                 's1': [{'choice': '通过', 'note': '', 'ts': t1, 'sub': t1}],
                 's2': [{'choice': '不通过', 'note': '', 'ts': t1, 'sub': t1}],
@@ -46173,7 +46205,7 @@ async function render(health, age) {
         srv = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"), encoding="utf-8").read()
         _sm = _sweepC1115_srv()
         me = inspect.getsource(sys.modules[__name__]) if __name__ in sys.modules else io.open(os.path.abspath(__file__), encoding="utf-8").read()
-        new_kit = ("intent" in _kit_js and ("稍后一起发" in _kit_js or "立即发送" in _kit_js))
+        new_kit = ("intent" in _kit_js and "保存并发送" in _kit_js)
         g = {"board.py 取 board_paths": (ANS_SUB_CHOICE_S, ANS_SUB_NOTE_S, CHASE_TICK_S) == (BP.ANS_SUB_CHOICE_S, BP.ANS_SUB_NOTE_S, BP.CHASE_TICK_S)
                                          and "ANS_SUB_CHOICE_S, ANS_SUB_NOTE_S = BP.ANS_SUB_CHOICE_S, BP.ANS_SUB_NOTE_S" in me and "\nCHASE_TICK_S = BP.CHASE_TICK_S" in me,
              "伺服取 board_paths": (("?%d:%d);});" % (BP.ANS_SUB_NOTE_S * 1000, BP.ANS_SUB_CHOICE_S * 1000)) in _sm.Handler.PLAN_SUB_JS and "6e5" not in srv),
@@ -47934,7 +47966,7 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         cards_start = kj.index("    var openCards = YOURS_ORDER.filter(")
         sw = kj[cards_start:kj.index("var HOST", cards_start)]
         g["首屏一张卡一件(按卡数,不按行数)"] = ("var yoursLive = openCards;" in sw and "var nYours = yoursLive.length;" in sw
-                                        and "yoursLive.map(function (cd) { return cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd); })" in kj)
+                                        and "var perCard = yoursShown.map(function (cd)" in kj and "var ln = cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd);" in kj and "ln.classList.add('fsx-row-sent')" in kj and "return ln;" in kj)
         bad = [k for k, v in g.items() if not v]
         return not bad, "坏了:%s got=%s" % (bad, got)
 

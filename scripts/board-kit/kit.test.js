@@ -1498,9 +1498,9 @@ test('一批验收卡合成一张:同线 2 小时内 3 张合成组卡,「都通
   // 首屏「要你做的」这一批只占一行
   const youRows = await page.evaluate(() => Array.from(document.querySelectorAll('#fsx-host-you a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => a.textContent));
   assert.equal(youRows.length, 1); assert.match(youRows[0], /测试 这批 3 件改动等你验收/);
-  // 单张点「不通过」+ 显式点「立即发送」(他亲手点的那条路)
+  // 单张点「不通过」+ 显式点「保存并发送」(他亲手点的那条路)
   await grp.locator('article[data-ack="ask-hf-b"] .opt.ans-opt', { hasText: '不通过' }).click();
-  await grp.locator('article[data-ack="ask-hf-b"]').getByRole('button', { name: '立即发送' }).click();
+  await grp.locator('article[data-ack="ask-hf-b"]').getByRole('button', { name: '保存并发送' }).click();
   await page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-hf-b"] .ans-hint')?.textContent || ''));
   const singleSends = posts.filter(p => p.intent === 'send');
   assert.equal(singleSends.length, 1);
@@ -1638,9 +1638,9 @@ test('sweepkit1206 重载验收草稿只回填，明确点击后才交', { timeo
   });
   assert.equal(beforeReload, 0, '首次恢复不发 POST');
   assert.equal(posts.length, 0, '重载、失焦和收起面板不发 POST');
-  assert.match(await card('a').locator('.ans-hint').textContent(), /已找回.*未自动发送.*稍后一起发.*立即发送/);
+  assert.match(await card('a').locator('.ans-hint').textContent(), /已存草稿，未发送.*保存并发送/);
   const posted = page.waitForResponse(response => new URL(response.url()).pathname === '/_answer');
-  await card('a').getByRole('button', { name: '立即发送' }).click();
+  await card('a').getByRole('button', { name: '保存并发送' }).click();
   await posted;
   assert.equal(posts.length, 1);
   assert.equal(posts[0].intent, 'send');
@@ -1808,7 +1808,7 @@ test('copycard1208 粘贴发出去的卡:复制块首屏可见在答题框上方
   assert.equal(await done.isVisible(), true, '有「做完了」');
   await done.click();
   const posted = page.waitForResponse(r => new URL(r.url()).pathname === '/_answer');
-  await c.getByRole('button', { name: '立即发送' }).click();
+  await c.getByRole('button', { name: '保存并发送' }).click();
   await posted;
   assert.equal(posts.at(-1).id, 'ask-copycard1208');
   assert.equal(posts.at(-1).choice, '做完了');
@@ -1918,8 +1918,8 @@ test('owe1208 普通卡停手到点显示已交、记下写明看得到;欠账�
   await page.waitForFunction(() => document.querySelectorAll('.ans-mark').length >= 3 && [...document.querySelectorAll('.ans-mark')].every(m => m.textContent));
   assert.match(await mark('ask-owe-idle').textContent(), /已存\(未发\)/, '未显式发送即使超过 10 分钟也绝不自动算交');
   assert.match(await mark('ask-owe-kept').textContent(), /已存\(未发\)|记下了/);
-  assert.equal(await page.locator('article[data-ack="ask-owe-idle"] .ans-save').textContent(), '立即发送', '卡片保留显式「立即发送」按钮');
-  assert.equal(await page.locator('article[data-ack="ask-owe-draft"] .ans-save').textContent(), '立即发送');
+  assert.equal(await page.locator('article[data-ack="ask-owe-idle"] .ans-save').textContent(), '保存并发送', '卡片保留显式「保存并发送」按钮');
+  assert.equal(await page.locator('article[data-ack="ask-owe-draft"] .ans-save').textContent(), '保存并发送');
   assert.ok(Number(await page.locator('article[data-ack="ask-owe-idle"]').evaluate(el => getComputedStyle(el).opacity)) >= 0.9, '卡片别淡到读不清');
   assert.match(await mark('ask-owe-draft').textContent(), /已存\(未发\)/);
   const badge = ack => page.locator(`.crow[data-ack="${ack}"] .rowe`);
@@ -2314,29 +2314,29 @@ test('accept-note1212 验收卡可选补充框与旧会话面板接班提示', {
   await accCard.locator('.ans-note').fill('介于通过和不通过之间：样式可以，文案再改短');
   if (process.env.KIT_TEST_SHOTS) await accCard.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-1.png') });
   await accCard.locator('.opt.ans-opt', { hasText: '不通过' }).click();
-  await accCard.getByRole('button', { name: '立即发送' }).click();
+  await accCard.getByRole('button', { name: '保存并发送' }).click();
   await c1.page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent || ''));
   assert.equal(c1.posts.at(-1).choice, '不通过');
   assert.equal(c1.posts.at(-1).note, '介于通过和不通过之间：样式可以，文案再改短');
   assert.equal((await accCard.locator('.ans-hint').textContent()).includes('由 客户项目甲-总控 v1.6 处理'), false);
   await c1.ctx.close();
 
-  // 2) 不填补充点「不通过」+「立即发送」
+  // 2) 不填补充点「不通过」+「保存并发送」
   const c2 = await runCase('aaaaaaaaaa', { handed_off: false });
   const accCard2 = c2.page.locator('article[data-ack="ask-an121201"]');
   await accCard2.locator('.opt.ans-opt', { hasText: '不通过' }).click();
-  await accCard2.getByRole('button', { name: '立即发送' }).click();
+  await accCard2.getByRole('button', { name: '保存并发送' }).click();
   await c2.page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent || ''));
   assert.equal(c2.posts.at(-1).choice, '不通过');
   assert.equal(c2.posts.at(-1).note, '');
   await c2.ctx.close();
 
-  // 2b) 先写补充再点「通过」+「立即发送」(他 12-12:介于通过和不通过之间):记成通过,补充原样随答复送出
+  // 2b) 先写补充再点「通过」+「保存并发送」(他 12-12:介于通过和不通过之间):记成通过,补充原样随答复送出
   const c2b = await runCase('aaaaaaaaaa', { handed_off: false });
   const accCard2b = c2b.page.locator('article[data-ack="ask-an121201"]');
   await accCard2b.locator('.ans-note').fill('先通过,下次文案再短一点');
   await accCard2b.locator('.opt.ans-opt', { hasText: /^\s*通过/ }).click();
-  await accCard2b.getByRole('button', { name: '立即发送' }).click();
+  await accCard2b.getByRole('button', { name: '保存并发送' }).click();
   await c2b.page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent || ''));
   assert.equal(c2b.posts.at(-1).choice, '通过');
   assert.equal(c2b.posts.at(-1).note, '先通过,下次文案再短一点');
@@ -2350,7 +2350,7 @@ test('accept-note1212 验收卡可选补充框与旧会话面板接班提示', {
   assert.equal((await banner.textContent()).trim(), '已交给 客户项目甲-总控 v1.6,在那边的对话右侧看');
   const accCard3 = c3.page.locator('article[data-ack="ask-an121201"]');
   await accCard3.locator('.opt.ans-opt', { hasText: /^\s*通过/ }).click();
-  await accCard3.getByRole('button', { name: '立即发送' }).click();
+  await accCard3.getByRole('button', { name: '保存并发送' }).click();
   await c3.page.waitForFunction(() => document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent?.includes('答复已送到这块板,由 客户项目甲-总控 v1.6 处理'));
   if (process.env.KIT_TEST_SHOTS) await c3.page.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-2.png') });
   await c3.ctx.close();
@@ -2443,7 +2443,7 @@ test('acc-batch1212 去掉 2 小时窗口合组与板级全部通过横条', { t
   const rejectCard = c2.page.locator('article[data-ack="ask-ab-a2"]');
   await rejectCard.locator('.ans-note').fill('这一件文案还要再改');
   await rejectCard.locator('.opt.ans-opt', { hasText: '不通过' }).click();
-  await rejectCard.getByRole('button', { name: '立即发送' }).click();
+  await rejectCard.getByRole('button', { name: '保存并发送' }).click();
   await c2.page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-ab-a2"] .ans-hint')?.textContent || ''));
   const postsBeforeBatch = c2.posts.length;
   await bar.locator('.acc-board-all').click();
@@ -3159,7 +3159,7 @@ test('Harness 后台条:纯函数按合约计数、轮次、白名单与防注�
   assert.equal(h.dur(125), '2 分 5 秒');
   assert.equal(h.dur(3725), '1 时 2 分');
   assert.equal(h.dur(null), '—');
-  assert.ok(h.timeoutMs >= 32000, '前端超时应覆盖服务端双缓存未命中总延迟（15s registry + 15s ps）');
+  assert.equal(h.timeoutMs, 8000, '后台采集已异步，客户端应在八秒内取消慢请求并保留最近一次有效数据');
 });
 
 test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认一行一件、失败单列、真点击展开收起、多状态刷新与异常(1214 hbar)', { timeout: 90000 }, async t => {
@@ -3277,7 +3277,7 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     assert.equal(await page.locator('#hbar img, #hbar b').count(), 0, '名字和动静不变成标签');
     assert.equal(await page.evaluate(() => window.__pwn), undefined);
     assert.match(await bar.innerText(), /<img src=x/);
-    // 异常:503 / 无效 / 超时 都显示不可用,不列空行
+    // 503 和格式错误明确报不可用。超时期间短暂保留标有时间的旧数据。
     for (const [m, why] of [['503', '伺服 503'], ['bad', '数据无效']]) {
       mode = m;
       await until(async () => /后台 不可用/.test(await sum.textContent()), `${m} 应显示不可用`);
@@ -3287,7 +3287,8 @@ test('Harness 后台条:只在 8777 示例项目-工具优化.html 出现,默认
     if (viewport.width === 1280) {
       mode = 'hang';
       void page.evaluate(() => window.__hbarRefresh());
-      await page.waitForFunction(() => /后台 不可用超时/.test(document.querySelector('#hbar .hbar-sum').textContent), null, { timeout: 42000 });
+      await page.waitForFunction(() => /数据陈旧.*正在重试/.test(document.querySelector('#hbar .hbar-sum').textContent), null, { timeout: 15000 });
+      assert.equal(await page.evaluate(() => window.__hbar.timeoutOutcome({hasSucceeded:true,lastOkAt:Date.now()-46000,lastTasks:[]},'超时',Date.now()).kind), 'error');
     }
     // 空闲显示零，区别获取失败
     mode = 'empty';
@@ -3859,13 +3860,13 @@ test('partial-progress 1214 混合板：部分完成进独立无按钮进展区�
   const ledgerOpen = await page.evaluate(() => !!document.querySelector('#fsx-ledger')?.open);
   assert.equal(ledgerOpen, true, '点原记录链接会展开台账定位原行');
 
-  // ③ 真正验收卡打回：点选项绝不自动提交、未确认不计已交；点「立即发送」才计数，再撤回恢复
+  // ③ 真正验收卡打回：点选项绝不自动提交、未确认不计已交；点「保存并发送」才计数，再撤回恢复
   const accCard = page.locator('article.card[data-ack="ask-real-acc"]');
   await accCard.locator('.opt', { hasText: '不通过' }).click();
   await page.waitForTimeout(200);
   assert.match(await page.locator('#zone-要你的 .n').textContent() || '', /4/, '点选不通过未确认前绝不计已交');
   assert.equal(answerPosts.filter(p => p.intent === 'send' || p.sub).length, 0, '点选不通过绝不自动发送');
-  await accCard.getByRole('button', { name: '立即发送' }).click();
+  await accCard.getByRole('button', { name: '保存并发送' }).click();
   await page.waitForFunction(() => /3/.test(document.querySelector('#zone-要你的 .n')?.textContent || ''));
   await accCard.locator('button', { hasText: '撤回' }).click();
   await page.waitForFunction(() => /4/.test(document.querySelector('#zone-要你的 .n')?.textContent || ''));
@@ -4618,7 +4619,7 @@ test('insert-cards 1214 #b192 原位增量同步要你的卡区：空→3、2→
   assert.deepEqual(errors, []);
 });
 
-test('onebox 1214 正式卡单框交互：已提交/未提交唯一原框与记下、续写/更正/清空/撤回、并发冲突保输入提醒', async (t) => {
+test('onebox 1214 正式卡单框交互：已提交/未提交唯一原框与立即发送、续写/更正/清空/撤回、并发冲突保输入提醒', async (t) => {
   let playwright;
   try { playwright = require('playwright'); } catch { t.skip('安装 Playwright 后运行浏览器用例'); return; }
   const http = require('node:http');
@@ -4688,46 +4689,49 @@ test('onebox 1214 正式卡单框交互：已提交/未提交唯一原框与记�
   const note = card.locator('textarea.ans-note');
   const saveBtn = card.locator('button.ans-save');
 
-  // 1) 未提交：只有一个原框与「记下」，零追加控件
+  // 1) 未提交：只有一个原框与「保存并发送」，零追加控件
   assert.equal(await card.locator('textarea').count(), 1);
   assert.equal(await saveBtn.count(), 1);
-  assert.equal(await saveBtn.textContent(), '记下');
+  assert.equal(await saveBtn.textContent(), '保存并发送');
   assert.equal(await card.locator('[data-ans-followup-box], .ans-followup-input, .ans-followup-btn').count(), 0);
 
-  // 2) 选方案A + 写第一句 + 记下 + 交给这条线
+  // 2) 选方案A + 写第一句 + 保存并发送
   await card.locator('.opt', { hasText: '方案A' }).click();
   await note.fill('第一句意见');
   await saveBtn.click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已记下'));
-  await page.locator('button.ans-subfab').click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已发送'));
+  assert.ok(answersStore['ask-ob1'].sub);
   await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"]')?.classList.contains('ans-done'));
 
-  // 3) 已提交后仍只有一个原框与「记下」，零追加控件；原文后续写可立即重交
+  // 3) 已提交后仍只有一个原框与「保存并发送」，零追加控件；原文后续写可立即重交
   assert.equal(await card.locator('textarea').count(), 1);
   assert.equal(await saveBtn.count(), 1);
-  assert.equal(await saveBtn.textContent(), '记下');
+  assert.equal(await saveBtn.textContent(), '保存并发送');
   assert.equal(await card.locator('[data-ans-followup-box], .ans-followup-input, .ans-followup-btn').count(), 0);
   await note.fill('第一句意见\n第二句续写');
   await saveBtn.click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已记下'));
-  await page.locator('button.ans-subfab').click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已发送'));
+  assert.ok(answersStore['ask-ob1'].sub);
   await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"]')?.classList.contains('ans-done'));
+  for (let tries=0; tries<100 && answersStore['ask-ob1']?.note !== '第一句意见\n第二句续写'; ++tries) await page.waitForTimeout(30);
   assert.equal(answersStore['ask-ob1']?.note, '第一句意见\n第二句续写');
 
-  // 4) 并发冲突：另一端先更新，本地未存输入点「记下」必须保输入提醒、不静默覆盖，二次点才覆盖
+  // 4) 并发冲突：另一端先更新，本地未存输入点「立即发送」必须保输入提醒、不静默覆盖，二次点才覆盖
   await note.fill('第一句意见\n本地未存修改');
   const remoteTs = new Date(Date.now() + 5000).toISOString();
   answersStore['ask-ob1'] = { q: '单框交互测试卡', choice: '方案A', note: '第一句意见\n别人的并发回复', ts: remoteTs, sub: remoteTs };
   await saveBtn.click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已保留你的输入'));
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已保留双版'));
   assert.equal(await note.inputValue(), '第一句意见\n本地未存修改');
   assert.equal(answersStore['ask-ob1']?.note, '第一句意见\n别人的并发回复');
-  await saveBtn.click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已记下'));
+  await card.locator('[data-conflict-use-local]').click({timeout:3000});
+  await saveBtn.click({timeout:3000});
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ob1"] .ans-hint')?.textContent?.includes('已发送'),null,{timeout:3000});
+  for (let tries=0; tries<100 && answersStore['ask-ob1']?.note !== '第一句意见\n本地未存修改'; ++tries) await page.waitForTimeout(30);
   assert.equal(answersStore['ask-ob1']?.note, '第一句意见\n本地未存修改');
 
   // 5) 撤回清空
-  await card.locator('button.ans-undo').click();
+  await card.locator('button.ans-undo:not([data-ans-action])').click();
   await page.waitForFunction(() => !document.querySelector('article.card[data-ack="ask-ob1"]')?.classList.contains('ans-done'));
   assert.equal(answersStore['ask-ob1'], undefined);
   assert.deepEqual(errors, []);
@@ -5013,7 +5017,7 @@ test('orphan-guard 1215: 点记下后收卡零误报，未交长文保留中性�
   assert.equal(res.hasYellow, false, '彻底取消 .ans-orphans 大黄框');
   assert.match(res.head, /原卡已收起，未发草稿保留在原题下/);
   assert.doesNotMatch(res.head, /还没交出去|复制下来|丢掉/);
-  assert.ok(res.btns.length >= 2 && res.btns.every(t => t === '立即发送'), '每条未发草稿仅提供原题下的「立即发送」按钮');
+  assert.ok(res.btns.length >= 2 && res.btns.every(t => t === '保存并发送'), '每条未发草稿仅提供原题下的「保存并发送」按钮');
   assert.equal(res.allBtnText.some(t => /补交全部|补交这条/.test(t)), false, '绝无补交全部或补交这条按钮');
   assert.ok(res.qs.some(t => t.includes(q2)), '未送长文的原问题全文原样保留');
   assert.ok(res.qs.some(t => t.includes(qOld)), '30天前草稿的原问题全文原样保留');
@@ -5151,7 +5155,7 @@ ${cardsHtml}
   });
   assert.equal(await other1.getAttribute('aria-checked'), 'true', '粘贴触发 input 立即选中其他');
 
-  // 5) 失败重试不丢：强制首次 POST 失败，再点记下成功，再交给这条线
+  // 5) 失败重试不丢：强制首次 POST 失败，点立即发送重试成功
   failNextPost = true;
   await save1.click();
   await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"] .ans-hint')?.classList.contains('ans-fail'));
@@ -5159,17 +5163,18 @@ ${cardsHtml}
   assert.equal(await other1.getAttribute('aria-checked'), 'true', '保存失败后其他高亮不丢');
 
   await save1.click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"] .ans-hint')?.textContent?.includes('已记下'));
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"] .ans-hint')?.textContent?.includes('已发送'));
   assert.equal(answersStore['ask-ao1'].choice, '', '与手点其他提交语义一致：choice 为空串');
   assert.equal(answersStore['ask-ao1'].note, '粘贴进来的说明');
 
   // 6) 续写修改 + 交给这条线 + 整页刷新不丢 + 撤回
   await n1.fill('粘贴进来的说明\n续写第二段');
   await save1.click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"] .ans-hint')?.textContent?.includes('已记下'));
-  await page.locator('button.ans-subfab').click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"] .ans-hint')?.textContent?.includes('已发送'));
+  assert.ok(answersStore['ask-ao1'].sub);
   await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao1"]')?.classList.contains('ans-done'));
   assert.equal(answersStore['ask-ao1'].choice, '');
+  for (let tries=0; tries<100 && answersStore['ask-ao1']?.note !== '粘贴进来的说明\n续写第二段'; ++tries) await page.waitForTimeout(30);
   assert.equal(answersStore['ask-ao1'].note, '粘贴进来的说明\n续写第二段');
   assert.ok(answersStore['ask-ao1'].sub, '交给这条线带 sub');
 
@@ -5178,7 +5183,7 @@ ${cardsHtml}
   assert.equal(await other1.getAttribute('aria-checked'), 'true', '刷新后其他高亮保留');
   assert.equal(await n1.inputValue(), '粘贴进来的说明\n续写第二段', '刷新后正文保留');
 
-  await c1.locator('button.ans-undo').click();
+  await c1.locator('button.ans-undo:not([data-ans-action])').click();
   await page.waitForFunction(() => !document.querySelector('article.card[data-ack="ask-ao1"]')?.classList.contains('ans-done'));
   assert.equal(answersStore['ask-ao1'], undefined, '撤回清空服务端记录');
 
@@ -5203,20 +5208,20 @@ ${cardsHtml}
   await cSend.locator('textarea.ans-note').fill('发吧');
   assert.equal(await cSend.locator('.opt.ans-other').getAttribute('aria-checked'), 'true');
   assert.equal(await cSend.locator('.opt.ans-opt', { hasText: '发出去' }).getAttribute('aria-checked'), 'false');
-  await cSend.locator('button.ans-save').click();
+  await cSend.locator('textarea.ans-note').press('Tab');
   await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-ao-send"] .ans-hint')?.textContent?.includes('选的是「其他」'));
   assert.equal(answersStore['ask-ao-send'].choice, '', '发消息卡绝不自动选成发出去');
   assert.equal(answersStore['ask-ao-send'].sub, undefined, '普通卡绝不自动发送提交');
 
-  // 9) 保留验收卡不通过与放弃卡接着做等既有特殊语义
+  // 9) 验收卡与放弃卡的输入不自动决定选项
   const cAcc = page.locator('article.card[data-ack="ask-ao-acc"]');
   await cAcc.locator('textarea.ans-note').fill('样式还要再调');
-  assert.equal(await cAcc.locator('.opt.ans-opt', { hasText: '不通过' }).getAttribute('aria-checked'), 'true');
+  assert.notEqual(await cAcc.locator('.opt.ans-opt', { hasText: '不通过' }).getAttribute('aria-checked'), 'true');
   assert.equal(await cAcc.locator('.opt.ans-other').getAttribute('aria-checked'), 'false');
 
   const cDrop = page.locator('article.card[data-ack="ask-ao-drop"]');
   await cDrop.locator('textarea.ans-note').fill('这个不能停，继续做');
-  assert.equal(await cDrop.locator('.opt.ans-opt', { hasText: '接着做' }).getAttribute('aria-checked'), 'true');
+  assert.notEqual(await cDrop.locator('.opt.ans-opt', { hasText: '接着做' }).getAttribute('aria-checked'), 'true');
   assert.equal(await cDrop.locator('.opt.ans-other').getAttribute('aria-checked'), 'false');
 
   assert.deepEqual(errors, []);
@@ -5353,11 +5358,11 @@ test('orphan31 浏览器对账与恢复: 严格区分已投信箱/已接手/已�
   assert.ok(afterCheck.badges.includes('已办完') && afterCheck.badges.includes('已接手·处理中'));
   assert.ok(afterCheck.preTexts.some(t => t.includes(n440)), '440 字长文完整保留不折丢');
   assert.equal(afterCheck.hasYellow, false, '绝无大黄框');
-  assert.deepEqual(afterCheck.btnTexts, ['立即发送'], '原题下仅提供「立即发送」');
+  assert.deepEqual(afterCheck.btnTexts, ['保存并发送'], '原题下仅提供「保存并发送」');
   assert.equal(afterCheck.allBtnTexts.some(t => /补交全部|补交这条/.test(t)), false, '绝无补交全部或补交这条');
   assert.deepEqual(afterCheck.optTexts, ['先补备份', '暂缓'], '原题选项完整恢复可切换');
   assert.match(afterCheck.orphanText, /真未交的20天前运维问题/);
-  assert.match(afterCheck.orphanText, /超过 14 天仍保留/);
+  assert.doesNotMatch(afterCheck.orphanText, /超过 14 天/, '去掉过期提示');
   assert.deepEqual(afterCheck.draftKeys, ['ask-live-diff', 'ask-real-unsub']);
 
   // 2b) 原题下直接切换选项并继续编辑文字，绝不自动发送，本地实时落盘
@@ -5599,7 +5604,7 @@ function makeSend31Harness(opts = {}) {
     'ansPost', 'ansSubbed', 'ansCounted', 'ansSig', 'ansEff', 'ansNow', 'ansAdopt', 'ansAdoptDrafts',
     'ansBumpWriteEpoch', 'ansApplyRemoteMap', 'ansHint', 'ansSubmitState',
     'ansCurSig', 'ansHasContent', 'ansIsExactSent', 'ansIsQueuedReady', 'ansPaintButtons',
-    'ansStampMs', 'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansMarkConflict', 'ansPaintOpts', 'ansPaintConflict', 'ansPaintCard', 'ansUnsub', 'ansFab', 'ansSubmitAll',
+    'ansStampMs', 'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansMarkConflict', 'ansPaintOpts', 'ansMountInFlow', 'ansPaintConflict', 'ansPaintCard', 'ansUnsub', 'ansFab', 'ansSubmitAll',
     'ansTypeTick', 'ansSyncAutoOther', 'ansPick', 'ansWireOpt', 'ansSave', 'ansDiscardDraft', 'ansUndo',
     'draftPageId', 'draftKey', 'draftWatchKey', 'draftSettledKey', 'draftReadJsonMap', 'draftWriteJsonMap', 'draftParseLegacySig',
     'draftNormalizeEntry', 'draftNormText', 'draftExtractAtts', 'draftNormExc', 'draftCardContext',
@@ -5702,47 +5707,31 @@ test('stage-send31ui: 真输入+Tab+等5秒绝不发、验收卡不默认不通�
   assert.ok(smReqs.every(r => r.body.intent === 'draft' && !r.body.sub));
 });
 
-test('stage-send31ui: 改字退批、刷新恢复草稿与批次态、旧GET失败不丢', async () => {
-  const h = makeSend31Harness();
+test('stage-send31ui: 无新入批按钮、旧队列刷新恢复与改字退批、旧GET失败不丢', async () => {
+  const legacyQueued = { id: 'ask-q1', q: '卡A', choice: '同意', note: '初稿', ts: '2026-12-15T14:50:00.000Z', base_ts: '', queued: true };
+  const h = makeSend31Harness({ page: 'board-test.html', serverDrafts: { 'board-test.html': { 'ask-q1': legacyQueued } } });
   const a = h.addCard({ id: 'ask-q1', title: '卡A', options: ['同意', '暂缓'] });
-  a.opts[0].el.click();
-  a.note.value = '初稿';
-  a.note.dispatchEvent({ type: 'input' });
-  a.queueBtn.click();
-  await flush();
-  assert.equal(a.queued, true, '点「稍后一起发」后应入批');
-  assert.equal(h.fab.hidden, false, '右下角应显示待发批次');
-  const qReq = h.requests.filter(r => r.body && r.body.id === 'ask-q1').at(-1);
-  assert.equal(qReq.body.intent, 'queue');
-  assert.equal(qReq.body.sub, undefined, '入批绝不带 sub');
+  assert.equal(a.queueBtn, null, '卡片已取消新入批按钮');
+  assert.equal(a.sendBtn.textContent, '保存并发送', '唯一主操作为保存并发送');
+  h.ctx.ansApplyRemoteMap({}, undefined, { 'ask-q1': legacyQueued });
+  h.ctx.ansRefresh();
+  h.ctx.ansDraftRestore(h.page, false);
+  assert.equal(a.note.value, '初稿', '刷新后恢复旧队列草稿文本');
+  assert.equal(a.pick, '同意', '刷新后恢复旧队列选项');
+  assert.equal(a.queued, true, '刷新后恢复旧已入批状态');
+  assert.equal(a.draftTsRaw, legacyQueued.ts, '刷新后恢复 draft_ts');
+  assert.equal(h.fab.hidden, false, '旧队列条目应在右下角显示待发批次');
 
-  // 改字立即退出批次
+  // 改字立即退出旧队列批次
   a.note.value = '初稿改了一字';
   a.note.dispatchEvent({ type: 'input' });
   assert.equal(a.queued, false, '改字后必须立即退出批次');
   assert.equal(a.queuedSig, null);
   assert.equal(h.fab.hidden, true, '退批后右下角不再显示该条');
 
-  // 重新入批后，模拟刷新恢复（服务器返回 { answers: {}, drafts: { ask-q1: { ..., queued: true } } }）
-  a.queueBtn.click();
-  await flush();
-  const savedDraft = structuredClone(h.serverDrafts[h.page]['ask-q1']);
-  assert.equal(savedDraft.queued, true);
-
-  const h2 = makeSend31Harness({ serverDrafts: { [h.page]: { 'ask-q1': savedDraft } } });
-  const a2 = h2.addCard({ id: 'ask-q1', title: '卡A', options: ['同意', '暂缓'] });
-  h2.ctx.ansApplyRemoteMap({}, h.page, { 'ask-q1': savedDraft });
-  h2.ctx.ansRefresh();
-  h2.ctx.ansDraftRestore(h.page, false);
-  assert.equal(a2.note.value, '初稿改了一字', '刷新后恢复草稿文本');
-  assert.equal(a2.pick, '同意', '刷新后恢复选项');
-  assert.equal(a2.queued, true, '刷新后恢复已入批状态');
-  assert.equal(a2.draftTsRaw, savedDraft.ts, '刷新后恢复 draft_ts');
-  assert.equal(h2.fab.hidden, false, '刷新后右下角恢复批次按钮');
-
   // 旧 GET 失败时，本地草稿与入批态不丢且不自动提交
-  const rawLs = h.lsMap.get('status-board-ans-draft:' + h.page);
-  const h3 = makeSend31Harness({ initialLs: { ['status-board-ans-draft:' + h.page]: rawLs } });
+  const rawLs = JSON.stringify({ 'ask-q1': { q: '卡A', choice: '同意', note: '初稿改了一字', t: Date.now(), queued: true } });
+  const h3 = makeSend31Harness({ page: h.page, initialLs: { ['status-board-ans-draft:' + h.page]: rawLs } });
   const a3 = h3.addCard({ id: 'ask-q1', title: '卡A', options: ['同意', '暂缓'] });
   h3.ctx.ansDraftRestore(h.page, true);
   assert.equal(a3.note.value, '初稿改了一字', 'GET 失败后本地草稿不丢');
@@ -5751,20 +5740,18 @@ test('stage-send31ui: 改字退批、刷新恢复草稿与批次态、旧GET失�
   assert.equal(h3.requests.length, 0, 'GET 失败恢复绝不自动提交');
 });
 
-test('stage-send31ui: A入批、B半句、C立即发送 -> 右下角只发A，失败不清draft_ts，重试不重复且已发不重投，discard正确', async () => {
-  const h = makeSend31Harness();
+test('stage-send31ui: 旧队列A、B半句、C保存并发送 -> 右下角只发A，失败不清draft_ts，重试不重复且已发不重投，discard正确', async () => {
+  const legacyA = { id: 'ask-A', q: '卡A', choice: '通过', note: 'A 已定稿', ts: '2026-12-15T14:50:00.000Z', base_ts: '', queued: true };
+  const h = makeSend31Harness({ page: 'board-test.html', serverDrafts: { 'board-test.html': { 'ask-A': legacyA } } });
   const a = h.addCard({ id: 'ask-A', title: '卡A', options: ['通过', '不通过'] });
   const b = h.addCard({ id: 'ask-B', title: '卡B', options: ['继续', '暂停'] });
   const c = h.addCard({ id: 'ask-C', title: '卡C', options: ['确认', '取消'] });
 
-  // A 入批
-  a.opts[0].el.click();
-  a.note.value = 'A 已定稿';
-  a.note.dispatchEvent({ type: 'input' });
-  a.queueBtn.click();
-  await flush();
+  h.ctx.ansApplyRemoteMap({}, undefined, { 'ask-A': legacyA });
+  h.ctx.ansRefresh();
   const aDraftTs = a.draftTsRaw;
-  assert.ok(aDraftTs, 'A 入批后应记录 draft_ts');
+  assert.ok(aDraftTs, '旧队列 A 应记录 draft_ts');
+  assert.equal(a.queued, true);
 
   // B 半句未入批
   b.note.value = 'B 写到一半';
@@ -5772,14 +5759,14 @@ test('stage-send31ui: A入批、B半句、C立即发送 -> 右下角只发A，�
   await h.advance(1000);
   assert.equal(b.queued, false);
 
-  // C 立即发送
+  // C 保存并发送
   c.opts[0].el.click();
   c.note.value = 'C 马上发出';
   c.note.dispatchEvent({ type: 'input' });
   c.sendBtn.click();
   await flush();
   const cSend = h.requests.filter(r => r.body && r.body.id === 'ask-C' && r.body.intent === 'send');
-  assert.equal(cSend.length, 1, 'C 点立即发送应立刻发出 1 次');
+  assert.equal(cSend.length, 1, 'C 点保存并发送应立刻发出 1 次');
   assert.equal(cSend[0].body.sub, cSend[0].body.ts, 'send 必须带 sub=ts');
   assert.ok(h.ctx.ansSubbed(h.ctx.ANS['ask-C']), 'C 已正式发送');
 
@@ -6048,42 +6035,40 @@ test('stage-send31ui Playwright 实跑: 真输入Tab5秒不发、选选项不发
   assert.equal(await cardBLoc.locator('.ans-other').getAttribute('aria-checked'), 'true', '普通卡打字保留自动选其他');
   assert.equal(await cardBLoc.locator('.ans-note').count(), 1, '单框不追加新框');
 
-  // 3) 卡片 A：选选项 + 写字 + 点「稍后一起发」入批 -> 改字退批 -> 再入批 -> 刷新页面恢复草稿与批次态
+  // 3) 卡片 A：确认无「稍后一起发」按钮；服务端预置旧队列条目 -> 刷新恢复旧队列与右下角按钮 -> 改字退出批次 -> 恢复旧队列再验证批量发送
   const cardALoc = page.locator('article.card[data-ack="ask-pw-A"]');
-  await cardALoc.locator('.opt.ans-opt', { hasText: '同意' }).click();
-  await cardALoc.locator('.ans-note').fill('A初稿');
-  await cardALoc.getByRole('button', { name: '稍后一起发' }).click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] [data-ans-action="queue"]')?.getAttribute('aria-pressed') === 'true');
-  assert.equal(await page.locator('.ans-subfab').isVisible(), true, 'A入批后右下角批次按钮可见');
+  assert.equal(await cardALoc.locator('[data-ans-action="queue"]').count(), 0, '卡片上已移除稍后一起发按钮');
+  drafts['ask-pw-A'] = { id: 'ask-pw-A', q: '卡片A待入批？', choice: '同意', note: 'A初稿', ts: new Date().toISOString(), base_ts: '', queued: true };
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] .ans-note')?.value === 'A初稿');
+  assert.equal(await page.locator('.ans-subfab').isVisible(), true, '旧队列A在右下角显示批次按钮');
 
   // 改字立即退出批次
   await cardALoc.locator('.ans-note').fill('A定稿');
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] [data-ans-action="queue"]')?.getAttribute('aria-pressed') === 'false');
+  await page.waitForTimeout(200);
   assert.equal(await page.locator('.ans-subfab').isVisible(), false, '改字退批后右下角批次按钮隐藏');
 
-  // 再入批并刷新恢复
-  await cardALoc.getByRole('button', { name: '稍后一起发' }).click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] [data-ans-action="queue"]')?.getAttribute('aria-pressed') === 'true');
+  // 恢复服务端旧队列并刷新验证恢复
+  drafts['ask-pw-A'] = { id: 'ask-pw-A', q: '卡片A待入批？', choice: '同意', note: 'A定稿', ts: new Date().toISOString(), base_ts: '', queued: true };
+  await page.evaluate(() => { localStorage.clear(); });
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] .ans-note')?.value === 'A定稿');
   assert.equal(await cardALoc.getByRole('radio', { name: '同意' }).getAttribute('aria-checked'), 'true', '刷新后恢复A选项');
-  assert.equal(await cardALoc.locator('[data-ans-action="queue"]').getAttribute('aria-pressed'), 'true', '刷新后恢复A入批态');
-  assert.equal(await page.locator('.ans-subfab').isVisible(), true, '刷新后右下角恢复批次按钮');
+  assert.equal(await page.locator('.ans-subfab').isVisible(), true, '刷新后右下角恢复旧队列批次按钮');
   assert.equal(await cardBLoc.locator('.ans-note').inputValue(), 'B写到一半', '刷新后恢复B半句草稿');
-  assert.equal(await cardBLoc.locator('[data-ans-action="queue"]').getAttribute('aria-pressed'), 'false', 'B未入批');
 
-  // 4) 卡片 C 立即发送；随后右下角提交：首次 A 503 失败保留 draft_ts，恢复后重试只发 A 不碰 B 不重投 C
+  // 4) 卡片 C 保存并发送；随后右下角提交：首次 A 503 失败保留 draft_ts，恢复后重试只发 A 不碰 B 不重投 C
   const cardCLoc = page.locator('article.card[data-ack="ask-pw-C"]');
   await cardCLoc.locator('.opt.ans-opt', { hasText: '确认' }).click();
   await cardCLoc.locator('.ans-note').fill('C马上发');
-  await cardCLoc.getByRole('button', { name: '立即发送' }).click();
+  await cardCLoc.getByRole('button', { name: '保存并发送' }).click();
   await page.waitForFunction(() => /已发送/.test(document.querySelector('article.card[data-ack="ask-pw-C"] .ans-hint')?.textContent || ''));
-  assert.ok(answers['ask-pw-C'] && answers['ask-pw-C'].sub, 'C立即发送成功落库');
+  assert.ok(answers['ask-pw-C'] && answers['ask-pw-C'].sub, 'C保存并发送成功落库');
 
   posts.length = 0;
   failId = 'ask-pw-A';
   await page.locator('.ans-subfab').click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] .ans-hint.ans-fail')?.textContent?.includes('没发出去'));
+  await page.waitForFunction(() => /没交上|没发出去/.test(document.querySelector('article.card[data-ack="ask-pw-A"] .ans-hint.ans-fail')?.textContent || ''));
   const batchTry1 = posts.filter(p => p.intent === 'send');
   assert.deepEqual(batchTry1.map(p => p.id), ['ask-pw-A'], '右下角只能发已入批的A，绝不发B或重投C');
   const firstDraftTs = batchTry1[0].draft_ts;
@@ -6103,10 +6088,11 @@ test('stage-send31ui Playwright 实跑: 真输入Tab5秒不发、选选项不发
   await confLoc.locator('.opt.ans-opt', { hasText: '方案1' }).click();
   await confLoc.locator('.ans-note').fill('本地新稿');
   conflictId = 'ask-pw-conf';
-  await confLoc.getByRole('button', { name: '立即发送' }).click();
-  await page.waitForFunction(() => !!document.querySelector('article.card[data-ack="ask-pw-conf"] .ans-conflict'));
+  await confLoc.getByRole('button', { name: '保存并发送' }).click();
+  await page.waitForFunction(() => !!document.querySelector('article.card[data-ack="ask-pw-conf"] [data-conflict-panel]'));
   assert.equal(await confLoc.locator('.ans-note').inputValue(), '本地新稿', '409冲突保留本地草稿');
-  assert.match(await confLoc.locator('.ans-conflict').textContent() || '', /远端新版本/, '409冲突同时展示远端版本');
+  assert.match(await confLoc.locator('[data-conflict-panel]').textContent() || '', /远端新版本/, '409冲突同时展示远端版本');
+  await confLoc.locator('.ans-note').blur();
   conflictId = '';
 
   // 6) 原卡 B 收起后：绝无大黄框/补交全部/补交这条；原题下保留选项与文字继续编辑，503保留草稿，成功走标准 /_answer
@@ -6146,4 +6132,326 @@ test('stage-send31ui Playwright 实跑: 真输入Tab5秒不发、选选项不发
   assert.equal(offSend[0].sub, offSend[0].ts);
   assert.equal(offSend[0].orphan_recover, undefined);
   assert.deepEqual(errors, []);
+});
+
+test('compact31 Playwright 真点验收: 950/485 零跳动(含合批)、长文本冲突正文>60%无溢出、唯一保存并发送、单钮多点、失焦语音快捷键不暗发、旧队列、已发追加撤回、收卡刷新保留', async (t) => {
+  const pwPath = process.env.KIT_TEST_PLAYWRIGHT || '';
+  let playwright = null;
+  try { playwright = pwPath ? require(pwPath) : require('playwright'); } catch { t.skip('未安装 Playwright'); return; }
+  const http = require('node:http');
+  const kitJs = fs.readFileSync(path.join(__dirname, 'kit.js'), 'utf8');
+  const kitCss = fs.readFileSync(path.join(__dirname, 'kit.css'), 'utf8');
+  const shotDir = process.env.COMPACT31_SHOT_DIR || '';
+  if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
+
+  const now = Date.now();
+  const stamp = (ms) => new Date(ms).toISOString();
+  const accCardHtml = (id, title, sinceOffset) =>
+    `<article class="card" data-ack="${id}" data-accept="1" data-done-state="done" data-proj-from="测试线" data-since="${stamp(now - sinceOffset)}"><div class="stripe s-warn"></div><div class="body"><div class="top"><div class="chips"><span class="chip">待你验收</span></div></div><h2 class="q">${title}</h2><div class="opts"><div class="opt pick"><b>通过</b></div><div class="opt"><b>不通过</b></div></div></div></article>`;
+  const decCardHtml = (id, title, sinceOffset) =>
+    `<article class="card" data-ack="${id}" data-since="${stamp(now - sinceOffset)}"><div class="stripe s-you"></div><div class="body"><div class="top"><div class="chips"><span class="chip">要你拍</span></div><h2 class="q">${title}</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><div class="opts"><div class="opt pick"><b>方案A</b></div><div class="opt"><b>方案B</b></div></div></span></div></div></div></article>`;
+
+  let hideCollectedCard = false;
+  const buildHtml = () => {
+    // 3 张同线验收卡会触发同类合批 (.acc-grp)，另加 1 张普通决策卡用于冲突/语音/单钮多点/旧队列/收卡刷新验证
+    const cards = [
+      accCardHtml('ask-c31-g1', '合批验收一：首屏状态栏稳定性验证', 3600e3),
+      accCardHtml('ask-c31-g2', '合批验收二：下一条标题与按钮原位不跳动', 3500e3),
+      accCardHtml('ask-c31-g3', '合批验收三：窄屏485选项高亮不换行', 3400e3),
+      decCardHtml('ask-c31-main', '主验收决策卡：长文本冲突与发送流程', 3300e3),
+      decCardHtml('ask-c31-legacy', '旧队列兼容卡：已有queued条目保留右下角批量发送', 3200e3),
+      ...(hideCollectedCard ? [] : [decCardHtml('ask-c31-off', '收卡刷新保留卡：收起后刷新不丢草稿', 3100e3)]),
+    ].join('\n');
+    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>compact31验收</title><style>${kitCss}</style></head><body><main class="wrap"><header class="head"><div class="eyebrow">状态板线 · compact31</div><h1>compact31 验收板</h1></header><div class="zone" id="zone-要你的"><h2>要你的</h2><span class="n">6 件</span></div>${cards}<div class="zone" id="zone-你交代的"><h2>你交代的</h2><span class="n">0 件</span></div></main><script src="/kit.js"></script></body></html>`;
+  };
+
+  let answers = {};
+  let drafts = {};
+  const posts = [];
+  let failOnceId = '';
+  let slowSendId = '';
+  let conflictModeId = '';
+
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/compact31.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(buildHtml());
+      return;
+    }
+    if (u.pathname === '/kit.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(kitJs);
+      return;
+    }
+    if (u.pathname === '/_answers') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ answers, drafts }));
+      return;
+    }
+    if (u.pathname === '/_answer') {
+      let raw = '';
+      req.on('data', c => raw += c);
+      req.on('end', () => {
+        const j = JSON.parse(raw || '{}');
+        if (j.orphan_check) {
+          const items = (j.orphan_check || []).map(it => ({
+            id: it.id, q: it.q || it.id, status: 'unsubmitted_offboard', card_on_board: false, owner_line: '测试线'
+          }));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, orphan_support: true, items, server_unpicked: [] }));
+          return;
+        }
+        posts.push(j);
+        const respond = () => {
+          if (failOnceId && j.id === failOnceId && j.intent === 'send') {
+            failOnceId = '';
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'temporary 503' }));
+            return;
+          }
+          if (conflictModeId && j.id === conflictModeId && j.intent === 'send') {
+            const longSrv = '服务器端另一端刚保存的超长并发回复内容，包含完整上下文与方案对比细节。'.repeat(12);
+            const cur = { q: j.q || '', choice: '方案B', note: longSrv, ts: new Date(Date.now() + 5000).toISOString(), sub: new Date(Date.now() + 5000).toISOString() };
+            answers[j.id] = cur;
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, conflict: true, current: cur, answers, drafts }));
+            return;
+          }
+          if (j.clear) {
+            delete answers[j.id];
+            delete drafts[j.id];
+          } else if (j.intent === 'discard') {
+            delete drafts[j.id];
+          } else if (j.intent === 'send') {
+            answers[j.id] = { q: j.q || '', choice: j.choice || '', note: j.note || '', ts: j.ts, sub: j.sub || j.ts };
+            delete drafts[j.id];
+          } else {
+            drafts[j.id] = { id: j.id, q: j.q || '', choice: j.choice || '', note: j.note || '', ts: j.ts, base_ts: j.base_ts || '', queued: j.intent === 'queue' };
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, answers, drafts }));
+        };
+        if (slowSendId && j.id === slowSendId && j.intent === 'send') setTimeout(respond, 220);
+        else respond();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const port = srv.address().port;
+  assert.notEqual(port, 8777, '严禁占用 8777');
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+
+  // ── 1) 950px 与 485px 双尺寸：合批验收卡零跳动 + 选项高亮不换行 + 默认不误显丢弃 + 长文本冲突正文>60%且无横向溢出 ──
+  for (const width of [950, 485]) {
+    answers = {};
+    drafts = {};
+    posts.length = 0;
+    hideCollectedCard = false;
+    conflictModeId = '';
+    const ctx = await browser.newContext({ viewport: { width, height: 1750 } });
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on('pageerror', e => errors.push(String(e)));
+
+    await page.goto(`http://127.0.0.1:${port}/compact31.html`, { waitUntil: 'networkidle' });
+    await page.waitForSelector('section.acc-grp article.card[data-ack="ask-c31-g1"] button.ans-save');
+
+    // 检查默认态：唯一主操作「保存并发送」、无「稍后一起发」、无默认误显「丢弃草稿」或「已丢弃未发草稿」、简洁 label「补充说明（可选）」
+    const initCheck = await page.evaluate(() => {
+      const c1 = document.querySelector('article.card[data-ack="ask-c31-g1"]');
+      return {
+        hasQueueBtn: document.querySelectorAll('[data-ans-action="queue"]').length,
+        saveText: c1.querySelector('button.ans-save')?.textContent,
+        discardHidden: c1.querySelector('[data-ans-action="discard"]')?.hidden,
+        hintText: c1.querySelector('.ans-hint')?.textContent || '',
+        accLab: c1.querySelector('.ans-accept-lab')?.textContent || '',
+        headInsideBox: !!c1.querySelector('.ans-box > .ans-head'),
+      };
+    });
+    assert.equal(initCheck.hasQueueBtn, 0, `${width}px 绝无新入批按钮`);
+    assert.equal(initCheck.saveText, '保存并发送', `${width}px 唯一主操作为保存并发送`);
+    assert.equal(initCheck.discardHidden, true, `${width}px 默认不误显丢弃草稿`);
+    assert.doesNotMatch(initCheck.hintText, /已丢弃/, `${width}px 默认不误显已丢弃未发稿`);
+    assert.equal(initCheck.accLab, '补充说明（可选）', `${width}px 验收卡简洁文案`);
+    assert.equal(initCheck.headInsideBox, true, `${width}px .ans-head 位于发送区内部，不在标题下新增块`);
+
+    // 连续点击合批第一张验收卡：通过 -> 不通过 -> 通过 -> 等自动存草稿 -> 点保存并发送，断言标题/按钮/下张卡top/scrollY全0差值
+    const g1 = page.locator('article.card[data-ack="ask-c31-g1"]');
+    const measure = () => page.evaluate(() => {
+      const ids = ['ask-c31-g1', 'ask-c31-g2'];
+      const vals = [];
+      for (const id of ids) {
+        const c = document.querySelector(`article.card[data-ack="${id}"]`);
+        vals.push(Math.round(c.querySelector('h2.q').getBoundingClientRect().top));
+        vals.push(Math.round(c.querySelector('button.ans-save').getBoundingClientRect().top));
+      }
+      vals.push(Math.round(window.scrollY));
+      const optHeights = Array.from(document.querySelectorAll('article.card[data-ack="ask-c31-g1"] .opt.ans-opt')).map(el => Math.round(el.getBoundingClientRect().height));
+      return { vals, optHeights };
+    });
+
+    await g1.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(100);
+    const m0 = await measure();
+    for (const label of ['通过', '不通过', '通过']) {
+      await g1.locator('.opt.ans-opt b').filter({ hasText: new RegExp(`^${label}$`) }).first().click();
+      await page.waitForTimeout(450);
+      const m = await measure();
+      assert.deepEqual(m.vals, m0.vals, `${width}px 合批卡点「${label}」后标题/按钮/下张卡top/scrollY 必须全 0 跳动`);
+      assert.deepEqual(m.optHeights, m0.optHeights, `${width}px 选项高亮绝不导致换行`);
+    }
+    assert.match(await g1.locator('.ans-hint').textContent() || '', /已存草稿，未发送/, `${width}px 自动存草稿短状态`);
+    assert.equal(posts.filter(p => p.id === 'ask-c31-g1' && p.intent === 'send').length, 0, `${width}px 未点保存并发送绝不发送`);
+
+    await g1.locator('button.ans-save').click();
+    await page.waitForFunction(() => /已发送/.test(document.querySelector('article.card[data-ack="ask-c31-g1"] .ans-hint')?.textContent || ''));
+    await page.waitForTimeout(300);
+    const mSent = await measure();
+    assert.deepEqual(mSent.vals, m0.vals, `${width}px 合批卡点「保存并发送」后标题/按钮/下张卡top/scrollY 必须全 0 跳动`);
+    if (shotDir) await g1.screenshot({ path: path.join(shotDir, `compact31-accept-${width}.png`) });
+
+    // 长文本 409 冲突：面板必须在正文/回复区正常流内，正文宽度 > 容器 60%，无横向溢出，无「记下」文案，按钮不被遮挡
+    const mainCard = page.locator('article.card[data-ack="ask-c31-main"]');
+    const longLocal = '这是本地正在编辑的长文本回复，验证950与485宽窄下冲突面板移入正文流内后绝不挤压正文宽度。'.repeat(8);
+    await mainCard.locator('.opt.ans-opt', { hasText: '方案A' }).click();
+    await mainCard.locator('.ans-note').fill(longLocal);
+    conflictModeId = 'ask-c31-main';
+    await mainCard.locator('button.ans-save').click();
+    await page.waitForSelector('article.card[data-ack="ask-c31-main"] [data-conflict-panel]');
+
+    const layoutCheck = await page.evaluate(() => {
+      const card = document.querySelector('article.card[data-ack="ask-c31-main"]');
+      const body = card.querySelector('.body');
+      const q = card.querySelector('h2.q');
+      const panel = card.querySelector('[data-conflict-panel]');
+      const cardRect = card.getBoundingClientRect();
+      const bodyRect = body.getBoundingClientRect();
+      const qRect = q.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      return {
+        panelDirectChildOfCard: panel.parentNode === card,
+        bodyRatio: bodyRect.width / cardRect.width,
+        qRatio: qRect.width / cardRect.width,
+        panelWidthOk: panelRect.width <= bodyRect.width + 2,
+        cardOverflow: card.scrollWidth > card.clientWidth + 2,
+        docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 2,
+        hasJixia: /记下/.test(card.querySelector('.ans-hint')?.textContent || ''),
+        hasBothVersions: !!panel.querySelector('[data-conflict-local]') && !!panel.querySelector('[data-conflict-server]'),
+      };
+    });
+    assert.equal(layoutCheck.panelDirectChildOfCard, false, `${width}px 冲突面板绝不能直接插在 flex .card 下`);
+    assert.ok(layoutCheck.bodyRatio > 0.6, `${width}px 正文 .body 可用宽度必须 > 容器60%，实测 ${(layoutCheck.bodyRatio * 100).toFixed(1)}%`);
+    assert.ok(layoutCheck.qRatio > 0.6, `${width}px 标题可用宽度必须 > 容器60%，实测 ${(layoutCheck.qRatio * 100).toFixed(1)}%`);
+    assert.equal(layoutCheck.cardOverflow, false, `${width}px 冲突卡片无横向溢出`);
+    assert.equal(layoutCheck.docOverflow, false, `${width}px 页面无横向溢出`);
+    assert.equal(layoutCheck.hasJixia, false, `${width}px 冲突提示已去掉「记下」`);
+    assert.equal(layoutCheck.hasBothVersions, true, `${width}px 冲突保留本地与服务器双版`);
+    if (shotDir) await mainCard.screenshot({ path: path.join(shotDir, `compact31-conflict-${width}.png`) });
+
+    // 验证冲突状态下「发送本地版本」文案明确授权发送，且可直接点击不被遮挡
+    conflictModeId = '';
+    assert.equal(await mainCard.locator('[data-conflict-use-local]').textContent(), '发送本地版本', `${width}px 冲突覆盖按钮须明写「发送本地版本」`);
+    await mainCard.locator('[data-conflict-use-local]').click({ timeout: 3000 });
+    await page.waitForFunction(() => /已发送/.test(document.querySelector('article.card[data-ack="ask-c31-main"] .ans-hint')?.textContent || ''));
+    assert.equal(answers['ask-c31-main']?.note, longLocal);
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+
+  // ── 2) 语音尾句/失焦/快捷键不暗发 + 单按钮连点防重 + 失败重试 + 已发追加与撤回 + 旧队列 + 收卡后刷新保留 ──
+  answers = {};
+  drafts = {
+    'ask-c31-legacy': { id: 'ask-c31-legacy', q: '旧队列兼容卡', choice: '方案A', note: '旧队列待发内容', ts: new Date().toISOString(), base_ts: '', queued: true },
+  };
+  posts.length = 0;
+  hideCollectedCard = false;
+  conflictModeId = '';
+
+  const ctx2 = await browser.newContext({ viewport: { width: 950, height: 1200 } });
+  const page2 = await ctx2.newPage();
+  const errors2 = [];
+  page2.on('pageerror', e => errors2.push(String(e)));
+
+  await page2.goto(`http://127.0.0.1:${port}/compact31.html`, { waitUntil: 'networkidle' });
+  await page2.waitForSelector('article.card[data-ack="ask-c31-main"] textarea.ans-note');
+
+  // 旧队列在右下角显示待发按钮
+  assert.equal(await page2.locator('.ans-subfab').isVisible(), true, '已有旧队列条目时右下角显示批量按钮');
+
+  // 语音尾句(compositionend) + 失焦 + Ctrl/Meta+Enter 快捷键 -> 绝不暗发
+  const main2 = page2.locator('article.card[data-ack="ask-c31-main"]');
+  await main2.locator('.ans-note').focus();
+  await main2.locator('.ans-note').fill('语音转写尾句测试');
+  await page2.evaluate(() => {
+    const ta = document.querySelector('article.card[data-ack="ask-c31-main"] textarea.ans-note');
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: '尾句' }));
+  });
+  await main2.locator('.ans-note').press('Control+Enter');
+  await main2.locator('.ans-note').press('Meta+Enter');
+  await main2.locator('.ans-note').blur();
+  await page2.waitForTimeout(900);
+  assert.equal(posts.filter(p => p.id === 'ask-c31-main' && p.intent === 'send').length, 0, '语音尾句/快捷键/失焦绝不暗发');
+  assert.match(await main2.locator('.ans-hint').textContent() || '', /已存草稿，未发送/);
+
+  // 503 失败重试保留 draft_ts
+  failOnceId = 'ask-c31-main';
+  await main2.locator('button.ans-save').click();
+  await page2.waitForFunction(() => /没发出去/.test(document.querySelector('article.card[data-ack="ask-c31-main"] .ans-hint.ans-fail')?.textContent || ''));
+  const failSend = posts.filter(p => p.id === 'ask-c31-main' && p.intent === 'send').at(-1);
+  assert.ok(failSend.draft_ts, '失败前应带 draft_ts');
+
+  // 单按钮快速连点两次（慢响应期间并发防重 -> 只发 1 次 POST）
+  posts.length = 0;
+  slowSendId = 'ask-c31-main';
+  await Promise.all([
+    main2.locator('button.ans-save').click(),
+    main2.locator('button.ans-save').click(),
+  ]);
+  await page2.waitForFunction(() => /已发送/.test(document.querySelector('article.card[data-ack="ask-c31-main"] .ans-hint')?.textContent || ''));
+  slowSendId = '';
+  const dedupSends = posts.filter(p => p.id === 'ask-c31-main' && p.intent === 'send');
+  assert.equal(dedupSends.length, 1, '单按钮连续多点一次只发 1 次，绝不重复提交');
+  assert.equal(dedupSends[0].draft_ts, failSend.draft_ts, '失败后重试保留原 draft_ts');
+
+  // 已发后追加改动：保留已发原文 data-sent-full，再次保存并发送更新，再撤回恢复未答
+  assert.equal(await main2.locator('.ans-head').getAttribute('data-sent-full'), '语音转写尾句测试', '已发全文完整保留');
+  await main2.locator('.ans-note').fill('语音转写尾句测试\n追加第二句');
+  await page2.waitForTimeout(850);
+  assert.equal(await main2.locator('.ans-head').getAttribute('data-sent-full'), '语音转写尾句测试', '编辑新稿期间原已发全文不丢');
+  await main2.locator('button.ans-save').click();
+  await page2.waitForFunction(() => document.querySelector('article.card[data-ack="ask-c31-main"] .ans-head')?.getAttribute('data-sent-full')?.includes('追加第二句'));
+  await main2.locator('.ans-head button.ans-undo').click();
+  await page2.waitForFunction(() => !document.querySelector('article.card[data-ack="ask-c31-main"]')?.classList.contains('ans-done'));
+  assert.equal(answers['ask-c31-main'], undefined, '撤回后服务端正式答复已清空');
+
+  // 旧队列：直接点右下角批量发送只发旧队列条目
+  posts.length = 0;
+  await page2.locator('.ans-subfab').click();
+  await page2.waitForFunction(() => /已发送/.test(document.querySelector('article.card[data-ack="ask-c31-legacy"] .ans-hint')?.textContent || ''));
+  assert.deepEqual(posts.filter(p => p.intent === 'send').map(p => p.id), ['ask-c31-legacy'], '右下角仅发送旧队列条目');
+
+  // 收卡后刷新页面：在收起前写草稿 -> 收起原卡 -> 刷新页面 -> 仍在原题下保留草稿且唯一按钮为「保存并发送」
+  const offCard = page2.locator('article.card[data-ack="ask-c31-off"]');
+  await offCard.locator('.opt.ans-opt', { hasText: '方案B' }).click();
+  await offCard.locator('.ans-note').fill('收卡前未发的草稿内容');
+  await page2.waitForTimeout(850);
+  hideCollectedCard = true;
+  await page2.reload({ waitUntil: 'networkidle' });
+  await page2.waitForSelector('[data-offboard-drafts] [data-offboard-id="ask-c31-off"]');
+  assert.equal(await page2.locator('[data-offboard-id="ask-c31-off"] .ans-note').inputValue(), '收卡前未发的草稿内容', '收卡后刷新仍保留未发草稿');
+  assert.equal(await page2.locator('[data-offboard-id="ask-c31-off"] [data-offboard-send="1"]').textContent(), '保存并发送');
+  await page2.locator('[data-offboard-id="ask-c31-off"] [data-offboard-send="1"]').click();
+  await page2.waitForFunction(() => !document.querySelector('[data-offboard-id="ask-c31-off"]'));
+  assert.equal(answers['ask-c31-off']?.choice, '方案B');
+  assert.equal(answers['ask-c31-off']?.note, '收卡前未发的草稿内容');
+
+  assert.deepEqual(errors2, []);
+  await ctx2.close();
 });

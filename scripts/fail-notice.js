@@ -88,11 +88,26 @@ const HEADLINE_OK_RE = /(?:跑完\s*[—–-]{1,3}\s*ok\b|(?:状态|outcome|stat
 const TRANSFER_REASON_PAREN_RE = /[（(][^()（）\r\n]{0,80}(?:转派|回退|改派|上次|上一轮|上轮|前任|前次|旧轮|重试)[^()（）\r\n]{0,40}[）)]/g;
 const NO_APP_ROUTE_PAREN_RE = /未交\s*App\s*[（(](?:[^()（）\r\n]|[（(][^()（）\r\n]{0,60}[）)]){0,100}[）)]/gi;
 
-// 局部短语净化（仅用于自由文本失败模式扫描，绝不影响结构化 outcome/exitCode 与同条消息中其它真实故障信号）：
+// 局部短语净化（仅用于自由文本失败模式扫描与接手方提取，绝不影响结构化 outcome/exitCode 与同条消息中其它真实故障信号）：
 // 1) 「部分完成后最终交付」「从 partial 转为 ok」等明确已完成闭环的过渡表述（后接失败/未/没/异常等否定词时绝不剥离）；
-// 2) 「历史 partial 记录」「无 partial / 0 条失败」等历史名词引用或零计数否定。
+// 2) 引述/样例短语（如「原话『...』」「『...』的样例已过」「另由某线处理的样例」），避免引文与回归样例污染当前判定与接手人；
+// 3) 否定与误报说明（如「不再因它误标部分完成」「非 partial」「partial 误报」），不跨越子句边界，绝不吞掉同条消息的真实失败；
+// 4) 「历史 partial 记录」「无 partial / 0 条失败」等历史名词引用或零计数否定。
+const FAILURE_TERM_CORE_SRC = '(?:\\b(?:partial|failed|fail|lost_unrecorded|lost|handoff_failed|await_confirm_unclaimed|timeout|stalled|blocked|app-stopped)\\b|部分完成|未完成|执行失败|任务失败|异常退出|失败|已失联|会话失联|进程消失|失联|确认待接手|仍未接手|未接手|待接手|需(?:立即)?接手|运行超时|超时被杀|超时|阻塞待处理)';
+const QUOTED_SPAN_SRC = '(?:「[^」\\r\\n]{1,120}」|『[^』\\r\\n]{1,120}』|“[^”\\r\\n]{1,120}”|"[^"\\r\\n]{1,120}"|`[^`\\r\\n]{1,120}`)';
 const RESOLVED_TRANSITION_PHRASE_RE = /(?:(?:\bpartial\b|部分完成|未完成)\s*(?:后|之后)(?:[，,]\s*)?(?:已|最终|均已|全部|顺利|成功)?(?:最终)?(?:交付|完成|闭环|通过|合入|恢复|解决|验收(?:合格)?)|(?:从|由)\s*(?:\bpartial\b|部分完成|未完成)\s*(?:转为|变为|变成|恢复为|补完为|到|至)\s*(?:ok\b|完成|成功|最终交付|已交付|合格|闭环))(?!\s*(?:失败|未|没|不|异常|中断|超时|失联))/gi;
-const HISTORICAL_FAILURE_MENTION_RE = /(?:(?:历史|过往|此前|之前|旧轮|上轮|上一轮)(?:的)?\s*[「“"']?\s*(?:\bpartial\b|部分完成|\bfailed\b|失败|失联)\s*[」”"']?\s*(?:记录|样本|回执|词|字样)|(?:无|零|没有|未见|未发现|(?<![\d.])0\s*(?:条|件|个|次|项))\s*(?:\bpartial\b|部分完成|\bfailed\b|执行失败|任务失败|异常退出|已失联|会话失联|进程消失|失联|确认待接手|待接手|仍未接手|未接手|运行超时|超时被杀|阻塞待处理))/gi;
+const QUOTED_REF_OR_SAMPLE_PHRASE_RE = new RegExp(
+  `(?:(?:原话|原文|引述|引用|摘录|样例|示例|样本|用例|反例|历史样例|复现样例|回归样例|测试样例)(?:[:：]|\\s*(?:为|是|中|里|含|包含|如下))?\\s*${QUOTED_SPAN_SRC}|${QUOTED_SPAN_SRC}\\s*(?:(?:的)?(?:历史|过往|复现|回归|测试)?(?:样例|示例|样本|用例|案例|反例|原话|原文|引述|引用|字样|词|误报|误判|误标)|(?:为|是|属|属于|仅作|仅为|只是)\\s*(?:历史|过往|复现|回归|测试)?(?:样例|示例|样本|用例|案例|反例|原话|原文|引述|引用|误报|误判|误标))|(?:另)?由\\s*[^\\r\\n，。,;；()（）]{1,28}?\\s*(?:接手|续做|承接|处理)(?:的)?(?:样例|示例|样本|用例|反例)|(?:不|不再|不会|无需|无须|不用|不必|并非|不是|没有|并未)\\s*由\\s*[^\\r\\n，。,;；()（）]{1,28}?\\s*(?:接手|续做|承接|处理))`,
+  'gi'
+);
+const NEGATED_FAILURE_PHRASE_RE = new RegExp(
+  `(?:(?:不再|不会|不要|不应|不该|不可|不能|不需要|无需|无须|不用|不必|并未|并没有|并非|不是|不算|不属于|未曾|未见|未发现|未出现|未发生|未触发)\\s*(?:因(?:它|此|其|这|该|之|此条|这条|该条|该项))?(?:把(?:它|此|其|此条|这条|该条|该项))?(?:再|再被|被)?(?:误标|误判|误报|误认|误归|误算|标|标记|判|算作|当作|视为|归为|触发|报|出现|发生)?(?:为|成|作)?\\s*[「『“"']?\\s*(?:(?:状态|outcome|status|结果)\\s*[:=：]\\s*)?${FAILURE_TERM_CORE_SRC}\\s*[」』”"']?|(?:不|避免|防止|杜绝|消除|修复)\\s*(?:因(?:它|此|其|这|该|之|此条|这条|该条|该项))?(?:把(?:它|此|其|此条|这条|该条|该项))?(?:再|再被|被)?(?:误标|误判|误报|误认|误归|误算|标为|标成|判为|判成|算作|当作|视为|归为|触发)(?:为|成|作)?\\s*[「『“"']?\\s*(?:(?:状态|outcome|status|结果)\\s*[:=：]\\s*)?${FAILURE_TERM_CORE_SRC}\\s*[」』”"']?|(?<![是并])非\\s*[「『“"']?\\s*${FAILURE_TERM_CORE_SRC}\\s*[」』”"']?|未\\s*(?:失败|执行失败|任务失败|异常退出|失联|已失联|会话失联|进程消失|超时|运行超时|超时被杀|阻塞待处理)|[「『“"']?\\s*${FAILURE_TERM_CORE_SRC}\\s*[」』”"']?\\s*(?:的)?(?:误报|误判|误标|假阳性|样例|示例|样本|用例|反例|字样|关键词))`,
+  'gi'
+);
+const HISTORICAL_FAILURE_MENTION_RE = new RegExp(
+  `(?:(?:历史|过往|此前|之前|旧轮|上轮|上一轮|复现|回归|测试|参考)(?:的)?\\s*[「『“"']?\\s*${FAILURE_TERM_CORE_SRC}\\s*[」』”"']?\\s*(?:的)?(?:记录|样本|样例|示例|用例|案例|反例|回执|词|字样|场景)|(?:无|零|没有|未见|未发现|(?<![\\d.])0\\s*(?:条|件|个|次|项))\\s*[「『“"']?\\s*${FAILURE_TERM_CORE_SRC}\\s*[」』”"']?)`,
+  'gi'
+);
 
 const TRUSTED_DIGEST_SENDER_RE = /(?:沉底记账|sink-ledger|过期确认提醒|过期未处理|状态板)/i;
 const TRUSTED_DIGEST_HEADER_RE = /【(?:过期未处理[^】\r\n]{0,24}(?:合并|汇总|提醒)|沉底[^】\r\n]{0,24}(?:合并|汇总|提醒))】/;
@@ -432,7 +447,7 @@ function extractTakeoverOwner(m, fallbackLine) {
       if (m[field] && String(m[field]).trim()) return String(m[field]).trim();
     }
   }
-  const text = String(m?.text || '');
+  const text = scrubLocalizedNonFailurePhrases(String(m?.text || ''));
   for (const re of TAKEOVER_OWNER_PATTERNS) {
     const hit = re.exec(text);
     if (hit && hit[1]) {
@@ -456,7 +471,9 @@ function compactSummary(text, maxChars = 120) {
 
 function scrubLocalizedNonFailurePhrases(text) {
   return String(text || '')
+    .replace(QUOTED_REF_OR_SAMPLE_PHRASE_RE, ' ')
     .replace(RESOLVED_TRANSITION_PHRASE_RE, ' ')
+    .replace(NEGATED_FAILURE_PHRASE_RE, ' ')
     .replace(HISTORICAL_FAILURE_MENTION_RE, ' ');
 }
 
