@@ -6,7 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const kitPath = process.env.KIT_TEST_SOURCE || path.join(__dirname, 'kit.js');
+const kitPath = process.env.KIT_TEST_SOURCE || path.resolve(__dirname, 'kit.js');
 const kit = fs.readFileSync(kitPath, 'utf8');
 
 function extractFn(src, name) {
@@ -335,7 +335,7 @@ test('b742-2: 旧页覆盖拦截且真冲突双版可见，提供显式选择按
     'draftReadJsonMap', 'draftWriteJsonMap', 'draftNormText', 'draftExtractAtts',
     'draftNormExc', 'draftVersionsMatch', 'draftNormalizeEntry', 'draftAll', 'draftPut', 'draftSet', 'draftDrop',
     'ansBumpWriteEpoch', 'ansPost', 'ansSig', 'ansStampMs', 'ansSubbed', 'ansAdopt',
-    'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansPaintConflict', 'ansMarkConflict', 'ansApplyRemoteMap', 'ansSave',
+    'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansMountInFlow', 'ansPaintConflict', 'ansMarkConflict', 'ansApplyRemoteMap', 'ansSave',
   ]);
   const rec = makeCard('ask-conflict');
   ctx.ANS_CARDS.push(rec);
@@ -393,7 +393,7 @@ test('b742-3: 同版已收不复投（ansSave 与 ansSubmitAll 均不重复 POST
     'draftReadJsonMap', 'draftWriteJsonMap', 'draftNormText', 'draftExtractAtts',
     'draftNormExc', 'draftVersionsMatch', 'draftNormalizeEntry', 'draftAll', 'draftPut', 'draftSet', 'draftDrop',
     'ansBumpWriteEpoch', 'ansPost', 'ansSig', 'ansStampMs', 'ansSubbed', 'ansAdopt', 'projSubmitPages',
-    'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansPaintConflict', 'ansMarkConflict', 'ansSave', 'ansSubmitAll',
+    'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansMountInFlow', 'ansPaintConflict', 'ansMarkConflict', 'ansUnsub', 'ansSave', 'ansSubmitAll',
   ]);
   const rec = makeCard('ask-same');
   rec.pick = '选项A';
@@ -478,16 +478,17 @@ test('b742-5: 同卡提交与自动保存竞态 + 提交途中语音尾句迟到
     'draftReadJsonMap', 'draftWriteJsonMap', 'draftNormText', 'draftExtractAtts',
     'draftNormExc', 'draftVersionsMatch', 'draftNormalizeEntry', 'draftAll', 'draftPut', 'draftSet', 'draftDrop',
     'ansBumpWriteEpoch', 'ansPost', 'ansSig', 'ansStampMs', 'ansSubbed', 'ansAdopt', 'projSubmitPages',
-    'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansPaintConflict', 'ansMarkConflict', 'ansSave', 'ansSubmitAll',
+    'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansMountInFlow', 'ansPaintConflict', 'ansMarkConflict', 'ansUnsub', 'ansSave', 'ansSubmitAll',
   ]);
   const rec = makeCard('ask-race');
   rec.pick = '选项A';
   rec.note.value = '164字定稿';
   rec.localEdit = true;
   rec.localRev = 1;
+  rec.queued = true;
   ctx.ANS_CARDS.push(rec);
 
-  // 点击「交给这条线」开始提交
+  // 点击「交给这条线」开始提交已入批的旧版
   const submitPromise = ctx.ansSubmitAll();
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
@@ -503,17 +504,22 @@ test('b742-5: 同卡提交与自动保存竞态 + 提交途中语音尾句迟到
   await Promise.all([submitPromise, autoSaveDuringSubmit]);
 
   assert.equal(posts.length, 1, '提交途中语音尾句迟到时不得再自动发送 submit 覆盖或误交新版');
-  assert.equal(posts[0].sub, undefined, '未自动把迟到新版标为 sub');
+  assert.equal(posts[0].intent, 'send', '显式提交仅发送点击前已入批的旧版');
+  assert.equal(posts[0].note, '164字定稿', '未自动把迟到新版标为 sub 或送出');
   assert.equal(rec.note.value, '164字定稿，语音尾句迟到补充的66字内容', '迟到尾句完整保留在框内');
   assert.equal(rec.localEdit, true, '迟到尾句保持未交编辑态');
+  assert.equal(rec.queued, false, '提交途中改动后自动退出批次，不自动补交');
   const draftNow = JSON.parse(ctx._ls.getItem('status-board-ans-draft:demo.html'));
   assert.equal(draftNow['ask-race'].note, '164字定稿，语音尾句迟到补充的66字内容');
 });
 
-test('b742-6: orphan_check submitted_followup 显示已交补充不要求重复操作、不误判普通不同稿、保留补交入口', async () => {
-  const recoverPosts = [];
+test('b742-6: orphan_check submitted_followup 显示已交补充不要求重复操作、不误判普通不同稿、原题下显式保存并发送', async () => {
+  const sendPosts = [];
   const ctx = makeBaseContext({
     fetch(url, opts) {
+      if (String(url).startsWith('/_answers')) {
+        return Promise.resolve({ ok: true, json: async () => ({ answers: {} }) });
+      }
       const body = JSON.parse(opts.body);
       if (body.orphan_check) {
         return Promise.resolve({
@@ -541,13 +547,13 @@ test('b742-6: orphan_check submitted_followup 显示已交补充不要求重复�
           }),
         });
       }
-      if (body.orphan_recover) {
-        recoverPosts.push(body.orphan_recover);
+      if (body.intent === 'send') {
+        sendPosts.push(body);
         return Promise.resolve({
           ok: true,
           json: async () => ({
             ok: true,
-            results: body.orphan_recover.map(x => ({ ok: true, id: x.id, q: x.q, choice: x.choice, note: x.note, progress: 'queued_inbox' })),
+            answers: { [body.id]: { choice: body.choice, note: body.note, ts: body.ts, sub: body.sub } },
           }),
         });
       }
@@ -556,10 +562,11 @@ test('b742-6: orphan_check submitted_followup 显示已交补充不要求重复�
   });
   loadKitFns(ctx, [
     'draftPageId', 'draftKey', 'draftWatchKey', 'draftSettledKey',
-    'draftReadJsonMap', 'draftWriteJsonMap', 'draftNormText', 'draftExtractAtts',
+    'draftReadJsonMap', 'draftWriteJsonMap', 'draftNormText', 'draftExtractAtts', 'draftExtractOpts',
     'draftNormExc', 'draftVersionsMatch', 'draftNormalizeEntry', 'draftAll', 'draftPut',
     'draftWatchDrop', 'draftSettledUpsert', 'orphanEnsureState', 'orphanBindAutoRecheck',
-    'orphanScheduleRecheck', 'orphanCollectOffboard', 'orphanRunCheck', 'orphanDoRecover',
+    'orphanScheduleRecheck', 'orphanCollectOffboard', 'orphanRunCheck',
+    'offboardSrvAnswer', 'offboardIsConfirmedSame', 'offboardSendDraft', 'ansSubbed',
     'settledProgressText', 'paintSettledDrafts', 'orphanRenderAll', 'ansOrphans',
   ]);
 
@@ -574,7 +581,7 @@ test('b742-6: orphan_check submitted_followup 显示已交补充不要求重复�
 
   await ctx.orphanRunCheck('demo.html');
 
-  // 1) submitted_followup 进入已核对区，显示已交补充、row_ack、progress、q，不要求重复操作，且保留补交入口
+  // 1) submitted_followup 进入已核对区，显示已交补充、row_ack、progress、q，不要求重复操作（且已取消旧补交入口）
   const settledFold = ctx._root.querySelector('.ans-settled-fold');
   assert.ok(settledFold, '应渲染已核对区');
   assert.match(settledFold.allText, /已交补充 1 条/);
@@ -582,24 +589,29 @@ test('b742-6: orphan_check submitted_followup 显示已交补充不要求重复�
   assert.match(settledFold.allText, /row-b742/);
   assert.match(settledFold.allText, /已接手·处理中/);
   assert.match(settledFold.allText, /已交补充，无需重复操作/);
-  const fuRecoverBtn = settledFold.querySelector('[data-followup-recover="1"]');
-  assert.ok(fuRecoverBtn, '已交补充仍需保留手动补交入口');
+  assert.equal(settledFold.querySelector('[data-followup-recover="1"]'), null, '已取消旧补交入口');
 
-  // 2) 普通不同稿留在 .ans-orphans，绝不误称为已交/已交补充，且有补交按钮
-  const orphanBox = ctx._root.querySelector('.ans-orphans');
-  assert.ok(orphanBox, '普通不同稿必须留在待补交区');
+  // 2) 普通不同稿留在原题中性草稿区 [data-offboard-drafts]（无旧大黄框 .ans-orphans），绝不误称为已交/已交补充，且有显式保存并发送按钮
+  assert.equal(ctx._root.querySelector('.ans-orphans'), null, '已取消旧大黄框补交区');
+  const orphanBox = ctx._root.querySelector('[data-offboard-drafts]');
+  assert.ok(orphanBox, '普通不同稿必须保留在原题中性草稿区');
   const orphanRows = orphanBox.querySelectorAll('.ans-orphan');
-  assert.equal(orphanRows.length, 1, 'submitted_followup 不得算作待重交草稿');
+  assert.equal(orphanRows.length, 1, 'submitted_followup 不得算作未发草稿');
   assert.match(orphanBox.allText, /普通不同稿的题/);
-  assert.match(orphanBox.allText, /接手后本地有新改动/);
+  assert.match(orphanBox.allText, /与已收版本不同（保留本地版）/);
   assert.doesNotMatch(orphanBox.allText, /已交补充/);
-  assert.ok(orphanBox.querySelector('.ans-orphan-one'), '普通不同稿保留补交入口');
+  const sendBtn = orphanBox.querySelector('[data-offboard-send="1"]');
+  assert.ok(sendBtn, '普通不同稿保留原题下显式保存并发送入口');
+  assert.equal(sendPosts.length, 0, '未点击保存并发送前不得自动发送');
 
-  // 3) 手动点击已交补充的补交入口仍可触发 orphan_recover
-  fuRecoverBtn.click();
+  // 3) 显式点击「保存并发送」才走 intent=send 发给原行
+  sendBtn.click();
   await new Promise(r => setImmediate(r));
-  assert.equal(recoverPosts.length, 1);
-  assert.equal(recoverPosts[0][0].id, 'ask-fu');
+  await new Promise(r => setImmediate(r));
+  assert.equal(sendPosts.length, 1);
+  assert.equal(sendPosts[0].id, 'ask-diff');
+  assert.equal(sendPosts[0].intent, 'send');
+  assert.equal(sendPosts[0].explicit_submit, true);
 });
 
 test('b742-7: GET /_answers 失败按同卡 watch 无损恢复并标待核不误交；GET 成功为空不复活撤回', async () => {
@@ -664,7 +676,7 @@ test('b742-8: 同服务器基准断网追加尾句刷新直接恢复新版；异
     'draftPageId', 'draftKey', 'draftWatchKey', 'draftSettledKey',
     'draftReadJsonMap', 'draftWriteJsonMap', 'draftNormText', 'draftExtractAtts',
     'draftNormExc', 'draftVersionsMatch', 'draftNormalizeEntry', 'draftAll', 'draftPut', 'draftSet', 'draftDrop',
-    'paintOnBoardDraftDiff', 'orphanEnsureState', 'orphanBindAutoRecheck', 'orphanScheduleRecheck',
+    'ansMountInFlow', 'paintOnBoardDraftDiff', 'orphanEnsureState', 'orphanBindAutoRecheck', 'orphanScheduleRecheck',
     'orphanCollectOffboard', 'orphanRunCheck', 'orphanRenderAll', 'ansOrphans', 'paintSettledDrafts', 'settledProgressText',
     'ansSig', 'ansStampMs', 'ansSubbed', 'ansBaseSync', 'ansDraftRestore',
   ]);
@@ -701,7 +713,7 @@ test('b742-8: 同服务器基准断网追加尾句刷新直接恢复新版；异
   assert.match(diffBar.allText, /另一页改写的新服务器版本/);
 });
 
-test('b742-9: ansSave 自动保存不带 explicit_submit（不可当授权）、明确点击带 explicit_submit:true 与 base_ts，且兜底 late_followups', async () => {
+test('b742-9: ansSave 自动保存不带 explicit_submit（不可当授权）、明确点击带 explicit_submit:true 与 base_ts，且区分单数 late_followup 确认与历史 late_followups', async () => {
   const posts = [];
   let mode = 'normal';
   const ctx = makeBaseContext({
@@ -709,7 +721,7 @@ test('b742-9: ansSave 自动保存不带 explicit_submit（不可当授权）、
     ansAcceptHint: () => '验收已交',
     fetch(url, opts) {
       if (String(url).startsWith('/_answers')) {
-        if (mode === 'copied_fu') {
+        if (mode === 'copied_fu' || mode === 'copied_hist_only') {
           return Promise.resolve({
             ok: true,
             json: async () => ({
@@ -721,12 +733,30 @@ test('b742-9: ansSave 自动保存不带 explicit_submit（不可当授权）、
       }
       const body = JSON.parse(opts.body);
       posts.push(body);
+      if (mode === 'copied_hist_only') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            ok: true,
+            answers: { 'ask-acc': { choice: '通过', note: '原164字定稿', ts: '2026-12-15T12:59:48+08:00', sub: '2026-12-15T12:59:48+08:00', copied: '2026-12-15T13:00:12+08:00' } },
+            late_followups: { 'ask-acc': [{ note: '历史旧补充', ts: '2026-12-15T13:01:00+08:00' }] },
+          }),
+        });
+      }
       if (mode === 'copied_fu') {
         return Promise.resolve({
           ok: true,
           json: async () => ({
+            ok: true,
             answers: { 'ask-acc': { choice: '通过', note: '原164字定稿', ts: '2026-12-15T12:59:48+08:00', sub: '2026-12-15T12:59:48+08:00', copied: '2026-12-15T13:00:12+08:00' } },
-            late_followups: { 'ask-acc': { note: body.note, ts: body.ts } },
+            late_followup: {
+              ok: true,
+              handled: true,
+              status: 'submitted_followup',
+              delivery_status: 'delivered',
+              note: body.note,
+              ts: body.ts,
+            },
           }),
         });
       }
@@ -743,44 +773,63 @@ test('b742-9: ansSave 自动保存不带 explicit_submit（不可当授权）、
     'draftReadJsonMap', 'draftWriteJsonMap', 'draftNormText', 'draftExtractAtts',
     'draftNormExc', 'draftVersionsMatch', 'draftNormalizeEntry', 'draftAll', 'draftPut', 'draftSet', 'draftDrop',
     'draftCardContext', 'draftMarkSaved', 'paintOnBoardDraftDiff',
-    'ansAdoptLateFollowups', 'ansGetLateFollowup',
+    'ansAdoptLateFollowups', 'ansGetLateFollowup', 'ansAdoptSingleLateFollowup', 'ansLateFollowupReceipt',
     'ansBumpWriteEpoch', 'ansPost', 'ansSig', 'ansStampMs', 'ansSubbed', 'ansAdopt',
-    'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansPaintConflict', 'ansMarkConflict', 'ansSave',
+    'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansMountInFlow', 'ansPaintConflict', 'ansMarkConflict', 'ansSave',
   ]);
   ctx.ANS_LATE_FOLLOWUPS = Object.create(null);
   const rec = makeCard('ask-acc');
   ctx.ANS_CARDS.push(rec);
   ctx.ansBaseSync(rec, null);
 
-  // 1) 自动保存（explicit=false）：即使验收卡带 sub，也绝不带 explicit_submit，且传 base_ts: ''
+  // 1) 自动保存（explicit=false）：仅 intent='draft'，绝不带 explicit_submit 或 sub，且传 base_ts: ''
   rec.pick = '不通过';
   rec.note.value = '自动保存的草稿意见';
   rec.localEdit = true;
   const rAuto = await ctx.ansSave(rec, false);
   assert.equal(rAuto, true);
   assert.equal(posts.length, 1);
+  assert.equal(posts[0].intent, 'draft', '自动保存只能走 draft 意图');
   assert.equal(posts[0].explicit_submit, undefined, '自动保存不可带 explicit_submit');
+  assert.equal(posts[0].sub, undefined, '自动保存不可带 sub');
   assert.equal(posts[0].base_ts, '', '无旧基准时应传空字符串 base_ts');
 
-  // 2) 明确点击（explicit=true）：带 explicit_submit: true 和当前 base_ts
+  // 2) 明确点击发送（explicit=true, mode='send'）：带 intent='send'、explicit_submit: true，且承接草稿 draft_ts（草稿未污染正式 base_ts）
   rec.note.value = '明确点击提交的意见';
   rec.localEdit = true;
-  const rExp = await ctx.ansSave(rec, true);
+  const rExp = await ctx.ansSave(rec, true, 'send');
   assert.equal(rExp, true);
   assert.equal(posts.length, 2);
+  assert.equal(posts[1].intent, 'send', '明确点击提交必须带 intent: send');
   assert.equal(posts[1].explicit_submit, true, '明确点击提交必须带 explicit_submit: true');
-  assert.ok(posts[1].base_ts && posts[1].base_ts.length > 0, '已有基准时应传 base_ts');
+  assert.ok(posts[1].draft_ts && posts[1].draft_ts.length > 0, '从草稿转正式发送应带 draft_ts');
+  assert.equal(posts[1].base_ts, '', '草稿保存不得污染正式 base_ts');
 
-  // 3) 原卡已收后后端返回 late_followups[cid] 兜底：不报错、不回盖框内补充文字
-  mode = 'copied_fu';
+  // 3a) 原卡已收后后端仅返回历史 late_followups（无同次单数 late_followup 回执）：不能当本次送达，且框内补充与草稿内容保留
+  mode = 'copied_hist_only';
   const copiedSrv = { choice: '通过', note: '原164字定稿', ts: '2026-12-15T12:59:48+08:00', sub: '2026-12-15T12:59:48+08:00', copied: '2026-12-15T13:00:12+08:00' };
   ctx.ANS['ask-acc'] = copiedSrv;
   ctx.ansBaseSync(rec, copiedSrv);
   rec.pick = '通过';
   rec.note.value = '原164字定稿，追加补充文字';
   rec.localEdit = true;
-  const rFu = await ctx.ansSave(rec, true);
-  assert.equal(rFu, true, '后端以 late_followups 兜底确认时不应误判失败');
+  const rHist = await ctx.ansSave(rec, true, 'send');
+  assert.equal(rHist, false, '仅有历史 late_followups 时不能当成本次送达成功');
+  assert.equal(posts[2].base_ts, '2026-12-15T12:59:48+08:00', '已有正式基准时应传 base_ts');
+  assert.equal(rec.note.value, '原164字定稿，追加补充文字', '未确认送达时补充文字必须完整保留');
+  assert.equal(rec.localEdit, true, '未确认送达时应保持未交编辑态');
+  assert.equal(rec.lastSaveFailed, true, '未确认送达时应标记发送失败待重试');
+  const histDraft = JSON.parse(ctx._ls.getItem('status-board-ans-draft:demo.html'));
+  assert.equal(histDraft['ask-acc'].note, '原164字定稿，追加补充文字', '未确认送达时本地草稿必须保留');
+
+  // 3b) 原卡已收后后端返回真实同一次单数 late_followup 回执：确认可成功，不回盖框内补充文字
+  mode = 'copied_fu';
+  const rFu = await ctx.ansSave(rec, true, 'send');
+  assert.equal(rFu, true, '后端返回同一次单数 late_followup 回执时应确认送达成功');
+  assert.equal(posts[3].base_ts, '2026-12-15T12:59:48+08:00', '已有正式基准时应传 base_ts');
   assert.equal(rec.note.value, '原164字定稿，追加补充文字', '补充文字不得被原164字回盖');
-  assert.match(rec.lastHint, /原卡已收，补充文字已记下/);
+  assert.match(rec.lastHint, /补充已送达/);
+  const adoptedFu = ctx.ansGetLateFollowup('ask-acc');
+  assert.equal(adoptedFu && adoptedFu.note, '原164字定稿，追加补充文字');
+  assert.equal(adoptedFu && adoptedFu.delivery_status, 'delivered');
 });

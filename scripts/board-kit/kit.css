@@ -1422,14 +1422,16 @@ html.hbar-lift-fab .ans-subfab{bottom:var(--hbar-lift-fab,58px)}
 .nlist-mark{font-weight:600;color:var(--ink);white-space:nowrap}
 .nlist-body{min-width:0;overflow-wrap:anywhere}
 
-/* 12-14 部分完成验收独立无按钮进展区（不算待处理，紧邻「要你的」下方） */
+/* r1215-e7ba progress35 */
+/* 12-15 部分完成进展默认折叠单行入口（位于要你决策之后、不算待处理） */
 .partial-src-card{display:none!important}
-.partial-prog{margin:10px 0 6px;padding:10px 14px 12px;border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:10px;background:var(--card);min-width:0;overflow-wrap:anywhere}
-.pp-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 10px;margin-bottom:8px;min-width:0}
-.pp-title{font-size:14px;font-weight:700;color:var(--ink);font-family:Archivo,"PingFang SC",system-ui,sans-serif}
-.pp-count{font-size:12px;font-weight:600;color:var(--warn);background:var(--warn-soft);padding:1px 8px;border-radius:999px;font-family:"IBM Plex Mono",monospace}
-.pp-sub{font-size:12px;color:var(--ink-3)}
-.pp-list{display:flex;flex-direction:column;gap:6px;min-width:0}
+.partial-prog{margin:10px 0 6px;border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:10px;background:var(--card);min-width:0;overflow-wrap:anywhere}
+.pp-sum-bar{cursor:pointer;list-style:none;padding:9px 14px;display:flex;align-items:center;gap:8px;min-width:0;font-size:13.5px;font-weight:600;color:var(--ink);line-height:1.4}
+.pp-sum-bar::-webkit-details-marker,.pp-sum-bar::before{display:none!important}
+.pp-bar-text{min-width:0;overflow-wrap:anywhere}
+.pp-bar-text::before{content:"▸ ";color:var(--warn);font-weight:700}
+.partial-prog[open] .pp-bar-text::before{content:"▾ "}
+.pp-list{display:flex;flex-direction:column;gap:6px;padding:0 12px 12px;border-top:1px solid var(--line-soft);padding-top:10px;min-width:0}
 .pp-item{border:1px solid var(--line-soft);border-radius:8px;background:var(--ground);min-width:0;overflow-wrap:anywhere}
 .pp-item[open]{border-color:var(--line);background:var(--card)}
 .pp-sum{cursor:pointer;list-style:none;padding:8px 10px;display:flex;flex-direction:column;gap:4px;min-width:0}
@@ -1440,23 +1442,32 @@ html.hbar-lift-fab .ans-subfab{bottom:var(--hbar-lift-fab,58px)}
 .pp-item[open] .pp-name::before{content:"▾ "}
 .pp-badge{font-size:11.5px;color:var(--ink-2);background:var(--line-soft);padding:0 6px;border-radius:999px;white-space:nowrap}
 .pp-time{font-size:11.5px;color:var(--ink-3);font-family:"IBM Plex Mono",monospace;margin-left:auto;white-space:nowrap}
-.pp-change{font-size:12.5px;color:var(--ink-2);line-height:1.45;padding-left:14px;min-width:0;overflow-wrap:anywhere}
 .pp-left{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px;padding-left:14px;font-size:12.5px;line-height:1.45;min-width:0}
 .pp-left-tag{flex:none;font-size:11.5px;font-weight:700;color:var(--warn);background:var(--warn-soft);padding:1px 6px;border-radius:4px}
 .pp-left-txt{color:var(--ink-2);min-width:0;overflow-wrap:anywhere}
 .pp-detail{border-top:1px solid var(--line-soft);padding:10px 12px;display:flex;flex-direction:column;gap:10px;min-width:0;font-size:13px;color:var(--ink-2)}
+.pp-fields{display:flex;flex-direction:column;gap:6px;min-width:0}
+.pp-field{display:grid;grid-template-columns:96px minmax(0,1fr);gap:4px 10px;align-items:baseline;min-width:0}
+.pp-fk{font-size:12px;font-weight:700;color:var(--ink-3);white-space:nowrap}
+.pp-fv{font-size:12.5px;color:var(--ink);line-height:1.5;min-width:0;overflow-wrap:anywhere;word-break:break-word}
+.pp-quote{margin-top:3px;font-size:12px;color:var(--ink-3);line-height:1.45;overflow-wrap:anywhere}
+.pp-history{border-top:1px dashed var(--line);padding-top:8px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.pp-history-hd{font-size:11.5px;font-weight:700;color:var(--ink-3)}
 .pp-entry{display:flex;flex-direction:column;gap:6px;min-width:0}
 .pp-entry+.pp-entry{border-top:1px dashed var(--line);padding-top:8px}
 .pp-entry-meta{display:flex;flex-direction:column;gap:2px;min-width:0}
-.pp-entry-q{font-size:13px;font-weight:600;color:var(--ink);line-height:1.45;overflow-wrap:anywhere}
+.pp-entry-q{font-size:12.5px;font-weight:600;color:var(--ink);line-height:1.45;overflow-wrap:anywhere}
 .pp-entry-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:2px}
 .pp-jump{font-size:12px;font-weight:600;color:var(--signal);text-decoration:none}
 .pp-jump:hover{text-decoration:underline}
 @media (max-width:520px){
-  .partial-prog{padding:9px 10px 10px}
+  .pp-sum-bar{padding:8px 10px;font-size:13px}
+  .pp-list{padding:8px 8px 10px}
   .pp-sum{padding:7px 8px}
-  .pp-change,.pp-left{padding-left:0}
+  .pp-left{padding-left:0}
   .pp-time{margin-left:0}
+  .pp-detail{padding:8px 9px}
+  .pp-field{grid-template-columns:minmax(0,1fr);gap:2px}
 }
 /* 1214 #c01a 历史回答全文检索首屏面板（最小独立样式块） */
 .ans-hist-panel{margin:10px 0 10px;padding:10px 14px;border:1px solid var(--line);border-left:3px solid var(--signal);border-radius:10px;background:var(--card);min-width:0;overflow-wrap:anywhere}

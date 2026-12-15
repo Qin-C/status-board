@@ -2406,6 +2406,7 @@
     if (!opts || !opts.length) return false;
     var labels = [];
     Array.prototype.forEach.call(opts, function (o) {
+      if (o && o.classList && o.classList.contains('ans-other')) return;
       var b = o.querySelector && o.querySelector('b');
       var t = ((b ? b.textContent : o.textContent) || '').replace(/\s+/g, ' ').trim();
       var v = (o.getAttribute && o.getAttribute('data-val') || '').trim();
@@ -2413,7 +2414,7 @@
       else if (v) labels.push(v);
     });
     if (!labels.length) return false;
-    var stdAccept = /^(?:(?:验收)?通过|暂?不通过|打回|退回|重做|继续改)(?:[（(][^）)]*[）)])?$/;
+    var stdAccept = /^(?:(?:直接|验收)?通过|暂?不通过|打回|退回|重做|继续改)(?:[（(][^）)]*[）)])?$/;
     for (var i = 0; i < labels.length; i++) {
       if (!stdAccept.test(labels[i])) return true;
     }
@@ -2454,7 +2455,40 @@
     return isPendingYoursCard(cd) && !DIGEST_MACHINE_CARD_RE.test(cd.getAttribute('data-ack') || '');
   }
 
+  /* r1215-e7ba progress35 */
   var PARTIAL_OPEN = new Set();
+  var PARTIAL_OUTER_OPEN = false;
+  var PARTIAL_STATE_LOADED = false;
+
+  function ppStateKey() {
+    var base = (typeof KEY === 'string' && KEY) ? KEY : 'status-board-board';
+    return base + ':pp-open';
+  }
+
+  function ppLoadState() {
+    if (PARTIAL_STATE_LOADED) return;
+    PARTIAL_STATE_LOADED = true;
+    try {
+      var raw = sessionStorage.getItem(ppStateKey());
+      if (!raw) return;
+      var st = JSON.parse(raw);
+      if (st && typeof st === 'object') {
+        PARTIAL_OUTER_OPEN = !!st.outer;
+        if (Array.isArray(st.items)) {
+          st.items.forEach(function (k) { if (k) PARTIAL_OPEN.add(String(k)); });
+        }
+      }
+    } catch (_) {}
+  }
+
+  function ppSaveState() {
+    try {
+      sessionStorage.setItem(ppStateKey(), JSON.stringify({
+        outer: !!PARTIAL_OUTER_OPEN,
+        items: Array.from(PARTIAL_OPEN)
+      }));
+    } catch (_) {}
+  }
 
   function ppFirstSentence(s) {
     var t = String(s || '').replace(/\s+/g, ' ').trim();
@@ -2482,6 +2516,125 @@
     return m ? (m[1] + ' ' + m[2]) : '';
   }
 
+  function ppNormText(s) {
+    return String(s || '')
+      .replace(/\s+/g, '')
+      .replace(/[，,。．.！!？?：:；;、（）()「」『』【】\[\]"'“”‘’·\-—_]/g, '')
+      .toLowerCase();
+  }
+
+  function ppIsGenericComplaint(s) {
+    var t = String(s || '').replace(/\s+/g, ' ').trim();
+    if (!t) return true;
+    var core = t.replace(/^[「『"“]+|[」』"”]+$/g, '').trim();
+    if (!core) return true;
+    if (/(?:你到底在干啥|你在干啥|到底在干嘛|你在干嘛|在干什么呢|到底搞什么|搞什么呢|到底怎么了|怎么回事|什么情况|进度怎么样|进展怎么样|进展如何|怎么还没好|到底好没好|好了没有|好了没|弄完了吗|做完了吗|啥时候好|什么时候好|到底行不行|为啥还没|为什么还没)/.test(core)) {
+      return core.length <= 28;
+    }
+    if (core.length <= 14 && /[？?！!]+$/.test(core) && /^(?:你|这|那|咋|怎|啥|什|为啥|为什么|到底)/.test(core)) {
+      return true;
+    }
+    return false;
+  }
+
+  function ppExtractFollowup(cd, primaryRowEl, projFrom) {
+    var parts = [];
+    var seen = Object.create(null);
+    function addPart(txt) {
+      var v = String(txt || '').replace(/\s+/g, ' ').trim();
+      if (!v) return;
+      var k = ppNormText(v);
+      if (!k || seen[k]) return;
+      seen[k] = 1;
+      parts.push(v);
+    }
+
+    var cardOwner = (cd.getAttribute('data-owner') || cd.getAttribute('data-who') || cd.getAttribute('data-follow') || '').trim();
+    var cardNext = (cd.getAttribute('data-next') || cd.getAttribute('data-wait-for') || '').trim();
+    if (cardOwner) addPart('跟进：' + cardOwner);
+    if (cardNext) addPart(cardNext);
+
+    if (primaryRowEl) {
+      var rowOwner = (primaryRowEl.getAttribute('data-owner') || primaryRowEl.getAttribute('data-who') || primaryRowEl.getAttribute('data-follow') || '').trim();
+      var rowWait = (primaryRowEl.getAttribute('data-wait-for') || '').trim();
+      var rowEtaWhat = (primaryRowEl.getAttribute('data-eta-what') || '').trim();
+      if (rowOwner) addPart('跟进：' + rowOwner);
+      if (rowWait) addPart(rowWait);
+      if (rowEtaWhat) addPart(rowEtaWhat);
+      var whyEl = primaryRowEl.querySelector('.why');
+      var whyTxt = whyEl ? (whyEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      if (whyTxt) {
+        var mNext = /(?:下一步|待办|跟进|负责(?:人|线)?)\s*[:：]\s*([^。\n;；]{2,90})/.exec(whyTxt);
+        if (mNext && mNext[1]) addPart(mNext[0].trim());
+      }
+    }
+
+    var howEl = cd.querySelector('.accept-how');
+    if (howEl) {
+      var howTxt = (howEl.textContent || '').replace(/\s+/g, ' ').trim();
+      var mHow = /(?:下一步|跟进|负责(?:人|线)?|后续)\s*[:：]\s*([^。\n;；]{2,90})/.exec(howTxt);
+      if (mHow && mHow[1]) addPart(mHow[0].trim());
+    }
+
+    if (!parts.length && projFrom) {
+      addPart('所属线：' + projFrom + '（未记录具体下一步）');
+    }
+    return parts.join(' · ');
+  }
+
+  function ppCollectFullAcceptMap() {
+    var map = Object.create(null);
+    document.querySelectorAll('.card').forEach(function (cd) {
+      if (!inYours(cd) || isYoursPlaceholder(cd)) return;
+      if (cd.parentNode && cd.parentNode.closest && cd.parentNode.closest('.card')) return;
+      if (cd.getAttribute('data-accept') !== '1') return;
+      if (cd.getAttribute('data-drop') === '1') return;
+      if (isPartialProgressCard(cd)) return;
+      var projPage = cd.getAttribute('data-proj-page') || '';
+      var prefix = projPage ? (projPage + '#') : '';
+      var sinceMs = stampMs(cd.getAttribute('data-since') || '');
+      if (sinceMs === null || cd.getAttribute('data-done-state') !== 'done' || cd.getAttribute('data-asked') === '1') return;
+      var effMs = sinceMs;
+      var seen = Object.create(null);
+      function markRow(id) {
+        var v = String(id || '').replace(/^#?row-/, '').trim();
+        if (!v || seen[v]) return;
+        seen[v] = 1;
+        var k = prefix + 'row:' + v;
+        if (map[k] === undefined || effMs > map[k]) map[k] = effMs;
+      }
+      (cd.getAttribute('data-accept-rows') || '').split(/\s+/).forEach(markRow);
+      Array.prototype.forEach.call(cd.querySelectorAll('a[href^="#row-"]'), function (a) {
+        markRow(a.getAttribute('href').slice(5));
+      });
+    });
+    return map;
+  }
+
+  function ppIsSuperseded(entry, fullAcceptMap) {
+    if (!entry.rowIds.length) return false;
+    var prefix = entry.projPage ? (entry.projPage + '#') : '';
+    // 1) 同行已在台账标为 done（多行引用时需全部已 done 才移出）
+    if (!entry.projPage) {
+      var allDone = true;
+      var foundAnyRow = false;
+      for (var i = 0; i < entry.rowIds.length; i++) {
+        var tr = document.getElementById('row-' + entry.rowIds[i]);
+        if (!tr) { allDone = false; break; }
+        foundAnyRow = true;
+        var st = (tr.getAttribute('data-status') || '').trim().toLowerCase();
+        if (st !== 'done') { allDone = false; break; }
+      }
+      if (foundAnyRow && allDone) return true;
+    }
+    // 2) 同行已有更新的完整验收卡
+    for (var j = 0; j < entry.rowIds.length; j++) {
+      var rk = prefix + 'row:' + entry.rowIds[j];
+      if (!entry.sinceMs || !(fullAcceptMap[rk] >= entry.sinceMs)) return false;
+    }
+    return true;
+  }
+
   function ppExtract(cd, idx) {
     var ack = cd.getAttribute('data-ack') || '';
     var since = cd.getAttribute('data-since') || '';
@@ -2507,36 +2660,125 @@
     var gotVals = Array.prototype.map.call(cd.querySelectorAll('.accept-got-v'), function (el) {
       return (el.textContent || '').replace(/\s+/g, ' ').trim();
     }).filter(Boolean);
+    var seeVals = Array.prototype.map.call(cd.querySelectorAll('.accept-see'), function (el) {
+      return (el.textContent || '').replace(/\s+/g, ' ').trim();
+    }).filter(Boolean);
+
     var rowName = primaryRowEl ? (primaryRowEl.getAttribute('data-name') || '').trim() : '';
-    var title = '', change = '';
-    if (rowName) {
-      title = rowName;
-      change = cleanQ || ppFirstSentence(gotVals[0] || '');
-    } else if (gotTitle && gotTitle.length <= 38 && cleanQ && cleanQ !== gotTitle) {
-      title = gotTitle;
-      change = cleanQ;
-    } else {
-      title = cleanQ || gotTitle || ack || '部分完成事项';
-      change = ppFirstSentence(gotVals[0] || '');
-    }
-    if (change === title) change = gotVals.length > 1 ? ppFirstSentence(gotVals[1]) : '';
-    var left = (cd.getAttribute('data-left') || '').replace(/\s+/g, ' ').trim();
-    if (!left) {
+    var rowBoldEl = primaryRowEl ? primaryRowEl.querySelector('.txt > b') : null;
+    var rowTitle = rowBoldEl ? (rowBoldEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+
+    var rawLeft = (cd.getAttribute('data-left') || '').replace(/\s+/g, ' ').trim();
+    if (!rawLeft) {
       var dsEl = cd.querySelector('.done-state.ds-partial');
-      if (dsEl) left = (dsEl.textContent || '').replace(/\s+/g, ' ').trim().replace(/^没做完\s*(?:·\s*)?(?:还差\s*[:：]\s*)?/, '').trim();
+      if (dsEl) rawLeft = (dsEl.textContent || '').replace(/\s+/g, ' ').trim().replace(/^没做完\s*(?:·\s*)?(?:还差\s*[:：]\s*)?/, '').trim();
     }
-    if (!left) left = '待补齐后正式验收';
+    var left = rawLeft || '未写明缺口（待补齐证据）';
+
+    var genericQ = ppIsGenericComplaint(cleanQ);
+    var genericRowName = rowName ? ppIsGenericComplaint(rowName) : true;
+    var genericGotTitle = gotTitle ? ppIsGenericComplaint(gotTitle) : true;
+    var substantiveProgress = ppFirstSentence(gotVals[0] || seeVals[0] || '');
+
+    var title = '';
+    var progress = '';
+    if (!genericRowName) {
+      title = rowName;
+      progress = (!genericQ && cleanQ && ppNormText(cleanQ) !== ppNormText(title)) ? cleanQ : substantiveProgress;
+    } else if (!genericGotTitle && gotTitle.length <= 42) {
+      title = gotTitle;
+      progress = (!genericQ && cleanQ && ppNormText(cleanQ) !== ppNormText(title)) ? cleanQ : substantiveProgress;
+    } else if (!genericQ && cleanQ) {
+      title = cleanQ;
+      progress = substantiveProgress;
+    } else if (substantiveProgress) {
+      title = substantiveProgress;
+      progress = substantiveProgress;
+    } else if (rawLeft) {
+      title = '待补：' + ppFirstSentence(rawLeft);
+      progress = '';
+    } else {
+      title = ack || '进行中事项';
+      progress = '';
+    }
+
+    if (!progress && substantiveProgress) {
+      progress = substantiveProgress;
+    }
+
+    var origTopic = '';
+    if (rowTitle && !ppIsGenericComplaint(rowTitle)) {
+      origTopic = rowTitle;
+    } else if (rowName && !genericRowName) {
+      origTopic = rowName;
+    } else if (!genericQ && cleanQ) {
+      origTopic = cleanQ;
+    } else if (gotTitle && !genericGotTitle) {
+      origTopic = gotTitle;
+    } else {
+      origTopic = title;
+    }
+
+    var origQuote = '';
+    var quoteCandidate = rawQ || rowTitle || '';
+    if (quoteCandidate && (genericQ || ppIsGenericComplaint(quoteCandidate) || ppNormText(quoteCandidate) !== ppNormText(origTopic))) {
+      origQuote = quoteCandidate;
+    }
+
+    var followup = ppExtractFollowup(cd, primaryRowEl, projFrom);
     var keyPrefix = projPage ? (projPage + '#') : '';
     var normTitle = title.replace(/[\s，,。：:·、()（）「」【】\-_]+/g, '').slice(0, 40);
     var groupKey = primaryRowId ? (keyPrefix + 'row:' + primaryRowId) : (keyPrefix + 't:' + (normTitle || ack));
     return {
       cd: cd, idx: idx, ack: ack, since: since, sinceMs: sinceMs === null ? 0 : sinceMs,
       projFrom: projFrom, projPage: projPage, rowIds: rowIds, primaryRowId: primaryRowId,
-      rawQ: rawQ, cleanQ: cleanQ, title: title, change: change, left: left, groupKey: groupKey
+      rawQ: rawQ, cleanQ: cleanQ, genericQ: genericQ,
+      title: title, origTopic: origTopic, origQuote: origQuote,
+      progress: progress, left: left, followup: followup, groupKey: groupKey
     };
   }
 
-  function ppCloneDetails(entry) {
+  function ppDedupeClone(clone, seenNorm) {
+    Array.prototype.forEach.call(
+      clone.querySelectorAll('button, input, textarea, select, .opts, .opt, .ans-box, .checks, .accept-act'),
+      function (ctrl) { ctrl.remove(); }
+    );
+    var blocks = clone.querySelectorAll('p, li, .accept-got-i, .accept-see, .accept-how');
+    if (blocks.length) {
+      Array.prototype.forEach.call(blocks, function (b) {
+        var nk = ppNormText(b.textContent || '');
+        if (nk.length >= 12) {
+          if (seenNorm[nk]) { b.remove(); return; }
+          seenNorm[nk] = 1;
+        }
+      });
+    }
+    var fullText = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!fullText) return clone.querySelector('img, video, a[href]') ? clone : null;
+    if (!blocks.length) {
+      var fk = 'group:' + ppNormText(fullText);
+      if (fk.length >= 18 && seenNorm[fk]) return null;
+      if (fk.length >= 18) seenNorm[fk] = 1;
+    }
+    // Deduplicate identical repeated sentences/lines inside plain text nodes
+    if (!clone.children.length && fullText.length > 24) {
+      var segs = fullText.split(/(?<=[。！？!?\n])\s*/).map(function (x) { return x.trim(); }).filter(Boolean);
+      if (segs.length > 1) {
+        var kept = [];
+        var localSeen = Object.create(null);
+        segs.forEach(function (seg) {
+          var sk = ppNormText(seg);
+          if (sk.length >= 10 && localSeen[sk]) return;
+          if (sk.length >= 10) localSeen[sk] = 1;
+          kept.push(seg);
+        });
+        if (kept.length < segs.length) clone.textContent = kept.join(' ');
+      }
+    }
+    return clone;
+  }
+
+  function ppCloneDetails(entry, seenNorm) {
     var wrap = document.createElement('div');
     wrap.classList.add('pp-entry');
     var meta = document.createElement('div');
@@ -2563,10 +2805,8 @@
     selectors.forEach(function (sel) {
       Array.prototype.forEach.call(entry.cd.querySelectorAll(sel), function (node) {
         if (node.closest('.checks, .opts, .ans-box')) return;
-        var clone = node.cloneNode(true);
-        Array.prototype.forEach.call(clone.querySelectorAll('button, input, textarea, select, .opts, .ans-box'), function (ctrl) {
-          ctrl.remove();
-        });
+        var clone = ppDedupeClone(node.cloneNode(true), seenNorm);
+        if (!clone) return;
         Array.prototype.forEach.call(clone.querySelectorAll('a[href^="#row-"]'), function (a) {
           var rid = a.getAttribute('href').slice(5);
           if (entry.projPage) {
@@ -2606,11 +2846,37 @@
     return wrap;
   }
 
+  function ppAddField(box, label, text, extraQuote, linkNode) {
+    var row = document.createElement('div');
+    row.classList.add('pp-field');
+    var k = document.createElement('span');
+    k.classList.add('pp-fk');
+    k.textContent = label;
+    var v = document.createElement('div');
+    v.classList.add('pp-fv');
+    if (linkNode) {
+      v.appendChild(linkNode);
+    } else {
+      v.textContent = text;
+    }
+    if (extraQuote) {
+      var q = document.createElement('div');
+      q.classList.add('pp-quote');
+      q.textContent = '原话：' + extraQuote;
+      v.appendChild(q);
+    }
+    row.appendChild(k);
+    row.appendChild(v);
+    box.appendChild(row);
+  }
+
   function paintPartialProgress() { try {
+    ppLoadState();
     var zy = document.getElementById(['zone-', '要你的'].join(''));
     if (!zy || !zy.parentNode) return;
     var oldSec = document.getElementById(['partial', 'prog'].join('-'));
     if (oldSec) {
+      if (oldSec.tagName === 'DETAILS') PARTIAL_OUTER_OPEN = !!oldSec.open;
       Array.prototype.forEach.call(oldSec.querySelectorAll('details.pp-item'), function (det) {
         var k = det.getAttribute('data-pp-key');
         if (!k) return;
@@ -2618,13 +2884,17 @@
       });
     }
 
+    var fullAcceptMap = ppCollectFullAcceptMap();
     var partials = [];
     var idx = 0;
     document.querySelectorAll('.card').forEach(function (cd) {
       if (isPartialProgressCard(cd)) {
         cd.classList.add('partial-src-card');
         cd.setAttribute('data-partial-moved', '1');
-        partials.push(ppExtract(cd, idx++));
+        var item = ppExtract(cd, idx++);
+        if (!ppIsSuperseded(item, fullAcceptMap)) {
+          partials.push(item);
+        }
       } else if (cd.classList.contains('partial-src-card')) {
         cd.classList.remove('partial-src-card');
         cd.removeAttribute('data-partial-moved');
@@ -2653,26 +2923,24 @@
     });
     groups.sort(function (a, b) { return (b.latest.sinceMs - a.latest.sinceMs) || (b.latest.idx - a.latest.idx); });
 
-    var sec = document.createElement('section');
+    var sec = document.createElement('details');
     sec.id = ['partial', 'prog'].join('-');
     sec.classList.add('partial-prog');
-    sec.setAttribute('aria-label', '部分完成进展（不算待处理）');
+    sec.setAttribute('data-fold-id', ['partial', 'prog'].join('-'));
+    sec.setAttribute('aria-label', '还在办进展（不用你验收）');
+    if (PARTIAL_OUTER_OPEN) sec.open = true;
+    sec.addEventListener('toggle', function () {
+      PARTIAL_OUTER_OPEN = !!sec.open;
+      ppSaveState();
+    });
 
-    var head = document.createElement('div');
-    head.classList.add('pp-head');
-    var hTitle = document.createElement('strong');
-    hTitle.classList.add('pp-title');
-    hTitle.textContent = '部分完成进展';
-    var hCount = document.createElement('span');
-    hCount.classList.add('pp-count');
-    hCount.textContent = groups.length + ' 件' + (partials.length > groups.length ? ' · 合并 ' + partials.length + ' 条' : '');
-    var hSub = document.createElement('span');
-    hSub.classList.add('pp-sub');
-    hSub.textContent = '不算待处理 · 全部交完并有证据后再请验收';
-    head.appendChild(hTitle);
-    head.appendChild(hCount);
-    head.appendChild(hSub);
-    sec.appendChild(head);
+    var bar = document.createElement('summary');
+    bar.classList.add('pp-sum-bar');
+    var barText = document.createElement('span');
+    barText.classList.add('pp-bar-text');
+    barText.textContent = '还在办 ' + groups.length + ' 件 · 不用你验收';
+    bar.appendChild(barText);
+    sec.appendChild(bar);
 
     var list = document.createElement('div');
     list.classList.add('pp-list');
@@ -2684,6 +2952,7 @@
       if (PARTIAL_OPEN.has(g.key)) det.open = true;
       det.addEventListener('toggle', function () {
         if (det.open) PARTIAL_OPEN.add(g.key); else PARTIAL_OPEN.delete(g.key);
+        ppSaveState();
       });
 
       var sum = document.createElement('summary');
@@ -2717,13 +2986,6 @@
       }
       sum.appendChild(top);
 
-      if (it.change) {
-        var ch = document.createElement('div');
-        ch.classList.add('pp-change');
-        ch.textContent = it.change;
-        sum.appendChild(ch);
-      }
-
       var lf = document.createElement('div');
       lf.classList.add('pp-left');
       var lTag = document.createElement('span');
@@ -2731,7 +2993,7 @@
       lTag.textContent = '还差';
       var lTxt = document.createElement('span');
       lTxt.classList.add('pp-left-txt');
-      lTxt.textContent = it.left;
+      if (/^还差/.test(it.left)) lTag.hidden = true; lTxt.textContent = it.left;
       lf.appendChild(lTag);
       lf.appendChild(lTxt);
       sum.appendChild(lf);
@@ -2740,9 +3002,51 @@
 
       var detail = document.createElement('div');
       detail.classList.add('pp-detail');
+
+      var fields = document.createElement('div');
+      fields.classList.add('pp-fields');
+      ppAddField(fields, '原题', it.origTopic, it.origQuote, null);
+      ppAddField(fields, '最近进展', it.progress || '未记录', '', null);
+      ppAddField(fields, '还差什么', it.left, '', null);
+      if (it.followup) ppAddField(fields, '下一步', it.followup, '', null);
+
+      if (it.rowIds.length) {
+        var locWrap = document.createElement('div');
+        locWrap.classList.add('pp-entry-links');
+        it.rowIds.forEach(function (rid) {
+          var a = document.createElement('a');
+          a.classList.add('pp-jump');
+          if (it.projPage) {
+            a.href = it.projPage + '#row-' + rid;
+            a.textContent = '去原板看记录（' + rid + '） →';
+          } else {
+            a.href = '#row-' + rid;
+            a.textContent = '看原记录（' + rid + '） →';
+            a.addEventListener('click', function (ev) {
+              var tr = document.getElementById('row-' + rid);
+              if (tr && typeof jumpToRow === 'function') { ev.preventDefault(); jumpToRow(tr); }
+            });
+          }
+          locWrap.appendChild(a);
+        });
+        ppAddField(fields, '原位置', '', '', locWrap);
+      } else {
+        ppAddField(fields, '原位置', '原卡在当前板（已收进进展区）', '', null);
+      }
+      detail.appendChild(fields);
+
+      var hist = document.createElement('div');
+      hist.classList.add('pp-history');
+      var histHd = document.createElement('div');
+      histHd.classList.add('pp-history-hd');
+      histHd.textContent = g.entries.length > 1 ? ('历史实录（' + g.entries.length + ' 条）') : '原文详情';
+      hist.appendChild(histHd);
+      var seenNorm = Object.create(null);
       g.entries.forEach(function (entry) {
-        detail.appendChild(ppCloneDetails(entry));
+        hist.appendChild(ppCloneDetails(entry, seenNorm));
       });
+      detail.appendChild(hist);
+
       det.appendChild(detail);
       list.appendChild(det);
     });
@@ -2750,7 +3054,7 @@
 
     if (oldSec) oldSec.remove();
 
-    // 插入位置：紧跟「要你的」最后一个可见真卡或可见空态之后，位于 passed-sum / rselfclose / fsx-ledger 之前
+    // 插入位置：位于「要你的」全部可见真卡（含决策/验收/追问卡）与可见空态之后，passed-sum / rselfclose / fsx-ledger 之前
     var anchor = zy;
     var parent = zy.parentNode;
     var kids = Array.prototype.slice.call(parent.children);
@@ -4870,6 +5174,7 @@
         if (dk === 'queued') rec.cd.classList.add('ans-queued'); else rec.cd.classList.remove('ans-queued');
       }
     }
+    if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec);
   }
   function ansHint(rec, text, fail) {
     if (rec.submitError) { text = rec.submitError; fail = true; }
@@ -4914,6 +5219,332 @@
     if (ansIsExactSent(rec)) return false;
     return true;
   }
+  /* direct35:#1c67 */
+  var ANS_DIRECT_BOOT = Object.create(null);
+  var ANS_DIRECT_RISK_RE = /(?:付款|支付|打款|转账|扣款|充值|续费|结账|结算|下单|购买|买单|开票|报销|退款|提现|汇款|刷卡|删除|清空|销毁|注销|永久移除|删库|删表|清理数据|卸载|强制覆盖|rm\s+-rf|对外发|外发|群发|发给客户|发给外部|发邮件|发送邮件|发飞书|发微信|发消息给|发布上线|正式发布|推送生产|推到生产|公开可见|特殊授权|需要授权|授权确认|授权给|权限审批|审批通过|高危|不可逆|签字确认|盖章)/i;
+  var ANS_DIRECT_STD_OPT_RE = /^(?:(?:直接|验收)?通过|暂?不通过|打回|退回|重做|继续改)(?:[（(][^）)]*[）)])?$/;
+  var ANS_UNSENT_HINT = null;
+  var ANS_UNSENT_JUMP_IDX = 0;
+
+  function ansDirectRiskText(cd, rec) {
+    var parts = [];
+    if (rec && rec.q) parts.push(String(rec.q));
+    if (!cd) return parts.join(' ');
+    try {
+      if (typeof cd.cloneNode === 'function') {
+        var clone = cd.cloneNode(true);
+        if (clone && clone.querySelectorAll) {
+          Array.prototype.forEach.call(clone.querySelectorAll('.opts, .ans-box, .ans-draft-diff'), function (n) {
+            if (n && n.parentNode) n.parentNode.removeChild(n);
+          });
+        }
+        if (clone && clone.textContent) parts.push(String(clone.textContent));
+      } else if (cd.textContent) {
+        parts.push(String(cd.textContent));
+      }
+    } catch (e) {
+      if (cd.textContent) parts.push(String(cd.textContent));
+    }
+    return parts.join(' ');
+  }
+
+  function ansIsDirectPassCard(rec) {
+    if (!rec || !rec.cd || !rec.cd.getAttribute) return false;
+    var cd = rec.cd;
+    if (cd.getAttribute('data-accept') !== '1') return false;
+    if (cd.getAttribute('data-asked') === '1') return false;
+    if (cd.getAttribute('data-drop') === '1') return false;
+    if (rec.small || cd.getAttribute('data-small')) return false;
+    if (cd.getAttribute('data-do-card') === '1') return false;
+    if (rec.lq || cd.getAttribute('data-deep-q')) return false;
+    var ds = String(cd.getAttribute('data-done-state') || '').trim().toLowerCase();
+    if (ds === 'partial') return false;
+    if (String(cd.getAttribute('data-left') || '').trim()) return false;
+    if (cd.querySelector && cd.querySelector('.done-state.ds-partial')) return false;
+    if (typeof isPartialProgressInDoc === 'function' && isPartialProgressInDoc(cd)) return false;
+    if (cd.querySelector && cd.querySelector('.accept-todo')) return false;
+    if (cd.getAttribute('data-ask-to')) return false;
+    if (cd.querySelector && cd.querySelector('.otext.ocopy, .ocopy')) return false;
+    if (
+      cd.getAttribute('data-auth') === '1' ||
+      cd.getAttribute('data-special-auth') === '1' ||
+      cd.getAttribute('data-confirm') === '1' ||
+      cd.getAttribute('data-sensitive') === '1' ||
+      cd.getAttribute('data-no-direct-pass') === '1'
+    ) return false;
+    if (!Array.isArray(rec.opts) || !rec.opts.length) return false;
+    var hasPass = false;
+    for (var i = 0; i < rec.opts.length; i++) {
+      var o = rec.opts[i];
+      if (!o || !o.title) return false;
+      if (o.title === '通过') hasPass = true;
+      if (!ANS_DIRECT_STD_OPT_RE.test(o.title)) return false;
+      var customLab = rec.lab && rec.lab[o.title];
+      if (customLab && !ANS_DIRECT_STD_OPT_RE.test(String(customLab))) return false;
+      if (o.title === '通过' && customLab && customLab !== '通过' && customLab !== '直接通过') return false;
+    }
+    if (!hasPass) return false;
+    if (ANS_DIRECT_RISK_RE.test(ansDirectRiskText(cd, rec))) return false;
+    return true;
+  }
+
+  function ansDirectDraftState(rec) {
+    var out = { hasDraft: false, hasConflict: false, hasAtt: false, uncertain: false };
+    if (!rec) return out;
+    var pg = (typeof draftPageId === 'function') ? draftPageId(rec.page) : (rec.page || (typeof ANS_PAGE === 'string' ? ANS_PAGE : ''));
+    var srvDraft = null;
+    if (rec.page && typeof ANS_DRAFTS_P === 'object' && ANS_DRAFTS_P && ANS_DRAFTS_P[rec.page]) srvDraft = ANS_DRAFTS_P[rec.page][rec.id] || null;
+    else if (typeof ANS_DRAFTS_OWN === 'object' && ANS_DRAFTS_OWN && ANS_DRAFTS_OWN[rec.id]) srvDraft = ANS_DRAFTS_OWN[rec.id];
+    else if (typeof ANS_DRAFTS === 'object' && ANS_DRAFTS && ANS_DRAFTS[rec.id]) srvDraft = ANS_DRAFTS[rec.id];
+    if (srvDraft && typeof srvDraft === 'object') {
+      if (Array.isArray(srvDraft.conflicts) && srvDraft.conflicts.length) out.hasConflict = true;
+      if (Array.isArray(srvDraft.attachments) && srvDraft.attachments.length) out.hasAtt = true;
+      if (
+        String(srvDraft.choice || '') ||
+        String(srvDraft.note || '').trim() ||
+        (Array.isArray(srvDraft.except) && srvDraft.except.length) ||
+        srvDraft.queued ||
+        out.hasAtt
+      ) out.hasDraft = true;
+    }
+    try {
+      if (typeof draftKey === 'function' && typeof localStorage !== 'undefined' && localStorage) {
+        var rawStr = localStorage.getItem(draftKey(pg));
+        if (rawStr) {
+          var parsed = JSON.parse(rawStr);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            out.uncertain = true;
+          } else if (Object.prototype.hasOwnProperty.call(parsed, rec.id)) {
+            var ld = (typeof draftNormalizeEntry === 'function') ? draftNormalizeEntry(parsed[rec.id]) : parsed[rec.id];
+            if (!ld) {
+              out.uncertain = true;
+            } else {
+              if (Array.isArray(ld.attachments) && ld.attachments.length) out.hasAtt = true;
+              if (
+                String(ld.choice || '') ||
+                String(ld.note || '').trim() ||
+                (Array.isArray(ld.except) && ld.except.length) ||
+                ld.queued ||
+                out.hasAtt
+              ) out.hasDraft = true;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      out.uncertain = true;
+    }
+    return out;
+  }
+
+  function ansCanDirectPass(rec) {
+    if (!ansIsDirectPassCard(rec)) return false;
+    if (typeof document !== 'undefined' && document.querySelector && document.querySelector('.pane-handoff-banner')) return false;
+    if (typeof HTTP !== 'undefined' && !HTTP) return false;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+    if (typeof ansCardIdentityOk === 'function' && !ansCardIdentityOk(rec)) return false;
+    var pg = (typeof draftPageId === 'function') ? draftPageId(rec.page) : (rec.page || (typeof ANS_PAGE === 'string' ? ANS_PAGE : ''));
+    var bootState = ANS_DIRECT_BOOT[pg];
+    if (bootState !== 'ready') return false;
+    if (rec.draftNeedsClick || rec.watchRestored || rec.draftUncertain || rec.draftStorageFailure || rec.submitStorageFailure) return false;
+    if (rec.staleDraftLocked) return false;
+    if (rec.saving || rec.submitting || rec.clearDraft || rec.linkSaving || rec.directPassing || rec.tm || rec.dirtyAt) return false;
+    if (typeof ACC_PASS_INFLIGHT !== 'undefined' && ACC_PASS_INFLIGHT && ACC_PASS_INFLIGHT.has && ACC_PASS_INFLIGHT.has(rec.id)) return false;
+    if (typeof composingNow !== 'undefined' && composingNow) return false;
+    if (rec.composing || rec.voiceInputActive) return false;
+    if (rec.note && typeof document !== 'undefined' && document.activeElement === rec.note) return false;
+    var now = Date.now();
+    if (rec.lastNoteInputAt && (now - rec.lastNoteInputAt) < 1500) return false;
+    if (rec.compEndAt && (now - rec.compEndAt) < 400) return false;
+    var noteVal = (rec.note && rec.note.value !== undefined) ? String(rec.note.value) : '';
+    if (noteVal.trim().length > 0) return false;
+    if (rec.pick !== undefined && rec.pick !== null) return false;
+    if (rec.localEdit || rec.queued || rec.draftTsRaw) return false;
+    if (typeof draftExtractAtts === 'function' && draftExtractAtts(noteVal, rec.attachments).length > 0) return false;
+    if (Array.isArray(rec.attachments) && rec.attachments.length > 0) return false;
+    if (rec.uploading || rec.attUploading) return false;
+    if (rec.cd && rec.cd.querySelector && rec.cd.querySelector('.ans-att, .att-chip, [data-att], [data-uploading="1"], .ans-att-item')) return false;
+    if (rec.conflict) return false;
+    if (rec.cd && rec.cd.querySelector && rec.cd.querySelector('.ans-draft-diff')) return false;
+    if (rec.lastSaveFailed || rec.submitError || rec.retryInput) return false;
+    if (rec.sent || rec.subSig || rec.cntd || rec.lateFollowup) return false;
+    if (rec.cd && rec.cd.classList && (rec.cd.classList.contains('ans-done') || rec.cd.classList.contains('ans-viaprop'))) return false;
+    if (typeof ANS_SESSION_SENT === 'object' && ANS_SESSION_SENT && ANS_SESSION_SENT[rec.id]) return false;
+    var ef = (typeof ansEff === 'function') ? ansEff(rec) : null;
+    var a = ef && ef.a;
+    if (a && (ansSubbed(a) || a.copied || ansCounted(a) || a.choice || String(a.note || '').trim())) return false;
+    var ds = ansDirectDraftState(rec);
+    if (ds.hasDraft || ds.hasConflict || ds.hasAtt || ds.uncertain) return false;
+    return true;
+  }
+
+  function ansPaintDirectPass(rec) {
+    if (!rec || !Array.isArray(rec.opts) || !rec.opts.length) return;
+    var passOpt = null;
+    for (var i = 0; i < rec.opts.length; i++) {
+      if (rec.opts[i] && rec.opts[i].title === '通过') { passOpt = rec.opts[i]; break; }
+    }
+    if (!passOpt || !passOpt.el) return;
+    var b = passOpt.el.querySelector ? passOpt.el.querySelector('b') : null;
+    var target = b || passOpt.el;
+    if (passOpt.origLabel === undefined) {
+      var rawLab = String(target.textContent || '通过').trim();
+      passOpt.origLabel = (rawLab === '直接通过') ? '通过' : (rawLab || '通过');
+    }
+    var isDirectCard = ansIsDirectPassCard(rec);
+    if (isDirectCard) {
+      if (passOpt.el.style) passOpt.el.style.minWidth = '160px';
+      if (target.style) target.style.whiteSpace = 'nowrap';
+    }
+    var canDirect = ansCanDirectPass(rec);
+    if (canDirect) {
+      if (target.textContent !== '直接通过') target.textContent = '直接通过';
+      if (passOpt.el.setAttribute) {
+        passOpt.el.setAttribute('data-direct-pass', '1');
+        passOpt.el.setAttribute('data-val', '通过');
+        passOpt.el.setAttribute('aria-label', '直接通过');
+      }
+    } else {
+      var orig = passOpt.origLabel || '通过';
+      if (target.textContent !== orig) target.textContent = orig;
+      if (passOpt.el.removeAttribute) {
+        passOpt.el.removeAttribute('data-direct-pass');
+        passOpt.el.removeAttribute('aria-label');
+      }
+    }
+  }
+
+  function ansDirectPass(rec, el) {
+    if (!rec || rec.staleDraftLocked) return Promise.resolve(false);
+    if (rec.directPassing || rec.saving) return rec.saving || Promise.resolve(false);
+    if (el && el.getAttribute && el.getAttribute('data-direct-pass') !== '1') return ansPick(rec, '通过');
+    if (!ansCanDirectPass(rec)) return ansPick(rec, '通过');
+    rec.directPassing = true;
+    rec.localEdit = true;
+    rec.localRev = (rec.localRev || 0) + 1;
+    var directRev = rec.localRev;
+    rec.lastSaveFailed = false;
+    rec.autoOther = false;
+    rec.pick = '通过';
+    rec.queued = false;
+    rec.queuedSig = null;
+    ansPaintOpts(rec);
+    if (typeof ansPaintButtons === 'function') ansPaintButtons(rec);
+    var p = ansSave(rec, true, 'send');
+    return Promise.resolve(p).then(function (res) {
+      rec.directPassing = false;
+      if ((rec.localRev || 0) !== directRev) {
+        ansPaintOpts(rec);
+        if (typeof ansPaintButtons === 'function') ansPaintButtons(rec);
+        ansPaintUnsentHint();
+        return res;
+      }
+      ansPaintOpts(rec);
+      if (typeof ansPaintButtons === 'function') ansPaintButtons(rec);
+      ansPaintUnsentHint();
+      return res;
+    }, function () {
+      rec.directPassing = false;
+      ansPaintOpts(rec);
+      if (typeof ansPaintButtons === 'function') ansPaintButtons(rec);
+      ansPaintUnsentHint();
+      return false;
+    });
+  }
+
+  function ansUnsentDraftCards() {
+    return (ANS_CARDS || []).filter(function (rec) {
+      if (!rec || !rec.cd) return false;
+      if (typeof document !== 'undefined' && document.contains && !document.contains(rec.cd)) return false;
+      if (typeof ansIsExactSent === 'function' && ansIsExactSent(rec)) return false;
+      var dk = (typeof ansCardDraftKind === 'function') ? ansCardDraftKind(rec) : '';
+      if (dk === 'draft' || dk === 'queued') return true;
+      if ((rec.lastSaveFailed || rec.conflict) && typeof ansHasContent === 'function' && ansHasContent(rec)) return true;
+      return false;
+    });
+  }
+
+  function ansJumpToUnsent(rec) {
+    if (!rec || !rec.cd) return;
+    try {
+      var p = rec.cd.parentNode;
+      while (p && p !== document) {
+        if (p.tagName === 'DETAILS' && !p.open) p.open = true;
+        p = p.parentNode;
+      }
+    } catch (e) {}
+    try {
+      scrollPin(rec.cd, 'center');
+    } catch (e) {}
+    try {
+      if (rec.cd.setAttribute) {
+        rec.cd.setAttribute('data-ans-unsent-focus', '1');
+        setTimeout(function () { try { rec.cd.removeAttribute('data-ans-unsent-focus'); } catch (e) {} }, 1800);
+      }
+    } catch (e) {}
+    try {
+      if (rec.note && !rec.staleDraftLocked && (!rec.note.style || rec.note.style.display !== 'none') && typeof rec.note.focus === 'function') {
+        rec.note.focus({ preventScroll: true });
+      }
+    } catch (e) {}
+  }
+
+  function ansPaintUnsentHint() {
+    if (typeof document === 'undefined' || !document.body) return;
+    var list = ansUnsentDraftCards();
+    if (!list.length) {
+      if (ANS_UNSENT_HINT) {
+        ANS_UNSENT_HINT.hidden = true;
+        if (ANS_UNSENT_HINT.setAttribute) ANS_UNSENT_HINT.setAttribute('data-unsent-count', '0');
+      }
+      return;
+    }
+    if (!ANS_UNSENT_HINT) {
+      ANS_UNSENT_HINT = ansEl('button');
+      ANS_UNSENT_HINT.type = 'button';
+      ANS_UNSENT_HINT.id = 'ans-unsent-hint';
+      ANS_UNSENT_HINT.setAttribute('id', 'ans-unsent-hint');
+      ANS_UNSENT_HINT.setAttribute('data-ans-unsent-hint', '1');
+      if (ANS_UNSENT_HINT.style) {
+        ANS_UNSENT_HINT.style.position = 'fixed';
+        ANS_UNSENT_HINT.style.top = '10px';
+        ANS_UNSENT_HINT.style.left = '12px';
+        ANS_UNSENT_HINT.style.zIndex = '95';
+        ANS_UNSENT_HINT.style.padding = '5px 12px';
+        ANS_UNSENT_HINT.style.borderRadius = '999px';
+        ANS_UNSENT_HINT.style.border = '1.5px solid var(--warn, #b45309)';
+        ANS_UNSENT_HINT.style.background = 'var(--warn-soft, #fffbeb)';
+        ANS_UNSENT_HINT.style.color = 'var(--warn, #b45309)';
+        ANS_UNSENT_HINT.style.font = 'inherit';
+        ANS_UNSENT_HINT.style.fontSize = '12.5px';
+        ANS_UNSENT_HINT.style.fontWeight = '600';
+        ANS_UNSENT_HINT.style.lineHeight = '1.35';
+        ANS_UNSENT_HINT.style.cursor = 'pointer';
+        ANS_UNSENT_HINT.style.boxShadow = '0 2px 8px rgba(0,0,0,.12)';
+        ANS_UNSENT_HINT.style.maxWidth = 'min(45vw, 190px)';
+        ANS_UNSENT_HINT.style.whiteSpace = 'nowrap';
+        ANS_UNSENT_HINT.style.overflow = 'hidden';
+        ANS_UNSENT_HINT.style.textOverflow = 'ellipsis';
+      }
+      ANS_UNSENT_HINT.addEventListener('mousedown', function (ev) { if (ev && ev.preventDefault) ev.preventDefault(); });
+      ANS_UNSENT_HINT.addEventListener('click', function () {
+        var cur = ansUnsentDraftCards();
+        if (!cur.length) { ansPaintUnsentHint(); return; }
+        var target = cur[ANS_UNSENT_JUMP_IDX % cur.length];
+        ANS_UNSENT_JUMP_IDX = (ANS_UNSENT_JUMP_IDX + 1) % cur.length;
+        ansJumpToUnsent(target);
+      });
+      document.body.appendChild(ANS_UNSENT_HINT);
+    }
+    var first = list[0];
+    ANS_UNSENT_HINT.hidden = false;
+    ANS_UNSENT_HINT.textContent = '未发 ' + list.length + ' 条 · 回原题';
+    ANS_UNSENT_HINT.title = '回到未发原题：' + (first.q || first.id);
+    if (ANS_UNSENT_HINT.setAttribute) {
+      ANS_UNSENT_HINT.setAttribute('data-unsent-count', String(list.length));
+      ANS_UNSENT_HINT.setAttribute('data-unsent-target', String(first.id || ''));
+    }
+  }
   function ansPaintButtons(rec) {
     if (!rec) return;
     if (rec.sendBtn) rec.sendBtn.textContent = '保存并发送';
@@ -4923,6 +5554,8 @@
       var hasUnsentDraft = !!(srvDraftHasBody || (rec.draftTsRaw && ansHasContent(rec)) || rec.queued || (rec.localEdit && ansHasContent(rec) && !ansIsExactSent(rec)));
       rec.discardBtn.hidden = !hasUnsentDraft;
     }
+    if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec);
+    if (typeof ansPaintUnsentHint === 'function') ansPaintUnsentHint();
   }
   // 按伺服端那份把一张卡画成已答 / 未答。keepInput = 别动框里的字(他正在打字 / 撤回后留着的草稿)
   function ansPaintCard(rec, keepInput) {
@@ -5260,7 +5893,7 @@
     anchor.parentNode.insertBefore(box, anchor.nextSibling);
     setTimeout(paintRecentPasses, Math.max(1000, ttl - (now - live[0].at)));
   }
-  function ansRefresh() { try { ansZoneHead(); } catch (e) {} try { paintToc(); } catch (e) {} try { ansBar(); } catch (e) {} try { paintFirstScreen(); } catch (e) {} try { ansFab(); } catch (e) {} }
+  function ansRefresh() { try { ansZoneHead(); } catch (e) {} try { paintToc(); } catch (e) {} try { ansBar(); } catch (e) {} try { (ANS_CARDS || []).forEach(function (r) { if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(r); }); } catch (e) {} try { if (typeof ansPaintUnsentHint === 'function') ansPaintUnsentHint(); } catch (e) {} try { paintFirstScreen(); } catch (e) {} try { ansFab(); } catch (e) {} }
   // ⭐ 1026 晚负责人:「我刚把一个事项回复完，我正准备回复下一个事项……点了一下那个交给这条线，它直接就去启动了。但实际上我希望的是
   //   我的状态板上把所有事情都回复完，我再点一下交给这条线，然后它自己一次性再交给这条线……是不是应该放在右下角之类的？」
   //   (个人助理板 21:46:16 / 21:46:26 两张卡各交一次 ⇒ 那条线被叫醒两次)
@@ -6743,14 +7376,32 @@
   function ansWireOpt(rec, el, title) {
     el.classList.add('ans-opt');
     el.setAttribute('role', 'radio'); el.setAttribute('tabindex', '0'); el.setAttribute('aria-checked', 'false');
+    el.addEventListener('mousedown', function () {
+      if (title === '通过') {
+        el._directPassArmed = !!(el.getAttribute('data-direct-pass') === '1' && typeof ansCanDirectPass === 'function' && ansCanDirectPass(rec));
+      }
+    });
     el.addEventListener('click', function () {
       if (rec.staleDraftLocked) return;
+      if (title === '通过') {
+        if (rec.directPassing) return;
+        var armed = (el._directPassArmed !== undefined) ? el._directPassArmed : (el.getAttribute('data-direct-pass') === '1');
+        el._directPassArmed = undefined;
+        if (armed && el.getAttribute('data-direct-pass') === '1' && typeof ansCanDirectPass === 'function' && ansCanDirectPass(rec)) {
+          ansDirectPass(rec, el);
+          return;
+        }
+      }
       ansPick(rec, title);
     });
     el.addEventListener('keydown', function (ev) {
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         if (rec.staleDraftLocked) return;
+        if (title === '通过' && el.getAttribute('data-direct-pass') === '1' && typeof ansCanDirectPass === 'function' && ansCanDirectPass(rec)) {
+          ansDirectPass(rec, el);
+          return;
+        }
         ansPick(rec, title);
       }
     });
@@ -7093,6 +7744,13 @@
         return;
       }
       rec.lastNoteVal = curVal;
+      rec.lastNoteInputAt = Date.now();
+      if (!curVal.trim()) {
+        clearTimeout(rec.directCoolTm);
+        rec.directCoolTm = setTimeout(function () {
+          if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec);
+        }, 1600);
+      }
       rec.localEdit = true;
       rec.localRev = (rec.localRev || 0) + 1;
       rec.lastSaveFailed = false;
@@ -7112,10 +7770,15 @@
       try { ansFab(); } catch (e) {}
     };
     rec.note.addEventListener('input', function () { onNoteChanged(false); });
-    rec.note.addEventListener('compositionend', function () { onNoteChanged(true); });
+    rec.note.addEventListener('compositionstart', function () { rec.composing = true; if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec); });
+    rec.note.addEventListener('compositionupdate', function () { rec.composing = true; if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec); });
+    rec.note.addEventListener('compositionend', function () { rec.composing = false; rec.compEndAt = Date.now(); onNoteChanged(true); if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec); });
+    rec.note.addEventListener('focus', function () { if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec); });
+    rec.note.addEventListener('blur', function () { setTimeout(function () { if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec); }, 0); });
     rec.note.addEventListener('change', function () { onNoteChanged(true); });
     if (cd.getAttribute('data-small')) smallWire(rec);           // 1116 小修卡:每行「打回」、底部「都通过」
     if (typeof window !== 'undefined') ansSubmitState(rec, true);
+    if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(rec);
     return rec;
   }
   // 已答的排到「要你的」最后:在 orderYours 排好的顺序上做一次稳定的二分(未答在前、已答在后),各自内部的先后不动。
@@ -7667,18 +8330,28 @@
             if (document.hidden) ANS_CARDS.forEach(function (rec) { if (!rec.page) return; try { clearTimeout(rec.tm); if (rec.localEdit && !rec.queued) ansSave(rec, false, 'draft'); } catch (e) {} });
           });
         }
-        if (HTTP && typeof ansFetchRemote === 'function') ansFetchRemote(ent.file, function (res) {
-          if (!res || res.stale) return;
-          if (!res.j || !res.j.answers || typeof res.j.answers !== 'object' || Array.isArray(res.j.answers)) {
-            try { ansDraftRestore(ent.file, true); } catch (e) {}
+        if (HTTP && typeof ansFetchRemote === 'function') {
+          if (typeof ANS_DIRECT_BOOT === 'object' && ANS_DIRECT_BOOT) ANS_DIRECT_BOOT[draftPageId(ent.file)] = 'loading';
+          (ANS_CARDS || []).forEach(function (r) { if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(r); });
+          ansFetchRemote(ent.file, function (res) {
+            if (!res || res.stale) return;
+            if (!res.j || !res.j.answers || typeof res.j.answers !== 'object' || Array.isArray(res.j.answers)) {
+              if (typeof ANS_DIRECT_BOOT === 'object' && ANS_DIRECT_BOOT) ANS_DIRECT_BOOT[draftPageId(ent.file)] = 'uncertain';
+              try { ansDraftRestore(ent.file, true); } catch (e) {}
+              ansRefresh();
+              return;
+            }
+            if (res.j.late_followups && typeof ansAdoptLateFollowups === 'function') ansAdoptLateFollowups(res.j.late_followups, ent.file);
+            ansApplyRemoteMap(res.j.answers, ent.file, res.j.drafts);
+            try {
+              ansDraftRestore(ent.file);
+              if (typeof ANS_DIRECT_BOOT === 'object' && ANS_DIRECT_BOOT) ANS_DIRECT_BOOT[draftPageId(ent.file)] = 'ready';
+            } catch (e) {
+              if (typeof ANS_DIRECT_BOOT === 'object' && ANS_DIRECT_BOOT) ANS_DIRECT_BOOT[draftPageId(ent.file)] = 'uncertain';
+            }
             ansRefresh();
-            return;
-          }
-          if (res.j.late_followups && typeof ansAdoptLateFollowups === 'function') ansAdoptLateFollowups(res.j.late_followups, ent.file);
-          ansApplyRemoteMap(res.j.answers, ent.file, res.j.drafts);
-          try { ansDraftRestore(ent.file); } catch (e) {}
-          ansRefresh();
-        });
+          });
+        }
         try { ansPropFetch(); } catch (e) {}
         if (!LINK_TICK && ANS_CARDS.some(function (rec) { return rec.lq; })) { LINK_TICK = true; setInterval(ansLinkFetch, 20000); }   // 依据: 与 initAnswers 里方案页那一题同一 20 秒
       } else {
@@ -7724,10 +8397,13 @@
     // 面板收起时也立刻存草稿（绝不发送）
     ensureAnswerRuntime();
     if (!HTTP) return;
+    if (typeof ANS_DIRECT_BOOT === 'object' && ANS_DIRECT_BOOT) ANS_DIRECT_BOOT[draftPageId(ANS_PAGE)] = 'loading';
+    (ANS_CARDS || []).forEach(function (r) { if (typeof ansPaintDirectPass === 'function') ansPaintDirectPass(r); });
     ansFetchRemote(ANS_PAGE, function (res) {
       if (res && res.stale) return;
       var j = res && res.j;
       if (!j || !j.answers || typeof j.answers !== 'object' || Array.isArray(j.answers)) {
+        if (typeof ANS_DIRECT_BOOT === 'object' && ANS_DIRECT_BOOT) ANS_DIRECT_BOOT[draftPageId(ANS_PAGE)] = 'uncertain';
         try { ansDraftRestore(undefined, true); } catch (e) {}
         ansRefresh();
         return;
@@ -7735,7 +8411,12 @@
       if (j.late_followups && typeof ansAdoptLateFollowups === 'function') ansAdoptLateFollowups(j.late_followups, ANS_PAGE);
       ansApplyRemoteMap(j.answers, undefined, j.drafts);
       ansOrder();
-      try { ansDraftRestore(); } catch (e) {}                    // 1021 晚:上次写了没记上的字只回填;卡已不在的单列出来
+      try {
+        ansDraftRestore();
+        if (typeof ANS_DIRECT_BOOT === 'object' && ANS_DIRECT_BOOT) ANS_DIRECT_BOOT[draftPageId(ANS_PAGE)] = 'ready';
+      } catch (e) {
+        if (typeof ANS_DIRECT_BOOT === 'object' && ANS_DIRECT_BOOT) ANS_DIRECT_BOOT[draftPageId(ANS_PAGE)] = 'uncertain';
+      }
       ansRefresh();
     });
     ansPropFetch();

@@ -3823,7 +3823,7 @@ test('partial-progress 1214 混合板：部分完成进独立无按钮进展区�
   // ① 计数正确：只算 4 张真待处理卡（全量验收 + 决策 + 问答 + 需动手），不算 3 张部分完成验收卡
   const snap1 = await page.evaluate(() => ({
     zoneN: document.querySelector('#zone-要你的 .n')?.textContent || '',
-    ppVisible: !document.querySelector('#partial-prog')?.closest('details'),
+    ppVisible: document.querySelector('#partial-prog > summary')?.checkVisibility() && !document.getElementById('partial-prog').open,
     ppCount: document.querySelector('#partial-prog .pp-count')?.textContent || '',
     ppItems: Array.from(document.querySelectorAll('#partial-prog details.pp-item')).map(d => ({
       key: d.getAttribute('data-pp-key'),
@@ -3838,7 +3838,7 @@ test('partial-progress 1214 混合板：部分完成进独立无按钮进展区�
     hasOrdinaryDoingInPP: /普通进行中/.test(document.querySelector('#partial-prog')?.textContent || ''),
   }));
   assert.match(snap1.zoneN, /4/, `区头应只数 4 张真待处理卡: ${snap1.zoneN}`);
-  assert.equal(snap1.ppVisible, true, '部分完成进展区独立可见、不藏在折叠里');
+  assert.equal(snap1.ppVisible, true, '进展入口可见且初始折叠');
   assert.equal(snap1.ppControls, 0, '部分完成进展区严格无按钮/输入框');
   assert.equal(snap1.hasOrdinaryDoingInPP, false, '普通进行中事项不塞进部分完成进展区');
   assert.equal(snap1.ppItems.length, 2, `同 row 的 2 张应合并，共 2 件: ${JSON.stringify(snap1.ppItems)}`);
@@ -3850,6 +3850,7 @@ test('partial-progress 1214 混合板：部分完成进独立无按钮进展区�
   assert.match(p1Item.left, /还差线上首次失败样本核验/, '展示最新一条还差什么');
   assert.deepEqual(snap1.visibleCards.sort(), ['ask-real-acc', 'ask-real-dec', 'ask-real-qa', 'ask-real-todo'].sort());
 
+  await page.locator('#partial-prog > summary').click();
   // ② 点开部分完成进展看完整原说明 + 跳原记录；绝不触发 /_answer
   await page.locator('#partial-prog details.pp-item[data-pp-key="row:r1214-p1"] > summary').click();
   const detailText = await page.locator('#partial-prog details.pp-item[data-pp-key="row:r1214-p1"] .pp-detail').textContent();
@@ -6304,6 +6305,8 @@ test('compact31 Playwright 真点验收: 950/485 零跳动(含合批)、长文�
       return { vals, optHeights };
     });
 
+    // With a note the option stays editable until explicit send.
+    await g1.locator('.ans-note').fill('附带说明');
     await g1.scrollIntoViewIfNeeded();
     await page.waitForTimeout(100);
     const m0 = await measure();
@@ -6689,4 +6692,966 @@ test('kit.js: 两件过期普通催人机器提醒集中一张且逐项独立处
       assert.equal(groups.byCard.has(c), false);
     }
 });
+})();
+
+;(()=>{
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+const { execFileSync } = require('node:child_process');
+
+const CANONICAL_CSS = path.join(__dirname,'kit.css');
+const kitSource=fs.readFileSync(path.join(__dirname,'kit.js'),'utf8');
+function extractFunction(src, name) {
+  const sig = `function ${name}(`;
+  const start = src.indexOf(sig);
+  assert.notEqual(start, -1, `missing ${sig}`);
+  const braceStart = src.indexOf('{', start);
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let escape = false;
+  for (let i = braceStart; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') { inBlockComment = false; i++; }
+      continue;
+    }
+    if (inSingle || inDouble) {
+      if (escape) { escape = false; continue; }
+      if (ch === '\\') { escape = true; continue; }
+      if (inSingle && ch === "'") inSingle = false;
+      if (inDouble && ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === '/' && next === '/') { inLineComment = true; i++; continue; }
+    if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error(`unterminated function ${name}`);
+}
+
+function makeClassList(el) {
+  const set = new Set();
+  return {
+    add(...cls) { cls.forEach((c) => { if (c) set.add(c); }); },
+    remove(...cls) { cls.forEach((c) => set.delete(c)); },
+    contains(c) { return set.has(c); },
+    toggle(c, force) {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) { set.add(c); return true; }
+      set.delete(c); return false;
+    },
+    toArray() { return Array.from(set); },
+  };
+}
+
+function makeNode(tag = 'div', text = '', ownerDoc = null) {
+  const attrs = Object.create(null);
+  const listeners = Object.create(null);
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    _text: String(text || ''),
+    value: '',
+    defaultValue: '',
+    title: '',
+    id: '',
+    type: '',
+    name: '',
+    placeholder: '',
+    hidden: false,
+    open: false,
+    disabled: false,
+    style: {},
+    children: [],
+    parentNode: null,
+    _scrolledCount: 0,
+    _focusedCount: 0,
+    classList: null,
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this._text + this.children.map((c) => c.textContent).join('');
+    },
+    set textContent(v) {
+      this._text = String(v === undefined || v === null ? '' : v);
+      this.children = [];
+    },
+    setAttribute(k, v) {
+      attrs[k] = String(v);
+      if (k === 'id') this.id = String(v);
+      if (k === 'class') String(v).split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
+    },
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+    },
+    hasAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(attrs, k);
+    },
+    removeAttribute(k) {
+      delete attrs[k];
+    },
+    appendChild(child) {
+      if (child.parentNode && child.parentNode.children) {
+        const idx = child.parentNode.children.indexOf(child);
+        if (idx >= 0) child.parentNode.children.splice(idx, 1);
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) { this.children.splice(idx, 1); child.parentNode = null; }
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode && child.parentNode.children) {
+        const oldIdx = child.parentNode.children.indexOf(child);
+        if (oldIdx >= 0) child.parentNode.children.splice(oldIdx, 1);
+      }
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
+    },
+    get firstChild() {
+      return this.children[0] || null;
+    },
+    cloneNode(deep) {
+      const copy = makeNode(this.tagName.toLowerCase(), this._text, ownerDoc);
+      Object.keys(attrs).forEach((k) => copy.setAttribute(k, attrs[k]));
+      this.classList.toArray().forEach((c) => copy.classList.add(c));
+      if (deep) {
+        this.children.forEach((ch) => copy.appendChild(ch.cloneNode(true)));
+      }
+      return copy;
+    },
+    addEventListener(type, fn) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(fn);
+    },
+    dispatchEvent(ev) {
+      const e = typeof ev === 'string' ? { type: ev } : Object.assign({}, ev);
+      if (!e.preventDefault) e.preventDefault = () => { e.defaultPrevented = true; };
+      (listeners[e.type] || []).forEach((fn) => fn.call(this, e));
+      return !e.defaultPrevented;
+    },
+    click() {
+      this.dispatchEvent({ type: 'mousedown' });
+      this.dispatchEvent({ type: 'click' });
+    },
+    focus() {
+      this._focusedCount++;
+      if (ownerDoc) ownerDoc.activeElement = this;
+      this.dispatchEvent({ type: 'focus' });
+    },
+    blur() {
+      if (ownerDoc && ownerDoc.activeElement === this) ownerDoc.activeElement = null;
+      this.dispatchEvent({ type: 'blur' });
+    },
+    scrollIntoView() {
+      this._scrolledCount++;
+    },
+    matches(sel) {
+      return String(sel).split(',').some((raw) => {
+        const s = raw.trim().replace(/^:scope\s*>\s*/, '');
+        if (!s) return false;
+        const attrRe = /\[([^\]=]+)(?:="([^"]*)")?\]/g;
+        let m;
+        while ((m = attrRe.exec(s)) !== null) {
+          const val = this.getAttribute(m[1]);
+          if (m[2] !== undefined) {
+            if (val !== m[2]) return false;
+          } else if (val === null) return false;
+        }
+        const stripped = s.replace(attrRe, '');
+        const parts = stripped.split('.').filter((p, idx) => idx === 0 || p);
+        const tagPart = parts[0] && !stripped.startsWith('.') ? parts.shift() : '';
+        if (tagPart && tagPart !== '*' && this.tagName !== tagPart.toUpperCase()) return false;
+        for (const cls of parts) {
+          if (cls && !this.classList.contains(cls)) return false;
+        }
+        return true;
+      });
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const raw = String(sel).trim();
+      const directOnly = raw.startsWith(':scope >');
+      const childComb = !directOnly && raw.includes(' > ') ? raw.split(' > ').map((s) => s.trim()) : null;
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (childComb) {
+            if (node.matches(childComb[0]) && ch.matches(childComb[1])) out.push(ch);
+          } else if (ch.matches(raw)) {
+            out.push(ch);
+          }
+          if (!directOnly) walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+  };
+  el.classList = makeClassList(el);
+  return el;
+}
+
+function makeStorage() {
+  const map = new Map();
+  return {
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(k, String(v)); },
+    removeItem(k) { map.delete(k); },
+    _raw: map,
+  };
+}
+
+function createDirectHarness(opts = {}) {
+  const localStorage = makeStorage();
+  const sessionStorage = makeStorage();
+  const requests = [];
+  const serverAnswers = {};
+  const serverDrafts = {};
+  const timers = [];
+  let timerId = 1;
+
+  const doc = {
+    activeElement: null,
+    hidden: false,
+    body: null,
+    createElement(tag) { return makeNode(tag, '', doc); },
+    contains(el) { return doc.body.contains(el); },
+    getElementById(id) {
+      return doc.body.querySelector(`[id="${id}"]`);
+    },
+    querySelector(sel) { return doc.body.querySelector(sel); },
+    querySelectorAll(sel) { return doc.body.querySelectorAll(sel); },
+  };
+  doc.body = makeNode('body', '', doc);
+
+  const fetchImpl = opts.fetchImpl || (async (url, init) => {
+    if (String(url).startsWith('/_answers')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          answers: JSON.parse(JSON.stringify(serverAnswers)),
+          drafts: JSON.parse(JSON.stringify(serverDrafts)),
+        }),
+      };
+    }
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    if (body.intent === 'send') {
+      serverAnswers[body.id] = {
+        choice: body.choice || '',
+        note: body.note || '',
+        ts: body.ts,
+        sub: body.sub,
+      };
+      delete serverDrafts[body.id];
+    } else if (body.intent === 'draft') {
+      serverDrafts[body.id] = {
+        choice: body.choice || '',
+        note: body.note || '',
+        ts: body.ts,
+      };
+    } else if (body.intent === 'discard') {
+      delete serverDrafts[body.id];
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        answers: JSON.parse(JSON.stringify(serverAnswers)),
+        drafts: JSON.parse(JSON.stringify(serverDrafts)),
+      }),
+    };
+  });
+
+  const fnNames = [
+    'hasRealChoiceOpts',
+    'isPartialProgressInDoc',
+    'ansEl',
+    'ansFlat',
+    'ansEff',
+    'ansBumpWriteEpoch',
+    'ansAdopt',
+    'ansAdoptDrafts',
+    'ansPost',
+    'ansSig',
+    'draftPageId',
+    'draftKey',
+    'draftNormalizeEntry',
+    'draftNormText',
+    'draftExtractAtts',
+    'draftNormExc',
+    'draftVersionsMatch',
+    'draftAll',
+    'draftPut',
+    'draftSet',
+    'draftDrop',
+    'ansSentStage',
+    'ansRecFail',
+    'ansCardDraftKind',
+    'ansPaintOpts',
+    'ansHint',
+    'ansCurSig',
+    'ansHasContent',
+    'ansIsExactSent',
+    'ansIsQueuedReady',
+    'ansDirectRiskText',
+    'ansIsDirectPassCard',
+    'ansDirectDraftState',
+    'ansCanDirectPass',
+    'ansPaintDirectPass',
+    'ansDirectPass',
+    'ansUnsentDraftCards',
+    'ansJumpToUnsent',
+    'ansPaintUnsentHint',
+    'ansPaintButtons',
+    'ansPaintCard',
+    'ansRefresh',
+    'ansSubbed',
+    'ansCounted',
+    'ansIsAccept',
+    'ansTypeTick',
+    'ansStampMs',
+    'ansBaseSync',
+    'ansCardIdentityOk',
+    'ansSave',
+    'ansDiscardDraft',
+    'ansSyncAutoOther',
+    'ansPick',
+    'ansWireOpt',
+    'ansBuild',
+    'accPassable',
+  ];
+
+  const ctx = {
+    console,
+    Date,
+    Promise,
+    JSON,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Math,
+    RegExp,
+    Error,
+    Map,
+    Set,
+    encodeURIComponent,
+    localStorage,
+    sessionStorage,
+    navigator: { onLine: true },
+    document: doc,
+    window: { sessionStorage, innerHeight: 800, innerWidth: 460, addEventListener() {} },
+    HTTP: true,
+    ANS_PAGE: opts.page || 'board-direct35.html',
+    DRAFT_KEY: 'status-board-ans-draft:' + (opts.page || 'board-direct35.html'),
+    DRAFT_DAYS: 14,
+    ANS: {},
+    ANS_OWN: {},
+    ANS_P: {},
+    ANS_DRAFTS: {},
+    ANS_DRAFTS_OWN: {},
+    ANS_DRAFTS_P: {},
+    ANS_PROP: {},
+    ANS_LINK: {},
+    ANS_PROP_PEND: {},
+    ANS_CARDS: [],
+    ANS_LAST_RESP: Object.create(null),
+    ANS_FETCH_SEQ: Object.create(null),
+    ANS_WRITE_EPOCH: Object.create(null),
+    ANS_LATE_FOLLOWUPS: Object.create(null),
+    ANS_SESSION_SENT: Object.create(null),
+    ANS_CHAIN: Promise.resolve(),
+    ANS_JUST: null,
+    ANS_SAVE_IDLE_MS: 5000,
+    ANS_SAVE_MAX_MS: 5000,
+    PROJ_IDS: {},
+    ACC_PASS_INFLIGHT: new Map(),
+    composingNow: false,
+    scrollPin: el => el.scrollIntoView(),
+    ANS_DIRECT_BOOT: Object.create(null),
+    ANS_DIRECT_RISK_RE: null,
+    ANS_DIRECT_STD_OPT_RE: null,
+    ANS_UNSENT_HINT: null,
+    ANS_UNSENT_JUMP_IDX: 0,
+    setTimeout(fn, ms) {
+      const id = timerId++;
+      timers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = timers.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    },
+    fetch: fetchImpl,
+    ansNow: () => '2026-12-15T01:30:00+08:00',
+    ansWhen: (ts) => (ts ? '01:30' : ''),
+    ansZoneHead() {},
+    paintToc() {},
+    ansBar() {},
+    paintFirstScreen() {},
+    ansFab() {},
+    ansDockWire() {},
+    ansSubmitState() {},
+    ansPaintConflict() {},
+    ansPaintConflictRecovery() {},
+    ansConflictMsg: () => '冲突提示',
+    ansSaysSend: () => false,
+    draftMarkSaved() {},
+    paintOnBoardDraftDiff() {},
+    cardAgeMark() {},
+    doneStateMark() {},
+    smallWire(rec) { rec.small = true; rec.back = {}; rec.smallRows = []; rec.smallUi = []; },
+    smallExcept: () => [],
+    smallSig: () => '',
+    smallPaint: () => '',
+  };
+
+  vm.createContext(ctx);
+  // Extract the direct35 regex constants verbatim from transformed kitSource
+  const directConstsMatch = kitSource.match(/var ANS_DIRECT_RISK_RE =[\s\S]*?var ANS_DIRECT_STD_OPT_RE =[^\n]+;/);
+  assert.ok(directConstsMatch, 'missing ANS_DIRECT_RISK_RE / ANS_DIRECT_STD_OPT_RE in transformed kit.js');
+  const bundle = directConstsMatch[0] + '\n\n' + fnNames.map((n) => extractFunction(kitSource, n)).join('\n\n');
+  vm.runInContext(bundle, ctx);
+
+  // Default to boot ready unless test overrides
+  ctx.ANS_DIRECT_BOOT[ctx.ANS_PAGE] = opts.bootState || 'ready';
+
+  function addCard(cfg) {
+    const host = cfg.insideDetails ? makeNode('details', '', doc) : doc.body;
+    if (cfg.insideDetails) doc.body.appendChild(host);
+    const cd = makeNode('article', '', doc);
+    cd.classList.add('card');
+    cd.setAttribute('data-ack', cfg.id);
+    if (cfg.accept !== false) cd.setAttribute('data-accept', '1');
+    if (cfg.asked) cd.setAttribute('data-asked', '1');
+    if (cfg.drop) cd.setAttribute('data-drop', '1');
+    if (cfg.small) cd.setAttribute('data-small', '1');
+    if (cfg.doCard) cd.setAttribute('data-do-card', '1');
+    if (cfg.doneState) cd.setAttribute('data-done-state', cfg.doneState);
+    if (cfg.left) cd.setAttribute('data-left', cfg.left);
+    if (cfg.askTo) cd.setAttribute('data-ask-to', cfg.askTo);
+    if (cfg.deepQ) cd.setAttribute('data-deep-q', cfg.deepQ);
+    if (cfg.auth) cd.setAttribute('data-auth', '1');
+    if (cfg.extraAttrs) {
+      Object.entries(cfg.extraAttrs).forEach(([k, v]) => cd.setAttribute(k, v));
+    }
+
+    const h2 = makeNode('h2', cfg.title || '普通验收任务', doc);
+    h2.classList.add('q');
+    cd.appendChild(h2);
+
+    if (cfg.bodyText) {
+      const p = makeNode('p', cfg.bodyText, doc);
+      p.classList.add('lede');
+      cd.appendChild(p);
+    }
+    if (cfg.acceptTodo) {
+      const td = makeNode('div', cfg.acceptTodo, doc);
+      td.classList.add('accept-todo');
+      cd.appendChild(td);
+    }
+    if (cfg.ocopy) {
+      const oc = makeNode('div', cfg.ocopy, doc);
+      oc.classList.add('otext', 'ocopy');
+      cd.appendChild(oc);
+    }
+    if (cfg.partialBadge) {
+      const pb = makeNode('span', '部分完成', doc);
+      pb.classList.add('done-state', 'ds-partial');
+      cd.appendChild(pb);
+    }
+
+    const optsWrap = makeNode('div', '', doc);
+    optsWrap.classList.add('opts');
+    (cfg.options || ['通过', '不通过']).forEach((optCfg) => {
+      const item = typeof optCfg === 'string' ? { label: optCfg, val: '' } : optCfg;
+      const opt = makeNode('div', '', doc);
+      opt.classList.add('opt');
+      if (item.val) opt.setAttribute('data-val', item.val);
+      const b = makeNode('b', item.label, doc);
+      opt.appendChild(b);
+      optsWrap.appendChild(opt);
+    });
+    cd.appendChild(optsWrap);
+    host.appendChild(cd);
+
+    const rec = ctx.ansBuild(cd);
+    ctx.ANS_CARDS.push(rec);
+    ctx.ansPaintDirectPass(rec);
+    return { rec, cd, host };
+  }
+
+  async function flushTimers() {
+    const due = timers.splice(0);
+    for (const t of due) {
+      if (!t.cleared) t.fn();
+    }
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+  }
+
+  return {
+    ctx,
+    doc,
+    addCard,
+    requests,
+    serverAnswers,
+    serverDrafts,
+    localStorage,
+    flushTimers,
+  };
+}
+
+test('pure ordinary full acceptance displays「直接通过」and 1 click sends 1 request with server choice ===「通过」', async () => {
+  const h = createDirectHarness();
+  const { rec, cd } = h.addCard({ id: 'acc-pure-1', title: '页面样式微调请验收' });
+  const passEl = rec.opts[0].el;
+  const passB = passEl.querySelector('b');
+
+  assert.equal(passB.textContent, '直接通过');
+  assert.equal(passEl.getAttribute('data-direct-pass'), '1');
+  assert.equal(passEl.getAttribute('data-val'), '通过');
+  assert.equal(passEl.style.minWidth, '160px', 'stable minWidth prevents narrow/desktop jump');
+  assert.equal(passB.style.whiteSpace, 'nowrap');
+  assert.equal(h.ctx.hasRealChoiceOpts(cd), false, '直接通过 must still be treated as standard accept opt');
+  assert.equal(h.ctx.accPassable(cd), true, 'accPassable must remain true via data-val=通过');
+
+  passEl.click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const sends = h.requests.filter((r) => r.id === 'acc-pure-1' && r.intent === 'send');
+  assert.equal(sends.length, 1, 'clicking explicit 直接通过 must trigger exactly 1 send');
+  assert.equal(sends[0].choice, '通过', 'server choice must remain 通过');
+  assert.equal(sends[0].note, '');
+  assert.equal(sends[0].explicit_submit, true);
+  assert.ok(sends[0].sub, 'must reuse existing send path with sub timestamp');
+  assert.equal(h.serverAnswers['acc-pure-1'].choice, '通过');
+  assert.equal(passB.textContent, '通过', 'after send, label degrades back to 通过');
+  assert.equal(passEl.getAttribute('data-direct-pass'), null);
+});
+
+test('double-click / rapid click on「直接通过」never sends twice', async () => {
+  let resolveFetch;
+  const posts = [];
+  const h = createDirectHarness({
+    fetchImpl: (url, init) => {
+      if (String(url).startsWith('/_answers')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ answers: {}, drafts: {} }) });
+      }
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      return new Promise((resolve) => {
+        resolveFetch = () => resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            answers: { [body.id]: { choice: body.choice, note: '', ts: body.ts, sub: body.sub } },
+            drafts: {},
+          }),
+        });
+      });
+    },
+  });
+
+  const { rec } = h.addCard({ id: 'acc-dbl-1', title: '双击去重验收' });
+  const passEl = rec.opts[0].el;
+  assert.equal(passEl.querySelector('b').textContent, '直接通过');
+
+  passEl.click();
+  passEl.click();
+  passEl.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(posts.filter((p) => p.intent === 'send').length, 1, 'rapid multi-click must only send 1 POST');
+  assert.equal(posts.length, 1, 'rapid multi-click must not even fire extra draft POST while directPassing');
+
+  resolveFetch();
+  await new Promise((r) => setTimeout(r, 20));
+  passEl.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(posts.filter((p) => p.intent === 'send').length, 1, 'clicking again after already sent must not send again');
+});
+
+test('late async direct-pass response does not overwrite newer user typing or switch to 不通过', async () => {
+  let resolvePost;
+  const h = createDirectHarness({
+    fetchImpl: (url, init) => {
+      if (String(url).startsWith('/_answers')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ answers: {}, drafts: {} }) });
+      }
+      const body = JSON.parse(init.body);
+      return new Promise((resolve) => {
+        resolvePost = () => resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            answers: { [body.id]: { choice: '通过', note: '', ts: body.ts, sub: body.sub } },
+            drafts: {},
+          }),
+        });
+      });
+    },
+  });
+
+  const { rec } = h.addCard({ id: 'acc-late-1', title: '异步迟到不覆盖验收' });
+  rec.opts[0].el.click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // User starts typing a supplement and switches to 不通过 while direct-pass POST is still in flight
+  rec.note.focus();
+  rec.note.value = '等等，这里还有一个边缘问题没修';
+  rec.note.dispatchEvent({ type: 'input' });
+  rec.opts[1].el.click();
+
+  resolvePost();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(rec.note.value, '等等，这里还有一个边缘问题没修', 'late response must not wipe newer note');
+  assert.equal(rec.pick, '不通过', 'late response must not overwrite newer choice');
+  assert.equal(rec.localEdit, true, 'newer edit remains unsent localEdit');
+  assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
+});
+
+test('all dynamic negative gates block「直接通过」and never direct-send', async () => {
+  // 1) Text / supplement & no auto-sending half-sentence
+  {
+    const h = createDirectHarness();
+    const { rec } = h.addCard({ id: 'neg-text', title: '普通验收' });
+    rec.note.focus();
+    rec.note.value = '半句话还没写完';
+    rec.note.dispatchEvent({ type: 'input' });
+    rec.note.blur();
+    await h.flushTimers();
+    assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
+    assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0, 'must never auto-send half-sentence');
+    assert.ok(h.requests.some((r) => r.intent === 'draft'), 'typing must auto-save draft');
+    rec.opts[0].el.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0, 'with supplement text, click must not direct-send');
+  }
+
+  // 2) Attachments (inline token, rec.attachments, DOM chip, uploading)
+  {
+    const h = createDirectHarness();
+    const { rec, cd } = h.addCard({ id: 'neg-att', title: '普通验收' });
+    const chip = h.doc.createElement('span');
+    chip.classList.add('att-chip');
+    cd.appendChild(chip);
+    h.ctx.ansPaintDirectPass(rec);
+    assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
+    rec.opts[0].el.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0);
+  }
+
+  // 3) Conflict / staleDraftLocked / diff panel
+  {
+    const h = createDirectHarness();
+    const { rec } = h.addCard({ id: 'neg-conf', title: '普通验收' });
+    rec.conflict = { srv: { choice: '不通过', note: '别处改过' }, srvTs: 123 };
+    h.ctx.ansPaintDirectPass(rec);
+    assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
+    rec.opts[0].el.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0);
+  }
+
+  // 4) In-flight
+  {
+    const h = createDirectHarness();
+    const { rec } = h.addCard({ id: 'neg-inflight', title: '普通验收' });
+    rec.saving = Promise.resolve(true);
+    h.ctx.ansPaintDirectPass(rec);
+    assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
+    rec.opts[0].el.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0);
+  }
+
+  // 5) IME composition & focused voice/typing mousedown->blur->click race
+  {
+    const h = createDirectHarness();
+    const { rec } = h.addCard({ id: 'neg-ime', title: '普通验收' });
+    rec.note.focus();
+    rec.note.dispatchEvent({ type: 'compositionstart' });
+    assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
+    // Simulate real mouse click on option while textarea is focused/composing: mousedown fires before blur
+    rec.opts[0].el.dispatchEvent({ type: 'mousedown' });
+    rec.note.blur();
+    rec.note.dispatchEvent({ type: 'compositionend' });
+    rec.opts[0].el.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0, 'IME/focused click race must never direct-send');
+  }
+
+  // 6) Prior failure
+  {
+    const h = createDirectHarness();
+    const { rec } = h.addCard({ id: 'neg-fail', title: '普通验收' });
+    rec.lastSaveFailed = true;
+    h.ctx.ansPaintDirectPass(rec);
+    assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
+    rec.opts[0].el.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0);
+  }
+
+  // 7) Already sent
+  {
+    const h = createDirectHarness();
+    const { rec } = h.addCard({ id: 'neg-sent', title: '普通验收' });
+    h.ctx.ANS['neg-sent'] = { choice: '通过', note: '', ts: '2026-12-15T01:00:00+08:00', sub: '2026-12-15T01:00:00+08:00' };
+    h.ctx.ansPaintDirectPass(rec);
+    assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
+    rec.opts[0].el.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0);
+  }
+
+  // 8) Boot loading / recovery uncertain / draftNeedsClick / corrupted legacy localStorage
+  {
+    const hLoading = createDirectHarness({ bootState: 'loading' });
+    const c1 = hLoading.addCard({ id: 'neg-boot-load', title: '普通验收' });
+    assert.equal(c1.rec.opts[0].el.querySelector('b').textContent, '通过', 'while loading/recovering must not show 直接通过');
+    c1.rec.opts[0].el.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(hLoading.requests.filter((r) => r.intent === 'send').length, 0);
+
+    const hUncertain = createDirectHarness({ bootState: 'uncertain' });
+    const c2 = hUncertain.addCard({ id: 'neg-boot-unc', title: '普通验收' });
+    assert.equal(c2.rec.opts[0].el.querySelector('b').textContent, '通过', 'uncertain recovery must not show 直接通过');
+    c2.rec.opts[0].el.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(hUncertain.requests.filter((r) => r.intent === 'send').length, 0);
+
+    const hCorrupt = createDirectHarness();
+    hCorrupt.localStorage.setItem(hCorrupt.ctx.DRAFT_KEY, '{broken-json');
+    const c3 = hCorrupt.addCard({ id: 'neg-corrupt', title: '普通验收' });
+    assert.equal(c3.rec.opts[0].el.querySelector('b').textContent, '通过', 'unreadable localStorage draft must block 直接通过');
+    c3.rec.opts[0].el.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(hCorrupt.requests.filter((r) => r.intent === 'send').length, 0);
+
+    // Legacy string draft in localStorage
+    const hLegacy = createDirectHarness();
+    hLegacy.localStorage.setItem(hLegacy.ctx.DRAFT_KEY, JSON.stringify({ 'neg-legacy': '通过\u0001旧草稿内容' }));
+    const c4 = hLegacy.addCard({ id: 'neg-legacy', title: '普通验收' });
+    assert.equal(c4.rec.opts[0].el.querySelector('b').textContent, '通过', 'legacy localStorage draft must block 直接通过');
+  }
+});
+
+test('all excluded card types (auth, Q&A, reject, partial, small, drop, payment/delete/external-send) never direct-send', async () => {
+  const h = createDirectHarness();
+  const cases = [
+    { id: 'ex-todo', title: '特殊授权卡', acceptTodo: '需要你手工授权 token' },
+    { id: 'ex-auth', title: '权限审批卡', auth: true },
+    { id: 'ex-qa', title: '普通问答卡', accept: false, options: ['通过', '不通过'] },
+    { id: 'ex-asked', title: '你问的问题', asked: true, options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
+    { id: 'ex-partial', title: '部分完成验收', doneState: 'partial', left: '还剩接口未联调' },
+    { id: 'ex-small', title: '小修批量验收', small: true, options: ['都通过'] },
+    { id: 'ex-drop', title: '建议不做', drop: true, options: ['同意不做', '接着做'] },
+    { id: 'ex-pay', title: '供应商付款 8000 元请验收' },
+    { id: 'ex-del', title: '清理并删除旧生产表数据' },
+    { id: 'ex-ext', title: '对外发送客户升级公告邮件' },
+    { id: 'ex-askto', title: '群公告验收', askTo: '客户群' },
+    { id: 'ex-ocopy', title: '复制外发稿件验收', ocopy: '对外发送正文' },
+    { id: 'ex-deep', title: '深链方案卡', deepQ: 'q-plan-1' },
+  ];
+
+  for (const cfg of cases) {
+    const { rec } = h.addCard(cfg);
+    const firstOpt = rec.opts[0].el;
+    assert.notEqual(firstOpt.getAttribute('data-direct-pass'), '1', `${cfg.id} must not expose data-direct-pass`);
+    assert.notEqual(firstOpt.querySelector('b').textContent, '直接通过', `${cfg.id} must not display 直接通过`);
+    firstOpt.click();
+  }
+
+  // Also clicking「不通过」(打回) on an eligible ordinary acceptance card must never direct-send
+  const rejectCard = h.addCard({ id: 'ex-reject', title: '普通验收点打回' });
+  assert.equal(rejectCard.rec.opts[0].el.querySelector('b').textContent, '直接通过');
+  rejectCard.rec.opts[1].el.click(); // click 不通过
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0, 'none of the excluded cards or reject clicks may direct-send');
+});
+
+test('lightweight board unsent-count hint tracks unsent drafts and jumps back to original question (including inside collapsed details)', async () => {
+  const h = createDirectHarness();
+  const c1 = h.addCard({ id: 'u-1', title: '第一张未发卡', insideDetails: true });
+  const c2 = h.addCard({ id: 'u-2', title: '第二张未发卡' });
+
+  // Initially 0 unsent -> hint hidden or absent
+  let pill = h.doc.getElementById('ans-unsent-hint');
+  assert.ok(!pill || pill.hidden === true, 'no unsent hint when 0 unsent');
+
+  // Type in c1 -> 1 unsent
+  c1.rec.note.focus();
+  c1.rec.note.value = '第一张的草稿';
+  c1.rec.note.dispatchEvent({ type: 'input' });
+  pill = h.doc.getElementById('ans-unsent-hint');
+  assert.ok(pill && !pill.hidden, 'unsent hint must appear');
+  assert.equal(pill.style.position, 'fixed', 'unsent hint must be fixed-positioned for zero narrow-column jump');
+  assert.equal(pill.getAttribute('data-unsent-count'), '1');
+  assert.match(pill.textContent, /未发 1 条.*回原题/);
+
+  // Select on c2 -> 2 unsent
+  c2.rec.opts[1].el.click();
+  assert.equal(pill.getAttribute('data-unsent-count'), '2');
+  assert.match(pill.textContent, /未发 2 条.*回原题/);
+
+  // Click pill -> opens collapsed details and scrolls to c1, second click cycles to c2
+  assert.equal(c1.host.open, false);
+  pill.click();
+  assert.equal(c1.host.open, true, 'jumping back must expand collapsed details wrapper');
+  assert.equal(c1.cd._scrolledCount, 1);
+  assert.equal(c1.cd.getAttribute('data-ans-unsent-focus'), '1');
+
+  pill.click();
+  assert.equal(c2.cd._scrolledCount, 1);
+
+  // Send both -> hint hides cleanly
+  await h.ctx.ansSave(c1.rec, true, 'send');
+  await h.ctx.ansSave(c2.rec, true, 'send');
+  assert.equal(pill.hidden, true, 'unsent hint hides once all drafts are sent');
+});
+
+test('Playwright narrow-column (460px/485px) & desktop (1280px) zero-jump + real direct-pass flow', { timeout: 60000 }, async (t) => {
+  let playwright;
+  try {
+    playwright = require(process.env.KIT_TEST_PLAYWRIGHT || 'playwright');
+  } catch {
+    t.skip('Playwright not installed in current Node environment');
+    return;
+  }
+  const css = fs.readFileSync(CANONICAL_CSS, 'utf8');
+  const answers = {};
+  const drafts = {};
+  const posts = [];
+
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>direct35 测试板</title><style>${css}</style></head><body>
+    <section class="zone" id="zone-要你的"><div class="zh"><h2>要你的</h2><span class="n">2 件</span></div></section>
+    <article class="card" data-ack="pw-acc-1" data-accept="1" data-accept-fmt="2"><div class="body">
+      <h2 class="q">纯普通验收卡 1</h2>
+      <div class="opts"><div class="opt"><b>通过</b></div><div class="opt"><b>不通过</b></div></div>
+    </div></article>
+    <article class="card" data-ack="pw-acc-2" data-accept="1" data-accept-fmt="2"><div class="body">
+      <h2 class="q">纯普通验收卡 2</h2>
+      <div class="opts"><div class="opt"><b>通过</b></div><div class="opt"><b>不通过</b></div></div>
+    </div></article>
+    <script>${kitSource}</script>
+  </body></html>`;
+
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/_answers')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ answers, drafts }));
+      return;
+    }
+    if (req.url === '/_answer' && req.method === 'POST') {
+      let buf = '';
+      req.on('data', (c) => { buf += c; });
+      req.on('end', () => {
+        const body = JSON.parse(buf);
+        posts.push(body);
+        if (body.intent === 'send') {
+          answers[body.id] = { choice: body.choice || '', note: body.note || '', ts: body.ts, sub: body.sub };
+          delete drafts[body.id];
+        } else if (body.intent === 'draft') {
+          drafts[body.id] = { choice: body.choice || '', note: body.note || '', ts: body.ts };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, answers, drafts }));
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(html);
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  try {
+    for (const width of [460, 485, 1280]) {
+      const ctx = await browser.newContext({ viewport: { width, height: 820 } });
+      const page = await ctx.newPage();
+      await page.goto(`http://127.0.0.1:${port}/board.html`, { waitUntil: 'networkidle' });
+      await page.waitForFunction(() => document.querySelector('article[data-ack="pw-acc-1"] .opt.ans-opt[data-direct-pass="1"] b')?.textContent === '直接通过');
+
+      const measure = () => page.evaluate(() => {
+        const c1 = document.querySelector('article[data-ack="pw-acc-1"]');
+        const c2 = document.querySelector('article[data-ack="pw-acc-2"]');
+        return [
+          Math.round(c1.querySelector('h2.q').getBoundingClientRect().top),
+          Math.round(c1.querySelector('.ans-save').getBoundingClientRect().top),
+          Math.round(c2.querySelector('h2.q').getBoundingClientRect().top),
+          Math.round(window.scrollY),
+        ];
+      });
+
+      const m0 = await measure();
+      await page.locator('article[data-ack="pw-acc-1"] .ans-note').focus();
+      await page.locator('article[data-ack="pw-acc-1"] .ans-note').fill('补充一句');
+      const m1 = await measure();
+      assert.deepEqual(m1, m0, `${width}px typing & showing unsent hint must produce 0px jump`);
+      assert.equal(await page.locator('#ans-unsent-hint').isVisible(), true);
+
+      await ctx.close();
+    }
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
 })();

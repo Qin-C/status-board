@@ -3729,7 +3729,8 @@ def _unanswered_questions(src, now, facts=None):
     # 1212 示例业务-财务知会(#953f):提问行已挂着别的卡(要他点头发私信的卡、决定卡),答案写在现状里 ——
     #   到点追还要求再挂回答卡,照做 lint 报「一行多卡」只能撤,第二天又追。行上已有他看得到、没收的本线卡 ⇒ 算已答到他面前。
     # 否过什么、为什么:允许回答卡与那张卡并存 —— 一行一卡是他定的首屏规矩,两张卡讲同一件事。
-    others = [(cid, card) for cid, card in _board_author_cards(src) if not _card_attr(card, "data-proj-from")]
+    others = [(cid, card) for cid, card in _board_author_cards(src)
+              if not _card_attr(card, "data-proj-from") and not _is_partial_progress_card(card)]
     if others:
         covered |= {f["ack"] for f, linked in _row_card_index(src, others, facts=facts) if linked}
     return [ack for ack in candidates if ack not in covered]
@@ -4609,7 +4610,7 @@ def _yours_real_cards(seg):
     ⭐ 守(lint)与写(_nudge_apply 回写 N)**必须调同一个函数**(0911 CI #4737 第二回:两处各写一遍、占位卡一边算一边不算,
     板健康时写出 1 要求 0,作者改不动、永久红)。"""
     arts = re.findall(r'<article\b[^>]*class="[^"]*\bcard\b.*?</article>', _mask_noncontent(seg), re.S)
-    return len([a for a in arts if not _is_placeholder_card(a)])
+    return len([a for a in arts if not _is_placeholder_card(a) and not _stored_progress_card(a)])
 
 
 def _yours_count_vs_cards(s):
@@ -9583,8 +9584,8 @@ def _ask_same_page_card(src, page):
 
 
 def _ask_row_mark(src, rk, card, *, action=None):
-    """(新 src, 一句说明 或 None)。行找不到 / 做完了 / 已经标着要他 ⇒ 原样。纯函数。"""
-    if not rk:
+    """(新 src, 一句说明 或 None)。行找不到 / 做完了 / 已经标着要他 / 纯部分进展卡 ⇒ 原样。纯函数。"""
+    if not rk or _is_partial_progress_card(card):
         return src, None
     try:
         ta, tb, tz = _row_span(src, rk)
@@ -13913,11 +13914,65 @@ def _card_is_partial(card):
     return bool((_card_attr(open_tag, "data-left") or "").strip())
 
 
-def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=None):
+_STD_ACCEPT_OPT_RE = re.compile(r"^(?:(?:验收)?通过|暂?不通过|打回|退回|重做|继续改)(?:[（(][^）)]*[）)])?$")
+
+
+def _has_real_choice_opts(card):
+    """与 kit.js hasRealChoiceOpts 对齐：存在非标准验收按钮的选项时返回 True。"""
+    masked = _mask_noncontent(card)
+    opts = list(re.finditer(r'<([a-zA-Z0-9]+)\b([^>]*\bclass="[^"]*\bopt\b[^"]*"[^>]*)>(.*?)</\1>', masked, re.S))
+    if not opts:
+        return False
+    labels = []
+    for m in opts:
+        attrs, inner = m.group(2), m.group(3)
+        bm = re.search(r'<b\b[^>]*>(.*?)</b>', inner, re.S)
+        raw = bm.group(1) if bm else inner
+        t = re.sub(r'\s+', ' ', _html_unescape_attr(re.sub(r'<[^>]+>', '', raw))).strip()
+        v = re.sub(r'\s+', ' ', _html_unescape_attr(_card_attr(attrs, "data-val") or "")).strip()
+        if t:
+            labels.append(t)
+        elif v:
+            labels.append(v)
+    if not labels:
+        return False
+    return any(not _STD_ACCEPT_OPT_RE.match(lb) for lb in labels)
+
+
+def _stored_progress_card(card):
+    """New-format progress cards never increment stored action counts.
+    Older files already count that article in the raw HTML and reference it
+    from a decision row. Preserve that storage contract until replacement.
+    Visible counts and reports always use _is_partial_progress_card.
+    """
+    return _card_attr(card, "data-progress-only") == "1" and _is_partial_progress_card(card)
+
+
+def _is_partial_progress_card(card):
+    """与 kit.js isPartialProgressInDoc 对齐：纯进展验收卡（data-accept=1 且 partial，排除问答/停做/小修/需动手/自定义选项）。"""
+    if not card:
+        return False
+    open_tag = card.split(">", 1)[0]
+    if (_card_attr(open_tag, "data-accept") or "").strip() != "1":
+        return False
+    if ((_card_attr(open_tag, "data-asked") or "").strip() == "1"
+            or (_card_attr(open_tag, "data-drop") or "").strip() == "1"
+            or (_card_attr(open_tag, "data-small") or "").strip()):
+        return False
+    masked = _mask_noncontent(card)
+    if re.search(r'\bclass="[^"]*\baccept-todo\b', masked):
+        return False
+    if _has_real_choice_opts(card):
+        return False
+    return _card_is_partial(card)
+
+
+def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=None, expected_ts=None):
     """他选通过时走与 answer --done 相同的收卡写行路径;失败则让叫醒入口照常通知。
     wake-lines 遇到板的写锁返回 None,保留回答待下一轮。
     1115 sw-drop:「不做了,同意吗」卡上点「同意不做」走同一条路,只是结论写成「不做了」并引用他那次点击。
-    #38b1: 有补充一律交负责人;部分完成纯验收卡不自动收;部分完成回答卡单纯通过只收卡、保留原行及剩余工作。"""
+    #38b1: 有补充一律交负责人;部分完成纯验收卡不自动收;部分完成回答卡单纯通过只收卡、保留原行及剩余工作。
+    #573e: 回答卡(data-asked=1)遇到待验/动手原行结案硬闸时,在真实同版无稿件无冲突答复下只收回答卡、保留原行 doing,避免误关与重复催。"""
     if choice not in _ACCEPT_YES:
         return False
     if str(note or '').strip():
@@ -13930,6 +13985,17 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
         return False
     if not card or rec.get('choice') != choice or str(rec.get('note') or '') != str(note or ''):
         return False
+    if expected_ts is not None and str(rec.get('ts') or '') != str(expected_ts):
+        return False
+    if rec.get('draft') or rec.get('queued') or rec.get('intent') not in (None, 'send'):
+        return False
+    if rec.get('sub') is not None:
+        _t_rec = _ans_ts_epoch(rec.get('ts'))
+        _sub_rec = _ans_ts_epoch(rec.get('sub'))
+        if _t_rec is None or _sub_rec is None or _sub_rec < _t_rec:
+            return False
+    if expected_ts is not None and not _ans_card_submitted(rec):
+        return False
     _open_tag = card.split('>', 1)[0]
     _drop = bool(re.search(r'\bdata-drop="1"', _open_tag))
     if _drop != (choice == '同意不做'):          # 选项和卡对不上(通过点在不做卡上 / 反过来)⇒ 不收,照普通回答叫醒
@@ -13937,6 +14003,8 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
     _asked = bool(re.search(r'\bdata-asked="1"', _open_tag))      # 1117 提问行的回答卡:收法同验收通过,结论 / 知会写「看过了」
     _small = bool(re.search(r'\bdata-small="', _open_tag))        # 1116 小修卡:只认「都通过」;普通卡不认「都通过」
     if _small != (choice == '都通过'):
+        return False
+    if not _small and rec.get('except'):
         return False
     _partial = _card_is_partial(card)
     if _partial and not _asked:
@@ -13958,6 +14026,7 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
     import html as _html
     _rf = _row_facts(src[a:b], src[b:z])
     title = _html.unescape(_rf.get('title') or '交代的事项')
+    _asked_card_only = False
     if _partial and _asked:
         # #38b1: 部分完成回答卡点【看过了】只收卡、保留原行(doing)和剩余工作，绝不自动结案。
         _when = _ans_when(rec.get('ts'))
@@ -13990,14 +14059,34 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
         _done_via = 'drop_pass' if _drop else ('asked_pass' if _asked else 'accept_pass')
         _gate_err = _row_done_gate_problem(src[a:b], src[b:z], new_say=result, done_via=_done_via, path=board_path, ack=row)
         if _gate_err:
-            _accept_log('✗ 未验收不自动结案 board=%s 卡=%s 行=%s: %s' % (os.path.basename(board_path), card_ack, row, _gate_err.splitlines()[0]))
-            return False
-        args = argparse.Namespace(path=board_path, ack=card_ack, res=result, row=row, done=True, why=None,
-                                  no_row=False, no_touch=True, sum=summary, force=True, _answer_page=os.path.basename(board_path),
-                                  _auto_accept=True, _pass_receipt=not (_drop or _asked), _wake_no_wait=deadline is not None)
+            if (_asked and not _drop and not _small and _ans_card_submitted(rec)
+                    and _rf.get('you') == 'decide' and str(_rf.get('act') or '').startswith('看回答')
+                    and _rf.get('you_card') in (None, '', card_ack)):
+                # #573e: 回答卡「看过了」不可当业务完成，但原行待验/动手类拦截时应一次只收回答卡、保留原行 doing，避免卡滞留与重复催。
+                _asked_card_only = True
+                _when = _ans_when(rec.get('ts'))
+                _old_why = _html.unescape(_rf.get('why') or '').strip()
+                _eta_what = _html.unescape((_card_attr(src[a:b], 'data-eta-what') or '').strip())
+                if _old_why and not _DONE_WAIT_ACCEPT_RE.search(_old_why):
+                    _keep_why = '你 %s 看过了回答；%s' % (_when, _old_why)
+                elif _eta_what:
+                    _keep_why = '你 %s 看过了回答；原行待验/未完：%s' % (_when, _eta_what)
+                else:
+                    _keep_why = '你 %s 看过了回答，原行业务办理仍待另行验收' % _when
+                args = argparse.Namespace(path=board_path, ack=card_ack, res=result, row=row, done=False, why=_keep_why,
+                                          why_replace=True, no_row=False, no_touch=True, sum=None, force=True,
+                                          _answer_page=os.path.basename(board_path), _auto_accept=True, _pass_receipt=False,
+                                          _wake_no_wait=deadline is not None)
+            else:
+                _accept_log('✗ 未验收不自动结案 board=%s 卡=%s 行=%s: %s' % (os.path.basename(board_path), card_ack, row, _gate_err.splitlines()[0]))
+                return False
+        else:
+            args = argparse.Namespace(path=board_path, ack=card_ack, res=result, row=row, done=True, why=None,
+                                      no_row=False, no_touch=True, sum=summary, force=True, _answer_page=os.path.basename(board_path),
+                                      _auto_accept=True, _pass_receipt=not (_drop or _asked), _wake_no_wait=deadline is not None)
     try:
         cmd_answer(args)
-    except BlockingIOError:
+    except (BlockingIOError, _BoardWriteConflict):
         return None if deadline is not None else False
     except (SystemExit, OSError, ValueError):
         return False
@@ -14006,6 +14095,7 @@ def _accept_pass(board_path, card_ack, choice, note, owner=None, *, deadline=Non
         return False
     tail = '%s 他 %s %s' % (_accept_title(title), _ans_when(rec.get('ts')),
                             '看过了部分回答,已收卡保留未完行' if (_partial and _asked)
+                            else '看过了回答,已收卡保留待验原行' if _asked_card_only
                             else '同意不做,已收成不做了' if _drop
                             else '看过了' if _asked
                             else '验收通过')   # 1113:原来按 30 字硬截,截出「(你 11-」半截括号
@@ -16872,7 +16962,7 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
                 done_ids = set()
                 for x in passes:
                     tried_pass_ids.add((x['page'], x['id']))
-                    accepted = _accept_pass(bpath, x['id'], x['choice'], x.get('note', ''), owner=owner, deadline=deadline)
+                    accepted = _accept_pass(bpath, x['id'], x['choice'], x.get('note', ''), owner=owner, deadline=deadline, expected_ts=x.get('ts'))
                     if accepted:
                         woken.setdefault(x['page'], {})[x['id']] = x['ts']; done_ids.add((x['page'], x['id']))
                     elif accepted is None:
@@ -16943,7 +17033,7 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
                     defer_s = rem if defer_s is None else min(defer_s, rem)
                     continue                                 # 刚点通过:等满一分半(他可能还要写补充),这一轮不收也不叫
                 _already_tried = (x['page'], x['id']) in tried_pass_ids
-                accepted = (_accept_pass(bpath, x['id'], x['choice'], x.get('note', ''), owner=owner, deadline=deadline)
+                accepted = (_accept_pass(bpath, x['id'], x['choice'], x.get('note', ''), owner=owner, deadline=deadline, expected_ts=x.get('ts'))
                             if (_pq and not _already_tried) else False)
                 if accepted:
                     woken.setdefault(x['page'], {})[x['id']] = x['ts']
@@ -20838,7 +20928,7 @@ def _strip_collected_card(src, ack):
                 tail = c.end() + (body[c.end():c.end() + 1] == "\n")
                 body = body[:c.start()] + body[tail:]
             header = re.sub(r'(<span class="n">)[^<]*(</span>)',
-                            lambda m: "%s%d 件%s" % (m[1], len(_yours_cards(body)), m[2]), head.group(), count=1)
+                            lambda m: "%s%d 件%s" % (m[1], _yours_real_cards(body), m[2]), head.group(), count=1)
             src = src[:head.start()] + header + body + src[end:]
     return _clear_card_rows(src, card, ack, review_links=bool(card))[0]
 
@@ -23965,7 +24055,7 @@ def _review_progress_warns(src):
     linked = set()
     for match in _yours_cards(src[head.end():end]):
         card = match.group()
-        if _card_attr(card, "data-accept") != "1" or _card_attr(card, "data-drop") == "1":
+        if _card_attr(card, "data-accept") != "1" or _card_attr(card, "data-drop") == "1" or _is_partial_progress_card(card):
             continue
         linked.update((_card_attr(card, "data-accept-rows") or "").split())
         linked.update(re.findall(r'href="#row-([^"]+)"', card))
@@ -24759,12 +24849,15 @@ def _review_done_state(*, asked=False, state=None, left=None, drop=None):
     return state if asked else ("partial" if left_s else "done")
 
 
-def _review_auto_say(review_title, *, done_state, left=None, asked=False):
+def _review_auto_say(review_title, *, done_state, left=None, asked=False, todo=False):
     """--review 未显式给 --say 时自动生成的行现状，与卡顶主结论一致。纯函数。"""
     if not review_title:
         return None
     label = _done_state_label(done_state, left)
     if done_state == "partial":
+        if not asked and not todo:
+            rest = re.sub(r"\s+", " ", str(left or "")).strip()
+            return ("进展：%s。还差：%s" % (review_title, rest)) if rest else ("进展：%s" % review_title)
         return "%s,等你验收:%s" % (label or "没做完", review_title)
     if asked and done_state == "na":
         return "已回答,等你验收:%s" % review_title
@@ -27960,14 +28053,23 @@ def cmd_row(a):
                                     see="<填在哪看到什么变化；后台小修说明为什么看不出变化>",
                                     got=[_GOT_REWRITE_HOLE])
             checks.add("row-done", '做完须经他验收。' + _REVIEW_EXIT + '\n  ⇒ 已经在别的卡 / 别的行点过通过的,用 --covered-by <卡号|行号> --sum "…" 引用那次点击收\n  ⇒ 什么都没写。')
+    _pure_partial_progress = bool(
+        _review and _drop is None and not _asked and not _small and not _todos
+        and _review_done_state(asked=_asked, state=_state, left=_left_s, drop=_drop) == "partial"
+    )
     if _review:
-        a.status, a.you, a.act, a.no_you = 'doing', 'decide', '验收:' + (str(_check or '').strip() if str(_url or '').strip() else re.sub(r'\s+', ' ', str(getattr(a, 'q', None))).strip()), False
-        if _small and _gots:
-            a.act = '验收(小修卡):' + re.sub(r'\s+', ' ', str(_gots[0])).strip()
-        if _drop is not None:
-            a.act = '想不做,等你点'   # 找到首行后补上与卡面同样的问句
-        elif _asked:                                  # 1117 提问行:他要做的是看回答
-            a.act = '看回答:' + re.sub(r'\s+', ' ', str(getattr(a, 'q', None))).strip()
+        if _pure_partial_progress:
+            a.status = 'doing'
+            if a.you is None or a.you in ('decide', 'do', 'nudge'):
+                a.you, a.act, a.no_you = None, None, True
+        else:
+            a.status, a.you, a.act, a.no_you = 'doing', 'decide', '验收:' + (str(_check or '').strip() if str(_url or '').strip() else re.sub(r'\s+', ' ', str(getattr(a, 'q', None))).strip()), False
+            if _small and _gots:
+                a.act = '验收(小修卡):' + re.sub(r'\s+', ' ', str(_gots[0])).strip()
+            if _drop is not None:
+                a.act = '想不做,等你点'   # 找到首行后补上与卡面同样的问句
+            elif _asked:                                  # 1117 提问行:他要做的是看回答
+                a.act = '看回答:' + re.sub(r'\s+', ' ', str(getattr(a, 'q', None))).strip()
     _batch = []
     if _review:
         checks.repair_review(_drop, _asked, _small, _asked_title, _gots, _answer)
@@ -28345,7 +28447,7 @@ def cmd_row(a):
     if _review and _drop is None and a.say is None:
         review_title = getattr(a, "q", None) or _title or _html_unescape_attr((old_fact or {}).get("title"))
         if review_title:
-            review_say = _review_auto_say(review_title, done_state=_review_ds, left=_left_s, asked=_asked)
+            review_say = _review_auto_say(review_title, done_state=_review_ds, left=_left_s, asked=_asked, todo=bool(_todos))
     row_say = a.say if review_say is None else review_say
     if _ntc_direct_done and not str(row_say or "").strip() and str(getattr(a, "sum", None) or "").strip():
         row_say = str(a.sum).strip()
@@ -28376,6 +28478,9 @@ def cmd_row(a):
             if product_notice:
                 out = _product_notice_attach(out, _ack, _ack, kind, product, day, a.say, new=True)
         else:
+            # Progress clears the request for user action, not an external dependency.
+            if _pure_partial_progress and a.wait_for is None and old_fact:
+                a.wait_for = old_fact.get("wait_for")
             push_why = getattr(a, "push_why", None)
             clock_only = (getattr(a, "_eta_at", None) and old_fact and a.eta == old_fact.get("eta_raw")
                           or getattr(a, "on_time", None) is not None)
@@ -28499,9 +28604,13 @@ def cmd_row(a):
                     out = _note_set(out, _noted, {})
             if out != before_notes:
                 out = _note_refresh(out)
-        for _bi, _bx in enumerate(_batch[1:], 1):         # 批量验收:其余几行照单行一样改成在做 + 要你拍
-            act = '验收(小修卡):' + re.sub(r'\s+', ' ', str(_gots[_bi])).strip() if _small_batch else a.act
-            out, _bn = _row_apply(out, _bx, say=review_say, status='doing', you='decide', act=act, strict_you=True, path_hint=p)
+        for _bi, _bx in enumerate(_batch[1:], 1):         # 批量验收:其余几行照单行一样改成在做 + 要你拍（纯部分进展不标要你拍）
+            if _pure_partial_progress:
+                _existing_wait = next((f.get('wait_for') for f in _yours_zone_rows(out)['facts'] if f['ack'] == _bx), None)
+                out, _bn = _row_apply(out, _bx, say=review_say, status='doing', wait_for=_existing_wait, you=a.you, act=a.act, no_you=a.no_you, strict_you=True, path_hint=p)
+            else:
+                act = '验收(小修卡):' + re.sub(r'\s+', ' ', str(_gots[_bi])).strip() if _small_batch else a.act
+                out, _bn = _row_apply(out, _bx, say=review_say, status='doing', you='decide', act=act, strict_you=True, path_hint=p)
             if _small_batch:
                 out = _row_mark_baton(out, _bx)
             notes.append('行 %s:%s' % (_bx, ';'.join(_bn)))
@@ -29335,7 +29444,7 @@ def _row_write_hints(src, ack, path=None, tasks=None, today=None, _eta=None):
     awaiting_review = ack in _completed_review_rows(src)
     _fd = None if awaiting_review else _HINT_FIRST_DONE.search(first)
     #   ⛔ 盯着的行(watch)不报:11-10 回放全机 25 块板,watch 命中 7 行全是「已上线,X 日看结果」—— 上线了在盯,正是这种行本来的写法
-    _fd = _fd if (_fd and f.get("st") in ("todo", "doing", "blocked") and not _HINT_FIRST_LEFT.search(first) and not _HINT_LEFT.search(first)) else None
+    _fd = _fd if (_fd and f.get("st") in ("todo", "doing", "blocked") and not _HINT_FIRST_LEFT.search(first) and not _HINT_LEFT.search(first) and not (first.startswith("进展：") and _HINT_LEFT.search(_why))) else None
     if _fd:
         out.append("  ↳ 这一行没做完,第一句却在说做完了(「%s」)—— 板上只露第一句,他读到的是已经完了。"
                    "第一句先写还差什么 / 在等什么,做完的部分放后面或拆成单独的完成行" % _clause(_fd.group(0), 16))
@@ -29581,6 +29690,9 @@ def _yours_report(src, name):
             r = re.search(r'href="#row-([^"]+)"', body)
             ack = k.group(1)
             machine = ack in YOURS_MACHINE_ACKS or bool(re.match(r"(queue-generated|main-)", ack))
+            card_html = seg[m.start():ms[i + 1].start() if i + 1 < len(ms) else len(seg)]
+            if not machine and _is_partial_progress_card(card_html):
+                continue
             cards.append({"id": ack, "title": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", t.group(1))).strip() if t else "",
                           "row": (None if machine else (r.group(1) if r else None)), "machine": machine})
     y = _yours_zone_rows(src)
@@ -29949,16 +30061,23 @@ def _ask_row_recent_problem(src, row, not_row, now=None):
 
 
 def _ask_insert(s, head, end, body, kept, card, row, *, action=None):
-    n = len(kept) + 1
+    is_pp = _is_partial_progress_card(card)
+    if is_pp:
+        card = card.replace('>', ' data-progress-only="1">', 1)
+    n = sum(1 for c in kept if not _stored_progress_card(c)) + (0 if is_pp else 1)
     newhead = re.sub(r'(<span class="n">)[^<]*(</span>)', r'\g<1>%d 件\g<2>' % n, head.group(0), count=1)
-    # 占位卡(「此刻没有要你的」)在这一刻就不再成立 ⇒ 当轮拿掉,别留着和计数打架(R2.5 那道双向闸)
+    # 占位卡(「此刻没有要你的」)只在出现真需他答卡时拿掉；纯部分进展卡不撤占位卡
     rest = body
-    for c in re.finditer(r'<article class="card"[^>]*>.*?</article>', body, re.S):
-        t = c.group(0)
-        if re.search(r'data-ack="yours-empty', t) or "此刻没有要你的" in t:
-            rest = rest.replace(t, "", 1)
+    if not is_pp:
+        for c in re.finditer(r'<article class="card"[^>]*>.*?</article>', body, re.S):
+            t = c.group(0)
+            if re.search(r'data-ack="yours-empty', t) or "此刻没有要你的" in t:
+                rest = rest.replace(t, "", 1)
     out = s[:head.start()] + newhead + card + rest + s[end:]
-    out, _rmk = _ask_row_mark(out, row, card, action=action)
+    if not is_pp:
+        out, _rmk = _ask_row_mark(out, row, card, action=action)
+    else:
+        _rmk = None
     return out, n, _rmk
 
 
@@ -29985,7 +30104,7 @@ def _review_pending_rows(src):
     rows = set()
     for _, card in _board_author_cards(src):
         if (_card_attr(card, "data-accept") != "1" or _card_attr(card, "data-proj-from")
-                or _card_attr(card, "data-drop") == "1"):
+                or _card_attr(card, "data-drop") == "1" or _stored_progress_card(card)):
             continue
         rows.update((_card_attr(card, "data-accept-rows") or "").split())
         rows.update(re.findall(r'<a\b[^>]*\shref\s*=\s*"#row-([^"]+)"', _mask_noncontent(card)))
@@ -35205,6 +35324,8 @@ def _rowyou_card_links(masked):
             continue
         if re.search(r'\bdata-ack\s*=\s*"(?:stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-)', attrs):
             continue
+        if _stored_progress_card(card.group(0)):
+            continue
         links.update(re.findall(r'<a\b[^>]*\shref\s*=\s*"#row-([^"]+)"', body))
         for batch in re.findall(r'\bdata-accept-rows\s*=\s*"([^"]*)"', attrs):
             links.update(batch.split())
@@ -35220,10 +35341,18 @@ def _rowyou_linked(src):
         return set(), set()
     nz = _next_zone_start(src, zs[1])
     seg = _mask_noncontent(_machine_blank(src[zs[1]:nz if nz > zs[1] else len(src)]))
-    rows = set(re.findall(r'href="#row-([^"]+)"', seg))
-    for _ar in re.findall(r'\bdata-accept-rows="([^"]*)"', seg):     # 1114(示例-选品):批量验收卡只链第一行,其余行在 data-accept-rows 里
-        rows.update(x for x in _ar.split() if x)
-    return rows, set(re.findall(r'href="[^"]*/issues/(\d+)"', seg))
+    rows, issues = set(), set()
+    for card in re.finditer(r'<article\b([^>]*)>.*?</article>', seg, re.S):
+        if "card" not in _class_set(card.group(1)):
+            continue
+        c_html = card.group(0)
+        if _stored_progress_card(c_html):
+            continue
+        rows.update(re.findall(r'href="#row-([^"]+)"', c_html))
+        for _ar in re.findall(r'\bdata-accept-rows="([^"]*)"', card.group(1)):
+            rows.update(x for x in _ar.split() if x)
+        issues.update(re.findall(r'href="[^"]*/issues/(\d+)"', c_html))
+    return rows, issues
 
 
 def _rowyou_pick(src, today=None):

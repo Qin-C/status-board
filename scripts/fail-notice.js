@@ -131,6 +131,15 @@ const INLINE_STALL_QUOTE_RES = [
 ];
 const INLINE_STALL_UNQUOTED_RE = /(?:正文\s*)?【(?:停滞清单补发|每日停滞清单(?:\s*[·•]\s*机器发)?)】[^。；;\r\n]*/g;
 
+const TRUSTED_SCHEDULED_RECOVERY_SENDER_RE = /^(?:scheduled-failure-watch|持续故障看门)(?:\b|[（(:/_\-\s]|$)/i;
+const RECOVERY_ROUTING_PREFIX_RE = /^\s*(?:【知会】\s*)?(?:发给\s*[^:：\n(\[（【]{1,40}(?:\([^)\r\n]{1,24}\)|（[^）\r\n]{1,24}）)?\s*[:：]\s*)?/;
+const ALERT_RECOVERED_BANNER_RE = /^故障已恢复(?:[，,]\s*期间没有影响(?:[，,]\s*不用处理)?)?[。.]?\s*$/;
+const SCHEDULED_RECOVERY_LINE_RE = /^(?:LaunchAgent\s+\S+\s+(?:已恢复(?:[。，,：:\s]|$)|已重新核对(?:[。，,：:\s]|$)|的运行凭证已可读取(?:[。，,：:\s]|$))|LaunchAgent\s+清单已恢复可读(?:[：:\s]|$)|桌面定时任务(?:和会话目录)?(?:\s+\S+)?\s+(?:已恢复(?:[。，,：:\s]|$)|的日程已可读取(?:[。，,：:\s]|$))|定时任务巡检(?:\s+\S+|状态文件)?\s*已恢复(?:[。，,：:\s]|$)|[^\r\n]{1,40}巡检恢复(?:[。，,：:\s]|$)|只写板(?:入口|引用)\s+\S+\s+已恢复可读(?:[。，,：:\s]|$)|重新核对后[，,]?\s*以下\s*LaunchAgent\s*当前没有缺跑(?:[。，,：:\s]|$))/;
+const PRIOR_RECOVERY_CLAUSE_RE = /此前观察到(?:退出码|exit[_\s-]?code|app_exit_code|rc)\s*[:=：]?\s*[1-9]\d*(?:\s*[,，]\s*在持续失败急报门槛内恢复)?[。.]?/gi;
+const RECOVERY_LOG_TAIL_HEADER_RE = /^\s*(?:错误日志|输出日志)末尾\s*[·•]/;
+const RECOVERY_NO_LOG_LINE_RE = /^\s*(?:错误日志与输出日志都在失败开始前[,，]\s*没有本轮记录|错误日志\s+\S+[^\r\n]{0,80}(?:在失败开始前|没配输出日志|读不到输出日志)|输出日志\s+\S+[^\r\n]{0,80}在失败开始前|读不到(?:错误|输出)日志|没配(?:错误|输出)日志)\s*$/;
+const RECOVERY_NEW_ERROR_LINE_RE = /^\s*(?:(?:另|但|但是|不过|同时|此外|新增故障|当前故障|当前状态|新故障)\s*[:：，,]?|LaunchAgent\s+\S+\s+(?:当前|仍|持续|再次|继续|已连续)?(?:失败|异常|退出|缺跑|停摆)|桌面定时任务(?:\s+\S+)?\s+(?:当前|仍|持续|再次|继续)?(?:失败|异常|停摆|缺跑)|-\s+\S+\(\d{2}-\d{2}\s+\d{2}:\d{2}\)\s*[:：])/;
+
 const ENGINE_SPEC_RE = /(?:引擎|engine|model)\s*[:=：]?\s*[A-Za-z0-9._/-]+/gi;
 const ENGINE_OR_MODEL_NAME_RE = /^(?:gemini-\d[a-z0-9.-]*|claude-(?:opus|sonnet|haiku|\d)[a-z0-9.-]*|gpt-\d[a-z0-9.-]*|o[1-9](?:-[a-z0-9.-]+)?|agy|codex|qwen\d[a-z0-9.-]*|deepseek-[a-z0-9.-]+)$/i;
 const SAFE_RUN_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/;
@@ -602,6 +611,74 @@ function stripTrustedStallDigestQuotedContent(text, mode) {
   return out.join('\n');
 }
 
+function getTrustedScheduledRecoveryContext(m, text, metaOutcome, metaExitCode) {
+  if (!isTrustedMachineSender(m?.from)) return null;
+  const from = String(m.from || '').trim();
+  if (!TRUSTED_SCHEDULED_RECOVERY_SENDER_RE.test(from)) return null;
+  const tag = String(m.tag || '').trim();
+  if (tag && tag !== '知会') return null;
+  if (m.ask || m.steer === true || m.deliveryLevel === 1) return null;
+  if (metaOutcome && FAILURE_OUTCOMES.has(metaOutcome)) return null;
+  if (metaExitCode !== null && metaExitCode !== 0) return null;
+
+  const lines = String(text || '').split(/\r?\n/);
+  const firstLine = lines[0] || '';
+  if (URGENT_LINE1_HEAD_RE.test(firstLine) || ASK_LINE1_HEAD_RE.test(firstLine)) return null;
+  const firstBody = firstLine.replace(RECOVERY_ROUTING_PREFIX_RE, '').trim();
+  if (SCHEDULED_RECOVERY_LINE_RE.test(firstBody)) {
+    return { headerLineIdx: 0 };
+  }
+  if (ALERT_RECOVERED_BANNER_RE.test(firstBody)) {
+    const secondBody = String(lines[1] || '').trim();
+    if (SCHEDULED_RECOVERY_LINE_RE.test(secondBody)) {
+      return { headerLineIdx: 1 };
+    }
+  }
+  return null;
+}
+
+function stripTrustedScheduledRecoveryContent(text, recoveryCtx) {
+  const lines = String(text || '').split(/\r?\n/);
+  const headerLineIdx = recoveryCtx ? Number(recoveryCtx.headerLineIdx || 0) : 0;
+  const out = [];
+  let inLogTail = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (i <= headerLineIdx) {
+      out.push(i === headerLineIdx ? line.replace(PRIOR_RECOVERY_CLAUSE_RE, ' ') : line);
+      continue;
+    }
+    if (RECOVERY_LOG_TAIL_HEADER_RE.test(line)) {
+      inLogTail = true;
+      out.push('');
+      continue;
+    }
+    if (RECOVERY_NO_LOG_LINE_RE.test(line)) {
+      inLogTail = false;
+      out.push('');
+      continue;
+    }
+    if (inLogTail) {
+      if (!line.trim()) {
+        inLogTail = false;
+        out.push(line);
+        continue;
+      }
+      if (STALL_DIGEST_STANDALONE_SIGNAL_RE.test(line) || RECOVERY_NEW_ERROR_LINE_RE.test(line)) {
+        inLogTail = false;
+        out.push(line);
+        continue;
+      }
+      out.push('');
+      continue;
+    }
+    out.push(line);
+  }
+
+  return out.join('\n');
+}
+
 /**
  * 判定单条消息是否为「可信机器失败/未完成/失联/确认待接手」回执，或「接手/成功闭环」证据。
  *
@@ -647,6 +724,12 @@ function classifyMessage(m, ctx = {}) {
   const stallDigestCtx = trustedMachine ? getTrustedStallDigestContext(m, textForSignalScan) : null;
   if (stallDigestCtx) {
     textForSignalScan = stripTrustedStallDigestQuotedContent(textForSignalScan, stallDigestCtx.mode);
+  }
+  const scheduledRecoveryCtx = trustedMachine
+    ? getTrustedScheduledRecoveryContext(m, textForSignalScan, metaOutcome, metaExitCode)
+    : null;
+  if (scheduledRecoveryCtx) {
+    textForSignalScan = stripTrustedScheduledRecoveryContent(textForSignalScan, scheduledRecoveryCtx);
   }
   // 联查要求中的统计项不是当前任务状态。只去掉被要求反馈的字段名，
   // 保留同封信的独立故障、状态字段、非零退出和真实接手请求。
@@ -745,7 +828,8 @@ function classifyMessage(m, ctx = {}) {
     )
   );
 
-  if ((hasExplicitTakeover || isSuccessOutcome) && taskKey) {
+  // Recovery describes scheduler health. A quoted successful exit cannot close work.
+  if (!scheduledRecoveryCtx && (hasExplicitTakeover || isSuccessOutcome) && taskKey) {
     const evidence = m.takeoverEvidence
       || m.resolutionEvidence
       || (hasExplicitTakeover ? `takeover-verified:${m.id || taskKey}` : `trusted-success:${m.id || taskKey}`);
