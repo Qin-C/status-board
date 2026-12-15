@@ -22,7 +22,7 @@
  *   --no-impact:只配 --recovered,探针自查类恢复、期间没影响 ⇒ 恢复知会写明「没有影响,不用处理」;不带 --recovered 时忽略。
  *       持续故障先投【知会】再叫醒,恢复只投【知会】。报警状态和每日叫醒次数记在信箱目录的 .alerts.json。
  * 看:  node ~/.claude/scripts/inbox.js list            各线未读数
- *      node ~/.claude/scripts/inbox.js read <线名> [--peek] [--all] [--id <编号>] [--since <MM-DD|小时数h>]  默认未读+24h 最多20条(单条>2000字截断);--id 取全文;--all 整箱;--peek 不标已读
+ *      node ~/.claude/scripts/inbox.js read <线名> [--unread] [--peek] [--all] [--id <编号>] [--since <MM-DD|小时数h>]  默认未读+24h 最多20条(单条>2000字截断);--unread 仅本线可见有效未读(不受20条上限);--id 取全文;--all 整箱;--peek 不标已读
  *      node ~/.claude/scripts/inbox.js report [--since YYYY-MM-DD]   【要你做】试跑四个数(日志 ~/.status-board/inbox-deadline.log)
  * 对账: node ~/.claude/scripts/inbox.js reconcile-deadlines   单独核对到期未读、退信与会话凭证。\n * 看门: node ~/.claude/scripts/inbox.js due [--dry]   LaunchAgent com.status-board.inbox-deadline 每 10 分钟跑:到期未读的【要你做】⇒ 叫醒收件线
  *       (把它全部未读拼一条送进去);叫不醒 ⇒ 给发信线投【知会】并试着叫醒发信线。同一条只升级一次。叫醒走 board.py 的
@@ -734,6 +734,142 @@ function deadline(by, t) {
   return { by: at };
 }
 
+const CODEX_RUN_RECEIPT_SENDER = 'codex-run(机器)';
+const SAFE_RUN_DIR_SEG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const CODEX_RUN_RECEIPT_LINE1_RE = /^发给 ([^:\r\n]+):([^:\r\n]{1,40}) 件跑完 —— [^\r\n]+? · (\/[^\s()（）\r\n]+?)(?: · ⚠[^\r\n()（）]*)?\s*\(结果 result\.md \/ summary\.json/;
+const CODEX_RUN_RECEIPT_ACCEPT_RE = /验收:~\/\.claude\/scripts\/agent-run\.sh accept (\/[^\s()（）\r\n]+) /;
+
+function resolveCodexRunReceiptOwner({ to, tag, text, from, explicitFrom, cli, senderSid, targetRes, snap, runsRoot } = {}) {
+  if (!targetRes || targetRes.ok) return null;
+  if (targetRes.errorCode !== 'AMBIGUOUS_TARGET' && targetRes.errorCode !== 'DUAL_ACTIVE_CONFLICT') return null;
+  if (cli || senderSid) return null;
+  if (explicitFrom !== CODEX_RUN_RECEIPT_SENDER || from !== CODEX_RUN_RECEIPT_SENDER) return null;
+  if (!isReceiptTag(tag)) return null;
+
+  const targetCanon = canonicalLine(targetRes.line || to);
+  if (!targetCanon) return null;
+
+  const firstLine = String(text || '').split(/\r?\n/)[0];
+  const m = CODEX_RUN_RECEIPT_LINE1_RE.exec(firstLine);
+  if (!m) return null;
+  const headerLine = String(m[1] || '').trim();
+  const runPath = String(m[3] || '').trim();
+  if (!headerLine || !runPath || canonicalLine(headerLine) !== targetCanon) return null;
+
+  const acceptMatch = CODEX_RUN_RECEIPT_ACCEPT_RE.exec(firstLine);
+  if (acceptMatch && acceptMatch[1] !== runPath) return null;
+
+  if (!path.isAbsolute(runPath) || runPath.includes('\0') || runPath.endsWith('/')) return null;
+  if (runPath.split('/').some((seg) => seg === '.' || seg === '..')) return null;
+
+  const baseRoot = runsRoot || path.join(HOME, '.status-board', 'codex-runs');
+  let realRoot;
+  try {
+    const rootStat = fs.lstatSync(baseRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
+    realRoot = fs.realpathSync(baseRoot);
+  } catch {
+    return null;
+  }
+
+  const absRoot = path.resolve(baseRoot);
+  let rel = '';
+  if (runPath.startsWith(absRoot + '/')) rel = runPath.slice(absRoot.length + 1);
+  else if (runPath.startsWith(realRoot + '/')) rel = runPath.slice(realRoot.length + 1);
+  else return null;
+
+  const parts = rel.split('/');
+  const validShape = (parts.length === 1 && SAFE_RUN_DIR_SEG.test(parts[0]))
+    || (parts.length === 3 && parts[1] === 'rounds' && SAFE_RUN_DIR_SEG.test(parts[0]) && SAFE_RUN_DIR_SEG.test(parts[2]));
+  if (!validShape) return null;
+
+  let cur = realRoot;
+  try {
+    for (const seg of parts) {
+      cur = path.join(cur, seg);
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    }
+    const metaPath = path.join(cur, 'meta.json');
+    const mst = fs.lstatSync(metaPath);
+    if (mst.isSymbolicLink() || !mst.isFile()) return null;
+    const realMeta = fs.realpathSync(metaPath);
+    if (!realMeta.startsWith(realRoot + path.sep)) return null;
+
+    const lineFilePath = path.join(cur, 'line');
+    try {
+      const lst = fs.lstatSync(lineFilePath);
+      if (lst.isSymbolicLink() || !lst.isFile()) return null;
+      const lineFileText = fs.readFileSync(lineFilePath, 'utf8').trim();
+      if (lineFileText && canonicalLine(lineFileText) !== targetCanon) return null;
+    } catch (e) {
+      if (e.code !== 'ENOENT') return null;
+    }
+
+    const meta = JSON.parse(fs.readFileSync(realMeta, 'utf8'));
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
+    const metaLine = typeof meta.line === 'string' ? meta.line.trim() : '';
+    if (!metaLine || canonicalLine(metaLine) !== targetCanon) return null;
+
+    const ownerEngine = typeof meta.owner_engine === 'string' ? meta.owner_engine.trim() : '';
+    const ownerSession = typeof meta.owner_session === 'string' ? meta.owner_session.trim() : '';
+    if ((ownerEngine !== 'claude' && ownerEngine !== 'codex') || !ownerSession) return null;
+
+    const metaCodexTid = typeof meta.codex_thread_id === 'string' ? meta.codex_thread_id.trim() : '';
+    const metaClaudeSid = typeof meta.session === 'string' ? meta.session.trim() : '';
+    if (ownerEngine === 'codex') {
+      if ((metaCodexTid && metaCodexTid !== ownerSession) || metaClaudeSid) return null;
+    } else {
+      if ((metaClaudeSid && metaClaudeSid !== ownerSession) || metaCodexTid) return null;
+    }
+
+    const hits = (snap?.allActive || []).filter((s) => (
+      s
+      && s.engine === ownerEngine
+      && s.sessionId === ownerSession
+      && canonicalLine(s.line || s.title) === targetCanon
+    ));
+    if (hits.length !== 1) return null;
+    const chosen = hits[0];
+    if (lineRegistry.hasExplicitTargetSpec(to) && lineRegistry.normalizeTitle(chosen.title) !== lineRegistry.normalizeTitle(to)) {
+      return null;
+    }
+
+    const lineSummary = (snap?.lines || []).find((item) => canonicalLine(item.line) === targetCanon) || null;
+    const candidates = lineSummary?.candidates || { [chosen.engine]: [chosen.sessionId] };
+    const dualActive = Boolean(lineSummary?.dualActive);
+    return {
+      ok: true,
+      matchedBy: 'codex-run-meta-owner',
+      ambiguous: false,
+      selfBlocked: false,
+      target: {
+        line: chosen.line || targetCanon,
+        engine: chosen.engine,
+        sessionId: chosen.sessionId,
+        ...(chosen.desktopSessionId ? { desktopSessionId: chosen.desktopSessionId } : {}),
+        title: chosen.title,
+        status: chosen.status,
+        lastActivityAt: chosen.lastActivityAt,
+        lastActive: chosen.lastActive,
+        wake: chosen.wake,
+        scope: lineSummary?.scope || '',
+        scopeStatus: lineSummary?.scopeStatus || 'unloaded',
+        scopeSource: lineSummary?.scopeSource || 'none',
+        scopeReason: lineSummary?.scopeReason || 'not-loaded',
+        ...(lineSummary?.board !== undefined ? { board: lineSummary.board, boardStatus: lineSummary.boardStatus } : {}),
+        routingHint: lineSummary?.routingHint || '',
+        dualActive,
+        ...(dualActive ? { conflict: false, handoffConfirmed: false, activeEngines: lineSummary?.activeEngines } : {}),
+        candidates,
+        matchedBy: 'codex-run-meta-owner',
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 function send() {
   const to = arg('--to'), requestedTag = arg('--tag'), text = arg('--text');
   const legacyReport = requestedTag === '定时对账';
@@ -824,6 +960,14 @@ function send() {
       targetRes = primary;
     }
   }
+  if (!targetRes.ok) {
+    const ownerResolved = resolveCodexRunReceiptOwner({
+      to, tag, text, from, explicitFrom, cli, senderSid, targetRes, snap,
+    });
+    if (ownerResolved?.ok && ownerResolved.target?.sessionId) {
+      targetRes = ownerResolved;
+    }
+  }
   const resolved = targetRes.ok ? targetRes.target : null;
   const recipientScanMs = performance.now() - scanStart;
   if (!rawLine || !resolved) {
@@ -875,7 +1019,12 @@ function send() {
   let writeStart = performance.now();
   let duplicateAlert = false;
   let duplicateAsk = false;
-  const isTargeted = Boolean(resolved.dualActive || resolved.matchedBy === 'exact-title' || resolved.matchedBy === 'normalized-title');
+  const isTargeted = Boolean(
+    resolved.dualActive
+    || resolved.matchedBy === 'exact-title'
+    || resolved.matchedBy === 'normalized-title'
+    || resolved.matchedBy === 'codex-run-meta-owner'
+  );
   withBoxLock(line, () => {
     box = readBox(line);
     if (alertId && box.some((x) => x.id === alertId)) {
@@ -1654,13 +1803,14 @@ function matchReadId(box, rawIds) {
 }
 
 function read(line, argv = process.argv.slice(3)) {
-  let positional = '', all = false, peek = false, sinceSpec;
+  let positional = '', all = false, peek = false, unreadOnly = false, sinceSpec;
   const ids = [];
-  const usage = () => { console.error('用法:inbox.js read <线名> [--peek] [--all] [--id <消息id或#4位编号>] [--since <MM-DD|小时数h>]'); process.exit(2); };
+  const usage = () => { console.error('用法:inbox.js read <线名> [--unread] [--peek] [--all] [--id <消息id或#4位编号>] [--since <MM-DD|小时数h>]'); process.exit(2); };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--all') all = true;
     else if (a === '--peek') peek = true;
+    else if (a === '--unread') unreadOnly = true;
     else if (a === '--id') {
       if (i + 1 >= argv.length) usage();
       for (const part of String(argv[++i]).split(',')) if (part.trim()) ids.push(part.trim());
@@ -1676,6 +1826,10 @@ function read(line, argv = process.argv.slice(3)) {
     } else if (!positional) {
       positional = a;
     }
+  }
+  if (unreadOnly && (all || ids.length || sinceSpec !== undefined)) {
+    console.error('⛔ --unread 不能与 --all / --id / --since 同时使用（仅支持单独使用或搭配 --peek）。');
+    process.exit(2);
   }
   const rawLineArg = positional || line || '';
   const canonical = canonicalLine(rawLineArg);
@@ -1700,7 +1854,7 @@ function read(line, argv = process.argv.slice(3)) {
     }
   }
   const canReadMsg = (m) => !hasTargetedBox || lineRegistry.isMessageForSession(m, reader, readSnap);
-  const visibleBox = (!peek && hasTargetedBox) ? box.filter(canReadMsg) : box;
+  const visibleBox = ((unreadOnly || !peek) && hasTargetedBox) ? box.filter(canReadMsg) : box;
   let shown, fullBody, hidden;
   if (ids.length) {
     shown = matchReadId(peek ? box : visibleBox, ids);
@@ -1724,6 +1878,10 @@ function read(line, argv = process.argv.slice(3)) {
     shown = visibleBox.filter((m) => m.at >= cutoff);
     fullBody = false;
     hidden = visibleBox.length - shown.length;
+  } else if (unreadOnly) {
+    shown = visibleBox.filter((m) => m && !m.readAt && !m.withdrawnAt);
+    fullBody = false;
+    hidden = 0;
   } else {
     const recent = visibleBox.filter((m) => !m.readAt || (t - m.at <= READ_WINDOW_MS) || (m.readAt && t - m.readAt <= READ_WINDOW_MS));
     shown = recent.length > READ_MAX_ITEMS ? recent.slice(-READ_MAX_ITEMS) : recent;
@@ -1738,6 +1896,11 @@ function read(line, argv = process.argv.slice(3)) {
       body = `${rawText.slice(0, READ_BODY_CAP)}…\n(正文超 ${READ_BODY_CAP} 字已截断,全文:node ~/.claude/scripts/inbox.js read ${lineArg} ${fullFlag})`;
     }
     console.log(`[${m.tag}] ${stamp(m.at)} 来自 ${m.from}${m.toTitle ? ` → ${m.toTitle}` : ''}${m.id ? ` (#${m.id})` : ''}${m.ask ? `(最晚 ${stamp(m.by)})` : ''}${m.withdrawnAt ? '(已作废)' : m.readAt ? '' : '(未读)'}\n${body}\n`);
+  }
+  if (unreadOnly && !shown.length) {
+    console.log(visibleBox.length
+      ? `无未读（另有 ${visibleBox.length} 条历史:read ${lineArg} --since 24h / --all / --id <编号>）`
+      : '无未读。');
   }
   if (hidden > 0) console.log(`另有 ${hidden} 条更早的:read ${lineArg} --all 或 --id <编号>`);
   try {
@@ -1754,14 +1917,14 @@ function read(line, argv = process.argv.slice(3)) {
   } catch (_) { /* fail-open */ }
   // --peek:发信方替对方看原文,不算对方读了(11-07 查出:挂满 24 小时的提醒让发信方跑 read,会把对方的信悄悄标已读)
   if (!peek) {
-    const unread = unreadOf(shown).filter(canReadMsg), observed = observeWake(box, t);
+    const unread = unreadOf(shown).filter((m) => !m.withdrawnAt && canReadMsg(m)), observed = observeWake(box, t);
     if (unread.length || observed) {
       const unreadIds = new Set(unread.map((m) => m && m.id).filter(Boolean));
       const unreadLegacy = unread.filter((m) => m && !m.id);
       let markedCount = 0;
       withBoxLock(canonical, () => {
         const latest = readBox(canonical);
-        const toMark = latest.filter((m) => m && !m.readAt && (
+        const toMark = latest.filter((m) => m && !m.readAt && !m.withdrawnAt && (
           (m.id && unreadIds.has(m.id)) ||
           (!m.id && unreadLegacy.some((u) => u.at === m.at && u.from === m.from && u.text === m.text))
         ));
@@ -4459,4 +4622,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isMachineNotice, isReceiptTag, receiptIds, RECEIPT_HEAD, firstSentence, formatHookOutput, pilotInbox, parseSince, matchReadId, truncatedHint, mergeCodexQueueBundle, buildCodexShortPointer };
+module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isMachineNotice, isReceiptTag, receiptIds, RECEIPT_HEAD, firstSentence, formatHookOutput, pilotInbox, parseSince, matchReadId, truncatedHint, mergeCodexQueueBundle, buildCodexShortPointer, resolveCodexRunReceiptOwner };

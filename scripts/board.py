@@ -12721,27 +12721,35 @@ def _owe_answer_hook(a, s, out, page, notes):
         return out
 
 
-def _owe_row_hook(p, s, out, ack, settlement, review=False):
-    """row 收行(引用他的点击收掉)与 row --review(新稿挂回这一行)时记账。返回 (板文本, 流水, 给线看的话)。只记不拦。"""
+def _owe_row_hook(p, s, out, ack, settlement, review=False, rows=None):
+    """row 收行(引用他的点击收掉)与 row --review(新稿挂回这一行/多行)时记账。返回 (板文本, 流水, 给线看的话)。只记不拦。"""
     board = os.path.basename(p)
     try:
         out2, events = _owe_plan(board, s, out, settlement, [ack], kind_src="row")
         opened = _owe_open(board)
-        key = _owe_key(board, ack, None)
         notes = _owe_notes(events)
-        cur = opened.get(key)
-        if cur and not any(e["key"] == key for e in events):
+        target_rows = [r for r in dict.fromkeys(rows if rows else [ack]) if r]
+        now_iso = _owe_iso(time.time())
+        sent_at = time.strftime("%Y-%m-%dT%H:%M")
+        for row in target_rows:
+            key = _owe_key(board, row, None)
+            cur = opened.get(key)
+            if not cur or any(e["key"] == key for e in events):
+                continue
             if review and not cur.get("delivered_at"):
-                events.append(dict(ev="deliver", key=key, board=board, row=ack, card=cur.get("card"), at=_owe_iso(time.time())))
-                if _owe_row_tag(out2, ack) and 'data-owe="' in _owe_row_tag(out2, ack):
-                    out2 = _board_text_attr(out2, ack, owe_sent=time.strftime("%Y-%m-%dT%H:%M"))   # 显示:新稿已交、等他看(不再写「在改」)
-                notes.append("记账:行 %s 欠他的新稿已挂回(现在等他点),他对新稿点通过才了结" % ack)
-            else:
-                start, body, end = _row_span(out2, ack)
+                if rows and row != ack and not _row_linked_cards(out2, row):
+                    continue
+                events.append(dict(ev="deliver", key=key, board=board, row=row, card=cur.get("card"), at=now_iso))
+                tag = _owe_row_tag(out2, row)
+                if tag and 'data-owe="' in tag:
+                    out2 = _board_text_attr(out2, row, owe_sent=sent_at)   # 显示:新稿已交、等他看(不再写「在改」)
+                notes.append("记账:行 %s 欠他的新稿已挂回(现在等他点),他对新稿点通过才了结" % row)
+            elif not review:
+                start, body, end = _row_span(out2, row)
                 if not _row_facts(out2[start:body], out2[body:end])["open"]:
-                    _board_write_event(p, "row", [], event="owe-row-done", row=ack, kind=cur.get("kind"))
+                    _board_write_event(p, "row", [], event="owe-row-done", row=row, kind=cur.get("kind"))
                     notes.append("⚠ 行 %s 还欠他新稿(他%s了,%s 前交):标做完不清这笔账,要他对新稿点通过才了结(1208 起只记不拦)"
-                                 % (ack, cur.get("kind"), _ans_when(cur.get("due"))))
+                                 % (row, cur.get("kind"), _ans_when(cur.get("due"))))
         return out2, events, notes
     except Exception as e:
         _sweep_alert("owe-row", "%s: %s" % (type(e).__name__, e))
@@ -29146,7 +29154,7 @@ def cmd_row(a):
     settlement = {} if _new else _row_settlement_records(os.path.basename(p), s, out, a.ack, old_fact)
     # 收行已核过的原点击直接留版本；避免写盘后重读成后来才改的答案。
     settlement.update({key: rec for key, rec in cited_answers.items() if _production_answer(key[1], rec)})
-    out, _owe_ev, _owe_say = (out, [], []) if _new else _owe_row_hook(p, s, out, a.ack, settlement, review=bool(_review))
+    out, _owe_ev, _owe_say = (out, [], []) if _new else _owe_row_hook(p, s, out, a.ack, settlement, review=bool(_review), rows=(_batch or [a.ack]) if _review else None)
     _ans_ev_ts = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")
     _hz_out, _ez_out = _yours_zone_span(out)
     _live_cards_out = [c[0] for c in _yours_cards(out[_hz_out.end():_ez_out])] if _hz_out else []

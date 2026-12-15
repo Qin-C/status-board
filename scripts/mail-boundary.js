@@ -971,7 +971,7 @@ function buildFallbackWakeText({
   const parts = [`忙时有 ${effectiveUnread} 条二档新信/回执待读`];
   if (priorityParts.length > 0) parts.push(...priorityParts);
   const todoSuffix = openTodoCount > 0 ? `；另有 ${openTodoCount} 项已读待办` : '';
-  return `${prefix}: ${parts.join('，')}${todoSuffix}。若当前轮工具边界已读完请直接忽略；否则请按本轮信箱钩子或 node ~/.claude/scripts/inbox.js read "${canonLine}" 处理。`;
+  return `${prefix}: ${parts.join('，')}${todoSuffix}。若当前轮工具边界已读完请直接忽略；否则按钩子处理或 node ~/.claude/scripts/inbox.js read "${canonLine}" --unread。已读需查原文用 --id。`;
 }
 
 /**
