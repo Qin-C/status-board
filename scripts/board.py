@@ -3738,7 +3738,7 @@ def _unanswered_questions(src, now, facts=None):
 def _asked_status_first(say):
     first = _ANSWER_STOP_RE.split(_html_unescape_attr(say or ""), maxsplit=1)[0].strip()
     first = re.sub(r"^现状\s*[:：]\s*", "", first)
-    first = re.sub(r"^做完了[，,]\s*等你验收\s*[:：]\s*", "", first)
+    first = re.sub(r"^(?:做完了|已回答|没做完(?:\s*·\s*还差[：:][^，,]*)?)[，,]\s*等你验收\s*[:：]\s*", "", first)
     return first
 
 
@@ -16158,6 +16158,50 @@ def _reply_consumed_keys(adir):
     return keys
 
 
+def _reply_consumed_records(adir):
+    recs = {}
+    try:
+        with open(_answers_consumed_file(adir), encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    entry = json.loads(line)
+                    rec = entry.get("rec")
+                    if entry.get("page") and entry.get("id") and isinstance(rec, dict):
+                        recs.setdefault((entry["page"], entry["id"], str(rec.get("ts") or "")), []).append(rec)
+                except (ValueError, AttributeError):
+                    pass
+    except OSError:
+        pass
+    return recs
+
+
+def _idle_wake_already_handled(item, rec, *, sid, shown, woken, exact, closed, consumed_exact, bstate):
+    """核判空闲补叫前该版本是否已真实轮首展示 / 已被接手收卡 / 已正式唤醒（边界通知成功本身不构成抑制依据）。"""
+    page, cid = item["page"], item["id"]
+    ts = str((rec.get("ts") if isinstance(rec, dict) else item.get("ts")) or "")
+    k = "%s::%s" % (page, cid)
+    woken_sid = (woken.get("__sid__") or {}).get(k) if isinstance(woken, dict) else None
+    if (isinstance(woken, dict) and ts and (woken.get(page) or {}).get(cid) == ts
+            and (not sid or not woken_sid or woken_sid == sid)):
+        return True
+    t_ep = _ans_ts_epoch(ts)
+    exp_sub = _ans_ts_epoch(rec.get("sub")) if isinstance(rec, dict) else None
+    sub_after_keep = bool(exp_sub is not None and t_ep is not None and exp_sub > t_ep + 1)
+    if (isinstance(shown, dict) and ts and not sub_after_keep
+            and (shown.get(page) or {}).get(cid) == ts):
+        return True
+    if isinstance(rec, dict):
+        if _answer_late_receipt(rec, closed.get((page, cid)), exact.get((page, cid, ts))):
+            return True
+        for c_rec in (consumed_exact.get((page, cid, ts)) or ()):
+            if _answer_same_content(rec, c_rec):
+                return True
+    ver = _reply_version_token(rec if isinstance(rec, dict) else item)
+    if "%s::%s::%s" % (page, cid, ver) in (bstate.get("approved_done") or {}):
+        return True
+    return False
+
+
 def _norm_boundary_line(name):
     s = _TITLE_VER_RE.sub("", str(name or "")).strip()
     s = re.sub(r"[-－—_\s]*状态板$", "", s).strip()
@@ -16696,8 +16740,9 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
     expired = []
     submitted = {}
     settlements = _answer_settlements(adir)
-    _, closed = settlements
+    exact, closed = settlements
     consumed_keys = _reply_consumed_keys(adir)
+    consumed_exact = _reply_consumed_records(adir)
     observed = _launch_json_load(_answer_route_history_file())
     if not dry:
         _wake_clear_stale_baton(woken, sess_dir=sess_dir, closed=closed)
@@ -16959,14 +17004,15 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
                                                       woken=woken, shown=shown):
                             bstate_dirty = True
                         continue
-            # 同版本已通过边界通知送达当前归属会话的条目不重复叫醒（原回答仍保留直到 answer）
+            # 边界通知成功仅代表忙时知会入箱，不等价于已展示/已接手/已正式唤醒；
+            # 转空闲后仅对同版本已真实轮首展示(answers-shown)、已接手收卡(settlements/consumed/approved_done)或已正式唤醒(woken)的条目去重。
             _deduped = []
             for x in items:
-                _bk = "%s::%s" % (x["page"], x["id"])
                 _rec = (raw_ans.get(x["page"]) or {}).get(x["id"]) if isinstance(raw_ans.get(x["page"]), dict) else None
-                _bver = _reply_version_token(_rec if isinstance(_rec, dict) else x)
-                _bprev = (bstate.get("cards") or {}).get(_bk)
-                if isinstance(_bprev, dict) and _bprev.get("ver") == _bver and not _bprev.get("withdrawn") and sid and _bprev.get("sid") == sid:
+                if _idle_wake_already_handled(
+                    x, _rec, sid=sid, shown=shown, woken=woken,
+                    exact=exact, closed=closed, consumed_exact=consumed_exact, bstate=bstate,
+                ):
                     continue
                 _deduped.append(x)
             items = _deduped
@@ -18652,7 +18698,7 @@ _PASS_RECEIPT_TITLE_LEN = 20  # 依据: 11-28 留痕任务的 20 字上限，12-
 
 def _answer_apply(src, ack, res, row=None, done=False, why=None, no_row=False, today=None, confirm_done=False, summary=None, need_sum=False,
                   why_mode=None, why_rows=None, report=None, withdraw_page=None, replacing=False, pass_receipt=False,
-                  answer_clicked=False, line_accept_handoff=False, done_via=None):
+                  answer_clicked=False, line_accept_handoff=False, done_via=None, allow_legacy_keep=False):
     """他答了「要你的」里一张卡 ⇒ 拿掉卡(R3「拍完当轮拿掉」),对应的那一行一起改成不再等他 —— 纯函数,吐 (新文本, [说明])。
     对应的行:--row 指定 › 卡里链到的 #row-<ack> › 标着 data-you-card 的行 › 卡号与行的 data-ref 相同的行。
     撤卡模式会另外读取这张卡的回答记录，确认没人答过。
@@ -18685,7 +18731,7 @@ def _answer_apply(src, ack, res, row=None, done=False, why=None, no_row=False, t
     if _is_placeholder_card(hit.group(0)):
         raise ValueError("那是「此刻没有要你的」占位卡,不用拿")
     card = hit.group(0)
-    if withdraw_page and _card_has_answer(withdraw_page, ack, card, strict=True):
+    if withdraw_page and not allow_legacy_keep and _card_has_answer(withdraw_page, ack, card, strict=True):
         raise ValueError("他已在 %s 上填写过回答；先用 answer --ack %s --res … 处理回答。"
                          "换卡并保留补充或其他选项可用：board.py ask <板> … --replaces %s。"
                          "已点通过或不通过时先收卡。" % (ack, ack, ack))
@@ -19924,6 +19970,335 @@ def cmd_answer(a):
     return rc
 
 
+_WITHDRAW_ATTACH_RE = re.compile(r"〔图:([^〕\r\n]+)〕")
+
+
+def _withdraw_find_card(src, ack):
+    head, end = _yours_zone_span(src)
+    if not head:
+        return None
+    for c in re.finditer(r'<article\b([^>]*)>.*?</article>', src[head.end():end], re.S):
+        if "card" in _class_set(c.group(1)) and re.search(r'\bdata-ack\s*=\s*"%s"' % re.escape(ack), c.group(1)):
+            return c.group(0)
+    return None
+
+
+def _withdraw_drafts_file(page, adir=None):
+    fn = BP.answers_file_name(page)
+    if not fn:
+        return None
+    base = os.path.dirname(os.path.abspath(adir or BP.state("board-server", "answers")))
+    return os.path.join(base, "drafts", fn)
+
+
+def _withdraw_clean_owner(title):
+    line = str(title or "").strip()
+    line = re.sub(r"\s*(?:[·・|—–-]+\s*)?状态板[\s\S]*$", "", line).strip()
+    return re.sub(r"[\s·・|—–-]+$", "", line).strip()
+
+
+def _withdraw_owner_line(page, src, adir=None):
+    base = os.path.dirname(os.path.abspath(adir or BP.state("board-server", "answers")))
+    head_file = os.path.join(base, "head-sessions.json")
+    try:
+        with open(head_file, encoding="utf-8") as fh:
+            hdata = json.load(fh)
+        if isinstance(hdata, dict) and isinstance(hdata.get(page), dict):
+            owner = _withdraw_clean_owner(hdata[page].get("title"))
+            if owner:
+                return owner
+    except (OSError, ValueError):
+        pass
+    for pat in (r"<title\b[^>]*>([\s\S]*?)</title>", r"<h1\b[^>]*>([\s\S]*?)</h1>"):
+        m = re.search(pat, src)
+        if m:
+            raw = _html_unescape_attr(re.sub(r"<[^>]+>", " ", m.group(1)))
+            owner = _withdraw_clean_owner(re.sub(r"\s+", " ", raw))
+            if owner:
+                return owner
+    return ""
+
+
+def _withdraw_extract_attachments(rec):
+    found, seen = [], set()
+    note = str(rec.get("note") or "").replace("\r\n", "\n").replace("\r", "\n")
+    for inner in _WITHDRAW_ATTACH_RE.findall(note):
+        tok = "〔图:%s〕" % inner.strip() if inner.strip() else ""
+        if tok and tok not in seen:
+            seen.add(tok)
+            found.append(tok)
+    for key in ("attachments", "files"):
+        extra = rec.get(key)
+        if isinstance(extra, (list, tuple)):
+            for item in extra:
+                val = str(item or "").strip()
+                if not val:
+                    continue
+                tok = val if _WITHDRAW_ATTACH_RE.fullmatch(val) else ("〔图:%s〕" % val)
+                if tok not in seen:
+                    seen.add(tok)
+                    found.append(tok)
+    found.sort()
+    return found
+
+
+def _withdraw_norm_content(rec):
+    choice = str(rec.get("choice") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    note = str(rec.get("note") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    exc = []
+    raw_exc = rec.get("except")
+    if isinstance(raw_exc, (list, tuple)):
+        for it in raw_exc:
+            if isinstance(it, dict):
+                r = str(it.get("row") or it.get("k") or "").strip()
+                n = str(it.get("note") or "").strip()
+                if r:
+                    exc.append((r, n))
+            elif isinstance(it, str) and it.strip():
+                r, sep, n = it.strip().partition(":")
+                exc.append((r.strip(), n.strip() if sep else ""))
+    exc.sort()
+    return choice, note, tuple(exc), tuple(_withdraw_extract_attachments(rec))
+
+
+def _withdraw_has_card_history(page, ack, adir=None):
+    base = os.path.dirname(os.path.abspath(adir or BP.state("board-server", "answers")))
+    want_page = os.path.basename(str(page or ""))
+    for fname in ("answers-consumed.jsonl", "answer-settlements.jsonl", "answers-manually-reviewed.jsonl"):
+        fpath = os.path.join(base, fname)
+        if not os.path.exists(fpath):
+            continue
+        with open(fpath, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or ack not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ep = os.path.basename(str(obj.get("page") or obj.get("board") or ""))
+                if ep == want_page and str(obj.get("id") or "").strip() == ack:
+                    return True
+    return False
+
+
+def _withdraw_load_drafts_strict(drafts_path):
+    if not drafts_path:
+        raise ValueError("无效草稿路径")
+    if not os.path.exists(drafts_path):
+        return {}
+    with open(drafts_path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("草稿文件不是 JSON 对象")
+    return data
+
+
+def _withdraw_save_json_atomic(path, data):
+    import threading
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _withdraw_draft_conflict(drafts, ack, rec):
+    cur = drafts.get(ack)
+    if cur is None:
+        return None
+    if not isinstance(cur, dict):
+        return "隔离草稿记录损坏"
+    if cur.get("queued") or str(cur.get("sub") or "").strip() or cur.get("intent") in ("send", "submit") or cur.get("conflicts"):
+        return "存在待发或冲突发送记录"
+    if _withdraw_norm_content(cur) != _withdraw_norm_content(rec):
+        return "隔离草稿区已有不同内容版本"
+    return None
+
+
+def _withdraw_legacy_keep_plan(p, src, ack, reason, adir=None):
+    """判定过期撤卡是否仅含旧 keep（无 sub、无历史、无冲突发送且有安全本地落点），可安全保全后撤卡。"""
+    page = os.path.basename(p)
+    card = _withdraw_find_card(src, ack)
+    if not card:
+        return None, None
+    rec, linked = _card_answer_records(page, ack, card, _answers_raw)
+    if rec is None and linked is None:
+        return None, None
+    if linked is not None:
+        return None, "关联方案页已有回答"
+    if not isinstance(rec, dict):
+        return None, "回答记录格式异常"
+    if str(rec.get("sub") or "").strip() or _ans_card_submitted(rec) or rec.get("copied"):
+        return None, "该卡已有已发送记录"
+    if rec.get("queued") or rec.get("intent") not in (None, "", "keep", "draft"):
+        return None, "该卡存在待发或发送意图"
+    if rec.get("history"):
+        return None, "该卡存在历史提交记录"
+    if rec.get("conflicts"):
+        return None, "该卡存在冲突发送版本"
+    if not _ans_kept(rec):
+        return None, "非旧 keep 草稿"
+    if _withdraw_has_card_history(page, ack, adir=adir):
+        return None, "该卡存在历史消费或结案记录"
+    drafts_path = _withdraw_drafts_file(page, adir=adir)
+    if not drafts_path:
+        return None, "找不到安全草稿落点"
+    owner = _withdraw_owner_line(page, src, adir=adir)
+    if not owner:
+        return None, "无法确认原归属线"
+    drafts = _withdraw_load_drafts_strict(drafts_path)
+    conflict = _withdraw_draft_conflict(drafts, ack, rec)
+    if conflict:
+        return None, conflict
+    qm = re.search(r'<h2 class="q">(.*?)</h2>', card, re.S)
+    card_q = _html_unescape_attr(re.sub(r"<[^>]+>", "", qm.group(1))).strip() if qm else ""
+    orig_q = str(rec.get("q") or "").strip() or card_q or ack
+    try:
+        row_ack = _answer_card_row(src, card, ack, None)
+    except ValueError:
+        row_ack = None
+    return {
+        "page": page, "ack": ack, "reason": reason, "adir": adir,
+        "expected_rec": deepcopy(rec), "drafts_path": drafts_path,
+        "owner": owner, "q": orig_q, "row_ack": row_ack or "",
+    }, None
+
+
+def _withdraw_preserve_legacy_keep(plan):
+    """在板锁内二次核验竞态与冲突，先安全保全旧 keep 到本地草稿与找回台账（绝不假交付、不写 sub），再清 answers。"""
+    page, ack, adir = plan["page"], plan["ack"], plan["adir"]
+    expected_rec = plan["expected_rec"]
+    drafts_path = plan["drafts_path"]
+    base = os.path.dirname(os.path.abspath(adir or BP.state("board-server", "answers")))
+    ledger_path = os.path.join(base, "orphan-recoveries.jsonl")
+    ledger_lock = os.path.join(base, ".orphan-recoveries.lock")
+    with _answers_state_lock(adir):
+        try:
+            cur_ans = _answers_raw(page, adir)
+        except (OSError, ValueError) as e:
+            die("无法复核旧 keep 记录，保持拒撤：%s" % e)
+        if not isinstance(cur_ans, dict) or cur_ans.get(ack) != expected_rec:
+            die("旧 keep 记录刚发生变化（竞态变化），保持拒撤；请核对原文后重跑。")
+        try:
+            if _withdraw_has_card_history(page, ack, adir=adir):
+                die("该卡刚出现历史提交或结案记录，保持拒撤。")
+            drafts_existed = os.path.exists(drafts_path)
+            drafts = _withdraw_load_drafts_strict(drafts_path)
+            prev_drafts = deepcopy(drafts)
+        except (OSError, ValueError) as e:
+            die("找不到安全草稿落点，保持拒撤：%s" % e)
+        conflict = _withdraw_draft_conflict(drafts, ack, expected_rec)
+        if conflict:
+            die("隔离草稿区刚出现冲突（%s），保持拒撤。" % conflict)
+        now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        choice, note_lf, exc_tuple, att_tuple = _withdraw_norm_content(expected_rec)
+        atts = list(att_tuple)
+        exc_list = [{"row": r, "note": n} for r, n in exc_tuple]
+        digest = hashlib.sha256(json.dumps(
+            [page, ack, choice, note_lf, atts, exc_list], ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")).hexdigest()[:24]
+        draft_entry = {
+            "q": plan["q"],
+            "choice": str(expected_rec.get("choice") or ""),
+            "note": str(expected_rec.get("note") or ""),
+            "ts": str(expected_rec.get("ts") or ""),
+            "base_ts": "",
+            "queued": False,
+            "legacy_keep": str(expected_rec.get("keep") or ""),
+            "migrated_from": "legacy_keep",
+            "migrated_at": now_iso,
+            "page": page,
+            "owner": plan["owner"],
+            "withdrawn_reason": plan["reason"],
+        }
+        if plan["row_ack"]:
+            draft_entry["row"] = plan["row_ack"]
+        if isinstance(expected_rec.get("except"), list) and expected_rec.get("except"):
+            draft_entry["except"] = list(expected_rec["except"])
+        if atts:
+            draft_entry["attachments"] = atts
+        drafts[ack] = draft_entry
+        try:
+            _withdraw_save_json_atomic(drafts_path, drafts)
+        except (OSError, ValueError) as e:
+            die("安全草稿落点写入失败，保持拒撤：%s" % e)
+        ledger_entry = {
+            "recovery_id": "wdr-" + digest[:10],
+            "digest": digest,
+            "kind": "withdrawn_legacy_keep",
+            "page": page,
+            "id": ack,
+            "row_ack": plan["row_ack"],
+            "progress": "preserved_draft",
+            "target_line": plan["owner"],
+            "board_label": os.path.splitext(page)[0],
+            "delivery_mode": "local-draft-preserve",
+            "delivery_status": "staged",
+            "recovered_at": now_iso,
+            "context": "过期撤卡保全旧keep（未发草稿，非审批）｜原归属：%s｜撤卡原因：%s" % (plan["owner"], plan["reason"]),
+            "rec": {
+                "q": plan["q"],
+                "choice": str(expected_rec.get("choice") or ""),
+                "note": str(expected_rec.get("note") or ""),
+                "except": exc_list,
+                "attachments": atts,
+                "ts": str(expected_rec.get("ts") or now_iso),
+                "keep": str(expected_rec.get("keep") or ""),
+            },
+        }
+        try:
+            os.makedirs(os.path.dirname(ledger_lock), exist_ok=True)
+            with open(ledger_lock, "a+b") as lfh:
+                BP.lock_fd(lfh.fileno(), blocking=True)
+                dup = False
+                if os.path.exists(ledger_path):
+                    with open(ledger_path, encoding="utf-8") as rfh:
+                        for ln in rfh:
+                            if digest not in ln:
+                                continue
+                            try:
+                                prev = json.loads(ln)
+                            except ValueError:
+                                continue
+                            if (isinstance(prev, dict) and prev.get("page") == page
+                                    and prev.get("id") == ack and prev.get("digest") == digest):
+                                dup = True
+                                break
+                if not dup:
+                    with open(ledger_path, "a", encoding="utf-8") as wfh:
+                        wfh.write(json.dumps(ledger_entry, ensure_ascii=False) + "\n")
+                        wfh.flush()
+                        os.fsync(wfh.fileno())
+        except OSError as e:
+            try:
+                if drafts_existed:
+                    _withdraw_save_json_atomic(drafts_path, prev_drafts)
+                elif os.path.exists(drafts_path):
+                    os.unlink(drafts_path)
+            except OSError:
+                pass
+            die("本地找回台账写入失败，保持拒撤：%s" % e)
+        cur_ans.pop(ack, None)
+        try:
+            _answers_save(page, cur_ans, adir)
+        except OSError as e:
+            die("清理旧 keep 答案项失败，保持拒撤：%s" % e)
+
+
 def _answer_withdraw(a, checks):
     allowed = {"cmd", "command", "path", "ack", "withdraw", "no_touch", "check_only"}
     if any(key not in allowed and value for key, value in vars(a).items()):
@@ -19933,14 +20308,21 @@ def _answer_withdraw(a, checks):
         checks.add("withdraw-reason", "--withdraw 要写为什么撤；例如「这件已并到退款验收」")
     p = checks.board(a.path)
     src = checks.read_board(p)
+    legacy_plan = None
     try:
-        out, notes = _answer_apply(src, a.ack, None, withdraw_page=os.path.basename(p))
+        legacy_plan, _ = _withdraw_legacy_keep_plan(p, src, a.ack, reason)
+    except (OSError, ValueError):
+        legacy_plan = None
+    try:
+        out, notes = _answer_apply(src, a.ack, None, withdraw_page=os.path.basename(p), allow_legacy_keep=bool(legacy_plan))
     except (OSError, ValueError) as e:
         checks.add("withdraw", "没撤掉：" + str(e))
     checks.before_write()
     checks.restore()
-    _write_back(p, src, out, pending=False)
+    _write_back(p, src, out, pending=False, validate=(lambda: _withdraw_preserve_legacy_keep(legacy_plan)) if legacy_plan else None)
     checks.commit("✓ 已收卡:%s" % a.ack, out)
+    if legacy_plan:
+        notes.append("已将旧 keep 未发草稿安全保全至本地草稿与找回台账（原题：%s，归属：%s；未发、非审批）" % (legacy_plan["q"], legacy_plan["owner"]))
     print("  已撤卡，原因:%s" % reason)
     for note in notes:
         print("  " + note)
@@ -24369,6 +24751,26 @@ def _done_state_label(state, left=None):
     return DONE_STATES.get(state or "", "")
 
 
+def _review_done_state(*, asked=False, state=None, left=None, drop=None):
+    """验收卡 / 回答卡的主结论状态（done / partial / na / None），行与卡共用同一判法。纯函数。"""
+    if drop is not None:
+        return None
+    left_s = re.sub(r"\s+", " ", str(left or "")).strip()
+    return state if asked else ("partial" if left_s else "done")
+
+
+def _review_auto_say(review_title, *, done_state, left=None, asked=False):
+    """--review 未显式给 --say 时自动生成的行现状，与卡顶主结论一致。纯函数。"""
+    if not review_title:
+        return None
+    label = _done_state_label(done_state, left)
+    if done_state == "partial":
+        return "%s,等你验收:%s" % (label or "没做完", review_title)
+    if asked and done_state == "na":
+        return "已回答,等你验收:%s" % review_title
+    return "%s,等你验收:%s" % (label or "做完了", review_title)
+
+
 def _multi_objects(text):
     """回答里讲到的并列对象(去重,≥2 个才算)⇒ 列表;不到 2 个 ⇒ []。纯函数。"""
     t = str(text or "")
@@ -24596,7 +24998,7 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
         _f2['see'] = re.sub(r'\s+', ' ', str(see)).strip()
     _left, _auto_related = _split_done_left(left)   # #71b9:「本件无。…另由…处理」把已完成和相关事项分开，不误标部分完成
     _related = re.sub(r'\s+', ' ', str(related or _auto_related or '')).strip()
-    _ds = None if drop is not None else (state if _asked else ('partial' if _left else 'done'))
+    _ds = _review_done_state(asked=_asked, state=state, left=_left, drop=drop)
     if _related and drop is None:
         _f2['related'] = _related
     if _ds == 'partial' and drop is None:
@@ -27938,11 +28340,12 @@ def cmd_row(a):
             if missing_gots > 0:
                 checks.holes.setdefault("got", list(_gots or []))
                 checks.holes["got"].extend([_GOT_REWRITE_HOLE] * missing_gots)
+    _review_ds = _review_done_state(asked=_asked, state=_state, left=_left_s, drop=_drop)
     review_say = None
     if _review and _drop is None and a.say is None:
         review_title = getattr(a, "q", None) or _title or _html_unescape_attr((old_fact or {}).get("title"))
         if review_title:
-            review_say = "做完了,等你验收:" + review_title
+            review_say = _review_auto_say(review_title, done_state=_review_ds, left=_left_s, asked=_asked)
     row_say = a.say if review_say is None else review_say
     if _ntc_direct_done and not str(row_say or "").strip() and str(getattr(a, "sum", None) or "").strip():
         row_say = str(a.sum).strip()
@@ -28181,7 +28584,7 @@ def cmd_row(a):
                                          soft=(not _board_strict() and not _IN_TRIAL.get()))
             if _existing:
                 _updated_cards.append(_existing)
-            _dsl = '' if (_existing or _drop is not None) else _done_state_label(_state if _asked else ('partial' if _left_s else 'done'), _left_s)
+            _dsl = '' if (_existing or _drop is not None) else _done_state_label(_review_ds, _left_s)
             if _dsl:
                 notes.append('卡顶牌子「%s」' % _dsl)
             if _left_related and _drop is None:
@@ -28941,12 +29344,12 @@ def _row_write_hints(src, ack, path=None, tasks=None, today=None, _eta=None):
         out.append("  ↳ 现状报了做完一部分(「%s」)却没写还差什么 —— 他看了会以为整件快完了,剩下的没人催"
                    "(1029 基建:做到 3.5 / 5 每轮报「某步合并了」,收尾那步没上板)。⇒ --say 里写「还差:…」,每步谁做、哪天;"
                    "别线有份的写清对方那半做到哪、谁收尾" % _clause(_pd.group(0), 16))
-    _am = _HINT_AFTER_OTHER.search("%s %s" % (f.get("title") or "", f.get("why") or ""))
+    _am = _after_other_hit(f.get("title"), f.get("why"))
     if _am and not f.get("after"):
         out.append("  ↳ 这一行在等另一件做完(「%s」)—— 那件要是板上的另一行,就写成排在它后面:"
                    "`board.py row <板> --ack %s --after <那一行的编号>`;那行一标做完,lint 就叫你回来开工。"
                    "只写在字里,那件做完了这一行照样挂着没开工(1028 Harness 板:「大扫除删完就开」,大扫除早做完了)。等的是 PR / 别人 ⇒ 不用管"
-                   % (_clause(_am.group(0), 20), ack))
+                   % (_clause(_am, 20), ack))
     # 1110 没落地 A(示例-基建 r1109-8ddd「要扩到别家请给群名」11-09 起没挂卡,他从没看到):没做完的行里写着向他要东西,
     #   没标要他、「要你的」里也没卡链到这一行 ⇒ 提醒当场挂卡(只提醒不拦)。判哪些算见 _ask_in_row
     _ak = (_ask_in_row(_why) or _ask_in_row(f.get("act"))) if f.get("st") in ("todo", "doing", "watch", "blocked") else None
@@ -29078,7 +29481,34 @@ def _self_check_hint(f, stem, tasks, today=None):
 _HINT_WAIT_DATE = re.compile(r"等[^,，。;；]{0,4}\d{1,2}-\d{1,2}[^,，。;；]{0,12}|^\s*\d{1,2}-\d{1,2}\s*(?:再|之?后)[^,，。;；]{0,12}")
 _HINT_HANDED_RE = re.compile(r"(?:交给|让|请|由|要|转给|派给)[^,，。;；]{0,4}(?:示例业务-)?(?:基建|选品|投流|AI ?平台|Harness|运维|总控|iOS|内容助理|个人助理|别的线|那条线)"
                              r"[^,，。;；]{0,6}(?:做|去做|处理|删|改|接|跑|上|弄)")
-_HINT_AFTER_OTHER = re.compile(r"(?:等|待)[^,，。;；]{0,14}(?:做完|删完|跑完|弄完|结束)|(?:做|删|跑|弄)完(?:之后|以后|后|再|就)")
+_HINT_AFTER_OTHER = re.compile(r"(?:等|待)[^,，、。;；]{0,14}(?:做完|删完|跑完|弄完|结束)|(?:做|删|跑|弄)完(?:之后|以后|后|再|就)")
+_HINT_AFTER_RULE_SPEC = re.compile(r"分[一二两三四五六七八九十\d]+[档级类种]|(?:规则|策略|机制|模式|档位|分档|分级)")
+_HINT_AFTER_RULE_BRANCH = re.compile(r"(?:不?急|紧急|非紧急|普通|一般|低优|高优|默认|慢|快)的\s*$")
+
+
+# 规则说明里列举的线名不表示本行在等对方交付。
+def _after_other_hit(title, why):
+    """在现状或标题里找「在等另一件做完」的命中片段；跳过分档/规则描述或引号里的示例句。"""
+    for is_title, text in ((False, why or ""), (True, title or "")):
+        if not text:
+            continue
+        for m in _HINT_AFTER_OTHER.finditer(text):
+            clause_start = max((text.rfind(sep, 0, m.start()) for sep in "。！？\n；;，,、"), default=-1) + 1
+            prefix = text[clause_start:m.start()].strip()
+            sent_start = max((text.rfind(sep, 0, m.start()) for sep in "。！？\n"), default=-1) + 1
+            sent_end = min((i for sep in "。！？\n" if (i := text.find(sep, m.end())) != -1), default=len(text))
+            sent = text[sent_start:sent_end]
+            if _HINT_AFTER_RULE_BRANCH.search(prefix):
+                continue
+            if _HINT_AFTER_RULE_SPEC.search(sent[:m.start() - sent_start]) and any(ch in sent for ch in ("、", "——", "：", ":")):
+                continue
+            if is_title and "——" in sent and "、" in sent:
+                continue
+            before, after = text[:m.start()], text[m.end():]
+            if any(before.rfind(lq) > before.rfind(rq) and rq in after for lq, rq in (("「", "」"), ("『", "』"), ("“", "”"))):
+                continue
+            return m.group(0)
+    return None
 def _board_claim(path, text, sessions=None, titles=None):
     """这块板现在归哪条【没归档】的会话 → 会话标题(多条用「、」连);认不出 ⇒ None。只读。
     与 `_head_board_is_mine` 同一批依据:会话标题去掉 ` vX.Y` 后和板文件名 / 板 <title>(去掉「状态板」)同名,
@@ -43650,7 +44080,7 @@ console.log(JSON.stringify(out));
             # 1020 负责人(方案页 ledger-trim 选「去掉」):台账打开只留台账那一行 + 筛选格 + 搜索
             # 1020 晚 负责人:「假设我有自动刷新,我就不应该要去点」「每个东西都要我点开全文,那我怎么可能每个东西都有空去点开全文」
             ("有更新自己换上:不摆点此刷新按钮;停手 4 秒、不在输入框里才换;换上后按视口顶那张卡对回去",
-                 "点此刷新" not in _kit_js and "updPending = true;" in _kit_js and "editingNow() || Date.now() - lastAct < UPD_IDLE" in _kit_js
+                 "点此刷新" not in _kit_js and "updPending = true;" in _kit_js and "composingNow || editingNow()" in _kit_js and "voiceOrInputBusy() || (!awayNow() && (window.scrollY > 120 || Date.now() - lastAct < UPD_IDLE))" in _kit_js and "UPD_IDLE = 4000" in _kit_js
                  and "history.scrollRestoration = 'manual'" in _kit_js and "if (Date.now() - lastAct > UPD_IDLE) reloadIfChanged" in _kit_js),
             # 12-10 bad-1210b2:负责人拍板不要「展开全文」,vzBig 不再把六段以上大卡背景收折隐藏
             ("大卡背景全文直接显示,不再收折成折叠按钮",

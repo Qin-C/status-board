@@ -2302,6 +2302,21 @@ def _merge_legacy_board_drafts(page_name, cur, drafts, pm, *, ans_dir=None, web_
     - 若隔离 drafts 已有不同内容的新稿，保留新稿为主稿并将旧稿记入 conflicts 保全两版。
     """
     merged = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (drafts or {}).items()}
+    # An owner can acknowledge an exact draft snapshot handled in chat. Keep
+    # the full history on disk. A single edit invalidates this presentation flag.
+    if pm is None and ans_dir and merged:
+        import hashlib, json
+        try:
+            with open(os.path.join(os.path.dirname(ans_dir), "draft-review-index.json"), encoding="utf-8") as stream:
+                reviews = json.load(stream).get(page_name, {})
+            for cid, proof in reviews.items():
+                item = merged.get(cid)
+                if (isinstance(item, dict) and not item.get("queued") and not item.get("sub")
+                        and proof.get("proof") and proof.get("sha256") == hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()):
+                    item["handled_in_chat"] = True
+                    item["reviewed_at"] = proof.get("reviewed_at", 0)
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
     legacy_only_ids = set()
     if pm is not None or not isinstance(cur, dict) or not cur:
         return merged, legacy_only_ids
@@ -2513,6 +2528,33 @@ def _ans_commit_submission(rec, prior_hist, *, append=False):
     rec["history"] = hist
 
 
+_STATIC_IMAGE_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".ico", ".bmp",
+})
+
+
+
+def _static_image_etag(st):
+    """Strong ETag combining nanosecond mtime, byte size, and inode so same-second overwrites never hit stale 304."""
+    return f'"{st.st_mtime_ns:x}-{st.st_size:x}-{st.st_ino:x}-{st.st_ctime_ns:x}"'
+
+
+def _if_none_match_matches(header_val, etag):
+    if not header_val:
+        return False
+    for raw_tok in header_val.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if tok == "*":
+            return True
+        if tok.startswith("W/") or tok.startswith("w/"):
+            tok = tok[2:].strip()
+        if tok == etag:
+            return True
+    return False
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     # 实测: e7a632106 本线复现修复后5个半开连接不妨碍200响应，约11秒被主动断开；超时设10秒。
     timeout = 10   # 秒;半开连接 10 s 内不发完请求行就断,不占线程也不占别人
@@ -2529,9 +2571,94 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return t
 
     def end_headers(self):
-        # 板会被反复刷新,不许缓存 —— 缓存住就又变成「看起来是最新其实是旧的」
-        self.send_header("Cache-Control", "no-store, must-revalidate")
+        # 板与动态接口不许缓存(no-store);仅静态图片通过 _cache_control_once="no-cache"+强 ETag 协商复用
+        cc = getattr(self, "_cache_control_once", None)
+        self._cache_control_once = None
+        self.send_header("Cache-Control", cc or "no-store, must-revalidate")
         super().end_headers()
+
+    def _safe_static_path(self, raw_url_path):
+        """校验静态文件路径无穿越/空字节/反斜杠且 realpath 不越出 self.directory。"""
+        import urllib.parse
+        raw_only = urllib.parse.urlsplit(raw_url_path or "").path
+        unquoted = urllib.parse.unquote(raw_only)
+        if "\x00" in raw_only or "\x00" in unquoted or "\\" in unquoted:
+            return None
+        if any(seg == ".." for seg in unquoted.split("/")):
+            return None
+        path = self.translate_path(raw_url_path)
+        real_root = os.path.realpath(self.directory)
+        real_path = os.path.realpath(path)
+        try:
+            if os.path.commonpath([real_root, real_path]) != real_root:
+                return None
+        except ValueError:
+            return None
+        return real_path
+
+    def _send_image_head(self, real_path, ctype, *, missing_json=False):
+        """静态图片统一协商头: Cache-Control: no-cache + 强 ETag(mtime_ns+size+ino) + 304 零正文复用。"""
+        import stat
+        try:
+            f = open(real_path, "rb")
+        except OSError:
+            if missing_json:
+                self._send_bytes(404, b'{"error":"not found"}')
+            else:
+                self.send_error(404, "File not found")
+            return None
+        try:
+            fs = os.fstat(f.fileno())
+            if not stat.S_ISREG(fs.st_mode):
+                f.close()
+                if missing_json:
+                    self._send_bytes(404, b'{"error":"not found"}')
+                else:
+                    self.send_error(404, "File not found")
+                return None
+            etag = _static_image_etag(fs)
+            last_mod = self.date_time_string(fs.st_mtime)
+            inm = self.headers.get("If-None-Match")
+            if inm is not None:
+                not_modified = _if_none_match_matches(inm, etag)
+            else:
+                not_modified = False
+            if not_modified:
+                f.close()
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Last-Modified", last_mod)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self._cache_control_once = "private, no-cache"
+                self.end_headers()
+                return None
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(fs.st_size))
+            self.send_header("ETag", etag)
+            self.send_header("Last-Modified", last_mod)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self._cache_control_once = "private, no-cache"
+            self.end_headers()
+            return f
+        except Exception:
+            f.close()
+            raise
+
+    def send_head(self):
+        import urllib.parse
+        raw_only = urllib.parse.urlsplit(self.path or "").path
+        if not raw_only.startswith("/proposals/_images/"):
+            return super().send_head()
+        real_path = self._safe_static_path(self.path)
+        if real_path is None:
+            self.send_error(403, "Forbidden")
+            return None
+        if not raw_only.endswith("/") and not os.path.isdir(real_path):
+            ext = os.path.splitext(real_path)[1].lower()
+            if ext in _STATIC_IMAGE_EXTS:
+                return self._send_image_head(real_path, self.guess_type(real_path))
+        return super().send_head()
 
     def log_message(self, *a):
         pass          # 别把访问日志刷满

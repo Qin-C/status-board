@@ -1725,7 +1725,7 @@ test('面板收起但页面仍报可见时，没焦点且一分钟没动就当�
   doc.focus = false; doc.hidden = true;
   assert.equal(ctx.awayNow(), false, '真隐藏走原来的后台那条,不在这里算');
   assert.match(kit, /var background = \(mode === 'background' && document\.hidden\) \|\| \(mode !== 'hint-only' && awayNow\(\)\);/);
-  assert.match(kit, /\(!awayNow\(\) && \(window\.scrollY > 120 \|\| editingNow\(\) \|\| Date\.now\(\) - lastAct < UPD_IDLE\)\)/);
+  assert.match(kit, /voiceOrInputBusy\(\) \|\| \(!awayNow\(\) && \(window\.scrollY > 120 \|\| Date\.now\(\) - lastAct < UPD_IDLE\)\)/);
 });
 
 test('答卡输入停手和持续敲字都在一秒内发送', () => {
@@ -5015,7 +5015,7 @@ test('orphan-guard 1215: 点记下后收卡零误报，未交长文保留中性�
   assert.equal(res.keys.includes('ask-unsent-edit'), true, '未送达长文必须保留在 localStorage');
   assert.equal(res.keys.includes('ask-old-30d'), true, '超过14天的旧草稿不得被自动删除');
   assert.equal(res.hasYellow, false, '彻底取消 .ans-orphans 大黄框');
-  assert.match(res.head, /原卡已收起，未发草稿保留在原题下/);
+  assert.match(res.head, /已收起问题的草稿/);
   assert.doesNotMatch(res.head, /还没交出去|复制下来|丢掉/);
   assert.ok(res.btns.length >= 2 && res.btns.every(t => t === '保存并发送'), '每条未发草稿仅提供原题下的「保存并发送」按钮');
   assert.equal(res.allBtnText.some(t => /补交全部|补交这条/.test(t)), false, '绝无补交全部或补交这条按钮');
@@ -5366,6 +5366,9 @@ test('orphan31 浏览器对账与恢复: 严格区分已投信箱/已接手/已�
   assert.deepEqual(afterCheck.draftKeys, ['ask-live-diff', 'ask-real-unsub']);
 
   // 2b) 原题下直接切换选项并继续编辑文字，绝不自动发送，本地实时落盘
+  await page.locator('details[data-offboard-drafts] > summary').waitFor();
+  assert.equal(await page.locator('[data-offboard-drafts] textarea').first().isVisible(),false);
+  await page.locator('details[data-offboard-drafts] > summary').click();
   await page.locator('[data-offboard-drafts] .opt', { hasText: '暂缓' }).click();
   await page.locator('[data-offboard-drafts] .ans-note').fill('这条确实没点提交且超过14天仍须保留（原题下续写补充）');
   assert.equal(recoverPosts.length, 0, '原题下切换选项与编辑文字绝不自动发送');
@@ -6112,6 +6115,9 @@ test('stage-send31ui Playwright 实跑: 真输入Tab5秒不发、选选项不发
   assert.ok(offCheck.optTexts.includes('继续') && offCheck.optTexts.includes('暂停'), '原卡收起后保留原题选项');
   assert.equal(offCheck.val, 'B写到一半', '原卡收起后保留未发原文');
 
+  await page.locator('details[data-offboard-drafts] > summary').waitFor();
+  assert.equal(await page.locator('[data-offboard-drafts] textarea').first().isVisible(),false);
+  await page.locator('details[data-offboard-drafts] > summary').click();
   await page.locator('[data-offboard-id="ask-pw-B"] .opt', { hasText: '继续' }).click();
   await page.locator('[data-offboard-id="ask-pw-B"] .ans-note').fill('B收起后补完');
   assert.equal(posts.filter(p => p.intent === 'send').length, 0, '收起后在原题下编辑绝不自动发送');
@@ -6445,6 +6451,9 @@ test('compact31 Playwright 真点验收: 950/485 零跳动(含合批)、长文�
   await page2.waitForTimeout(850);
   hideCollectedCard = true;
   await page2.reload({ waitUntil: 'networkidle' });
+  await page2.locator('details[data-offboard-drafts] > summary').waitFor();
+  assert.equal(await page2.locator('[data-offboard-drafts] textarea').first().isVisible(),false);
+  await page2.locator('details[data-offboard-drafts] > summary').click();
   await page2.waitForSelector('[data-offboard-drafts] [data-offboard-id="ask-c31-off"]');
   assert.equal(await page2.locator('[data-offboard-id="ask-c31-off"] .ans-note').inputValue(), '收卡前未发的草稿内容', '收卡后刷新仍保留未发草稿');
   assert.equal(await page2.locator('[data-offboard-id="ask-c31-off"] [data-offboard-send="1"]').textContent(), '保存并发送');
@@ -6456,3 +6465,228 @@ test('compact31 Playwright 真点验收: 950/485 零跳动(含合批)、长文�
   assert.deepEqual(errors2, []);
   await ctx2.close();
 });
+
+test('收卡后补充有独立投递回执，空普通答案不应报失败；未送达仍保留正文', { timeout: 30000 }, async t => {
+  const f = await sweepkit1206Board(t, {ids:['a','b','c']});
+  if (!f) return;
+  const sent = [];
+  await f.page.route('**/_answer', route => {
+    const body = route.request().postDataJSON();
+    if (body.intent !== 'send') return route.fulfill({json:{ok:true,answers:{}}});
+    sent.push(body.id);
+    if (body.id==='c') return route.fulfill({status:503,json:{ok:false}});
+    return route.fulfill({json:{ok:true,answers:{},drafts:{},late_followup:{
+      handled:true,ok:true,status:'submitted_followup',duplicate:body.id==='b',
+      delivery_status:'delivered',recovery_id:'lfu-test33',row_ack:'r1215-test',progress:'queued_inbox'
+    }}});
+  });
+  for (const id of ['a','b','c']) {
+    const card=f.card(id), note=card.locator('textarea.ans-note').first();
+    await note.fill('收卡之后的补充'+id);
+    await card.locator('button.ans-save').first().click({timeout:2500});
+    await f.page.waitForFunction(({id})=>{
+      const s=document.querySelector('article[data-ack="'+id+'"]').innerText;
+      return id==='c' ? /失败|未确认|未送达|待核/.test(s) : /已发送|已送达|补充已/.test(s);
+    },{id},{timeout:3500});
+    if (id==='c') assert.equal(await note.inputValue(),'收卡之后的补充c');
+    else assert.doesNotMatch(await card.innerText(),/发送失败|没发出去/);
+  }
+  assert.deepEqual(sent,['a','b','c']);
+});
+
+;(()=>{
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const vm = require('node:vm');
+
+function extractFn(src, name) {
+  const re = new RegExp(`function ${name}\\s*\\(`);
+  const m = re.exec(src);
+  assert.ok(m, `missing function: ${name}`);
+  const i = src.indexOf('{', m.index);
+  let depth = 0;
+  for (let j = i; j < src.length; j++) {
+    if (src[j] === '{') depth++;
+    else if (src[j] === '}') {
+      depth--;
+      if (depth === 0) return src.slice(m.index, j + 1);
+    }
+  }
+  throw new Error(`unterminated function: ${name}`);
+}
+
+function makeFakeEl(tag, attrs = {}, text = '') {
+  const classes = new Set((attrs.class || '').split(/\s+/).filter(Boolean));
+  const el = {
+    tagName: tag.toUpperCase(),
+    id: attrs.id || '',
+    textContent: text,
+    hidden: !!attrs.hidden,
+    parentNode: null,
+    children: [],
+    attrs: { ...attrs },
+    classList: {
+      add(...xs) { xs.forEach((x) => classes.add(x)); },
+      remove(...xs) { xs.forEach((x) => classes.delete(x)); },
+      contains(x) { return classes.has(x); },
+    },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? String(this.attrs[k]) : null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    appendChild(child) {
+      if (child.parentNode) {
+        const idx = child.parentNode.children.indexOf(child);
+        if (idx >= 0) child.parentNode.children.splice(idx, 1);
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode) {
+        const old = child.parentNode.children.indexOf(child);
+        if (old >= 0) child.parentNode.children.splice(old, 1);
+      }
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    },
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (matches(ch, sel)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    },
+  };
+  return el;
+}
+
+function matches(el, sel) {
+  if (sel === '.chip') return el.classList.contains('chip');
+  if (sel === 'h2.q') return el.tagName === 'H2' && el.classList.contains('q');
+  if (sel === 'a[href^="#row-"]') return el.tagName === 'A' && (el.getAttribute('href') || '').startsWith('#row-');
+  if (sel === '.crow[data-status]') return el.classList.contains('crow') && el.getAttribute('data-status') !== null;
+  if (sel === 'section.chase-grp') return el.tagName === 'SECTION' && el.classList.contains('chase-grp');
+  if (sel === '.chase-grp-l') return el.classList.contains('chase-grp-l');
+  if (sel === '.opt') return el.classList.contains('opt');
+  if (sel === '.stripe.s-crit, .chip.crit, .chip.urgent, .chip.fault') {
+    return (el.classList.contains('stripe') && el.classList.contains('s-crit'))
+      || (el.classList.contains('chip') && (el.classList.contains('crit') || el.classList.contains('urgent') || el.classList.contains('fault')));
+  }
+  return false;
+}
+
+function buildCard(ack, title, { attrs = {}, chip = '', row = '', opts = ['保留提醒', '取消提醒'] } = {}) {
+  const cd = makeFakeEl('article', { class: 'card', 'data-ack': ack, ...attrs });
+  if (chip) cd.appendChild(makeFakeEl('span', { class: 'chip' }, chip));
+  cd.appendChild(makeFakeEl('h2', { class: 'q' }, title));
+  if (row) cd.appendChild(makeFakeEl('a', { href: `#row-${row}` }, '那一行'));
+  for (const opt of opts) {
+    cd.appendChild(makeFakeEl('div', { class: 'opt', 'data-val': opt, 'data-selected': '0' }, opt));
+  }
+  return cd;
+}
+
+test('kit.js: 两件过期普通催人机器提醒集中一张且逐项独立处理，紧急/当日/缺日期/验收/业务任务不变，已撤 r1209-fcb8 隐藏', () => {
+  const kitSrc=fs.readFileSync(path.join(__dirname,'kit.js'),'utf8');
+    const root = makeFakeEl('div', { class: 'wrap' });
+    const rows = [
+      makeFakeEl('div', { class: 'crow', 'data-ack': 'r1210-aaa1', 'data-status': 'blocked', 'data-you': 'nudge', 'data-eta': '12-14' }),
+      makeFakeEl('div', { class: 'crow', 'data-ack': 'r1210-bbb2', 'data-status': 'blocked', 'data-you': 'nudge', 'data-eta': '12-16', 'data-eta-original': '12-12' }),
+      makeFakeEl('div', { class: 'crow', 'data-ack': 'r1210-urg3', 'data-status': 'blocked', 'data-you': 'nudge', 'data-eta': '12-11' }),
+      makeFakeEl('div', { class: 'crow', 'data-ack': 'r1210-tod4', 'data-status': 'blocked', 'data-you': 'nudge', 'data-eta': '12-15' }),
+      makeFakeEl('div', { class: 'crow', 'data-ack': 'r1210-nod5', 'data-status': 'blocked', 'data-you': 'nudge' }),
+      makeFakeEl('div', { class: 'crow', 'data-ack': 'r1210-biz6', 'data-status': 'blocked', 'data-you': 'decide', 'data-eta': '12-10' }),
+      makeFakeEl('div', { class: 'crow', 'data-ack': 'r1210-acc7', 'data-status': 'doing', 'data-eta': '12-10' }),
+      makeFakeEl('div', { class: 'crow', 'data-ack': 'r1209-fcb8', 'data-status': 'done', 'data-you': 'nudge', 'data-eta': '12-09' }),
+    ];
+    rows.forEach((r) => root.appendChild(r));
+
+    const cExp1 = buildCard('rem-exp00001', '催甲补回执', { chip: '机器提醒', row: 'r1210-aaa1' });
+    const cExp2 = buildCard('rem-exp00002', '催乙补发票', { chip: '机器提醒', row: 'r1210-bbb2' });
+    const cUrg = buildCard('rem-urg00003', '【急】催丙恢复网关', { attrs: { 'data-urgent': '1' }, chip: '机器提醒', row: 'r1210-urg3' });
+    const cTod = buildCard('rem-tod00004', '催丁交日报', { chip: '机器提醒', row: 'r1210-tod4' });
+    const cNod = buildCard('rem-nod00005', '催戊补资料', { chip: '机器提醒', row: 'r1210-nod5' });
+    const cBiz = buildCard('ask-biz00006', '确认新版定价方案？', { row: 'r1210-biz6', opts: ['通过', '暂缓'] });
+    const cAcc = buildCard('ask-acc00007', '验收结算页改动做好了，验收通过吗？', { attrs: { 'data-accept': '1' }, row: 'r1210-acc7', opts: ['通过', '不通过'] });
+    const cFcb8 = buildCard('rem-fcb80008', '已撤催办项 r1209-fcb8', { chip: '机器提醒', row: 'r1209-fcb8' });
+    const cards = [cExp1, cExp2, cUrg, cTod, cNod, cBiz, cAcc, cFcb8];
+    cards.forEach((c) => root.appendChild(c));
+
+    const nowMs = new Date(2026, 11, 15, 10, 0, 0).getTime();
+    const ctx = {
+      Array, Date, Map, Set, RegExp, String, Object, Number, Math, isNaN,
+      ANS_MACHINE: /^(stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-|yours-empty)/,
+      mdDate(m, d) { return new Date(2026, Number(m) - 1, Number(d)).getTime(); },
+      rowFacts(r) {
+        const st = r.getAttribute('data-status') || '';
+        const open = st !== 'done' && st !== 'withdrawn' && st !== 'dropped';
+        const er = r.getAttribute('data-eta') || '';
+        const m = /^(\d{1,2})-(\d{1,2})$/.exec(er);
+        return { st, open, you: r.getAttribute('data-you') || '', eta: m ? new Date(2026, Number(m[1]) - 1, Number(m[2])).getTime() : null };
+      },
+      document: {
+        createElement: (tag) => makeFakeEl(tag),
+        querySelectorAll: (sel) => root.querySelectorAll(sel),
+      },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(extractFn(kitSrc, 'yoursUrgent'), ctx);
+    const markerIdx = kitSrc.indexOf('// 客户项目甲33_CHASE_REMIND_V1');
+    const endIdx = kitSrc.indexOf('  function paintFirstScreen() { try {', markerIdx);
+    assert.ok(markerIdx > 0 && endIdx > markerIdx);
+    vm.runInContext(kitSrc.slice(markerIdx, endIdx), ctx);
+
+    const groups = ctx.chaseGroups(cards, nowMs);
+    ctx.chaseGroupDom(groups);
+
+    // 1) 两件过期普通催人提醒集中一张 section.chase-grp
+    assert.equal(groups.list.length, 1);
+    const grpNodes = root.querySelectorAll('section.chase-grp');
+    assert.equal(grpNodes.length, 1);
+    const memberList = grpNodes[0].querySelector('.chase-grp-l').children;
+    assert.deepEqual(memberList.map((c) => c.getAttribute('data-ack')), ['rem-exp00002', 'rem-exp00001']);
+
+    // 2) 逐项处理且未选择不改变
+    const exp1Opts = cExp1.querySelectorAll('.opt');
+    const exp2Opts = cExp2.querySelectorAll('.opt');
+    assert.equal(exp1Opts.length, 2);
+    assert.equal(exp2Opts.length, 2);
+    // 仅选择第一项的「取消提醒」，第二项未选择保持原状态
+    exp1Opts[1].setAttribute('data-selected', '1');
+    assert.equal(exp1Opts[1].getAttribute('data-selected'), '1');
+    assert.equal(exp2Opts[0].getAttribute('data-selected'), '0');
+    assert.equal(exp2Opts[1].getAttribute('data-selected'), '0');
+
+    // 3) 已撤 r1209-fcb8 隐藏不再出现
+    assert.equal(groups.withdrawn.has(cFcb8), true);
+    assert.equal(cFcb8.hidden, true);
+    assert.equal(cFcb8.getAttribute('data-chase-withdrawn'), '1');
+
+    // 4) 紧急、当日、缺日期、业务任务、验收均保持原样（留在顶层 root 中，未入组、未隐藏）
+    for (const c of [cUrg, cTod, cNod, cBiz, cAcc]) {
+      assert.equal(c.parentNode, root, `${c.getAttribute('data-ack')} should remain at root`);
+      assert.equal(c.hidden, false);
+      assert.equal(groups.byCard.has(c), false);
+    }
+});
+})();

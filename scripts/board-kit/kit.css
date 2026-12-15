@@ -925,6 +925,14 @@ a.autolink.plan-btn:hover{filter:brightness(1.1)}
 .ans-box.ans-dock .ans-draft-diff{max-height:24vh;overflow:auto}
 .ans-draft-diff-use{font:inherit;font-size:12px;font-weight:600;padding:3px 10px;border-radius:6px;border:1px solid var(--signal);background:var(--card);color:var(--signal);cursor:pointer}
 .ans-draft-diff-drop{font:inherit;font-size:12px;color:var(--ink-3);background:none;border:0;text-decoration:underline;cursor:pointer;padding:2px 4px}
+.ans-draft-diff[data-conflict-recover-locked]{border-left-color:var(--warn)}
+.ans-draft-diff[data-conflict-recover-locked] > .ans-settled-ans-pre[data-conflict-recover-item="0"]{max-height:none;overflow:visible}
+.ans-draft-diff details[data-conflict-recover-history]{padding:6px 10px;margin:2px 0 0}
+.ans-draft-diff details[data-conflict-recover-history] > summary{font-size:12.5px;color:var(--ink-2)}
+.ans-draft-diff details[data-conflict-recover-history]:not([open]) > :not(summary){display:none}
+.ans-box.ans-stale-locked{position:relative}
+.ans-box.ans-stale-locked > .ans-note{position:absolute;width:1px;height:1px;min-height:0;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;opacity:0;pointer-events:none}
+.ans-box.ans-stale-locked > .ans-foot,.ans-box.ans-stale-locked > .ans-accept-lab,.card[data-stale-draft-locked="1"] .opts{display:none}
 .ans-head{display:inline-flex;gap:4px 7px;align-items:center;flex-wrap:wrap;min-width:0;line-height:17px}
 .ans-head[hidden]{display:none}
 .ans-copied[hidden],.ans-undo[hidden]{display:none}
@@ -1247,8 +1255,14 @@ a.accept-ans-v b{font-weight:700}
 /* 1214 ask-5fc23fdf:自动刷新状态移至上方/右上独立一层,不盖标题/卡/浮钮,长短切换不影响底栏宽度,窄栏也不挡 */
 #refresh-badge{top:10px !important;bottom:auto !important;right:14px !important;max-width:calc(100vw - 28px);box-sizing:border-box}
 #refresh-badge.upd-pending{border-color:var(--warn);color:var(--ink)}
+#refresh-badge.kit-upgrade-ready{border-color:var(--warn);color:var(--ink);display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+#refresh-badge .kit-open-new{font:inherit;font-size:11.5px;line-height:1.2;padding:2px 8px;border-radius:999px;border:1px solid var(--warn);background:var(--warn-soft,rgba(217,119,6,.12));color:var(--ink);cursor:pointer;white-space:nowrap;flex:none}
+#refresh-badge .kit-open-new:hover{background:var(--warn);color:#fff}
+#refresh-badge .kit-open-new:focus-visible{outline:2px solid var(--signal);outline-offset:1px}
 @media (max-width:640px){
   #refresh-badge{top:8px !important;right:12px !important;padding:4px 10px !important;max-width:calc(100vw - 24px)}
+  #refresh-badge.kit-upgrade-ready{gap:4px;max-width:calc(100vw - 24px)}
+  #refresh-badge .kit-open-new{font-size:11px;padding:2px 7px}
 }
 /* 1205 首屏「进展」一块(kit.js fsDigest):右列 = 一句人话 + 标红的 + 今天有新进展的;其余原来三块收进块下一行「其余 N 件…分开看 ▸」。
    ⛔ 折叠不嵌进 .fsx-blk 里:`.fsx-blk:not(.fsx-open) .fsx-over` 会被外层没展开的块藏掉里层三块的行。 */
@@ -1499,3 +1513,14 @@ html.hbar-lift-fab .ans-subfab{bottom:var(--hbar-lift-fab,58px)}
 }
 
 .card.ans-queued .ans-foot-status{color:var(--warn)}
+
+.ans-archive-fold{margin:12px 0;min-width:0;border-top:1px solid var(--line);color:var(--ink-2)}
+.ans-archive-fold>summary{cursor:pointer;padding:10px 0;font-weight:500;color:var(--ink-2);font-size:13px}
+.ans-archive-fold>.ans-orphan{margin:6px 0}
+
+.chase-grp{box-sizing:border-box;min-width:0;max-width:100%;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin:14px 0}
+.chase-grp-h{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-bottom:10px}
+.chase-grp-t{font-size:16px;line-height:1.45;color:var(--ink)}
+.chase-grp-sub{font-size:13px;line-height:1.5;color:var(--ink-2)}
+.chase-grp-l{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.chase-grp-l>.chase-grp-m{min-width:0;max-width:100%;margin:0;box-shadow:none}
