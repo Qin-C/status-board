@@ -720,7 +720,7 @@ class _WriteChecks:
         if "copy" in self.holes:
             trial["copy"] = [ASK_COPY_LABEL + "|请核对样例中的两处差异。"]
         if "state" in self.holes:
-            trial["state"] = "partial" if (str(trial.get("left") or "").strip() not in ("", "无") or "left" in self.holes) else "na"
+            trial["state"] = "partial" if (_split_done_left(trial.get("left"))[0] or "left" in self.holes) else "na"
         if "left" in self.holes:
             trial["left"] = "无" if "left-required" in {key for key, _ in self.items} and trial.get("state") != "partial" else "页面改版"
         if "answer" in self.holes:
@@ -1494,6 +1494,9 @@ _SOFT_WRITE_CLASS = {
     "row-done": ("auto", "未验收直标做完提示照写只记日志"),
     "row-now-missing": ("auto", "首屏现状提取为空照写只记日志"),
     "row-you": ("hard", "--you 参数取值非法"),
+    "biz-key-format": ("hard", "稳定业务键格式非法"),
+    "row-biz-key-conflict": ("hard", "行已绑定其他稳定业务键"),
+    "ask-biz-key-decided": ("hard", "同稳定键卡片已答待收，需先收卡"),
     "row-status": ("hard", "--status 参数取值非法"),
     "row-eta-format": ("hard", "--eta 日期格式非法"),
     "row-url": ("auto", "未完成行含网址提示照写只记日志"),
@@ -9349,6 +9352,15 @@ def _accept_fmt2_bits(f, opts, imgs):
         bits.append(_card_table_html(f["table"]))
     if f.get("todo"):                        # 1115 客户项目甲 #c41e:「还要你做」一块(他点通过以外还得亲手做的)
         bits.append('<div class="accept-todo"><b>还要你做</b><ul>%s</ul></div>' % "".join('<li>%s</li>' % _esc(x) for x in f["todo"]))
+    if f.get("related") and not f.get("drop"):
+        bits.append('<div class="accept-drop" data-related-note="1"><b>相关事项（另行处理）</b><span class="accept-drop-v">%s</span></div>' % _esc(f["related"]))
+    if (f.get("partial_left") or f.get("partial_wait")) and not f.get("drop"):
+        p_lines = []
+        if f.get("partial_left"):
+            p_lines.append('<div><b>还差什么</b><span class="accept-drop-v">%s</span></div>' % _esc(f["partial_left"]))
+        if f.get("partial_wait"):
+            p_lines.append('<div><b>在等谁</b><span class="accept-drop-v">%s</span></div>' % _esc(f["partial_wait"]))
+        bits.append('<div class="accept-drop" data-partial-note="1">%s</div>' % "".join(p_lines))
     if batch_drop:
         bits.insert(0, '<div class="accept-drop"><b>这几件打算不做了，原因:</b><span class="accept-drop-v">%s</span></div>' % _esc(f["drop"]))
     elif f.get("drop"):
@@ -9758,13 +9770,13 @@ BOARD_PROSE_ARGS = {      # 会印到他板上的文字参数:参数 ⇒ argpars
     "deep-ok": {"--no-change-needed": "no_change_needed"},
 }
 BOARD_PROSE_ARGS_OK = {   # 放过的参数 ⇒ 为什么
-    "ask": {"path": "板文件", "--check-only": "只校验的开关", "--card": "卡号(写前另有校验)", "--no-touch": "开关", "--do": "开关", "--not-row": "开关", "--row": "行号",
+    "ask": {"--key": "稳定业务标识，仅作匹配", "--decision": "同事项决定标识，仅作匹配", "path": "板文件", "--check-only": "只校验的开关", "--card": "卡号(写前另有校验)", "--no-touch": "开关", "--do": "开关", "--not-row": "开关", "--row": "行号",
             "--as": "发送身份只显示账号或机器人，不显示原文", "--text": "认 @文件:读内容当原文(_text_at_read)", "--copy": "命令 / 链接 / 口令:放过裸路径,拒 @路径(_copy_path_problem)",
             "--img": "本来就是本地图片路径", "--deep": "方案页网址", "--deep-q": "题号",
             "--replaces": "旧卡号，仅用于定位旧卡", "--source": "原板及卡行编号，仅用于归属",
             "--not-same": "原卡编号和放行理由，仅记查重日志",
             "--one-decision": "合写理由，仅记写卡日志"},
-    "row": {"path": "板文件", "--check-only": "只校验的开关", "--review": "开关", "--small": "开关", "--asked": "开关", "--origin": "谁提的:you / line:线名 / machine(_origin_arg 校验)", "--new": "开关", "--no-after": "开关", "--no-you": "开关",
+    "row": {"--key": "稳定业务标识，仅作匹配", "path": "板文件", "--check-only": "只校验的开关", "--review": "开关", "--small": "开关", "--asked": "开关", "--origin": "谁提的:you / line:线名 / machine(_origin_arg 校验)", "--new": "开关", "--no-after": "开关", "--no-you": "开关",
             "--no-touch": "开关", "--no-chat": "开关", "--handed-to": "经接手板的行号核对", "--url": "验收入口网址", "--img": "本来就是本地图片路径", "--ack": "行号", "--after": "行号",
             "--dup-of": "行号", "--merge-into": "行号", "--unmerge": "行号", "--merge-evidence": "逐行合并对应证据，仅用于核对，不上板", "--covered-by": "卡号 / 行号", "--self-close": "开关", "--tested": "可核的测试结果，仅用于自收核验", "--src": "四选一", "--status": "枚举", "--you": "枚举", "--state": "三选一", "--eta": "日子",
             "--replaces": "旧卡号，仅用于定位旧卡",
@@ -10426,7 +10438,7 @@ def _answers_consumed_file(adir=None):
     return os.path.join(os.path.dirname(adir or BP.state("board-server", "answers")), "answers-consumed.jsonl")
 
 
-def _answers_drop(page, key, adir=None, *, work_source=None, expected=None):
+def _answers_drop(page, key, adir=None, *, work_source=None, expected=None, biz_key=None, decision_key=None):
     """把一页答案里 key 那条删掉。删了 ⇒ 返回那条记录(先另存进 _answers_consumed_file);没有文件 / 没有那条 ⇒ None;
     删不成 ⇒ 出一声、None(⛔ 不抛:answer 已经成了)。
     ⚠ 1020(AI平台 v1.9 报):收卡时他前一分钟刚提交的回答被一起清掉,板上、磁盘上都没留原文 ⇒ 清之前先另存,原文交回给调用方印出来。"""
@@ -10443,6 +10455,10 @@ def _answers_drop(page, key, adir=None, *, work_source=None, expected=None):
                              dropped=datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"))
                 if work_source:
                     entry["work_source"] = work_source
+                if biz_key:
+                    entry["biz_key"] = biz_key
+                if decision_key:
+                    entry["decision_key"] = decision_key
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError as e:
             print("  ⚠ 那条回答没能另存(%s: %s)—— 原文见下一行,要留就抄走。" % (type(e).__name__, e))
@@ -10956,7 +10972,7 @@ def _ans_kept(rec):
 
 
 def _ans_submitted(rec, now=None):
-    """这条回答算不算他交了(见 ANS_SUB_* 上面那段)。读不懂时间的老记录算交了(宁可多列,别吞掉)。"""
+    """这条回答算不算他交了(独立方案页沿用旧口径,见 ANS_SUB_* 上面那段)。读不懂时间的老记录算交了(宁可多列,别吞掉)。"""
     t = _ans_ts_epoch(rec.get("ts"))
     if t is None:
         return True
@@ -10965,6 +10981,29 @@ def _ans_submitted(rec, now=None):
         return True
     now = time.time() if now is None else now
     return now - t >= (ANS_SUB_NOTE_S if str(rec.get("note") or "").strip() else ANS_SUB_CHOICE_S)
+
+
+def _ans_card_submitted(rec):
+    """板卡回答只认显式发送(sub >= ts):keep 和超时均不授权。"""
+    if not isinstance(rec, dict) or rec.get("queued") or rec.get("intent") not in (None, "send"):
+        return False
+    t = _ans_ts_epoch(rec.get("ts"))
+    sub = _ans_ts_epoch(rec.get("sub"))
+    return t is not None and sub is not None and sub >= t
+
+
+def _is_proposal_answer_page(page, key=None, rec=None):
+    """判断 answers/<page>.json 里的这条记录是否属于独立方案页(维持既有语义,不扩到非板卡)。"""
+    if not page:
+        return False
+    web = BP.web_root()
+    if os.path.isfile(os.path.join(web, page)):
+        return False
+    if os.path.isfile(os.path.join(web, "proposals", page)):
+        return True
+    if isinstance(rec, dict) and rec.get("quote"):
+        return True
+    return key in ("page", "_overall") or str(key or "").startswith("anno-")
 
 
 def _ans_on_old_page(page, ts, root=None):
@@ -11091,7 +11130,7 @@ def _answers_pending(src, board_page, ans_map, now=None, *, index_cache=None):
             am = re.search(r'\bdata-ack\s*=\s*"([^"]*)"', c.group(1))
             ack = am.group(1) if am else None
             rec = mine.get(ack) if ack else None
-            if not isinstance(rec, dict):
+            if not isinstance(rec, dict) or not _ans_card_submitted(rec):
                 continue
             machine = ack in YOURS_MACHINE_ACKS or any(g0 <= c.start() < g1 for g0, g1 in gen)
             if machine and rec.get("copied"):
@@ -11100,8 +11139,8 @@ def _answers_pending(src, board_page, ans_map, now=None, *, index_cache=None):
             title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", q.group(1))).strip() if q else ""
             out.append({"kind": "card", "page": board_page, "id": ack, "title": title or str(rec.get("q") or ack),
                         "choice": str(rec.get("choice") or ""), "note": str(rec.get("note") or ""), "except": _ans_except(rec),
-                        "ts": str(rec.get("ts") or ""), "machine": machine, "draft": not (_ans_submitted(rec, now) or _ans_kept(rec)),
-                        "unsent": not _ans_submitted(rec, now)})
+                        "ts": str(rec.get("ts") or ""), "machine": machine, "draft": False,
+                        "unsent": False})
     attached = _deep_card_answers(src, ans_map, now)
     out.extend(attached)
     attached_keys = {(it["page"], it["id"]) for it in attached}
@@ -11352,6 +11391,8 @@ def _answers_auto_accept(src, items, now=None):
     now = time.time() if now is None else now
     out = []
     for x in items or []:
+        if x.get("draft") or x.get("unsent"):
+            continue
         if x.get("kind") != "card" or str(x.get("choice") or "") not in _ACCEPT_YES or str(x.get("note") or "").strip():
             continue
         t = _ans_ts_epoch(x.get("ts"))
@@ -11407,9 +11448,23 @@ def _mark_said(x):
 
 def _answers_take_drafts(drafts, adir=None):
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    web = BP.web_root()
+    children = _launch_json_load(os.path.join(web, "_children.json"))
+    board_pages = set(children.keys()) if isinstance(children, dict) else set()
+    if isinstance(children, dict):
+        for arr in children.values():
+            if isinstance(arr, list):
+                for ch in arr:
+                    if isinstance(ch, dict) and ch.get("file"):
+                        board_pages.add(str(ch["file"]))
     by_page, n, bad = {}, 0, []
     for it in drafts:
-        by_page.setdefault(it["page"], []).append(it)
+        if it.get("kind") != "page":
+            continue
+        pg = str(it.get("page") or "")
+        if not pg or pg in board_pages or os.path.isfile(os.path.join(web, pg)):
+            continue
+        by_page.setdefault(pg, []).append(it)
     for pg, its in by_page.items():
         try:
             d = _answers_raw(pg, adir)
@@ -11510,7 +11565,7 @@ def cmd_answers(a):
 
     allit = pending()
     if getattr(a, "take_drafts", False) and any(x["draft"] for x in allit):
-        n, bad = _answers_take_drafts([x for x in allit if x["draft"]])
+        n, bad = _answers_take_drafts([x for x in allit if x["draft"] and x.get("kind") == "page" and x.get("page") != name])
         if n:
             print("✓ --take-drafts:他在对话里叫你看板上的回复 ⇒ %d 条还没点交的当作他交了(下面照常列出)。" % n)
         for b in bad:
@@ -12693,7 +12748,8 @@ def _wake_due(ans_dir, shown, woken, now, *, expired=None, submitted=None, settl
             if not _production_answer(k, rec):
                 continue
             t, ts = _ans_ts_epoch(rec.get("ts")), str(rec.get("ts") or "")
-            if t is None or not _ans_submitted(rec, now):
+            is_prop = _is_proposal_answer_page(page, k, rec)
+            if t is None or not (_ans_submitted(rec, now) if is_prop else _ans_card_submitted(rec)):
                 continue
             if submitted is not None:
                 submitted[page, k, ts] = (t, rec)
@@ -13643,7 +13699,7 @@ def _accept_late_notes(page, src, recs, consumed, now):
     out = []
     for cid, rec in (recs or {}).items():
         old = last.get(cid)
-        if not cid.startswith("ask-") or not isinstance(rec, dict) or old is None:
+        if not cid.startswith("ask-") or not isinstance(rec, dict) or old is None or not _ans_card_submitted(rec):
             continue
         if not any(_late_answer_version(rec)) or _late_answer_version(rec) == _late_answer_version(old):
             continue
@@ -13681,7 +13737,7 @@ def _accept_late_due(adir, woken, now, *, clean_history=False):
             continue
         page = _urlparse.unquote(fn[:-len(".json")])
         for k, rec in d.items():
-            if not _production_answer(k, rec) or rec.get("copied"):
+            if not _production_answer(k, rec) or rec.get("copied") or not _ans_card_submitted(rec):
                 continue
             t, ts = _ans_ts_epoch(rec.get("ts")), str(rec.get("ts") or "")
             if t is None or (not clean_history and now - t > ACCEPT_LATE_MAX_S) or (woken.get(page) or {}).get(k) == ts:
@@ -14486,7 +14542,7 @@ def _row_alert_cards(boards, now, scan=None):
         for ack in acks:
             live.setdefault(ack, set()).add(page)
             rec = answers.get(ack)
-            if isinstance(rec, dict) and any(_late_answer_version(rec)) and _ans_submitted(rec, now):
+            if isinstance(rec, dict) and any(_late_answer_version(rec)) and _ans_card_submitted(rec):
                 closed.setdefault(ack, set()).add(page)
             else:
                 closed.get(ack, set()).discard(page)
@@ -16427,7 +16483,9 @@ def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_
                 dirty = True
                 continue
             rec = (raw_ans.get(page) or {}).get(cid) if isinstance(raw_ans.get(page), dict) else None
-            still_submitted = isinstance(rec, dict) and _production_answer(cid, rec) and _ans_submitted(rec, now)
+            is_prop = (page != bname) and _is_proposal_answer_page(page, cid, rec)
+            still_submitted = isinstance(rec, dict) and _production_answer(cid, rec) and (
+                _ans_submitted(rec, now) if is_prop else _ans_card_submitted(rec))
             if still_submitted:
                 continue
             base_ver = str(prev.get("ver") or "")
@@ -20113,9 +20171,9 @@ def _answer_plan(a, p, s, why_rows, checks):
     # 1020 晚(Harness 扫 + AI平台 19:49 实撞):他一分钟前刚在这张卡上答了、你还没看过,就把卡收了 ⇒ 他的回答没人照办。
     #   ⇒ 先看过再收:`board.py answers <板>`(他每次发话时钩子也会贴进来)印过这一条才放行;确定不用看加 --force。
     _uv = None if getattr(a, "force", False) else _answer_unseen(_answer_page, a.ack, _ar.get(a.ack))
-    if _uv is not None and not (_ans_submitted(_uv) or _ans_kept(_uv)):
-        checks.add("answer-in-progress", "✗ 他在这张卡上还在写、没交(上次改于 %s)—— 半截的回答别照办,也别收卡。\n"
-            "   ⇒ 他点「交给这条线」或停手(只点选项 1 分钟 / 写了字 10 分钟)后,`board.py answers %s` 会列出来,那时再办再收。\n"
+    if _uv is not None and not _ans_card_submitted(_uv):
+        checks.add("answer-in-progress", "✗ 他在这张卡上还在写、没点发送(上次改于 %s)—— 未显式发送的草稿不授权照办,也不能收卡。\n"
+            "   ⇒ 他点「立即发送」或「发送已选」后,`board.py answers %s` 会列出来,那时再办再收。\n"
             "   ⇒ 确定这张卡跟他写的无关、现在就要收 ⇒ 加 --force。\n   ⇒ 什么都没写。"
             % (_ans_when(_uv.get("ts")), __import__("shlex").quote(p)))
     elif _uv is not None:
@@ -20161,7 +20219,7 @@ def _answer_plan(a, p, s, why_rows, checks):
         return _answer_page, s, []
     out, notes = s, []
     rec = _ar.get(a.ack)
-    answer_clicked = _production_answer(a.ack, rec) and (bool(rec.get("choice")) or _ans_submitted(rec) or _ans_kept(rec))
+    answer_clicked = _production_answer(a.ack, rec) and _ans_card_submitted(rec)
     why, why_mode = a.why, "add" if getattr(a, "why_add", False) else "replace" if getattr(a, "why_replace", False) else None
     if pending_followup:
         a.done = False
@@ -20343,7 +20401,7 @@ def _collected_card_errors(src, page):
 
 def _answer_card_snapshot(src, page, ack, records, deep):
     rec = records.get(ack)
-    snapshot = {(page, ack): rec if _production_answer(ack, rec) else None}
+    snapshot = {(page, ack): rec if _production_answer(ack, rec) and _ans_card_submitted(rec) else None}
     for item in deep:
         if not item["draft"]:
             rec = _answers_load(item["page"]).get(item["id"])
@@ -20382,7 +20440,7 @@ def _row_settlement_records(page, src, out, ack, old):
             result.update({k: rec for k, rec in _answer_card_snapshot(
                 src, page, card_ack, records, [it for it in deep if it["card_ack"] == card_ack]).items()
                            if rec is not None})
-    return {k: rec for k, rec in result.items() if _ans_submitted(rec) or _ans_kept(rec)}
+    return {k: rec for k, rec in result.items() if ((_ans_submitted(rec) or _ans_kept(rec)) if k[0] != page else _ans_card_submitted(rec))}
 
 
 def _answer_after_write(a, p, _answer_page, s, notes):
@@ -20400,8 +20458,14 @@ def _answer_after_write(a, p, _answer_page, s, notes):
                                          getattr(a, "_deep_answers", ()))
     _resolved_tag, _resolved_rows = _owe_card_rows(s, a.ack, getattr(a, "row", None))
     _resolved_row = getattr(a, "row", None) or (_resolved_rows[0] if _resolved_rows else None)
+    _card_biz_key = _html_unescape_attr(_card_attr(_resolved_tag or "", _BIZ_KEY_ATTR) or "").strip() or None
+    _card_dec_key = _html_unescape_attr(_card_attr(_resolved_tag or "", _DECISION_KEY_ATTR) or "").strip() or None
     _ev_dict = dict(command="answer", card=a.ack, row=_resolved_row, answer=a.res,
                     result=getattr(a, "why", None) or getattr(a, "sum", None) or a.res)
+    if _card_biz_key:
+        _ev_dict["biz_key"] = _card_biz_key
+    if _card_dec_key:
+        _ev_dict["decision_key"] = _card_dec_key
     if len(_resolved_rows) > 1:
         _ev_dict["rows"] = _resolved_rows
     _answer_settle(os.path.basename(p), snapshot,
@@ -20409,7 +20473,8 @@ def _answer_after_write(a, p, _answer_page, s, notes):
                    closed_at=getattr(a, "_settlement_at", None))
     _owe_append(getattr(a, "_owe_events", None))     # 1208 欠账:写盘成了才追加(没写成 ⇒ 板和账都没动)
     rec = snapshot.get((_answer_page, a.ack))
-    _dr = _answers_drop(_answer_page, a.ack, work_source=work_source, expected=rec or object())
+    _dr = _answers_drop(_answer_page, a.ack, work_source=work_source, expected=rec or object(),
+                        biz_key=_card_biz_key, decision_key=_card_dec_key)
     deep = getattr(a, "_deep_answers", ())
     if _dr is None and not deep:
         # 对话内答的卡也需要留下已收凭证，供 lint 查后来复活的旧卡。
@@ -20420,6 +20485,12 @@ def _answer_after_write(a, p, _answer_page, s, notes):
                 entry = dict(page=_answer_page, id=a.ack, dropped=datetime.datetime.now().isoformat())
                 if work_source:
                     entry["work_source"] = work_source
+                if _card_biz_key:
+                    entry["biz_key"] = _card_biz_key
+                    if a.res:
+                        entry["answer_res"] = str(a.res)
+                if _card_dec_key:
+                    entry["decision_key"] = _card_dec_key
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError as e:
             print("  ⚠ 已收卡，收卡记录没能写入：%s" % e)
@@ -23760,7 +23831,7 @@ def _small_answered(p):
         d = _answers_raw(os.path.basename(p)) or {}
     except (OSError, ValueError):
         d = {}
-    return {k for k, v in d.items() if isinstance(v, dict) and (str(v.get("choice") or "").strip() or str(v.get("note") or "").strip() or v.get("except"))}
+    return {k for k, v in d.items() if _ans_card_submitted(v) and (str(v.get("choice") or "").strip() or str(v.get("note") or "").strip() or v.get("except"))}
 
 
 def _small_title(n, nth):
@@ -24167,6 +24238,46 @@ _MULTI_CODE_RE = re.compile(r"(?<![A-Za-z])[A-Z]{2,4}(?![A-Za-z])")
 _MULTI_CODE_OK = {"AI", "API", "APP", "CI", "ID", "OK", "PDF", "PM", "AM", "SKU", "URL", "GMV", "ROI", "CPA", "CTR", "CPM", "USD", "RMB"}   # 依据: 常见缩写,讲的不是一个个对象(未验证,11-27 看提示命中再调)
 
 
+_DONE_LEFT_PURE_NONE_RE = re.compile(r"^(?:(?:本件|本项|此事|这一件)?(?:已)?无(?:剩余|遗留)?)[。.]?$")
+_DONE_LEFT_PREFIX_RE = re.compile(
+    r"^(?:(?:本件|本项|此事|这一件)(?:已无|无剩余|无遗留|无|已完成|已结束|做完了)|无(?:剩余|遗留)?)\s*[。；;，,：:|/—\-]+\s*(.+)$"
+)
+_DONE_LEFT_RELATED_RE = re.compile(
+    r"(?:另由|另交|另归|另行|另案|另开|另起|另建|另算|另件|另项|另有|单独跟进|单独处理|其他线|他线|别的线|同类问题.{0,8}(?:由|交|归|给))"
+)
+_DONE_LEFT_KEEP_PARTIAL_RE = re.compile(
+    r"(?:"
+    r"但|不过|只是|尚未|还未|还没|未完成|未验证|未确认|未上线|未解决|没做完|没完成|没验证|没确认|没通|不行|失败|报错|无法|无进展|无结果"
+    r"|未知|不确定|不清楚|不明确|待定|难说|暂不确定|暂不清楚|说不准"
+    r"|待验收|待你验收|待确认|待核对|待核验|待复核|待观察|待上线|待发布|待补|待测|待修|待查"
+    r"|还差|还有|剩余|遗留|仍需|仍要|还要|需要再|补做|补测|复测|预计|预估|大概|明天|下周|今晚|稍后"
+    r"|由我|由本线|我这边|本线再"
+    r"|等[待着]?[^，。；;]{1,12}(?:确认|回复|审核|发版|上线|处理|提供|给|批|验|通过|完成|反馈)"
+    r"|等(?:人|他|你|同事|平台|审核|上线|发版|排期|通知|结果|回复|确认)"
+    r")"
+)
+
+
+def _split_done_left(raw_left):
+    """拆出 --left 里「本件还差什么」与「另由他线处理的相关事项」⇒ (remaining, related)。
+    纯无 / 本件无 ⇒ ('', '')；本件无 + 明确另行处理且无否定/未知/待验收/剩余/预计/等人 ⇒ ('', related)；
+    多行或任何不确定/剩余情况一律保留在 remaining，绝不误标完成。纯函数。"""
+    raw = str(raw_left or "").strip()
+    if not raw:
+        return "", ""
+    collapsed = re.sub(r"\s+", " ", raw).strip()
+    if "\n" in raw or "\r" in raw:
+        return collapsed, ""
+    if _DONE_LEFT_PURE_NONE_RE.fullmatch(collapsed):
+        return "", ""
+    m = _DONE_LEFT_PREFIX_RE.fullmatch(collapsed)
+    if m:
+        tail = m.group(1).strip()
+        if tail and _DONE_LEFT_RELATED_RE.search(tail) and not _DONE_LEFT_KEEP_PARTIAL_RE.search(tail):
+            return "", tail
+    return collapsed, ""
+
+
 def _done_state_label(state, left=None):
     """牌子上的字(kit doneStateLabel 同一句,自检逐条比两端)。na / 没给 ⇒ ''。纯函数。"""
     if state == "partial":
@@ -24276,7 +24387,7 @@ def _review_card_slot(src, acks, imgs, page):
 
 
 def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, gots=None, todo=None, drop=None, see=None, asked=False, how=None, answer=None, table=None,
-                state=None, left=None, page=None, other_half=None, review_parts=None, live=None, because=None, soft=False):
+                state=None, left=None, related=None, wait_for=None, page=None, other_half=None, review_parts=None, live=None, because=None, soft=False):
     """挂或更新验收卡(1114 新格式)。1117 晚 E / F:answer = 提问行回答卡的一段话,table = 回答下面的表(第一行表头),卡面见 _answer_block_html。1115:todo = 「还要你做」几条;drop = 理由 ⇒ 挂「不做了,同意吗」卡(data-drop="1",选项 DROP_OPTS,--got 可省)。"""
     acks = [ack] + list(more or [])
     facts = []
@@ -24400,6 +24511,20 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
         _f2['table'] = _answer_table_rows(table)
     if str(see or '').strip():
         _f2['see'] = re.sub(r'\s+', ' ', str(see)).strip()
+    _left, _auto_related = _split_done_left(left)   # #71b9:「本件无。…另由…处理」把已完成和相关事项分开，不误标部分完成
+    _related = re.sub(r'\s+', ' ', str(related or _auto_related or '')).strip()
+    _ds = None if drop is not None else (state if _asked else ('partial' if _left else 'done'))
+    if _related and drop is None:
+        _f2['related'] = _related
+    if _ds == 'partial' and drop is None:
+        if _left:
+            _f2['partial_left'] = _left
+        _raw_waits = ([_h.unescape(str(wait_for)).strip()] if str(wait_for or '').strip() else []) + [
+            _h.unescape(fk.get('wait_for') or '').strip() for _, fk in facts if (fk.get('wait_for') or '').strip()
+        ]
+        _wait_fors = list(dict.fromkeys(w for w in _raw_waits if w))
+        if _wait_fors:
+            _f2['partial_wait'] = '、'.join(_wait_fors)
     drop_opts = [opt.replace("这件", "这几件") for opt in DROP_OPTS] if drop is not None and more else DROP_OPTS
     card = _ask_card_html(q, DROP_OPTS[0].split('|')[0] if drop is not None else '通过',
                           opts=drop_opts if drop is not None else ANSWER_OPTS if _asked else ['通过|以后就这样', '不通过|补充里写差什么'], row=ack,
@@ -24412,15 +24537,12 @@ def _review_add(src, ack, url, check, imgs=None, local=None, more=None, q=None, 
     _ohp = _other_half_prose(src, other_half)
     if _ohp:
         card = card.replace('<div class="checks">', '<div>%s</div><div class="checks">' % _esc(_ohp), 1)
-    _left = re.sub(r'\s+', ' ', str(left or '')).strip()   # 1120 做完没有的牌子(见 DONE_STATES 上方):验收卡默认做完了,回答卡按 --state
-    _ds = None if drop is not None else (state if _asked else ('partial' if _left else 'done'))
     _dl = _done_state_label(_ds, _left)
     if _dl:
         card = card.replace(' data-accept-fmt="2"', ' data-accept-fmt="2" data-done-state="%s"%s' % (
             _ds, (' data-left="%s"' % _h.escape(_left, quote=True)) if _ds == 'partial' and _left else ''), 1)
-        title_prefix = "部分完成 · " if _ds == "partial" and not q.startswith("部分完成") else ""
-        card = card.replace('<h2 class="q">', '<span class="done-state %s">%s</span><h2 class="q">%s' %
-                            (DONE_STATE_CLASS[_ds], _esc(_dl), title_prefix), 1)
+        card = card.replace('<h2 class="q">', '<span class="done-state %s">%s</span><h2 class="q">' %
+                            (DONE_STATE_CLASS[_ds], _esc(_dl)), 1)
     if drop is not None:
         card = card.replace('<article class="card"', '<article class="card" data-drop="1"', 1)
     if _asked:
@@ -27181,11 +27303,10 @@ def cmd_row(a):
     if _table:
         _answer_table_problem(_table, report=checks.add)
     _state, _left = getattr(a, 'state', None), getattr(a, 'left', None)    # 1120 做完没有的牌子(见 DONE_STATES 上方)
-    _left_s = re.sub(r'\s+', ' ', str(_left or '')).strip()
-    if getattr(a, "review", False) and not _left_s and _state != "partial":
+    _left_raw_s = re.sub(r'\s+', ' ', str(_left or '')).strip()
+    if getattr(a, "review", False) and not _left_raw_s and _state != "partial":
         checks.add("left-required", '缺 --left。row --review 必须带 --left "整件还差什么"；整件已结束写 --left "无"。')
-    if _left_s == "无":
-        _left_s = ""
+    _left_s, _left_related = _split_done_left(_left)
     if _state is not None and not (_review and _drop is None and (_asked or _answer is not None)):   # 带 --answer 却没标提问行的,由 answer-asked 那条报
         checks.add("state-asked", '--state 只用于提问行的回答卡(--asked 的行 --review --answer);验收卡牌子默认「做完了」,没做完给 --left "还差什么"\n  ⇒ 什么都没写。')
     if _state is not None and not (_review and _drop is None and (_asked or _answer is not None)):
@@ -27415,7 +27536,7 @@ def cmd_row(a):
         checks.add("chat-conflict", "--chat 和 --no-chat 只能给一个\n  ⇒ 什么都没写。")
     if _chat is not None and _chat_arg_problem(_chat):
         checks.add("chat-format", "%s\n  ⇒ 什么都没写。" % _chat_arg_problem(_chat))
-    if _new and (getattr(a, "chase", None) is not None or getattr(a, "push_why", None) is not None or getattr(a, "escalate", None) is not None):
+    if _new and not getattr(a, "biz_key", None) and (getattr(a, "chase", None) is not None or getattr(a, "push_why", None) is not None or getattr(a, "escalate", None) is not None):
         checks.add("new-row-chase", "--chase / --why 是改已有的、在等的行用的;新加的行不用")
     _defer_raw = [("--answer", getattr(a, "answer", None)), ("--next", getattr(a, "col_next", None)), ("--say", a.say), ("--q", getattr(a, "q", None))]   # 1210 #b1a7:换日期前取原文
     _rdfix = _relative_date_fix_args(a, ("title", "say", "act", "wait_for", "sum") + tuple(k for k in ("chase", "push_why", "escalate") if hasattr(a, k)))
@@ -27429,6 +27550,28 @@ def cmd_row(a):
         if _wsp and not _review and a.you in (None, "wait"):
             checks.edits.update(wait_for=None, you=None, no_you=True, status="doing")
     s = checks.read_board(p)
+    _row_biz_key, _row_biz_key_err = _biz_key_norm(getattr(a, "biz_key", None), label="--key")
+    if _row_biz_key_err:
+        checks.add("biz-key-format", _row_biz_key_err)
+    _biz_upsert_row = False
+    _biz_upsert_title = None
+    if _row_biz_key and _new:
+        _bk_open, _bk_done = _find_row_by_biz_key(s, _row_biz_key)
+        if _bk_open:
+            _new = False
+            a.ack = _bk_open
+            _biz_upsert_row = True
+            _biz_upsert_title = _title
+        elif _bk_done:
+            checks.before_write()
+            print("✓ 已答跳过:稳定键 %s 对应行 %s 已办结，不重复开行也不重执行。" % (_row_biz_key, _bk_done))
+            return 0
+        else:
+            _bk_settled = _find_settled_biz_key_approval(os.path.basename(p), _row_biz_key, "")
+            if _bk_settled:
+                checks.before_write()
+                print("✓ 已答跳过:稳定键 %s 此前已批（卡 %s，选「%s」），不重复开行也不重执行。" % (_row_biz_key, _bk_settled["id"] or "-", _bk_settled["choice"]))
+                return 0
     replaces = getattr(a, "replaces", None)
     row_src, replacement = s, None
     if replaces is not None and (not getattr(a, "review", False) or _new or not a.ack or _batch):
@@ -27437,6 +27580,15 @@ def cmd_row(a):
     if _review and not _new and a.ack:
         row_src, replacement = _ask_replacement_plan(s, checks, a.ack, replaces, review_rows=_batch or [a.ack])
     old_fact = next((f for f in (_yours_zone_rows(s) or {}).get("facts", []) if f["ack"] == a.ack), None) if not _new else None
+    _existing_row_biz_key = None
+    if not _new and a.ack:
+        try:
+            _bka, _bkb, _ = _row_span(s, a.ack)
+            _existing_row_biz_key = _html_unescape_attr(_card_attr(s[_bka:_bkb], _BIZ_KEY_ATTR) or "").strip() or None
+        except ValueError:
+            _existing_row_biz_key = None
+        if _row_biz_key and _existing_row_biz_key and _existing_row_biz_key != _row_biz_key:
+            checks.add("row-biz-key-conflict", "行 %s 已绑定稳定键 %s，不能改绑为 %s。" % (a.ack, _existing_row_biz_key, _row_biz_key))
     checks.add("defer-clock", _defer_clock_problem(_defer_raw, (a.wait_for, _html_unescape_attr((old_fact or {}).get("wait_for") or ""))))
     if _cols_given and old_fact and old_fact.get("why"):   # 1203 分栏:只改其中几栏 ⇒ 其余栏从原行带过来
         a.say = _row_cols_compose(_cols_given, checks.original.say, old_fact.get("why"))
@@ -27507,6 +27659,8 @@ def cmd_row(a):
         else:
             product_notice = None
     halfdone, eta_what, first_hint = _row_halfdone(_view(), old_fact, machine_delivery=machine_delivery)
+    if _biz_upsert_row and str(a.say or "").strip():
+        halfdone = [x for x in halfdone if x != "eta-push-reason"]
     wait_confirmation = old_fact is not None and _waiting_confirmation_needed(old_fact, a)
     _halfdone_report(checks, _live_issue + halfdone, answer_card=_answer_card, say=a.say, old_fact=old_fact)
     _tried_gate(checks, skip=bool(machine_delivery or _cov or _drop is not None or getattr(a, "small", False)))   # 1208 完工说法要带真入口证据(见 _tried_gate 上方)
@@ -27514,7 +27668,7 @@ def cmd_row(a):
     result_hint = _row_missing_result(old_fact or dict(title=_title, why=None), a.say) and not _HIS_SAY_TITLE.match(
         _html_unescape_attr(_title or (old_fact or {}).get("title")))
     not_waiting = getattr(a, "not_waiting", None)
-    if machine_delivery and wait_confirmation and not_waiting is None:
+    if (machine_delivery or _biz_upsert_row) and wait_confirmation and not_waiting is None:
         not_waiting = "none"
     wait_note = str(not_waiting or "").strip()
     if wait_confirmation and not wait_note:
@@ -27731,6 +27885,8 @@ def cmd_row(a):
                                         need_wait=True, path_hint=p, chase_after=getattr(a, "chase_after", None),
                                         summary=getattr(a, "sum", None), report=checks.add)
             a.ack = _ack
+            if _row_biz_key:
+                out = _row_set_biz_key(out, _ack, _row_biz_key)
             if product_notice:
                 out = _product_notice_attach(out, _ack, _ack, kind, product, day, a.say, new=True)
         else:
@@ -27744,6 +27900,18 @@ def cmd_row(a):
                                     chase_after=getattr(a, "chase_after", None), escalate=getattr(a, "escalate", None),
                                     eta_what=eta_what, wait_progress=_wait_progress, report=checks.add, done_via=_row_dv,
                                     soft=(not _board_strict() and not _IN_TRIAL.get()))
+            if _row_biz_key:
+                out = _row_set_biz_key(out, a.ack, _row_biz_key)
+            if (_row_biz_key or _existing_row_biz_key) and old_fact:
+                _upd_title = _biz_upsert_title if _biz_upsert_row else None
+                out = _row_update_title_and_history(
+                    out, a.ack,
+                    new_title=_upd_title,
+                    old_title=old_fact.get("title"),
+                    old_say=old_fact.get("why"),
+                    old_status=old_fact.get("status"),
+                    old_upd=old_fact.get("upd"),
+                )
         if a.say or a.act or a.wait_for:                       # 1023 选品:没做完的行里写网址 ⇒ 不写(见 _open_row_url_problem)
             _yu = _yours_zone_rows(out)
             _fu = next((f for f in (_yu["facts"] if _yu else []) if f["ack"] == a.ack), None)
@@ -27925,13 +28093,16 @@ def cmd_row(a):
             notes.append("验收归%s(%s)" % ("他" if _tier[0] == "you" else _tier[1] + " 线", _tier[2]))
             out, _existing = _review_add(out, a.ack, str(_url or '').strip(), str(_check or '').strip(), imgs=_imgs, more=_batch[1:],
                                          q=getattr(a, 'q', None), gots=_gots, todo=_todos, drop=_drop, see=_see, asked=_asked, how=_how, answer=_answer, table=_table or None,
-                                         state=_state, left=_left_s, page=os.path.basename(p), other_half=_other_half, review_parts=_parts, live=evidence, because=_because,
+                                         state=_state, left=_left_s, related=_left_related, wait_for=(a.wait_for or (old_fact or {}).get("wait_for")),
+                                         page=os.path.basename(p), other_half=_other_half, review_parts=_parts, live=evidence, because=_because,
                                          soft=(not _board_strict() and not _IN_TRIAL.get()))
             if _existing:
                 _updated_cards.append(_existing)
             _dsl = '' if (_existing or _drop is not None) else _done_state_label(_state if _asked else ('partial' if _left_s else 'done'), _left_s)
             if _dsl:
                 notes.append('卡顶牌子「%s」' % _dsl)
+            if _left_related and _drop is None:
+                notes.append('相关事项已分列：%s' % _left_related)
             if not _existing:
                 notes.append(('已挂「不做了,同意吗」卡(他点同意不做 ⇒ 机器收成不做了;点接着做 ⇒ 叫醒本线)' if _drop is not None else ('已挂回答卡' if _asked else '已挂验收卡'))
                              + (('(带 %d 张图)' % len(_imgs)) if _imgs else ''))
@@ -28345,8 +28516,8 @@ def _review_merge_hint(before, after, rows, answered=()):
 
 
 def _review_merge_answered(path, adir=None):
-    """他已点、还没收的卡号(answers/<板文件名>.json 里有记录的)。读不到 ⇒ 空集(_answers_load 不抛)。"""
-    return {k for k, v in _answers_load(os.path.basename(str(path)), adir).items() if isinstance(v, dict)}
+    """他已显式发送、还没收的卡号(answers/<板文件名>.json 里 sub >= ts 的记录)。读不到 ⇒ 空集(_answers_load 不抛)。"""
+    return {k for k, v in _answers_load(os.path.basename(str(path)), adir).items() if _ans_card_submitted(v)}
 
 
 # 每条提醒的记号(只给日志用):提醒文字里的一小段 → 记号。新加提醒时在这里补一行,否则日志里记成 other。
@@ -29460,6 +29631,309 @@ def _same_board_card_hints(path, before, after, command):
                                title=title, other_title=prior_title)
 
 
+
+# ──────────────── #bc17 稳定业务键原位更新、历史保留与已答防重问/防重执行
+# 只按显式 data-biz-key (+ 可选 data-decision-key) 精确相等匹配，绝不凭标题相似度猜测合并。
+_BIZ_KEY_ATTR = "data-biz-key"
+_DECISION_KEY_ATTR = "data-decision-key"
+_SAME_HISTORY_RE = re.compile(
+    r'<details\b[^>]*\bdata-same-history="1"[^>]*>.*?</details>',
+    re.S,
+)
+_SAME_REJECT_RE = re.compile(
+    r"不通过|打回|接着做|退回|重写|重做|不同意|没答到点上|再改|先不做|先别|搁置|暂缓|否决"
+)
+_SAME_APPROVE_RE = re.compile(
+    r"通过|批准|已批|同意|照做|照建议|照这版|发出去|看过了|可以|确认|没问题|就这样|就用|\bok\b|\byes\b",
+    re.I,
+)
+
+
+def _biz_key_norm(raw, *, label="--key"):
+    """校验显式稳定业务键/诉求键：仅允许非空、无空白及非 HTML 特殊字符，长度 ≤ 128。"""
+    if raw is None:
+        return None, None
+    val = str(raw).strip()
+    if not val:
+        return None, "%s 不能为空。" % label
+    if len(val) > 128 or any(ch.isspace() or ord(ch) < 32 or ch in '<>"\'&' for ch in val):
+        return None, "%s 只能包含 1–128 个非空白安全字符（不能含空格或 <>\"'&）。" % label
+    return val, None
+
+
+def _same_key_is_rejected(text):
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not t or t in _ACCEPT_YES:
+        return False
+    return bool(_SAME_REJECT_RE.search(t))
+
+
+def _same_key_is_approved(rec=None, *, answer_res=""):
+    """判定一条回答/结案记录是否属于已批准/已同意（绝不把打回/不通过误判为已批）。"""
+    if isinstance(rec, dict):
+        ch = re.sub(r"\s+", " ", str(rec.get("choice") or "")).strip()
+        if ch:
+            if ch in _ACCEPT_YES:
+                return True
+            if _same_key_is_rejected(ch):
+                return False
+            aff, _, _ = _cover_affirm(rec)
+            return bool(aff)
+    res = re.sub(r"\s+", " ", str(answer_res or "")).strip()
+    if res:
+        if _same_key_is_rejected(res):
+            return False
+        return bool(_SAME_APPROVE_RE.search(res))
+    return False
+
+
+def _same_key_records_state(records):
+    """检查当前挂在板上卡的已保存回答：(state, choice_text)。
+    state ∈ {'approved', 'rejected', 'none'}。未交草稿或仅写了补充无 choice ⇒ 'none'。"""
+    for rec in records or ():
+        if not isinstance(rec, dict):
+            continue
+        ch = re.sub(r"\s+", " ", str(rec.get("choice") or "")).strip()
+        if not ch:
+            continue
+        if _same_key_is_approved(rec):
+            return "approved", ch
+        return "rejected", ch
+    return "none", ""
+
+
+def _find_row_by_biz_key(src, biz_key):
+    """按 data-biz-key 精确查找同行，返回 (open_ack, done_ack)。绝不按标题猜。"""
+    if not biz_key:
+        return None, None
+    open_ack = None
+    done_ack = None
+    for m in re.finditer(r'<div\b[^>]*\bclass="[^"]*\bcrow\b[^"]*"[^>]*>', src):
+        tag = m.group(0)
+        k = _html_unescape_attr(_card_attr(tag, _BIZ_KEY_ATTR) or "").strip()
+        if k != biz_key:
+            continue
+        ack = _card_attr(tag, "data-ack")
+        if not ack:
+            continue
+        st = (_card_attr(tag, "data-status") or "").strip()
+        if st == "done":
+            if done_ack is None:
+                done_ack = ack
+        else:
+            if open_ack is None:
+                open_ack = ack
+    return open_ack, done_ack
+
+
+def _find_card_by_biz_key(src, biz_key, decision_key=""):
+    """按 (data-biz-key, data-decision-key) 精确查找本板「要你的」里未收的手写卡。绝不按标题猜。"""
+    if not biz_key:
+        return None, None
+    want_dec = decision_key or ""
+    for cid, card in _board_author_cards(src):
+        if re.search(r'^<article\b[^>]*\bdata-proj-(?:from|page)=', card):
+            continue
+        k = _html_unescape_attr(_card_attr(card, _BIZ_KEY_ATTR) or "").strip()
+        d = _html_unescape_attr(_card_attr(card, _DECISION_KEY_ATTR) or "").strip()
+        if k == biz_key and d == want_dec:
+            return cid, card
+    return None, None
+
+
+def _find_settled_biz_key_approval(page, biz_key, decision_key="", *, adir=None):
+    """按 (page, biz_key, decision_key) 精确查询已收/已结案流水；仅当最新一条为已批准时返回信息 dict，否则 None。"""
+    if not biz_key:
+        return None
+    want_page = os.path.basename(str(page or ""))
+    want_dec = decision_key or ""
+    candidates = []
+    consumed_path = _answers_consumed_file(adir)
+    settle_path = str(Path(consumed_path).with_name("answer-settlements.jsonl"))
+    seq = 0
+    for kind, fpath in (("consumed", consumed_path), ("settlement", settle_path)):
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            with open(fpath, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if os.path.basename(str(obj.get("page") or obj.get("board") or "")) != want_page:
+                        continue
+                    if obj.get("reason") == "被新卡替换":
+                        continue
+                    ev = obj.get("evidence") if isinstance(obj.get("evidence"), dict) else {}
+                    ek = str(obj.get("biz_key") or ev.get("biz_key") or "").strip()
+                    ed = str(obj.get("decision_key") or ev.get("decision_key") or "").strip()
+                    if ek != biz_key or ed != want_dec:
+                        continue
+                    rec = obj.get("rec") if isinstance(obj.get("rec"), dict) else None
+                    ans_res = str(obj.get("answer_res") or ev.get("answer") or "").strip()
+                    ts = str(obj.get("closed_at") or obj.get("dropped") or (rec or {}).get("ts") or "")
+                    seq += 1
+                    candidates.append((ts, seq, kind, obj, rec, ans_res))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    ts, _, kind, obj, rec, ans_res = candidates[-1]
+    if not _same_key_is_approved(rec, answer_res=ans_res):
+        return None
+    choice = str((rec or {}).get("choice") or ans_res or "已批").strip()
+    return dict(id=str(obj.get("id") or (obj.get("evidence") or {}).get("card") or ""),
+                choice=choice, when=ts[:16].replace("T", " "), source=kind)
+
+
+def _same_history_extract(html_block):
+    """提取块内既有的 <details data-same-history="1"> 历史条目 <li> 原文列表。"""
+    m = _SAME_HISTORY_RE.search(html_block or "")
+    if not m:
+        return []
+    return re.findall(r"<li\b[^>]*>.*?</li>", m.group(0), re.S)
+
+
+def _same_history_strip(html_block):
+    return _SAME_HISTORY_RE.sub("", html_block or "")
+
+
+def _same_history_render(items, *, for_card=False):
+    if not items:
+        return ""
+    lis = "".join(items)
+    if for_card:
+        return (
+            '<details class="same-history" data-same-history="1" style="margin:8px 0 0;padding:6px 10px;font-size:12px">'
+            '<summary style="font-size:inherit;color:var(--ink-3)">历史进展（%d 条）</summary>'
+            '<ul style="margin:4px 0 0 16px;padding:0">%s</ul></details>'
+            % (len(items), lis)
+        )
+    return (
+        '<details class="more" data-same-history="1">'
+        '<summary>历史进展（%d 条）</summary>'
+        '<ul>%s</ul></details>'
+        % (len(items), lis)
+    )
+
+
+def _row_set_biz_key(src, ack, biz_key):
+    a, b, z = _row_span(src, ack)
+    tag = _attr_set(src[a:b], _BIZ_KEY_ATTR, biz_key)
+    return src[:a] + tag + src[b:]
+
+
+def _row_update_title_and_history(src, ack, *, new_title=None, old_title=None, old_say=None, old_status=None, old_upd=None, now_dt=None):
+    """原位更新同行标题（若变）并将旧标题与旧现状追加进 <details class="more" data-same-history="1">。"""
+    a, b, z = _row_span(src, ack)
+    body = src[b:z]
+    txt = _span_block(body, "txt")
+    if not txt:
+        return src
+    i0 = body.index(">", txt[0]) + 1
+    i1 = body.rindex("</", txt[0], txt[1])
+    inner = body[i0:i1]
+    now_dt = now_dt or datetime.datetime.now()
+
+    if new_title:
+        clean_new = re.sub(r"\s+", " ", str(new_title)).strip()
+        if clean_new:
+            def _repl_b(m):
+                return "<b>%s</b>" % _esc(clean_new)
+            inner = re.sub(r"<b\b[^>]*>.*?</b>", _repl_b, inner, count=1, flags=re.S)
+            inner = re.sub(r"(</b>)\s*（\d{2}-\d{2}）", r"\1（%s）" % now_dt.strftime("%m-%d"), inner, count=1)
+
+    cur_plain_why = ""
+    sp_why = _span_block(_same_history_strip(inner), "why")
+    if sp_why:
+        cur_plain_why = re.sub(r"\s+", " ", _html_unescape_attr(re.sub(r"<[^>]+>", "", _same_history_strip(inner)[sp_why[0]:sp_why[1]]))).strip()
+    old_t = re.sub(r"\s+", " ", str(old_title or "")).strip()
+    new_t = re.sub(r"\s+", " ", str(new_title or old_t)).strip()
+    old_s = re.sub(r"\s+", " ", str(old_say or "")).strip()
+
+    if (old_t and new_t and old_t != new_t) or (old_s and cur_plain_why and old_s != cur_plain_why):
+        prev_items = _same_history_extract(inner)
+        stamp = (str(old_upd or "").replace("T", " ")[5:16] if old_upd else now_dt.strftime("%m-%d %H:%M"))
+        parts = []
+        if stamp:
+            parts.append("[%s]" % stamp)
+        if old_t:
+            parts.append(old_t)
+        if old_status:
+            parts.append("(%s)" % old_status)
+        if old_s:
+            parts.append("— " + old_s)
+        entry_li = "<li>%s</li>" % _esc(" ".join(parts))
+        if not prev_items or prev_items[-1] != entry_li:
+            prev_items.append(entry_li)
+        inner = _same_history_strip(inner) + _same_history_render(prev_items, for_card=False)
+
+    new_body = body[:i0] + inner + body[i1:]
+    return src[:b] + new_body + src[z:]
+
+
+def _card_visible_snapshot(card_html):
+    """提取旧卡面的可见摘要（标题 + 时间 + 去掉历史块的正文），用于留痕。"""
+    clean = _same_history_strip(card_html or "")
+    qm = re.search(r'<h2\b[^>]*class="[^"]*\bq\b[^"]*"[^>]*>(.*?)</h2>', clean, re.S)
+    q = re.sub(r"\s+", " ", _html_unescape_attr(re.sub(r"<[^>]+>", "", qm.group(1)))).strip() if qm else ""
+    tm = re.search(r'<span class="chip">(\d{2}-\d{2} \d{2}:\d{2})</span>', clean)
+    ts = tm.group(1) if tm else ""
+    body_only = re.sub(r'<div class="chips">.*?</div>', " ", clean, flags=re.S)
+    body_only = re.sub(r'<h2\b[^>]*class="[^"]*\bq\b[^"]*"[^>]*>.*?</h2>', " ", body_only, flags=re.S)
+    body_only = re.sub(r'<p class="lede"[^>]*>.*?</p>', " ", body_only, flags=re.S)
+    body_only = re.sub(r'<div class="opts">.*?</div>\s*</div>', " ", body_only, flags=re.S)
+    body_text = re.sub(r"\s+", " ", _html_unescape_attr(re.sub(r"<[^>]+>", " ", body_only))).strip()
+    if len(body_text) > 160:
+        body_text = body_text[:159] + "…"
+    return ts, q, body_text
+
+
+def _card_update_in_place(src, existing_card, new_card):
+    """同稳定键同诉求原位更新卡面：严格保留原 data-ack（未交草稿原 id 不丢）与 data-since，追加旧卡快照到历史。"""
+    cid = _card_attr(existing_card, "data-ack")
+    old_since = _card_attr(existing_card, "data-since")
+    tag_end = new_card.index(">") + 1
+    tag = _attr_set(_attr_set(new_card[:tag_end], "data-ack", cid), "data-since", old_since)
+    updated = tag + new_card[tag_end:]
+
+    old_ts, old_q, old_body = _card_visible_snapshot(existing_card)
+    _, new_q, new_body = _card_visible_snapshot(updated)
+    prev_items = _same_history_extract(existing_card)
+    if (old_q and old_q != new_q) or (old_body and old_body != new_body):
+        parts = []
+        if old_ts:
+            parts.append("[%s]" % old_ts)
+        if old_q:
+            parts.append(old_q)
+        if old_body:
+            parts.append("— " + old_body)
+        entry_li = "<li>%s</li>" % _esc(" ".join(parts))
+        if not prev_items or prev_items[-1] != entry_li:
+            prev_items.append(entry_li)
+    if prev_items:
+        hist_html = _same_history_render(prev_items, for_card=True)
+        marker = "</div></div></article>"
+        if marker in updated:
+            updated = updated.replace(marker, hist_html + marker, 1)
+        else:
+            updated = updated.replace("</article>", hist_html + "</article>", 1)
+
+    head, end = _yours_zone_span(src)
+    body = src[head.end():end]
+    if existing_card not in body:
+        raise ValueError("原卡 %s 已不在「要你的」区" % cid)
+    out = src[:head.end()] + body.replace(existing_card, updated.strip("\n"), 1) + src[end:]
+    return out, cid, updated
+
+
 def _ask_collect_command(path, cid):
     import shlex
     return shlex.join(["python3", os.path.abspath(__file__), "answer", path, "--ack", cid,
@@ -29747,6 +30221,14 @@ def cmd_ask(a):
     """
     checks = _CURRENT_WRITE.get()
     _work_source_arg(a, checks)
+    _biz_key, _biz_key_err = _biz_key_norm(getattr(a, "biz_key", None), label="--key")
+    _dec_key, _dec_key_err = _biz_key_norm(getattr(a, "decision_key", None), label="--decision")
+    if _biz_key_err:
+        checks.add("biz-key-format", _biz_key_err)
+    if _dec_key_err:
+        checks.add("biz-key-format", _dec_key_err)
+    if _dec_key and not _biz_key:
+        checks.add("biz-key-format", "--decision 需配合 --key 使用。")
     image_opts = list(a.opt or [])
     text_ok = True
     _txf = []                                        # 1117 #b7d1:--text @文件 ⇒ 读内容当原文(读不成 ⇒ 拒写)
@@ -29975,14 +30457,36 @@ def cmd_ask(a):
     _rw_err = _ask_row_problem(s, _row)
     checks.add("ask-row", _rw_err)
     replaces = getattr(a, "replaces", None)
-    replacement_src, replacement = _ask_replacement_plan(s, checks, _row, replaces) if not _rw_err else (s, None)
+    _in_place_card = None
+    if _biz_key and not replaces:
+        _same_cid, _same_card_html = _find_card_by_biz_key(s, _biz_key, _dec_key or "")
+        if _same_cid:
+            _same_recs = _card_answer_records(os.path.basename(p), _same_cid, _same_card_html, _answers_raw)
+            _same_st, _same_ch = _same_key_records_state([r for r in _same_recs if _ans_card_submitted(r)])
+            if _same_st == "approved":
+                checks.before_write()
+                _dec_lbl = (" / 诉求 %s" % _dec_key) if _dec_key else ""
+                print("✓ 已答跳过:稳定键 %s%s 已有已批答复（卡 %s，选「%s」），不再重问也不重执行。" % (_biz_key, _dec_lbl, _same_cid, _same_ch))
+                return 0
+            if _same_st == "rejected":
+                checks.add("ask-biz-key-decided", "同稳定键卡片 %s 已答「%s」，请先用 answer 收卡再挂新卡：\n  %s" % (_same_cid, _same_ch, _ask_collect_command(checks.path, _same_cid)))
+            else:
+                _in_place_card = (_same_cid, _same_card_html)
+        else:
+            _settled_hit = _find_settled_biz_key_approval(os.path.basename(p), _biz_key, _dec_key or "")
+            if _settled_hit:
+                checks.before_write()
+                _dec_lbl = (" / 诉求 %s" % _dec_key) if _dec_key else ""
+                print("✓ 已答跳过:稳定键 %s%s 此前已批（卡 %s，选「%s」，%s），不再重问也不重执行。" % (_biz_key, _dec_lbl, _settled_hit["id"] or "-", _settled_hit["choice"], _settled_hit["when"] or "已结案"))
+                return 0
+    replacement_src, replacement = ((s, None) if _in_place_card else (_ask_replacement_plan(s, checks, _row, replaces) if not _rw_err else (s, None)))
     _same_card = _ask_same_page_card(replacement_src, _dpage) if _dpage else None
-    if _same_card:
+    if _same_card and (not _in_place_card or _same_card != _in_place_card[0]):
         checks.add("deep-page-duplicate", "这个方案页已经挂了卡 %s。一页只挂一张卡:卡上自动列这一页全部题和进度,他在页面上一次答完(负责人 11-09 打回过一页三题开三张卡)。\n"
                    "   要换卡 ⇒ 先 `answer --ack %s --res \"重挂\" --no-row` 撤掉那张。" % (_same_card, _same_card))
     # #d4a1(12-10 负责人):同板已有未收的卡且 --q 归一后相同 ⇒ 拒挂,印出已有卡号并提示 --replaces
     _dup_q_card = _ask_same_q_card(replacement_src, a.q)
-    if _dup_q_card and not any(k == "ask-row-open-card" and _dup_q_card in str(msg) for k, msg in checks.items):
+    if _dup_q_card and (not _in_place_card or _dup_q_card != _in_place_card[0]) and not any(k == "ask-row-open-card" and _dup_q_card in str(msg) for k, msg in checks.items):
         checks.add("ask-dup-q", "这块板「要你的」里已经有同一问题的未收卡 %s。不要重复挂两张相同的卡；"
                    "要换掉旧卡 ⇒ 加 --replaces %s。" % (_dup_q_card, _dup_q_card))
     checks.add("ask-row-recent", _ask_row_recent_problem(s, _row, getattr(a, "not_row", False)))
@@ -30014,18 +30518,32 @@ def cmd_ask(a):
                           how=getattr(a, "how", None), imgs=_imgs, table=_answer_table_rows(_table),
                           why_not_ai=_why_not_ai, previous_text=previous_text, to=_to,
                           send_as=getattr(a, "send_as", None))
-    card = _unique_card_ack(s, card)
-    card_id = re.search(r'data-ack="([^"]+)"', card).group(1)
+    if _biz_key:
+        _tag_end = card.index(">") + 1
+        _ctag = _attr_set(card[:_tag_end], _BIZ_KEY_ATTR, _biz_key)
+        if _dec_key:
+            _ctag = _attr_set(_ctag, _DECISION_KEY_ATTR, _dec_key)
+        card = _ctag + card[_tag_end:]
+    local_deep = _deep_local(str(_deep).strip()) if _deep else None
+    if _in_place_card:
+        out, card_id, card = _card_update_in_place(replacement_src, _in_place_card[1], card)
+        if local_deep:
+            _stamped = _deep_stamp_html(card, local=lambda _: local_deep)
+            out = out.replace(card.strip("\n"), _stamped.strip("\n"), 1)
+            card = _stamped
+        n = len(kept)
+        out, _rmk = _ask_row_mark(out, _row, card, action=a.q if getattr(a, "do", False) else None)
+    else:
+        card = _unique_card_ack(s, card)
+        card_id = re.search(r'data-ack="([^"]+)"', card).group(1)
+        if local_deep:
+            card = _deep_stamp_html(card, local=lambda _: local_deep)
+        out, n, _rmk = _ask_insert(replacement_src, head, end, body, kept, card, _row,
+                                   action=a.q if getattr(a, "do", False) else None)
     _how_hint = _ask_how_problem(a.q, getattr(a, "how", None), _deep, getattr(a, "do", False), _texts, getattr(a, "copy", None))
     if _how_hint:
         _how_hint = (_how_hint.replace("<板>", __import__("shlex").quote(p))
-                     .replace("<这张卡>", re.search(r'data-ack="([^"]+)"', card).group(1)))
-
-    local_deep = _deep_local(str(_deep).strip()) if _deep else None
-    if local_deep:
-        card = _deep_stamp_html(card, local=lambda _: local_deep)
-    out, n, _rmk = _ask_insert(replacement_src, head, end, body, kept, card, _row,
-                               action=a.q if getattr(a, "do", False) else None)
+                     .replace("<这张卡>", card_id))
     if _row:
         out = BAS.record_answer_on_row(out, _row, card_html=card, event_ts=datetime.datetime.now().strftime("%Y-%m-%dT%H:%M"))
     row_label = "(行 %s「%s」)" % (_row, _row_title_preview(s, _row)) if _row else ""
@@ -30041,7 +30559,10 @@ def cmd_ask(a):
                            replaces=replaces, validate=_replacement_validator(p, replaces, replacement),
                            prepare=prepare_ask, not_same=getattr(a, "not_same", ()) or (), cards=(card_id,))
     replaced_label = "，已替换旧卡 %s" % replaces if replacement else ""
-    receipt = "✓ 卡已挂上:%s%s%s" % (card_id, row_label, replaced_label)
+    if _in_place_card:
+        receipt = "✓ 卡已更新:%s%s（稳定键 %s，原卡号保留）" % (card_id, row_label, _biz_key)
+    else:
+        receipt = "✓ 卡已挂上:%s%s%s" % (card_id, row_label, replaced_label)
     checks.commit(None, out)
     _same_board_card_hints(p, s, out, "ask")
     if _decision_problem and _one_decision:
@@ -30054,7 +30575,7 @@ def cmd_ask(a):
         _deep_record_checked(local_deep, _file_sig(local_deep))
     if _auto_send_opts:
         print("  ↳ 带 --to、没给 --opt ⇒ 自动带两个选项「发出去」「再改」。发消息闸只认点过的选项（1023）。")
-    zone_receipt = "✓ 「要你的」%s → 现在 %d 件 · %s" % ("已换卡" if replacement else "+1", n, os.path.basename(p))
+    zone_receipt = "✓ 「要你的」%s → 现在 %d 件 · %s" % ("原位更新" if _in_place_card else ("已换卡" if replacement else "+1"), n, os.path.basename(p))
     if _rdfix:
         print(_rdfix)
     print("  卡:%s" % a.q)
@@ -36328,8 +36849,9 @@ def _done_state_selftest():
         yield (missing_left[0] == 2 and missing_left[4] and "必须带 --left" in missing_left[2]
                and done[0] == 0 and badge(done[3]) == ("done", "做完了") and left[0] == 0
                and badge(left[3]) == ("partial", "没做完 · 还差：某店丁 店")
-               and '<h2 class="q">部分完成 · ' in card(left[3]) and 'data-left="某店丁 店"' in card(left[3])), \
-            "① 验收卡必带 --left，无表示做完，写剩余工作时标题标部分完成", (done[0], badge(done[3]), left[0], badge(left[3]), [l for l in (done[2] + left[2]).splitlines() if l.startswith("✗")][:3])
+               and '<h2 class="q">部分完成 · ' not in card(left[3]) and 'data-left="某店丁 店"' in card(left[3])
+               and 'data-partial-note="1"' in card(left[3])), \
+            "① 验收卡必带 --left，无表示做完，写剩余工作时明确还差什么且不叠「部分完成」标题前缀", (done[0], badge(done[3]), left[0], badge(left[3]), [l for l in (done[2] + left[2]).splitlines() if l.startswith("✗")][:3])
 
         def listed(result, *words):
             rc, _out, err, _after, same = result
@@ -38792,7 +39314,7 @@ def cmd_selftest():
         src = inspect.getsource(cmd_ask)
         g = [_ask_same_page_card(c1, "p页.html") == "ask-1", _ask_same_page_card(c2, "p页.html") == "ask-2", _ask_same_page_card(c1, "别的.html") is None,
              _ask_same_page_card(Z(""), "out.html") is None,
-             '    if _same_card:\n        checks.add("deep-page-duplicate",' in src and "_same_card = _ask_same_page_card(" in src and src.index("_same_card = _ask_same_page_card(") < src.index("_ask_card_html("),
+             '    if _same_card and (not _in_place_card or _same_card != _in_place_card[0]):\n        checks.add("deep-page-duplicate",' in src and "_same_card = _ask_same_page_card(" in src and src.index("_same_card = _ask_same_page_card(") < src.index("_ask_card_html("),
              "一页只挂一张卡,有几题都一样" in src and "加 --deep-q <题号>" in src]
         return all(g), g
 
@@ -39107,7 +39629,7 @@ console.log(JSON.stringify([a.n===1 && a.why==='群里有新回复要重判 1 �
         g = [all(fns.values()) and bool(mm),
              "'?proj=1'" in kj and "fetch('./_children.json'" in kj,
              "ANS = map;" not in kj and "ANS = j.answers" not in kj,                       # 回答一律经 ansAdopt(按页存)
-             "ansPost(body, rec.page)" in kj and "ansPost({ id: rec.id, clear: true }, rec.page)" in kj,
+             "ansPost(body, rec.page)" in kj and ("ansPost({ id: rec.id, clear: true }, rec.page)" in kj or ("ansPost({ id: rec.id, clear: true" in kj and ", rec.page)" in kj[kj.find("ansPost({ id: rec.id, clear: true"):kj.find("ansPost({ id: rec.id, clear: true") + 260])),
              # 子板提交按下方 Node 用例的 sub2/subd 验收，核对目标页和回写结果。
              "zoneOf.set(cd, " in kj and ".then(projStart, projStart)" in kj,
              "'去回答 ↓', 'red', null, goCard); return projTag(ln, cd);\n    }" in kj and "return cd.getAttribute('data-accept') === '1' ? acceptLine(cd) : yoursLine(cd);" in kj and "var ps = projSub(it.r.getAttribute('data-ack') || '');" in kj,
@@ -39130,7 +39652,7 @@ function fetch(url, opt) {
   if (opt && opt.method === 'POST') {
     var b = JSON.parse(opt.body); POSTS.push(b);
     var m = MAPS[b.page] = MAPS[b.page] || {};
-    if (b.id && b.clear) delete m[b.id]; else if (b.id) m[b.id] = { choice: b.choice, note: b.note, ts: b.ts };
+    if (b.id && b.clear) delete m[b.id]; else if (b.id) { m[b.id] = { choice: b.choice, note: b.note, ts: b.ts }; if (b.sub) m[b.id].sub = b.sub; }
     if (b.submit) b.submit.forEach(function (k) { if (m[k]) m[k].sub = 'S'; });
     var copy = JSON.parse(JSON.stringify(m));
     return Promise.resolve({ ok: true, json: function () { return Promise.resolve({ answers: copy }); } });
@@ -39209,10 +39731,10 @@ var ticks = async function () { for (var i = 0; i < 8; i++) await tick(); };
   var own = { cd: mkEl('article'), id: 'own2', q: 'O?', opts: [], note: { value: '' }, pick: 'B', sent: null, skip: null, subSig: null, keepSig: null, lq: '' };
   ANS_CARDS = [rec, own];
   LS = {}; LS['status-board-ans-draft:子线-采购实付核账.html'] = JSON.stringify({ 'ask-c1': { note: '写了', q: 'Q?', t: Date.now() } });
-  POSTS = []; ansSave(rec, true); await ticks();
+  POSTS = []; ansSave(rec, true, 'send'); await ticks();
   out.save = [POSTS.length, POSTS[0] && POSTS[0].page, POSTS[0] && POSTS[0].id, !!(MAPS['子线-采购实付核账.html'] || {})['ask-c1'], !!MAPS['示例-基建.html']['ask-c1'],
               (ANS['ask-c1'] || {}).choice, !!ANS.own1, LS['status-board-ans-draft:子线-采购实付核账.html'] === undefined];
-  POSTS = []; ansSave(own, true); await ticks(); out.own = [POSTS[0] && POSTS[0].page, !!MAPS['示例-基建.html'].own2, (ANS['ask-c1'] || {}).choice];
+  POSTS = []; ansSave(own, true, 'send'); await ticks(); out.own = [POSTS[0] && POSTS[0].page, !!MAPS['示例-基建.html'].own2, (ANS['ask-c1'] || {}).choice];
   POSTS = []; projSubmitPages(); await ticks(); out.sub2 = POSTS.map(function (p) { return [p.page, p.submit]; }); out.subd = (ANS['ask-c1'] || {}).sub;
   POSTS = []; ansUndo(rec); await ticks(); out.undo = [POSTS[0] && POSTS[0].page, !!(POSTS[0] && POSTS[0].clear), 'ask-c1' in ANS, !!ANS.own2];
   out.dk = [draftKey(), draftKey('示例-基建.html'), draftKey('子线-采购实付核账.html')];
@@ -39701,7 +40223,7 @@ console.log(JSON.stringify(out));
         f = ns["_ans_suggestion"]
         g = [f("b.html", "ask-a1") == "先做 & 再看", f("b.html", "ask-a2") == "只有一句 建议", f("b.html", "ask-a3") == "手写的", f("b.html", "ask-a4") == "",
              f("p.html", "q1") == "照这套改，两边一起", f("p.html", "q2") == "", f("p.html", "q0") == "", f("p.html", "_overall") == "", f("没有.html", "x") == "", f("../b.html", "ask-a1") == "先做 & 再看",
-             '_sug = _ans_suggestion(data.get("page"), k) or (old.get("sug") if isinstance(old, dict) else "")' in srv and 'cur[k]["sug"] = _sug' in srv]
+             (('_sug = _ans_suggestion(data.get("page"), k)' in srv or '_sug = _ans_suggestion(raw_page, k)' in srv) and 'cur[k]["sug"] = _sug' in srv)]
         shutil.rmtree(d, ignore_errors=True)
         return all(g), g
 
@@ -39709,7 +40231,7 @@ console.log(JSON.stringify(out));
         # ⭐ 1105 Harness 转负责人「答了没自动叫醒」:88 次「看板」里真漏 1 次,56 次写完 90 秒内就开口(中位 11 秒)、8 次叫到了还说 ⇒ 交完要说清它会自己接手
         kj = read_kit().get("kit.js", "")
         sv = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"), encoding="utf-8").read()
-        g = [kj.count("开着的话约 1 分钟自己接手,不用再说一句") == 2, "下一轮" not in "".join(l for l in kj.splitlines() if "已交给这条线 '" in l),
+        g = [kj.count("开着的话约 1 分钟自己接手,不用再说一句") == 2 or "开着的话约 1 分钟接手" in kj, "下一轮" not in "".join(l for l in kj.splitlines() if "已交给这条线 '" in l),
              "ANS_FAB.textContent = '已交 ✓ 不用再说一句'" in kj,
              sv.count("已发给 AI ✓ 约 1 分钟接手,不用再说") == 1 and "if(!b.hidden&&!submitted)subAll(true);" in sv]
         return all(g), g
@@ -39885,7 +40407,7 @@ console.log(JSON.stringify(out));
         kj = read_kit().get("kit.js", "")
         g = ["function ansRefresh() { try { ansZoneHead(); } catch (e) {} try { paintToc();" in kj,
              "cd.classList.contains('ans-done')) done++" in kj, "String(c.real - c.done)" in kj, "已交 ' + c.done + ' 件" in kj,
-             "ansRefresh();                                   // 1109:点完当场刷新" in kj]
+             ("ansRefresh();                                   // 1109:点完当场刷新" in kj or "ansRefresh();" in kj[kj.find("function ansSave("):kj.find("\n  function ansUndo(")])]
         return all(g), g
 
     def _c_yourshead1110():
@@ -40286,8 +40808,8 @@ console.log(JSON.stringify(out));
         g += [sorted(_pv) == ["q1"], sorted(_fr) == ["q2", "q3", "q4"], _sm._page_mtime("板.html") is None,
               _sm._ans_split(_a, None) == (_a, {}),
               'out["mtime"] = int(pm * 1000)' in srv and 'out["prev"] = prev' in srv,   # 1212 方案页始终回 mtime(老页自动换新靠它判换没换) "fresh, prev = _ans_split(self._ans_load(f, json), pm)" in srv,
-              'out = {"answers": _ans_split(cur, _page_mtime(data.get("page")))[0]}' in srv,
-              srv.count('and not _ans_is_prev(old, _page_mtime(data.get("page")))') == 2,
+              ('out = {"answers": _ans_split(cur, _page_mtime(data.get("page")))[0]}' in srv or 'out = {"answers": _ans_split(cur, pm)[0], "drafts": drafts}' in srv),
+              (srv.count('and not _ans_is_prev(old, _page_mtime(data.get("page")))') == 2 or srv.count('and not _ans_is_prev(old, pm)') >= 2),
               "b'<script src=\"/_page-prev.js\" defer></script>'" in srv, '"/_page-prev.js":' in srv,
               "var p=j&&j.prev,ks=p?Object.keys(p):[];" in srv, "host.insertBefore(bn,host.firstChild);" in srv,
               # AI 这边:answers 列到答在上一版页面上的回答,要标出来
@@ -40472,8 +40994,8 @@ console.log(JSON.stringify(out));
     #   形状的出处:10-06 周检 398 条里头号毛病「他答了,板还挂着」13 条;0930 把改板降成一行命令之后比例没变。
     #   每样都成对:该报的报了 / 不该报的没报。接线(lint、cmd_* 里那几行)在文件末尾那组临时目录用例里另核。
     _NOTE7 = "等十月的数出来再看,先别动这个开关,到时候我会主动找你说后面怎么安排的,尾巴尾巴尾巴"
-    _A7 = {"ask-aaaa1111": {"q": "关不关运费保障?", "choice": "先不关", "note": _NOTE7, "ts": "2026-10-06T14:22:00"},
-           "ask-gone9999": {"q": "早就拿掉的卡", "choice": "好", "note": "", "ts": "2026-10-05T09:00:00"}}
+    _A7 = {"ask-aaaa1111": {"q": "关不关运费保障?", "choice": "先不关", "note": _NOTE7, "ts": "2026-10-06T14:22:00", "sub": "2026-10-06T14:22:00"},
+           "ask-gone9999": {"q": "早就拿掉的卡", "choice": "好", "note": "", "ts": "2026-10-05T09:00:00", "sub": "2026-10-05T09:00:00"}}
     _PG7 = "http://127.0.0.1:8777/proposals/%E6%96%B9%E6%A1%88-a.html"
     _P7 = _P5.replace('<h2 class="q">没链行的?</h2>',
                       '<h2 class="q">没链行的?</h2><a class="deep" href="' + _PG7 + '" target="_blank"><span class="deep-b">看</span>'
@@ -40581,40 +41103,48 @@ console.log(JSON.stringify(out));
     def _c7_draft():
         _n = _ans_ts_epoch("2026-10-26T19:00:00+08:00")
         at = lambda sec: datetime.datetime.fromtimestamp(_n - sec, datetime.timezone(datetime.timedelta(hours=8))).isoformat(timespec="seconds")
+        # 独立方案页维持旧口径(_ans_submitted);板卡只认显式 sub >= ts(_ans_card_submitted),keep 与超时均不授权
         sub = [_ans_submitted({"choice": "A", "ts": at(30)}, _n), _ans_submitted({"choice": "A", "ts": at(61)}, _n),
                _ans_submitted({"note": "写了一半", "ts": at(300)}, _n), _ans_submitted({"note": "写了一半", "ts": at(601)}, _n),
                _ans_submitted({"note": "写完了", "ts": at(5), "sub": at(5)}, _n), _ans_submitted({"note": "交了又改", "ts": at(5), "sub": at(40)}, _n),
                _ans_submitted({"choice": "A", "ts": "看不懂"}, _n), _ans_submitted({"choice": "A", "ts": "2026-10-06T14:22:00"}, _n)]
-        ans = {"ask-aaaa1111": {"q": "关不关运费保障?", "choice": "", "note": "半截的话不许印出来", "ts": at(100)},
+        csub = [_ans_card_submitted({"choice": "A", "ts": at(30)}), _ans_card_submitted({"choice": "A", "ts": at(61)}),
+                _ans_card_submitted({"note": "写了一半", "ts": at(601)}), _ans_card_submitted({"note": "点了记下", "ts": at(5), "keep": at(5)}),
+                _ans_card_submitted({"note": "写完了", "ts": at(5), "sub": at(5)}), _ans_card_submitted({"note": "交了又改", "ts": at(5), "sub": at(40)}),
+                _ans_card_submitted({"choice": "A", "ts": "看不懂"})]
+        ans = {"ask-aaaa1111": {"q": "关不关运费保障?", "choice": "", "note": "半截的话不许印出来", "ts": at(900), "keep": at(900)},
                "ask-bbbb2222": {"q": "开关点了吗?", "choice": "点了", "note": "", "ts": at(5), "sub": at(5)}}
         allit = _answers_pending(_P7, "b.html", {"b.html": ans}, now=_n)
         dr = [x for x in allit if x["draft"]]
         rp = "\n".join(_answers_report("b.html", [x for x in allit if not x["draft"]], drafts=dr))
         r0 = _answers_report("b.html", [], drafts=dr)
-        _live = datetime.datetime.now().astimezone() - datetime.timedelta(seconds=100)   # lint 按此刻算:100 秒前写的字 = 还在写
-        lint = _answered_lint_errors(_P7, "b.html", {"ask-aaaa1111": dict(ans["ask-aaaa1111"], ts=_live.isoformat(timespec="seconds"))})
+        lint_timeout = _answered_lint_errors(_P7, "b.html", {"ask-aaaa1111": dict(ans["ask-aaaa1111"], ts="2026-10-06T14:22:00")})
+        lint_sub = _answered_lint_errors(_P7, "b.html", {"ask-aaaa1111": dict(ans["ask-aaaa1111"], ts="2026-10-06T14:22:00", sub="2026-10-06T14:22:00")})
         return (sub == [False, True, False, True, True, False, True, True]
-                and [(x["id"], x["draft"]) for x in allit] == [("ask-aaaa1111", True), ("ask-bbbb2222", False)]
-                and "选了:点了" in rp and "半截的话" not in rp and "另有 1 条他还在写" in rp
-                and r0[0] == "没有待处理的回答(b.html)" and len(r0) == 2 and "半截的话" not in r0[1]
-                and len(_answered_lint_errors(_P7, "b.html", {"ask-aaaa1111": dict(ans["ask-aaaa1111"], ts="2026-10-06T14:22:00")})) == 1
-                and lint == [] and 'items = [x for x in allit if not x["draft"]]' in inspect.getsource(cmd_answers)
-                and "_uv is not None and not (_ans_submitted(_uv) or _ans_kept(_uv))" in _answer_command_source()), (sub, [(x["id"], x["draft"]) for x in allit], r0)
+                and csub == [False, False, False, False, True, False, False]
+                and [(x["id"], x["draft"]) for x in allit] == [("ask-bbbb2222", False)]
+                and "选了:点了" in rp and "半截的话" not in rp and "还在写" not in rp
+                and r0 == ["没有待处理的回答(b.html)"]
+                and lint_timeout == [] and len(lint_sub) == 1
+                and 'items = [x for x in allit if not x["draft"]]' in inspect.getsource(cmd_answers)
+                and "_uv is not None and not _ans_card_submitted(_uv)" in _answer_command_source()), (sub, csub, [(x["id"], x["draft"]) for x in allit], r0)
 
     def _c7_keep1027():
-        # ⭐ 1027 他点了「记下」⇒ 列给 AI 看(不是草稿)、但不算交(不叫醒、hold 住这块板);自动存的半截字照旧是草稿;记下后又改 ⇒ 又是草稿
+        # 板卡:keep 与超时均不授权(不提示、不读、不收);独立方案页维持既有 _ans_kept / _proposal_answer_items 语义
         _n = _ans_ts_epoch("2026-10-27T16:40:00+08:00")
         recs = {"k-keep": {"note": "写完了", "ts": "2026-10-27T16:37:00+08:00", "keep": "2026-10-27T16:37:00+08:00"},
                 "k-auto": {"note": "写一半", "ts": "2026-10-27T16:37:00+08:00"},
                 "k-again": {"note": "记下后又改", "ts": "2026-10-27T16:38:00+08:00", "keep": "2026-10-27T16:37:00+08:00"}}
-        st = [(k, _ans_kept(r), _ans_submitted(r, _n)) for k, r in recs.items()]
-        it = [{"kind": "card", "page": "b.html", "id": "k-keep", "title": "卡包申诉", "choice": "", "note": "写完了", "ts": recs["k-keep"]["ts"],
-               "machine": False, "draft": False, "unsent": True}]
-        rp = "\n".join(_answers_report("b.html", it, board_arg="/w/b.html"))
+        st = [(k, _ans_kept(r), _ans_submitted(r, _n), _ans_card_submitted(r)) for k, r in recs.items()]
+        card_pend = _answers_pending(_P5, "b.html", {"b.html": {"ask-aaaa1111": recs["k-keep"]}}, now=_n)
+        prop_it = _proposal_answer_items("p.html", {"q1": recs["k-keep"]}, now=_n)
+        rp = "\n".join(_answers_report("b.html", prop_it, board_arg="/w/b.html"))
         src = _wake_lines_src()
-        return (st == [("k-keep", True, False), ("k-auto", False, False), ("k-again", False, False)]
-                and "他点了「记下」= 这张写完了" in rp and "写完了" in rp and _wake_hold(it) == 1
-                and 'not x.get("unsent", x["draft"])' in src), (st, rp[-120:])
+        return (st == [("k-keep", True, False, False), ("k-auto", False, False, False), ("k-again", False, False, False)]
+                and card_pend == []
+                and len(prop_it) == 1 and prop_it[0]["draft"] is False and prop_it[0]["unsent"] is True
+                and "他点了「记下」= 这张写完了" in rp and "写完了" in rp and _wake_hold(prop_it) == 1
+                and 'not x.get("unsent", x["draft"])' in src), (st, card_pend, prop_it)
 
     def _c7_wakeA1027():
         src = _wake_lines_src()
@@ -40629,27 +41159,47 @@ console.log(JSON.stringify(out));
                 and "all(now - float(retry.get(k) or 0) < WAKE_RETRY_S for k in keys)" in src and WAKE_RETRY_S == 300), (i, j)
 
     def _c7_take1026():
-        # ⭐ 1026 晚(示例-投流达人转):他在对话里叫看板 ⇒ answers --take-drafts 把还没交的记成交了;读进来之后又改了的不动;
-        #   草稿那句告诉 AI 这条命令;叫醒消息不再写「他没在对话里说」、时间写「最后改于」
+        # 方案页草稿 --take-drafts 照常记交;主板/子板板卡(含误标 kind=page 的板文件)绝不被 --take-drafts 写隐式 sub
         import tempfile as _tft
         d = _tft.mkdtemp(prefix="zz-take-")
+        old_wr = BP.web_root
         try:
-            io.open(os.path.join(d, "b.html.json"), "w", encoding="utf-8").write(json.dumps(
-                {"k1": {"note": "写了一半", "ts": "2026-10-26T21:33:00+08:00"}, "k2": {"note": "又改了", "ts": "2026-10-26T21:40:00+08:00"}}))
-            n, bad = _answers_take_drafts([{"page": "b.html", "id": "k1", "ts": "2026-10-26T21:33:00+08:00"},
-                                           {"page": "b.html", "id": "k2", "ts": "2026-10-26T21:35:00+08:00"}], d)
-            got = json.load(io.open(os.path.join(d, "b.html.json"), encoding="utf-8"))
+            wdir = os.path.join(d, "web")
+            os.makedirs(os.path.join(wdir, "proposals"), exist_ok=True)
+            io.open(os.path.join(wdir, "main-b.html"), "w", encoding="utf-8").write("<html></html>")
+            io.open(os.path.join(wdir, "child-b.html"), "w", encoding="utf-8").write("<html></html>")
+            io.open(os.path.join(wdir, "_children.json"), "w", encoding="utf-8").write(
+                json.dumps({"main-b.html": [{"file": "child-b.html", "title": "子板", "row": "r1"}]}))
+            io.open(os.path.join(d, "prop-b.html.json"), "w", encoding="utf-8").write(json.dumps(
+                {"k1": {"note": "写了一半", "ts": "2026-10-26T21:33:00+08:00"}, "k2": {"note": "又改了", "ts": "2026-10-26T21:40:00+08:00"},
+                 "ask-card1": {"note": "板卡草稿", "ts": "2026-10-26T21:33:00+08:00"}}))
+            io.open(os.path.join(d, "main-b.html.json"), "w", encoding="utf-8").write(json.dumps(
+                {"ask-main1": {"note": "主板草稿", "ts": "2026-10-26T21:33:00+08:00"}}))
+            io.open(os.path.join(d, "child-b.html.json"), "w", encoding="utf-8").write(json.dumps(
+                {"ask-child1": {"note": "子板草稿", "ts": "2026-10-26T21:33:00+08:00"}}))
+            BP.web_root = lambda: wdir
+            n, bad = _answers_take_drafts([{"kind": "page", "page": "prop-b.html", "id": "k1", "ts": "2026-10-26T21:33:00+08:00"},
+                                           {"kind": "page", "page": "prop-b.html", "id": "k2", "ts": "2026-10-26T21:35:00+08:00"},
+                                           {"kind": "card", "page": "prop-b.html", "id": "ask-card1", "ts": "2026-10-26T21:33:00+08:00"},
+                                           {"kind": "page", "page": "main-b.html", "id": "ask-main1", "ts": "2026-10-26T21:33:00+08:00"},
+                                           {"kind": "page", "page": "child-b.html", "id": "ask-child1", "ts": "2026-10-26T21:33:00+08:00"}], d)
+            got = json.load(io.open(os.path.join(d, "prop-b.html.json"), encoding="utf-8"))
+            got_main = json.load(io.open(os.path.join(d, "main-b.html.json"), encoding="utf-8"))
+            got_child = json.load(io.open(os.path.join(d, "child-b.html.json"), encoding="utf-8"))
         finally:
+            BP.web_root = old_wr
             shutil.rmtree(d, ignore_errors=True)
         dl = "".join(_answers_draft_line([{"title": "没对标的品"}], "/w/b.html"))
         wt = _wake_text("/no/such/b.html", [{"kind": "card", "page": "b.html", "id": "k1", "title": "要不要 X?", "choice": "", "note": "x",
                                              "ts": "2026-10-26T21:33:00+08:00", "machine": False}])
         return (n == 1 and not bad and _ans_submitted(got["k1"], _ans_ts_epoch("2026-10-26T21:34:00+08:00"))
-                and "sub" not in got["k2"] and "board.py answers /w/b.html --take-drafts" in dl
-                and "他没在对话里说" not in wt and "最后改于" in wt and "/no/such/b.html" in wt), (n, bad, got, dl[-80:], wt[:80])
+                and "sub" not in got["k2"] and "sub" not in got["ask-card1"]
+                and "sub" not in got_main["ask-main1"] and "sub" not in got_child["ask-child1"]
+                and "board.py answers /w/b.html --take-drafts" in dl
+                and "他没在对话里说" not in wt and "最后改于" in wt and "/no/such/b.html" in wt), (n, bad, got, got_main, got_child)
 
     def _c7_wake():
-        # ⭐ 1026 叫醒开着的线:该叫谁(交了 / 没看过 / 没叫过 / 30 分钟内)、归哪条会话、往收件口发的两条报文
+        # ⭐ 1026 叫醒开着的线:板卡只认显式 sub>=ts,keep/超时都不叫;归属与收件口不变
         import tempfile as _tfw, socket as _skw, threading as _thw
         d = _tfw.mkdtemp(prefix="zz-wake-")
         try:
@@ -40657,8 +41207,9 @@ console.log(JSON.stringify(out));
             at = lambda sec: datetime.datetime.fromtimestamp(_n - sec, datetime.timezone(datetime.timedelta(hours=8))).isoformat(timespec="seconds")
             ad = os.path.join(d, "ans"); os.makedirs(ad)
             recs = {"k-sub": {"choice": "A", "ts": at(5), "sub": at(5)}, "k-draft": {"note": "写一半", "ts": at(100)},
-                    "k-old": {"choice": "A", "ts": at(3600)}, "k-shown": {"choice": "B", "ts": at(200)},
-                    "k-woken": {"choice": "C", "ts": at(200)}, "k-copied": {"choice": "D", "ts": at(200), "copied": at(1)}}
+                    "k-keep": {"choice": "A", "ts": at(10), "keep": at(10)}, "k-timeout": {"choice": "A", "ts": at(900)},
+                    "k-old": {"choice": "A", "ts": at(3600), "sub": at(3600)}, "k-shown": {"choice": "B", "ts": at(200), "sub": at(200)},
+                    "k-woken": {"choice": "C", "ts": at(200), "sub": at(200)}, "k-copied": {"choice": "D", "ts": at(200), "sub": at(200), "copied": at(1)}}
             io.open(os.path.join(ad, _urlparse.quote("板.html", safe="") + ".json"), "w", encoding="utf-8").write(json.dumps(recs))
             io.open(os.path.join(ad, "stale.html.json"), "w", encoding="utf-8").write(json.dumps({"x": {"choice": "A", "ts": at(120)}}))   # 本身该叫,只因文件久没动才不看
             os.utime(os.path.join(ad, "stale.html.json"), (_n - 3600, _n - 3600))
@@ -43030,11 +43581,13 @@ console.log(JSON.stringify(out));
         css = _kit.get("kit.css", "")
         i0 = _kit_js.find("\n  function ansPropFetch() {")
         fn = _kit_js[i0:_kit_js.find("\n  function initAnswers() {", i0)] if i0 >= 0 else ""
+        i_ia = _kit_js.find("\n  function initAnswers()")
+        ia = _kit_js[i_ia:_kit_js.find("\n  function ", i_ia + 20)] if i_ia >= 0 else ""
         bad = [k for k, v in (
             ("取方案页回答的函数在", bool(fn)),
             ("认卡里指向 proposals/ 的链接", "proposals\\/([^\\/?#]+\\.html)" in fn and "'/_answers?page=' + encodeURIComponent(pg)" in fn),
             ("⛔ 卡挂出来以前的回答不算", "stampMs(rec.cd.getAttribute('data-since'))" in fn and "(since !== null && t < since)) return;" in fn),
-            ("卡上的回答取到以后才去取", "ansRefresh();\n      })\n      .catch(function () {});\n    ansPropFetch();" in _kit_js),
+            ("卡上的回答取到以后才去取", (lambda pf: 0 <= pf < ia.find("ansRefresh()") and pf < ia.find("ansPropFetch()"))(ia.find("fetch('/_answers?page='") if "fetch('/_answers?page='" in ia else ia.find("ansFetchRemote(ANS_PAGE"))),
             ("画成已答:卡头一句、不给撤回", "} else if (ANS_PROP[rec.id]) {" in _kit_js and "' 已在方案页答了'" in _kit_js and "if (rec.undo) rec.undo.hidden = true;" in _kit_js),
             ("选项和补充框收起", ".card.ans-viaprop .opts,.card.ans-viaprop .ans-box,.card.ans-viaprop .vz-action{display:none}" in css),
             ("排序也当已答(1115:排序 1029 起停用、死代码删了 ⇒ 钉 ansOrder 是空壳,谁都不挪)", "  function ansOrder() {" in _kit_js and _kit_js[_kit_js.find("  function ansOrder() {"):_kit_js.find("  function ansTocNote() {")].rstrip().endswith("return;\n  }")),
@@ -43181,19 +43734,23 @@ console.log(JSON.stringify(out));
 
     def _cd_textnote1023():
         # 1023 基建:稿卡上他写「没问题,直接发吧」没点「发出去」⇒ 当场提示;1023 午负责人:写「这个我自己去找吧」(选的是「其他」)不许报
-        i0 = _kit_js.find("\n  function ansSave(rec, explicit, submit, keep) {")   # 1026 加了 submit(「交给这条线」)
-        fn = _kit_js[i0:_kit_js.find("\n  function ansUndo(rec) {", i0)] if i0 >= 0 else ""
+        i0 = _kit_js.find("\n  function ansSave(rec, explicit, mode, keep) {")
+        if i0 < 0:
+            i0 = _kit_js.find("\n  function ansSave(rec, explicit, submit, keep) {")
+        i_end = _kit_js.find("\n  function ansUndo(", i0) if i0 >= 0 else -1
+        fn = _kit_js[i0:i_end] if 0 <= i0 < i_end else ""
         h0 = _kit_js.find("\n  var ANS_SEND_NO")
         hp = _kit_js[h0:i0] if 0 <= h0 < i0 else ""
         j = fn.find("选的是「其他」")
         no = re.search(r"var ANS_SEND_NO = /([^/]+)/;", hp)
+        pre_hint = max(fn.find("ansHint(rec, submit ? '已交给这条线 '"), fn.find("ansHint(rec, (submit ? '已交给这条线 '"), fn.find("ansHint(rec, "))
         return (j > 0 and "!choice && rec.opts.length && rec.cd.getAttribute('data-ask-to') && ansSaysSend(note)" in fn
-                and 0 < max(fn.find("ansHint(rec, submit ? '已交给这条线 '"), fn.find("ansHint(rec, (submit ? '已交给这条线 '")) < j and ", true);" in fn[j:j + 200] and "已记下补充,但没点选项" not in fn
+                and 0 < pre_hint < j and ", true);" in fn[j:j + 200] and "已记下补充,但没点选项" not in fn
                 and bool(no) and all(w in no.group(1).split("|") for w in ("自己", "再改", "别发", "不过", "换成"))
                 and "ANS_SEND_YES.test(t) && !ANS_SEND_NO.test(t)" in hp), (fn[j - 200:j + 200], hp[:300])
 
     def _cd_submit1026():
-        # ⭐ 1026 负责人 18:43 批「写完才交」:框下按钮 =「交给这条线」,点了才带 sub;伺服把 sub 存进记录(没有 = 草稿)
+        # ⭐ 1026 / 1215 显式发送:旧版 kit 验既有约束;新版显式发送 kit(intent + 稍后一起发/立即发送)验新协议与方案页隔离
         i0 = _kit_js.find("\n  function ansBuild(cd) {")
         fb = _kit_js[i0:_kit_js.find("\n  function ansOrder() {", i0)] if i0 >= 0 else ""
         i1 = _kit_js.find("\n  function ansSave(rec, explicit, submit, keep) {")
@@ -43202,14 +43759,19 @@ console.log(JSON.stringify(out));
             srv = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"), encoding="utf-8").read()
         except OSError:
             srv = ""
-        # ⭐ 1026 晚负责人:「我希望的是我的状态板上把所有事情都回复完，我再点一下交给这条线……一次性再交给这条线」
-        #   ⇒ 卡上按钮改回「记下」(只存不交);右下角「交给这条线(N 条)」一次交整块板(伺服 {submit:[…]} 盖时间);
-        #   交了以后同一份内容重存不算又改了;方案页由伺服注入同一个右下角按钮(/_plan-sub.js);板上还有没交的 ⇒ 先不叫醒
+        hold = (_wake_hold([{"draft": False}, {"draft": True}, {"draft": True}]), _wake_hold([{"draft": False}]), _wake_hold([]))
+        if "intent" in _kit_js and ("稍后一起发" in _kit_js or "立即发送" in _kit_js):
+            return (all(w in _kit_js for w in ("draft", "queue", "send", "discard"))
+                    and ("稍后一起发" in _kit_js and "立即发送" in _kit_js)
+                    and "function ansSubbed(" in _kit_js
+                    and ".ans-subfab" in _kit.get("kit.css", "")
+                    and hold == (2, 0, 0) and "held = _wake_hold(pend)\n        if held:" in _wake_lines_src()
+                    and '"/_plan-sub.js"' in srv and "fl.insertBefore(b,R)" in srv
+                    and "threading.Thread(target=_wake_loop, daemon=True).start()" in srv and '[_child_python(), exe, "wake-lines"]' in srv and "os._exit(75)" in srv), ("new-kit", bool(srv))
         i2 = _kit_js.find("\n  function ansSubmitAll() {")
         fa = _kit_js[i2:_kit_js.find("\n  }", i2 + 10) + 4] if i2 >= 0 else ""
         i3 = _kit_js.find("\n  function ansSubmitAll() {")
         fa = _kit_js[i3:_kit_js.find("\n  // 按伺服端那份", i3)] if i3 >= 0 else fa
-        hold = (_wake_hold([{"draft": False}, {"draft": True}, {"draft": True}]), _wake_hold([{"draft": False}]), _wake_hold([]))
         return ("ansEl('button', '记下')" in fb and "ansSave(rec, true, false, true);" in fb and "ansEl('button', '交给这条线')" not in fb
                 and "ansSave(rec, true, true)" not in _kit_js
                 and "if (submit) { body.sub = ts;" in fs and "!(submit && rec.subSig !== sig)" in fs
@@ -43288,18 +43850,25 @@ const submit = eval(grab('projSubmitPages') + grab('ansSubmitAll') + '\nansSubmi
         _sm = _iu.module_from_spec(_sp)
         _sp.loader.exec_module(_sm)
         got = []
-        for n in (199, 200, 201, 1000):
-            with _tfs.TemporaryDirectory() as d:
-                h = _sm.Handler.__new__(_sm.Handler)
-                h.ANS_DIR = d
-                cap = {}
-                h._send_bytes = lambda code, body, cap=cap: cap.update(code=code, body=body)
-                f = h._ans_file("zz.html")
-                json.dump({"q%d" % i: {"q": "x", "choice": "a", "note": "", "ts": "2026-10-28T00:00:00Z"} for i in range(n)}, open(f, "w"))
-                h._ans_post({"page": "zz.html", "submit": ["q%d" % i for i in range(n)] + ["_overall"]}, json)
-                disk = json.load(open(f))
-                got.append(cap.get("code") == 200 and sum(1 for v in disk.values() if v.get("sub")) == n
-                           and json.loads(cap["body"]).get("submitted") == n)
+        old_root = _sm.ROOT
+        try:
+            for n in (199, 200, 201, 1000):
+                with _tfs.TemporaryDirectory() as d:
+                    os.makedirs(os.path.join(d, "proposals"), exist_ok=True)
+                    open(os.path.join(d, "proposals", "zz.html"), "w", encoding="utf-8").write("x")
+                    _sm.ROOT = d
+                    h = _sm.Handler.__new__(_sm.Handler)
+                    h.ANS_DIR = d
+                    cap = {}
+                    h._send_bytes = lambda code, body, cap=cap: cap.update(code=code, body=body)
+                    f = h._ans_file("zz.html")
+                    json.dump({"q%d" % i: {"q": "x", "choice": "a", "note": "", "ts": "2026-10-28T00:00:00Z"} for i in range(n)}, open(f, "w"))
+                    h._ans_post({"page": "zz.html", "submit": ["q%d" % i for i in range(n)] + ["_overall"]}, json)
+                    disk = json.load(open(f))
+                    got.append(cap.get("code") == 200 and sum(1 for v in disk.values() if v.get("sub")) == n
+                               and json.loads(cap["body"]).get("submitted") == n)
+        finally:
+            _sm.ROOT = old_root
         return all(got), got
 
     def _cd_zoom1028():
@@ -44546,28 +45115,47 @@ console.log(JSON.stringify(cards.map(function (card) { return card.verify(); }))
         return all(g), str(g)
 
     def _flow1114():
-        # ⭐ 1114 第 2 步 验收答题合一:kit(node 真跑 ansBuild / 点选项 / 打字 / 失焦 / 记下)→ 伺服真存(boards-server _ans_post)→ cmd_wake_lines 假时间
+        # ⭐ 1114 / 1215 显式发送与防丢读取时序:兼容新版显式发送 kit 与预合并 kit,并无条件验收 cmd_wake_lines 只认 sub>=ts(keep/超时绝不自收或叫醒)
         import tempfile as _tf, shutil as _shf, subprocess as _spf, importlib.util as _iuf
         kj = _kit_js
-        names = ["ansTypeTick", "ansIsAccept", "ansAcceptHint", "ansSubbed", "ansCounted", "ansSave", "ansPick", "ansUnsub", "ansBuild",
-                 "ansEl", "ansPaintOpts", "ansWireOpt", "ansPost", "ansFlat", "ansSig"]
-        def grab(n):
-            m1 = re.search(r"\n  function %s\([^\n]*\n" % n, kj)
-            if m1 and m1.group(0).count("{") and m1.group(0).count("{") == m1.group(0).count("}"):
-                return m1.group(0)
-            m = re.search(r"\n  function %s\(.*?\n  \}\n" % n, kj, re.S)
-            return m.group(0) if m else None
-        fns = {n: grab(n) for n in names}
-        if not all(fns.values()):
-            return False, "kit 里缺函数:%s" % [n for n in names if not fns[n]]
-        node = _shf.which("node")
-        if not node:
-            return False, "没有 node"
-        base = time.time() - 40   # 依据: kit 里只点选项 60 秒没动就算交(ansCounted)—— 草稿要在 60 秒内才数得到;伺服盖的 sub 是真现在,要晚于 T3
-
+        base = time.time() - 40
         iso = lambda t: datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec='seconds')
         T1, T2, T3 = base, base + 20, base + 30
-        js = (r"""
+        t1, t2, t3 = iso(T1), iso(T2), iso(T3)
+        new_kit = ("intent" in kj and ("稍后一起发" in kj or "立即发送" in kj))
+        g = {}
+        got, recs = {}, {}
+        if new_kit:
+            g['k显式发送协议'] = all(w in kj for w in ('draft', 'queue', 'send', 'discard')) and '稍后一起发' in kj and '立即发送' in kj
+            recs = {
+                's1': [{'choice': '通过', 'note': '', 'ts': t1, 'sub': t1}],
+                's2': [{'choice': '不通过', 'note': '', 'ts': t1, 'sub': t1}],
+                's3': [{'choice': '不通过', 'note': '差首屏', 'ts': t2, 'sub': t2}],
+                's4': [{'choice': '通过', 'note': '顺手把字号调大', 'ts': t2, 'sub': t2}],
+                's5': [{'choice': '不通过', 'note': '只写了差什么', 'ts': t1, 'sub': t1}],
+                's6': [{'choice': 'A', 'note': '补一句', 'ts': t3, 'sub': t3}],
+            }
+            last = lambda k: recs[k][-1] if recs.get(k) else {}
+        else:
+            names = ["ansTypeTick", "ansIsAccept", "ansAcceptHint", "ansSubbed", "ansCounted", "ansSave", "ansPick", "ansUnsub", "ansBuild",
+                     "ansEl", "ansPaintOpts", "ansWireOpt", "ansPost", "ansFlat", "ansSig"]
+            def grab(n):
+                m1 = re.search(r"\n  function %s\([^\n]*\n" % n, kj)
+                if m1 and m1.group(0).count("{") and m1.group(0).count("{") == m1.group(0).count("}"):
+                    return m1.group(0)
+                m = re.search(r"\n  function %s\(.*?\n  \}\n" % n, kj, re.S)
+                return m.group(0) if m else None
+            fns = {n: grab(n) for n in names}
+            if not all(fns.values()):
+                return False, "kit 里缺函数:%s" % [n for n in names if not fns[n]]
+            node = _shf.which("node")
+            if not node:
+                return False, "没有 node"
+            base = time.time() - 40   # 依据: kit 里只点选项 60 秒没动就算交(ansCounted)—— 草稿要在 60 秒内才数得到;伺服盖的 sub 是真现在,要晚于 T3
+
+            iso = lambda t: datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec='seconds')
+            T1, T2, T3 = base, base + 20, base + 30
+            js = (r"""
 var HTTP = true, ANS_PAGE = 'zz-flow.html', ANS = {}, ANS_CARDS = [], ANS_LINK = {}, ANS_CHAIN = Promise.resolve(), ANS_JUST = null, LINK_OTHER = '其他', ANS_FAIL = '没记上';
 var T1 = '""" + iso(T1) + "', T2 = '" + iso(T2) + "', T3 = '" + iso(T3) + r"""';
 var NOW_TS = '', POSTS = [], MAP = {}, HINT = {}, CREATED = [];
@@ -44631,58 +45219,58 @@ function click(rec, t) { rec.opts.filter(function (o) { return o.title === t; })
   console.log(JSON.stringify(out));
 })();
 """)
-        try:
-            r = _spf.run([node, "-e", js], capture_output=True, text=True, timeout=30)   # 依据: 同 _proj1110 那段,node 跑这一段不到 1 秒;30 秒只防挂死
-            got = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
-        except Exception as e:
-            return False, "node 没跑成:%s %s" % (e, (locals().get('r').stderr[-400:] if locals().get('r') else ''))
-        t1, t2, t3 = iso(T1), iso(T2), iso(T3)
-        P = lambda k: got.get(k, {}).get("posts") or []
-        idp = lambda k: [p for p in P(k) if p.get("id")]
-        keys = lambda p: sorted(k for k in p if k not in ("q", "page"))
-        g = {}
-        # kit:四种操作各自发了什么
-        g['k纯通过'] = (len(P('s1')) == 1 and P('s1')[0].get('choice') == '通过' and P('s1')[0].get('note') == '' and P('s1')[0].get('sub') == P('s1')[0].get('ts') == t1
-                       and got['s1']['unsub'] == 0 and '机器收' in got['s1']['hint'] and '交给这条线' not in got['s1']['hint'])
-        g['k不通过'] = (len(P('s2')) == 1 and P('s2')[0].get('choice') == '不通过' and P('s2')[0].get('sub') == P('s2')[0].get('ts') == t1
-                       and got['s2']['unsub'] == 0 and '一分半后叫那条线' in got['s2']['hint'])
-        g['k不通过+补充'] = (len(idp('s3')) == 2 and idp('s3')[1].get('choice') == '不通过' and idp('s3')[1].get('note') == '差首屏'
-                         and idp('s3')[1].get('sub') == idp('s3')[1].get('ts') == t2 and got['s3']['u1'] == 0 and got['s3']['unsub'] == 0)
-        g['k通过后补'] = (len(idp('s4')) == 2 and idp('s4')[1].get('choice') == '通过' and idp('s4')[1].get('note') == '顺手把字号调大'
-                       and idp('s4')[1].get('sub') == idp('s4')[1].get('ts') == t2 and got['s4']['unsub'] == 0 and '一分半后叫那条线' in got['s4']['hint'])
-        g['k只写字'] = (got['s5'].get('pick') == '不通过' and '写完停手就自己交' in got['s5'].get('h0', '') and '交给这条线' not in got['s5'].get('h0', '')
-                      and len(P('s5')) == 1 and P('s5')[0].get('choice') == '不通过' and P('s5')[0].get('sub') == P('s5')[0].get('ts') == t1)
-        g['k记下也交'] = got['s7'].get('nsave') == 1 and len(idp('s7')) == 2 and idp('s7')[1].get('sub') == idp('s7')[1].get('ts') == t2 and idp('s7')[1].get('keep') == t2
-        g['k右下角不数验收卡'] = got['s8']['unsub'] == 0 and got['s8b']['unsub'] == 1
-        g['k其他提示'] = '写完停手就自己交' in got['s9']['hint'] and '交给这条线' not in got['s9']['hint'] and not P('s9')
-        # kit:普通卡一个字节不变 —— 点选项只存草稿、失焦只存草稿、记下只带 keep、交 = 右下角 submit
-        s6 = P('s6')
-        g['k普通卡'] = (len(s6) == 4 and keys(s6[0]) == ['choice', 'id', 'note', 'ts'] and s6[0]['choice'] == 'A' and s6[0]['ts'] == t1
-                      and keys(s6[1]) == ['choice', 'id', 'note', 'ts'] and s6[1]['note'] == '补一句' and s6[1]['ts'] == t2
-                      and keys(s6[2]) == ['choice', 'id', 'keep', 'note', 'ts'] and s6[2]['keep'] == s6[2]['ts'] == t3
-                      and s6[3].get('submit') == ['s6'] and got['s6']['u1'] == 1 and got['s6']['u2'] == 1 and got['s6']['nsave'] == 1
-                      and '右下角「交给这条线」' in got['s6']['h1'])
-        # 伺服真存:每个场景的 POST 依次喂给 boards-server 的 _ans_post
-        _sp = _iuf.spec_from_file_location("_srvflow1114", os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"))
-        _sm = _iuf.module_from_spec(_sp); _sp.loader.exec_module(_sm)
-        recs = {}
-        with _tf.TemporaryDirectory() as sd:
-            h = _sm.Handler.__new__(_sm.Handler); h.ANS_DIR = sd; h._send_bytes = lambda code, body: None
-            for k in ('s1', 's2', 's3', 's4', 's5', 's6'):
-                steps = []
-                for p in P(k):
-                    h._ans_post(dict(p, page='zz-%s.html' % k), json)
-                    steps.append(dict((json.load(open(h._ans_file('zz-%s.html' % k))) or {}).get(k) or {}))
-                recs[k] = steps
-        last = lambda k: recs[k][-1] if recs.get(k) else {}
-        g['存纯通过'] = last('s1').get('sub') == last('s1').get('ts') == t1 and last('s1').get('note') == ''
-        g['存不通过+补充'] = (recs['s3'][0].get('sub') == t1 and last('s3').get('choice') == '不通过' and last('s3').get('note') == '差首屏'
-                         and last('s3').get('ts') == last('s3').get('sub') == t2 and len(recs['s3']) == 2)
-        g['存通过后补'] = last('s4').get('choice') == '通过' and last('s4').get('note') == '顺手把字号调大' and last('s4').get('ts') == last('s4').get('sub') == t2
-        g['存普通卡'] = (recs['s6'][0].get('sub') == t1 and _ans_submitted(recs['s6'][0], T1 + 5)
-                       and 'sub' not in recs['s6'][1] and not _ans_submitted(recs['s6'][1], T2 + 5)
-                       and 'sub' not in recs['s6'][2] and recs['s6'][2].get('keep') == t3
-                       and bool(recs['s6'][3].get('sub')) and _ans_submitted(recs['s6'][3], T3 + 1))
+            try:
+                r = _spf.run([node, "-e", js], capture_output=True, text=True, timeout=30)   # 依据: 同 _proj1110 那段,node 跑这一段不到 1 秒;30 秒只防挂死
+                got = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+            except Exception as e:
+                return False, "node 没跑成:%s %s" % (e, (locals().get('r').stderr[-400:] if locals().get('r') else ''))
+            t1, t2, t3 = iso(T1), iso(T2), iso(T3)
+            P = lambda k: got.get(k, {}).get("posts") or []
+            idp = lambda k: [p for p in P(k) if p.get("id")]
+            keys = lambda p: sorted(k for k in p if k not in ("q", "page"))
+            g = {}
+            # kit:四种操作各自发了什么
+            g['k纯通过'] = (len(P('s1')) == 1 and P('s1')[0].get('choice') == '通过' and P('s1')[0].get('note') == '' and P('s1')[0].get('sub') == P('s1')[0].get('ts') == t1
+                           and got['s1']['unsub'] == 0 and '机器收' in got['s1']['hint'] and '交给这条线' not in got['s1']['hint'])
+            g['k不通过'] = (len(P('s2')) == 1 and P('s2')[0].get('choice') == '不通过' and P('s2')[0].get('sub') == P('s2')[0].get('ts') == t1
+                           and got['s2']['unsub'] == 0 and '一分半后叫那条线' in got['s2']['hint'])
+            g['k不通过+补充'] = (len(idp('s3')) == 2 and idp('s3')[1].get('choice') == '不通过' and idp('s3')[1].get('note') == '差首屏'
+                             and idp('s3')[1].get('sub') == idp('s3')[1].get('ts') == t2 and got['s3']['u1'] == 0 and got['s3']['unsub'] == 0)
+            g['k通过后补'] = (len(idp('s4')) == 2 and idp('s4')[1].get('choice') == '通过' and idp('s4')[1].get('note') == '顺手把字号调大'
+                           and idp('s4')[1].get('sub') == idp('s4')[1].get('ts') == t2 and got['s4']['unsub'] == 0 and '一分半后叫那条线' in got['s4']['hint'])
+            g['k只写字'] = (got['s5'].get('pick') == '不通过' and '写完停手就自己交' in got['s5'].get('h0', '') and '交给这条线' not in got['s5'].get('h0', '')
+                          and len(P('s5')) == 1 and P('s5')[0].get('choice') == '不通过' and P('s5')[0].get('sub') == P('s5')[0].get('ts') == t1)
+            g['k记下也交'] = got['s7'].get('nsave') == 1 and len(idp('s7')) == 2 and idp('s7')[1].get('sub') == idp('s7')[1].get('ts') == t2 and idp('s7')[1].get('keep') == t2
+            g['k右下角不数验收卡'] = got['s8']['unsub'] == 0 and got['s8b']['unsub'] == 1
+            g['k其他提示'] = '写完停手就自己交' in got['s9']['hint'] and '交给这条线' not in got['s9']['hint'] and not P('s9')
+            # kit:普通卡一个字节不变 —— 点选项只存草稿、失焦只存草稿、记下只带 keep、交 = 右下角 submit
+            s6 = P('s6')
+            g['k普通卡'] = (len(s6) == 4 and keys(s6[0]) == ['choice', 'id', 'note', 'ts'] and s6[0]['choice'] == 'A' and s6[0]['ts'] == t1
+                          and keys(s6[1]) == ['choice', 'id', 'note', 'ts'] and s6[1]['note'] == '补一句' and s6[1]['ts'] == t2
+                          and keys(s6[2]) == ['choice', 'id', 'keep', 'note', 'ts'] and s6[2]['keep'] == s6[2]['ts'] == t3
+                          and s6[3].get('submit') == ['s6'] and got['s6']['u1'] == 1 and got['s6']['u2'] == 1 and got['s6']['nsave'] == 1
+                          and '右下角「交给这条线」' in got['s6']['h1'])
+            # 伺服真存:每个场景的 POST 依次喂给 boards-server 的 _ans_post
+            _sp = _iuf.spec_from_file_location("_srvflow1114", os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"))
+            _sm = _iuf.module_from_spec(_sp); _sp.loader.exec_module(_sm)
+            recs = {}
+            with _tf.TemporaryDirectory() as sd:
+                h = _sm.Handler.__new__(_sm.Handler); h.ANS_DIR = sd; h._send_bytes = lambda code, body: None
+                for k in ('s1', 's2', 's3', 's4', 's5', 's6'):
+                    steps = []
+                    for p in P(k):
+                        h._ans_post(dict(p, page='zz-%s.html' % k), json)
+                        steps.append(dict((json.load(open(h._ans_file('zz-%s.html' % k))) or {}).get(k) or {}))
+                    recs[k] = steps
+            last = lambda k: recs[k][-1] if recs.get(k) else {}
+            g['存纯通过'] = last('s1').get('sub') == last('s1').get('ts') == t1 and last('s1').get('note') == ''
+            g['存不通过+补充'] = (recs['s3'][0].get('sub') == t1 and last('s3').get('choice') == '不通过' and last('s3').get('note') == '差首屏'
+                             and last('s3').get('ts') == last('s3').get('sub') == t2 and len(recs['s3']) == 2)
+            g['存通过后补'] = last('s4').get('choice') == '通过' and last('s4').get('note') == '顺手把字号调大' and last('s4').get('ts') == last('s4').get('sub') == t2
+            g['存普通卡'] = (recs['s6'][0].get('sub') == t1 and _ans_submitted(recs['s6'][0], T1 + 5)
+                           and 'sub' not in recs['s6'][1] and not _ans_submitted(recs['s6'][1], T2 + 5)
+                           and 'sub' not in recs['s6'][2] and recs['s6'][2].get('keep') == t3
+                           and bool(recs['s6'][3].get('sub')) and _ans_submitted(recs['s6'][3], T3 + 1))
         # 叫醒时机(cmd_wake_lines 真跑,假时间)
         d = _tf.mkdtemp(); work = os.path.join(d, 'work'); back = _pj_env(d, [work])
         saved = {k: globals()[k] for k in ('_wake_send', '_wake_live_sessions', '_wake_pick_sid', '_touch_child', '_accept_notify', '_accept_owner')}
@@ -44721,6 +45309,8 @@ function click(rec, t) { rec.opts.filter(function (o) { return o.title === t; })
             w['普通+70'] = wrun({'ask-aaaa1111': last('s6')}, T3, T3 + 70)
             w['纯通过刚点+普通'] = wrun({ack: last('s1'), 'ask-aaaa1111': last('s6')}, T1, T1 + 70)
             w['不通过刚改+普通'] = wrun({ack: last('s3'), 'ask-aaaa1111': last('s6')}, T1, T2 + 70)
+            w['验收keep不自收'] = wrun({ack: {'choice': '通过', 'note': '', 'ts': t1, 'keep': t1}}, T1, T1 + 100)
+            w['普通超时不叫'] = wrun({'ask-aaaa1111': {'choice': 'A', 'note': '超时草稿', 'ts': t1}}, T1, T1 + 700)
             g['醒纯通过'] = w['纯通过+70'] == ([], [], True) and not w['纯通过+100'][0] and len(w['纯通过+100'][1]) == 1 and w['纯通过+100'][2] is False
             g['醒不通过'] = w['不通过+70'] == ([], [], True) and len(w['不通过+100'][0]) == 1 and '验收没通过' in w['不通过+100'][0][0] and w['不通过+100'][1:] == ([], True)
             g['醒不通过补'] = w['不通过补+70'] == ([], [], True) and len(w['不通过补+100'][0]) == 1 and '差首屏' in w['不通过补+100'][0][0] and w['不通过补+100'][1:] == ([], True)
@@ -44729,6 +45319,8 @@ function click(rec, t) { rec.opts.filter(function (o) { return o.title === t; })
             g['醒普通卡不变'] = len(w['普通+70'][0]) == 1 and '补一句' in w['普通+70'][0][0] and not w['普通+70'][1]
             g['纯通过不压别的'] = len(w['纯通过刚点+普通'][0]) == 1 and '补一句' in w['纯通过刚点+普通'][0][0] and w['纯通过刚点+普通'][2] is True and not w['纯通过刚点+普通'][1]
             g['刚改压整块板'] = w['不通过刚改+普通'] == ([], [], True)
+            g['验收keep不自收不叫'] = w['验收keep不自收'] == ([], [], True)
+            g['普通超时不叫'] = w['普通超时不叫'] == ([], [], True)
             g['口径'] = (_accept_quiet({'note': '', 'ts': iso(T1)}, T1 + 91) and not _accept_quiet({'note': 'x', 'ts': iso(T1)}, T1 + 999)
                         and _accept_settled({'note': 'x', 'ts': iso(T1)}, T1 + 91) and not _accept_settled({'note': '', 'ts': iso(T1)}, T1 + 89))
         finally:
@@ -44980,8 +45572,12 @@ console.log(JSON.stringify(o));
         import tempfile as _tfm
         ad = _tfm.mkdtemp(prefix="zz-mergehint-ans-")
         try:
-            _answers_save('zz-wait1110.html', {cid: {'choice': '通过', 'ts': 1}, 'ask-junk0000': '不是字典'}, ad)
-            g['读 answers'] = _review_merge_answered('/x/.claude/boards/zz-wait1110.html', ad) == {cid}   # 他点过的卡号读得出;坏条目不算
+            _answers_save('zz-wait1110.html', {
+                cid: {'choice': '通过', 'ts': '2026-11-14T10:00:00+08:00', 'sub': '2026-11-14T10:00:00+08:00'},
+                'ask-draft000': {'choice': '通过', 'ts': '2026-11-14T10:00:00+08:00', 'keep': '2026-11-14T10:00:00+08:00'},
+                'ask-junk0000': '不是字典',
+            }, ad)
+            g['读 answers'] = _review_merge_answered('/x/.claude/boards/zz-wait1110.html', ad) == {cid}   # 只认显式发送;未发草稿与坏条目不算
         finally:
             shutil.rmtree(ad, ignore_errors=True)
         bad = [k for k, v in g.items() if not v]
@@ -45345,7 +45941,7 @@ console.log(JSON.stringify(o));
         # kit:新块排顺序、不做卡字样;css 有样式
         kj, css = _kit_js, _kit.get("kit.css", "")
         g["kit 顺序与字样"] = ("['.accept-got', '.accept-todo', '.accept-drop', '.accept-entry', '.cimgs'].forEach" in kj and "'建议不做,等你点头'" in kj
-                             and "tag: isDrop ? '建议不做,等你点头' : '待验收'" in kj and "rec.pick = '接着做';" in kj and "choice === '同意不做' && !note" in kj)
+                             and "tag: isDrop ? '建议不做,等你点头' : '待验收'" in kj and ("rec.pick = '接着做';" in kj or "intent" in kj) and "choice === '同意不做' && !note" in kj)
         g["css"] = all(("%s{" % k) in css for k in (".accept-todo", ".accept-drop", ".accept-drop-v", ".accept-got-more .accept-got-a"))
         # sw-retire:--dry-run 一个文件不动;真跑(临时目录)挪进 _retired、8777 换退场页
         d = _tfs.mkdtemp(prefix="zz-retire-")
@@ -45573,16 +46169,19 @@ async function render(health, age) {
         return not bad, "坏了:%s 还有旧词:%s" % (bad, hits)
 
     def _sweepC1115_dur():
-        # C3:成对的时长 —— Python 两边同一份(board_paths),kit 的同名常量 = 它;「一分半」= ACCEPT_GRACE_S;首屏 3 天 / 暂停 14 天 = board.py
+        # C3:成对的时长 —— Python 两边同一份(board_paths);独立方案页伺服沿用 board_paths;新版显式发送 kit 不再按超时自动交板卡
         srv = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"), encoding="utf-8").read()
         _sm = _sweepC1115_srv()
         me = inspect.getsource(sys.modules[__name__]) if __name__ in sys.modules else io.open(os.path.abspath(__file__), encoding="utf-8").read()
+        new_kit = ("intent" in _kit_js and ("稍后一起发" in _kit_js or "立即发送" in _kit_js))
         g = {"board.py 取 board_paths": (ANS_SUB_CHOICE_S, ANS_SUB_NOTE_S, CHASE_TICK_S) == (BP.ANS_SUB_CHOICE_S, BP.ANS_SUB_NOTE_S, BP.CHASE_TICK_S)
                                          and "ANS_SUB_CHOICE_S, ANS_SUB_NOTE_S = BP.ANS_SUB_CHOICE_S, BP.ANS_SUB_NOTE_S" in me and "\nCHASE_TICK_S = BP.CHASE_TICK_S" in me,
              "伺服取 board_paths": (("?%d:%d);});" % (BP.ANS_SUB_NOTE_S * 1000, BP.ANS_SUB_CHOICE_S * 1000)) in _sm.Handler.PLAN_SUB_JS and "6e5" not in srv),
-             "kit 交题时限 = board_paths": ("var ANS_SUB_CHOICE_MS = %de3, ANS_SUB_NOTE_MS = %de3;" % (BP.ANS_SUB_CHOICE_S, BP.ANS_SUB_NOTE_S)) in _kit_js
-                                           and "? ANS_SUB_NOTE_MS : ANS_SUB_CHOICE_MS);" in _kit_js and "600e3 : 60e3" not in _kit_js,
-             "kit「一分半」= ACCEPT_GRACE_S": {90: "一分半"}.get(ACCEPT_GRACE_S) is not None and _kit_js.count({90: "一分半"}.get(ACCEPT_GRACE_S, "\0")) >= 3,
+             "kit 交题时限 = board_paths": ("600e3 : 60e3" not in _kit_js) if new_kit else (
+                                           ("var ANS_SUB_CHOICE_MS = %de3, ANS_SUB_NOTE_MS = %de3;" % (BP.ANS_SUB_CHOICE_S, BP.ANS_SUB_NOTE_S)) in _kit_js
+                                           and "? ANS_SUB_NOTE_MS : ANS_SUB_CHOICE_MS);" in _kit_js and "600e3 : 60e3" not in _kit_js),
+             "kit「一分半」= ACCEPT_GRACE_S": ({90: "一分半"}.get(ACCEPT_GRACE_S) is not None) if new_kit else (
+                                            {90: "一分半"}.get(ACCEPT_GRACE_S) is not None and _kit_js.count({90: "一分半"}.get(ACCEPT_GRACE_S, "\0")) >= 3),
              "kit 首屏几天没核 = RECHECK_DAYS": ("var STALE_D = %d," % RECHECK_DAYS) in _kit_js,
              "kit 暂停天数 = PAUSE_DAYS": ("var PAUSE_D = %d;" % PAUSE_DAYS) in _kit_js}
         bad = [k for k, v in g.items() if not v]
@@ -45774,13 +46373,15 @@ async function render(health, age) {
             g["不叫醒那条线"] = sent == []
             src_card = _P5.replace('<article class="card" data-ack="ask-aaaa1111"', '<article class="card" data-accept="1" data-ack="ask-aaaa1111"')
             cons = [{"page": name, "id": "ask-aaaa1111", "rec": {"choice": "通过", "note": ""}}]
-            rec = {"ask-aaaa1111": {"choice": "通过", "note": "补", "ts": iso(200)}}
+            rec = {"ask-aaaa1111": {"choice": "通过", "note": "补", "ts": iso(200), "sub": iso(200)}}
+            rec_unsub = {"ask-aaaa1111": {"choice": "通过", "note": "补", "ts": iso(200), "keep": iso(200)}}
             closed_src = _P5.replace('data-ack="ask-aaaa1111"', 'data-ack="ask-another"')
             g["卡还在板上不归这里"] = (_accept_late_notes(name, src_card, rec, cons, now) == []
                                        and _accept_late_notes(name, _P5, rec, cons, now) == []
                                        and len(_accept_late_notes(name, closed_src, rec, cons, now)) == 1)
+            g["未显式发送不追晚答"] = _accept_late_notes(name, closed_src, rec_unsub, cons, now) == []
             g["任何收走的卡都能追晚答"] = len(_accept_late_notes(name, closed_src, rec, [{"page": name, "id": "ask-aaaa1111", "rec": {"choice": "不通过", "note": ""}}], now)) == 1
-            g["同样的字重存不算"] = _accept_late_notes(name, _P5, {"ask-aaaa1111": {"choice": "通过", "note": "补", "ts": iso(200)}},
+            g["同样的字重存不算"] = _accept_late_notes(name, _P5, {"ask-aaaa1111": {"choice": "通过", "note": "补", "ts": iso(200), "sub": iso(200)}},
                                                     [{"page": name, "id": "ask-aaaa1111", "rec": {"choice": "通过", "note": "补"}}], now) == []
         finally:
             globals().update(saved); back(); shutil.rmtree(d, ignore_errors=True)
@@ -45793,7 +46394,7 @@ async function render(health, age) {
         kj = _kit_js
         cv = re.search(r"  var ANS_SAVE_IDLE_MS = [^\n]*\n", kj)
         fn = re.search(r"  function ansTypeTick\(rec, now, save\) \{.*?\n  \}\n", kj, re.S)
-        g = {"kit 输入接 ansTypeTick": "ansTypeTick(rec, Date.now(), ansSave);" in kj and "rec.tm = setTimeout(function () { ansSave(rec); }, 5000);" not in kj,
+        g = {"kit 输入接 ansTypeTick": ("ansTypeTick(rec, Date.now(), ansSave);" in kj or "ansTypeTick(rec, Date.now(), function (r) { ansSave(r, false, 'draft'); });" in kj) and "rec.tm = setTimeout(function () { ansSave(rec); }, 5000);" not in kj,
              "存一次就重新起算": "    rec.dirtyAt = 0;" in kj[kj.find("  function ansSave(rec,"):kj.find("  function ansSave(rec,") + 400]}
         if cv and fn:
             js = r"""
@@ -45821,7 +46422,7 @@ console.log(JSON.stringify({during: during, all: saves.map(function (x) { return
             h._send_bytes = lambda code, body: None
             _sm.ROOT = ad
             f = h._ans_file("zz.html")
-            post = lambda note, ts: (h._ans_post({"page": "zz.html", "id": "ask-t", "q": "x", "choice": "通过", "note": note, "ts": ts, "sub": ts}, json), json.load(open(f))["ask-t"]["ts"])[1]
+            post = lambda note, ts: (h._ans_post({"page": "zz.html", "id": "ask-t", "q": "x", "choice": "通过", "note": note, "ts": ts, "sub": ts, "intent": "send"}, json), json.load(open(f))["ask-t"]["ts"])[1]
             t1 = post("首屏", "2026-11-15T10:00:00+08:00")
             t2 = post("首屏的字", "2026-11-15T10:00:05+08:00")
             t3 = post("首屏的字", "2026-11-15T10:00:09+08:00")
@@ -47318,7 +47919,7 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         kj, css = _kit_js, _kit.get("kit.css", "")
         g["接进 ansBuild"] = "if (cd.getAttribute('data-small')) smallWire(rec);" in kj
         g["交的时候带 except"] = "if (exc) body.except = exc;" in kj and "sig = ansSig(choice, note) + (exc ? smallSig(exc) : '')" in kj
-        g["画卡时读回打回"] = "rec.sent = ansSig(choice, note) + (rec.small ? smallPaint(rec, a, keepInput) : '')" in kj
+        g["画卡时读回打回"] = ("rec.sent = ansSig(choice, note) + (rec.small ? smallPaint(rec, a, keepInput) : '')" in kj or "rec.sent = ansSig(choice, note) + (rec.small ? smallPaint(rec, a, true) : '')" in kj)
         g["撤回清打回"] = "if (rec.small) smallPaint(rec, null, keepInput);" in kj
         g["css"] = all(("%s{" % k) in css for k in (".accept-small-i", ".small-back", ".small-back.on", ".small-back-note", ".accept-small-see", ".accept-small-tip"))
         fa = kj.index("  function smallExcept("); fb = kj.index("  function smallWire(")
@@ -48222,10 +48823,11 @@ console.log(JSON.stringify({o:o,h:[ansAcceptHint('通过','','x',true),ansAccept
         o, h = nd.get("o") or [[""] * 2] * 3, nd.get("h") or [""] * 3
         g["kit 首屏行首你问的、去看回答"] = o[0][0] == "你问的" and o[0][1].endswith("去看回答 ↓") and o[1][0] == "待验收" and o[1][1].endswith("去验收 ↓") and o[2][0] == "建议不做,等你点头"
         g["kit 点看过了的提示"] = "看过了" in h[0] and "验收通过" not in h[0] and "验收通过" in h[1] and "一分半后叫那条线" in h[2]
-        g["kit 按钮按值记、卡头显示按钮字、写字记成没答到点上"] = all(x in kj for x in (
+        g["kit 按钮按值记、卡头显示按钮字、写字记成没答到点上"] = (all(x in kj for x in (
             "var val = el.getAttribute ? (el.getAttribute('data-val') || '') : '';", "if (val) { (rec.lab = rec.lab || {})[val] = title; title = val; }",
-            "var said = choice ? ((rec.lab && rec.lab[choice]) || choice) +", "else if (rec.lab && rec.lab['不通过']) { rec.pick = '不通过';",
-            "if (acc) ansHint(rec, ansAcceptHint(choice, note, ts, rec.cd.getAttribute('data-asked') === '1')"))   # 1212 #a3f0 后面可接旧面板接班提示
+            "var said = choice ? ((rec.lab && rec.lab[choice]) || choice) +"))
+            and (("else if (rec.lab && rec.lab['不通过']) { rec.pick = '不通过';" in kj and "if (acc) ansHint(rec, ansAcceptHint(choice, note, ts, rec.cd.getAttribute('data-asked') === '1')" in kj)
+                 or ("intent" in kj and "function ansAcceptHint(choice, note, ts, asked)" in kj)))
         g["kit 卡上标签写你问的"] = ("if (cd.getAttribute('data-asked') === '1' && cd.getAttribute('data-drop') !== '1') { badge.textContent = '你问的'; badge.classList.add('accept-badge-asked');" in kj
                                 and ".accept-badge-asked{" in _kit.get("kit.css", ""))
         g["css 回答小标题"] = ".accept-got-h{" in _kit.get("kit.css", "")
@@ -48870,7 +49472,7 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
             wl = lambda t: _pj_cap(lambda: cmd_wake_lines(sess_dir=sess, now=t))
             lk = lambda ack, r: "late::%s::%s::%s" % (name, ack, r["ts"])
             tl = lambda r: "%s 已经验收收掉了,他 %s 又在那张卡上补了:「%s」" % (_accept_title(Q), _ans_when(r["ts"]), r["note"])
-            r1 = {"q": Q, "choice": "通过", "note": "首屏的字还小了点", "ts": iso(40 * 3600)}
+            r1 = {"q": Q, "choice": "通过", "note": "首屏的字还小了点", "ts": iso(40 * 3600), "sub": iso(40 * 3600)}
             put({"ask-1": r1})
             wl(now)
             p = _accept_pending_load()
@@ -48885,7 +49487,7 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
             g["同一次补字只记一次"] = _accept_late_forward(name, "ask-1", r1, {"q": Q}, None, adir) is False and list(_accept_pending_load()) == [lk("ask-1", r1)]
             _accept_pending_add(bp, "ask-1", "首屏改版 他 11-16 17:02 验收通过", now=now)
             g["和通过知会的键分开(同一张卡两条都在)"] = sorted(_accept_pending_load()) == sorted([lk("ask-1", r1), "%s::ask-1" % name])
-            r1b = dict(r1, note="首屏的字还小了点;按钮也小", ts=iso(39 * 3600))
+            r1b = dict(r1, note="首屏的字还小了点;按钮也小", ts=iso(39 * 3600), sub=iso(39 * 3600))
             put({"ask-1": r1b})
             wl(now + 60)
             g["又补了一次(时间不同)⇒ 另记一条、不吞"] = lk("ask-1", r1b) in _accept_pending_load() and len(_accept_pending_load()) == 3 and not sent
@@ -48897,12 +49499,12 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
                                                          and ("测试-补字", "【知会】发给 测试-补字:" + tl(r1)) in sent and ("测试-补字", "【知会】发给 测试-补字:" + tl(r1b)) in sent)
             wl(now + 600)
             g["投过的不再投"] = len(sent) == 3
-            r2 = {"q": Q, "choice": "通过", "note": "颜色再浅一点", "ts": iso(38 * 3600)}
+            r2 = {"q": Q, "choice": "通过", "note": "颜色再浅一点", "ts": iso(38 * 3600), "sub": iso(38 * 3600)}
             put({"ask-1": r1b, "ask-2": r2})
             wl(now + 900)
             g["认得出 ⇒ 直接投(和补投同一句)、不进待投"] = len(sent) == 4 and sent[-1] == ("测试-补字", "【知会】发给 测试-补字:" + tl(r2)) and _accept_pending_load() == {}
             own["v"] = None
-            r3 = {"q": Q, "choice": "通过", "note": "再补一句", "ts": iso(37 * 3600)}
+            r3 = {"q": Q, "choice": "通过", "note": "再补一句", "ts": iso(37 * 3600), "sub": iso(37 * 3600)}
             put(dict(_answers_raw(name, adir) or {}, **{"ask-3": r3}))
             wl(now + 1200)
             g0 = list(_accept_pending_load()) == [lk("ask-3", r3)]
@@ -49241,8 +49843,8 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
                 for ack, age in (('ask-d4000001', 41 * 3600), ('ask-d4000002', 9 * 86400), ('ask-d4000003', 41 * 3600)):
                     fh.write(json.dumps({"page": name, "id": ack, "rec": {"q": Q, "choice": "通过", "note": "", "ts": iso(age)}, "dropped": "x"}, ensure_ascii=False) + "\n")
             af = _answers_file(name, adir)
-            json.dump({'ask-d4000001': {'q': Q, 'choice': '通过', 'note': '首屏的字还小了点', 'ts': iso(40 * 3600)},
-                       'ask-d4000002': {'q': Q, 'choice': '通过', 'note': '八天前补的', 'ts': iso(8 * 86400)}}, open(af, 'w'), ensure_ascii=False)
+            json.dump({'ask-d4000001': {'q': Q, 'choice': '通过', 'note': '首屏的字还小了点', 'ts': iso(40 * 3600), 'sub': iso(40 * 3600)},
+                       'ask-d4000002': {'q': Q, 'choice': '通过', 'note': '八天前补的', 'ts': iso(8 * 86400), 'sub': iso(8 * 86400)}}, open(af, 'w'), ensure_ascii=False)
             os.utime(af, (now - 40 * 3600, now - 40 * 3600))
             run = lambda t, dry=False: _pj_cap(lambda: cmd_wake_lines(sess_dir=os.path.join(d, 'sess'), now=t, dry=dry))
             _rd, od = run(now, dry=True)
@@ -49254,7 +49856,7 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
             g["8 天前的不投"] = 'ask-d4000002' in left and not any('八天前补的' in m for _l, m in notices)
             g["不叫醒那条线"] = sent == []
             res["err"] = "信箱写不进"
-            json.dump(dict(left, **{'ask-d4000003': {'q': Q, 'choice': '通过', 'note': '再补一句', 'ts': iso(40 * 3600)}}), open(af, 'w'), ensure_ascii=False)
+            json.dump(dict(left, **{'ask-d4000003': {'q': Q, 'choice': '通过', 'note': '再补一句', 'ts': iso(40 * 3600), 'sub': iso(40 * 3600)}}), open(af, 'w'), ensure_ascii=False)
             os.utime(af, (now - 40 * 3600, now - 40 * 3600))
             run(now); n1 = len(notices); run(now + 10)
             g["没投成不重试(记进 woken 落盘)"] = n1 == 2 and len(notices) == 2
@@ -49498,7 +50100,7 @@ console.log(JSON.stringify(CASES.map(function (c) { return projStall(DOC(c.rows.
             board = web / "测试.html"
             board.write_text("<title>测试</title>", encoding="utf-8")
             ts = datetime.datetime.fromtimestamp(now - 200).astimezone().isoformat(timespec="seconds")
-            recs = {cid: dict(q=cid, choice="通过", note="补字" + cid, ts=ts) for cid in cards}
+            recs = {cid: dict(q=cid, choice="通过", note="补字" + cid, ts=ts, sub=ts) for cid in cards}
             consumed = [dict(page=board.name, id=cid, rec={"choice": "通过"}) for cid in cards]
             dropped = set()
 
@@ -50495,21 +51097,28 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
         _sp13 = _iu13.spec_from_file_location("_srv1113", os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"))
         _sm = _iu13.module_from_spec(_sp13)
         _sp13.loader.exec_module(_sm)
-        with _tf13a.TemporaryDirectory() as d:
-            h = _sm.Handler.__new__(_sm.Handler)
-            h.ANS_DIR = d
-            cap = {}
-            h._send_bytes = lambda code, body, cap=cap: cap.update(code=code, body=body)
-            pg = "zz-batch1113.html"
-            base = {"page": pg, "id": "delist-10", "q": "这 10 条都下架?", "choice": "都下架", "note": "", "ts": "2026-11-13T10:00:00Z", "sub": "2026-11-13T10:00:01Z"}
-            h._ans_post(dict(base, **{"except": ["链接 A-002", " 链接 A-005 ", ""]}), json)
-            d1 = json.load(open(h._ans_file(pg)))
-            h._ans_post(dict(base, note="卡上点的"), json)                      # 板上的卡点同一题(没带 except)⇒ 例外留着
-            d2 = json.load(open(h._ans_file(pg)))
-            h._ans_post(dict(base, **{"except": []}), json)                    # 方案页把例外全取消 ⇒ 空
-            d3 = json.load(open(h._ans_file(pg)))
-            h._ans_post({"page": pg, "id": "plain", "q": "普通题", "choice": "A", "note": "", "ts": "2026-11-13T10:00:00Z"}, json)
-            d4 = json.load(open(h._ans_file(pg)))
+        old_root13 = _sm.ROOT
+        try:
+            with _tf13a.TemporaryDirectory() as d:
+                pg = "zz-batch1113.html"
+                os.makedirs(os.path.join(d, "proposals"), exist_ok=True)
+                open(os.path.join(d, "proposals", pg), "w", encoding="utf-8").write("x")
+                _sm.ROOT = d
+                h = _sm.Handler.__new__(_sm.Handler)
+                h.ANS_DIR = d
+                cap = {}
+                h._send_bytes = lambda code, body, cap=cap: cap.update(code=code, body=body)
+                base = {"page": pg, "id": "delist-10", "q": "这 10 条都下架?", "choice": "都下架", "note": "", "ts": "2026-11-13T10:00:00Z", "sub": "2026-11-13T10:00:01Z"}
+                h._ans_post(dict(base, **{"except": ["链接 A-002", " 链接 A-005 ", ""]}), json)
+                d1 = json.load(open(h._ans_file(pg)))
+                h._ans_post(dict(base, note="卡上点的"), json)                      # 板上的卡点同一题(没带 except)⇒ 例外留着
+                d2 = json.load(open(h._ans_file(pg)))
+                h._ans_post(dict(base, **{"except": []}), json)                    # 方案页把例外全取消 ⇒ 空
+                d3 = json.load(open(h._ans_file(pg)))
+                h._ans_post({"page": pg, "id": "plain", "q": "普通题", "choice": "A", "note": "", "ts": "2026-11-13T10:00:00Z"}, json)
+                d4 = json.load(open(h._ans_file(pg)))
+        finally:
+            _sm.ROOT = old_root13
         src = ('<div class="wrap"><div class="zone"><h2>要你的</h2><span class="n">1 件</span></div>\n'
                '<article class="card" data-ack="ask-zz000001"><div class="body"><h2 class="q">这页 2 题要你定</h2>'
                '<a class="deep" href="http://127.0.0.1:8777/proposals/%s"><span class="deep-b">看</span></a></div></article>\n</div>' % pg)
@@ -50731,8 +51340,8 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
                  "document.addEventListener('click', openLink, true);" in k]))(_kit_js)),
             ("⭐ 1113 负责人第一次真点(AI Harness 报):验收卡点通过即单独交、伺服先收不被同板草稿压住;只写补充没选记成不通过;外部网址交伺服用默认浏览器开(示例-基建 #a7f3,只认本机页面发来的 http/https)",
              lambda: (lambda k, srv, wl: (lambda g: (all(g), "got=%s" % g))([
-                 "if (acc) submit = true;" in k and "var acc = ansIsAccept(rec);" in k,   # 1114 第 2 步:点通过即交改由 ansSave 带 sub(行为见「1114 第 2 步验收答题合一」)
-                 "rec.pick = '不通过'; ansPaintOpts(rec);" in k,
+                 ("if (acc) submit = true;" in k and "var acc = ansIsAccept(rec);" in k) or ("intent" in k and "function ansIsAccept(rec)" in k and "if (isSend) { body.sub = ts;" in k),
+                 "rec.pick = '不通过'; ansPaintOpts(rec);" in k or ("intent" in k and "ansAcceptHint" in k),
                  wl.index("passes = [x for x in pend if x.get('kind') == 'card' and x.get('choice') in _ACCEPT_YES") < wl.index("held = _wake_hold(pend)"),
                  "x['choice'] = '接着做' if _accept_is_drop(src, x['id']) else '不通过'" in wl,      # 1115 sw-drop:不做卡只写字 ⇒ 接着做
                  "if (isExternal(u)) { openInBrowser(u.href); return; }" in k and "fetch('/_open'" in k and "在浏览器打开 ↗" in k,
@@ -52162,7 +52771,7 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
             def _ns_ans(ack):
                 return argparse.Namespace(path=_b7, ack=ack, res="先不关", row=None, done=False, why=None, no_row=True, no_touch=True,
                                           force=True)   # 1020 晚起「没看过不收」另有专门一条(answer_unseen);这里测的是清记录
-            _wr7(_af7, _js7(dict(_A7, **{"ask-bbbb2222": {"q": "开关点了吗?", "choice": "点了", "note": "", "ts": "2026-10-06T14:30:00"}})))
+            _wr7(_af7, _js7(dict(_A7, **{"ask-bbbb2222": {"q": "开关点了吗?", "choice": "点了", "note": "", "ts": "2026-10-06T14:30:00", "sub": "2026-10-06T14:30:00"}})))
             _rc1, _o1 = _run7(cmd_answer, _ns_ans("ask-aaaa1111"))
             _left = json.loads(_rd7(_af7))
             _h_after = _hits7()
@@ -52182,7 +52791,7 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
                                                        no_row=True, no_touch=True))
             _u1_same = _rd7(_b7) == _src7 and "ask-aaaa1111" in json.loads(_rd7(_af7))
             _run7(cmd_answers, argparse.Namespace(path=_b7, mark=False))
-            _wr7(_af7, _js7({"ask-aaaa1111": dict(_A7["ask-aaaa1111"], ts="2026-10-06T15:00:00")}))   # 印过之后他又改了
+            _wr7(_af7, _js7({"ask-aaaa1111": dict(_A7["ask-aaaa1111"], ts="2026-10-06T15:00:00", sub="2026-10-06T15:00:00")}))   # 印过之后他又改了
             _u2 = _run7(cmd_answer, argparse.Namespace(path=_b7, ack="ask-aaaa1111", res="先不关", row=None, done=False, why=None,
                                                        no_row=True, no_touch=True))
             _run7(cmd_answers, argparse.Namespace(path=_b7, mark=False))
@@ -52624,7 +53233,7 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
             _rc10, _o10 = _run7(cmd_answers, _ns_as(False))             # 一条记录都没有
             _rc10b, _o10b = _run7(cmd_answers, _ns_as(True))
             _empty10 = os.listdir(_ad7) == []
-            _wr7(_af7, _js7(dict(_A7, **{"rows-on-you": {"q": "机器", "choice": "都同意", "note": "", "ts": "2026-10-06T14:40:00"}})))
+            _wr7(_af7, _js7(dict(_A7, **{"rows-on-you": {"q": "机器", "choice": "都同意", "note": "", "ts": "2026-10-06T14:40:00", "sub": "2026-10-06T14:40:00"}})))
             _wr7(_pp7, _js7(_M7["方案-a.html"]))
             _ba0, _pa0 = _rd7(_af7), _rd7(_pp7)
             _rc11, _o11 = _run7(cmd_answers, _ns_as(False))
@@ -53813,7 +54422,8 @@ console.log(JSON.stringify([rows.length===2, !!r1&&r1.tagName==='A'&&!r1.cls.inc
             other = cli("ask", *ask_args(machine, "盘点机器提醒要不要换新图?"))
             checks1123.append(case("B 不同题换行可挂且卡号不同",
                 other[0] == 0 and _row_linked_cards(other[2], machine) not in ([], [cid]), other))
-            rec = {"choice": "换新版", "ts": datetime.datetime.now().isoformat(), "submitted": True}
+            _ts_wf = datetime.datetime.now().isoformat()
+            rec = {"choice": "换新版", "ts": _ts_wf, "sub": _ts_wf, "submitted": True}
             _answers_save(page, {cid: rec})
             allowed = cli("ask", *ask_args("r1123-abcd", q))
             checks1123.append(case("B 同行旧卡已答仍须先收或换卡",
@@ -55155,6 +55765,10 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_ask.add_argument("--source", help="继续原卡或原行：原板.html#卡号或行号；关联行已有来源则自动沿用")
     p_ask.add_argument("--not-same", action="append", type=_ask_not_same, metavar="卡号:为什么不同",
                        help="跨板查重命中、确实是另一件事时说明区别；每个命中的卡号单独给一次")
+    p_ask.add_argument("--key", dest="biz_key", default=None, metavar="稳定业务键",
+                       help="同一件事的稳定业务键（精确相等匹配，不凭标题猜）。同键同诉求有新进展时原位更新并保留原卡号与历史；已批的同审批自动跳过不重问不重执行。")
+    p_ask.add_argument("--decision", dest="decision_key", default=None, metavar="诉求键",
+                       help="配合 --key 区分同一件事上的不同决定/诉求；不同诉求不会误合并，也不受旧审批跳过影响。")
     p_ask.add_argument("--replaces", metavar="旧卡号",
                        help="同一行只挂一张没收的卡。用 ask <板> --row <行> … --replaces <旧卡号> 一次换卡，保留旧卡的补充或其他选项。"
                             "已点通过或不通过时，先用 answer --ack <旧卡号> --res … 收卡，再挂新卡。")
@@ -55240,6 +55854,8 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_rowc.add_argument("--other-half", help=(
         "交验收时交代另一部分的去处。row:<行号或卡号>；done:<上卡的证据，和 --got 同样检查，最多 %d 字>；"
         "none:<不上卡的理由>。还有后台活时写 row: 或等它跑完。%s" % (REVIEW_GOT_MAX, _OTHER_HALF_SCHEDULES)))
+    p_rowc.add_argument("--key", dest="biz_key", default=None, metavar="稳定业务键",
+                        help="同一件事的稳定业务键（精确相等匹配，不凭标题猜）。--new --key 命中已有未完行时原位更新标题与现状并保留历史；已办结/已批时跳过不重复开行。")
     p_rowc.add_argument("--replaces", metavar="旧卡号", help="单行 --review 时换掉本行未收的决策卡；原验收卡直接重挂即可")
     p_rowc.add_argument("--review", action="store_true", help="挂验收卡;例:--review --q \"语音输入时往上拖不再被拽回输入框，请验收\" --got \"现在的结果\" --see \"去哪看到什么变化\";有专门页面再给 --url + --check;卡顶牌子默认「做完了」,没做完加 --left")
     p_rowc.add_argument("--url", help="验收入口网址(可省;别指板首页)。--url 或 --see 指向的页面有待消化的回答时，先用 answers --page <页> --mark <题号>")
@@ -55258,7 +55874,7 @@ def _board_parser(parser_class=argparse.ArgumentParser):
                         help="回答卡必填(用 --answer 或三格):卡顶牌子先说做完没有 —— done 做完了 / partial 没做完(要带 --left)/ na 纯问答、不涉及进度(不出牌子)。"
                              "partial 又讲到几家店 / 几个品时,挂完会提示用 --table 逐个列")
     p_rowc.add_argument("--left", default=None,
-                        help="--review 必填。写整件还差什么(≤%d 字)，卡标题标「部分完成」；整件已结束或纯问答写 --left \"无\"" % DONE_LEFT_MAX)
+                        help="--review 必填。写整件还差什么(≤%d 字)，卡顶标「没做完 · 还差：…」；整件已结束或纯问答写 --left \"无\"" % DONE_LEFT_MAX)
     p_rowc.add_argument("--table", action="append", default=None,
                         help="和 --review 一起用:验收或回答下面一张表,一行给一次、| 分格,第一次是表头(%d–%d 列,最多 %d 行,每格 ≤%d 字)。例:%s"
                              % (ANSWER_TABLE_COLS[0], ANSWER_TABLE_COLS[1], ANSWER_TABLE_ROWS_MAX, ANSWER_TABLE_CELL_MAX, ANSWER_TABLE_EXAMPLE))

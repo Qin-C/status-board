@@ -26,20 +26,25 @@ function submissions() {
   const main = 'main.html', child = 'child.html', plan = 'plan.html';
   const at = '2026-12-03T15:30:00+08:00';
   const answer = () => ({ choice: '同意', ts: at });
-  const own = { id: 'ask-main', lq: 'decision', lpage: plan, note: { value: '' }, hint: node('span'), cd: node('article') };
-  const projected = { id: 'ask-child', page: child, note: { value: '' }, hint: node('span'), cd: node('article') };
+  const own = { id: 'ask-main', pick: '同意', lq: 'decision', lpage: plan, note: { value: '' }, hint: node('span'), cd: node('article'), queued: true, queuedSig: '' };
+  const projected = { id: 'ask-child', pick: '同意', page: child, note: { value: '' }, hint: node('span'), cd: node('article'), queued: true, queuedSig: '' };
   projected.cd.setAttribute('data-proj-from', '测试子板');
-  const maps = { [main]: { [own.id]: answer() }, [child]: { [projected.id]: answer() }, [plan]: { decision: answer(), extra: answer() } };
+  const maps = { [main]: {}, [child]: {}, [plan]: { decision: answer(), extra: answer() } };
+  const drafts = { [main]: { [own.id]: { choice: '同意', note: '', ts: at, queued: true } }, [child]: { [projected.id]: { choice: '同意', note: '', ts: at, queued: true } } };
   const requests = [], faults = new Map(), session = new Map();
   const ctx = load({
     window: { sessionStorage: { getItem: key => session.get(key), setItem: (key, value) => session.set(key, value),
       removeItem: key => session.delete(key) } },
     HTTP: true, ANS_CHAIN: Promise.resolve(), ANS_PAGE: main, ANS_FAB: { busy: false, hidden: false },
     ANS_CARDS: [own, projected], ANS_OWN: maps[main], ANS_P: { [child]: maps[child] }, PROJ_IDS: { [projected.id]: child },
-    ANS: { ...maps[main], ...maps[child] }, ANS_LINK: { [own.id]: answer() }, ANS_PROP_PEND: { [own.id]: { [plan]: ['extra'] } },
-    ANS_JUST: null, ANS_SUB_CHOICE_MS: Infinity, ANS_SUB_NOTE_MS: Infinity,
-    clearTimeout() {}, setTimeout() {}, ansPaintCard() {}, ansPropFetch() {}, ansWhen: () => '15:30',
+    ANS_DRAFTS_OWN: drafts[main], ANS_DRAFTS_P: { [child]: drafts[child] }, ANS_DRAFTS: { ...drafts[main], ...drafts[child] },
+    ANS_BASE_TS: {}, ANS_WRITE_EPOCH: {}, ANS_LAST_RESP: {},
+    ANS: {}, ANS_LINK: { [own.id]: answer() }, ANS_PROP_PEND: { [own.id]: { [plan]: ['extra'] } },
+    ANS_JUST: null, ANS_SUB_CHOICE_MS: Infinity, ANS_SUB_NOTE_MS: Infinity, ANS_FAIL: '草稿没存上',
+    clearTimeout() {}, setTimeout() {}, ansPaintCard() {}, ansPaintOpts() {}, ansPaintButtons() {}, ansPropFetch() {}, ansWhen: () => '15:30',
     ansIsAccept: () => false, ansPropPend: id => (ctx.ANS_PROP_PEND[id]?.[plan] || []).length,
+    ansBumpWriteEpoch() {}, ansSaveLink: async rec => { if (rec) rec.linkDraft = null; return true; }, draftSet() {}, draftDrop() {}, draftMarkSaved() {}, draftAll: () => ({}), ansTouch() {},
+    ansApplyRemoteMap(map, pg, dmap) { ctx.ansAdopt(map, pg); if (dmap) ctx.ansAdoptDrafts(dmap, pg); },
     ansRefresh() { ctx.ansFab(); }, document: { activeElement: null },
     async fetch(url, opts) {
       assert.equal(url, '/_answer');
@@ -47,13 +52,22 @@ function submissions() {
       requests.push(body);
       const fault = faults.get(body.page);
       if (fault === '503') return { ok: false };
-      for (const id of body.submit) {
+      if (body.intent === 'send') {
+        if (body.id !== fault) {
+          maps[body.page][body.id] = { choice: body.choice || '', note: body.note || '', ts: body.ts, sub: body.sub };
+          if (drafts[body.page]) delete drafts[body.page][body.id];
+        }
+        return { ok: true, json: async () => ({ answers: structuredClone(maps[body.page]), drafts: structuredClone(drafts[body.page] || {}) }) };
+      }
+      for (const id of (body.submit || [])) {
         if (id !== fault && maps[body.page][id]) maps[body.page][id].sub = at;
       }
       return { ok: true, json: async () => ({ answers: structuredClone(maps[body.page]) }) };
     }
-  }, ['ansPost', 'ansSubbed', 'ansCounted', 'ansAdopt', 'ansHint', 'ansUnsub', 'ansFab', 'projSubmitPages', 'ansSubmitAll']);
+  }, ['ansPost', 'ansSubbed', 'ansCounted', 'ansAdopt', 'ansAdoptDrafts', 'ansHint', 'ansCurSig', 'ansHasContent', 'ansIsExactSent', 'ansIsQueuedReady', 'ansSig', 'ansNow', 'ansSave', 'ansUnsub', 'ansFab', 'projSubmitPages', 'ansSubmitAll']);
   if (kit.includes('function ansSubmitState(')) load(ctx, ['ansSubmitState']);
+  own.queuedSig = ctx.ansCurSig(own);
+  projected.queuedSig = ctx.ansCurSig(projected);
   return { ctx, own, projected, main, child, plan, requests, faults };
 }
 
@@ -68,6 +82,9 @@ test('批量交：分处失败写到对应卡，恢复后只重交失败目标',
   assert.match(ctx.ANS_FAB.textContent, /重交/);
   assert.equal(ctx.ANS_FAB.hidden, false);
   assert.ok(ctx.ansSubbed(ctx.ANS[own.id]), main);
+  const mainReq = requests.find(r => r.page === main && r.id === own.id);
+  assert.equal(mainReq.intent, 'send');
+  assert.equal(mainReq.sub, mainReq.ts);
   for (const rec of [own, projected]) {
     // 重新建卡后，从同一面板的会话存储恢复失败、重交按钮和目标。
     rec.submitError = ''; rec.submitRetry = null;
@@ -80,6 +97,7 @@ test('批量交：分处失败写到对应卡，恢复后只重交失败目标',
   await ctx.ansSubmitAll();
   await flush();
   assert.deepEqual(requests.map(body => body.page).sort(), [child, plan].sort());
+  assert.equal(requests.find(r => r.page === child).intent, 'send');
   assert.match(ctx.ANS_FAB.textContent, /^已交/);
   assert.doesNotMatch(own.hint.textContent, /没交上/);
   assert.doesNotMatch(projected.hint.textContent, /没交上/);
@@ -1480,16 +1498,18 @@ test('一批验收卡合成一张:同线 2 小时内 3 张合成组卡,「都通
   // 首屏「要你做的」这一批只占一行
   const youRows = await page.evaluate(() => Array.from(document.querySelectorAll('#fsx-host-you a.fsx-row')).filter(a => a.checkVisibility({ checkVisibilityCSS: true })).map(a => a.textContent));
   assert.equal(youRows.length, 1); assert.match(youRows[0], /测试 这批 3 件改动等你验收/);
-  // 单张点「不通过」(他亲手点的那条路)
+  // 单张点「不通过」+ 显式点「立即发送」(他亲手点的那条路)
   await grp.locator('article[data-ack="ask-hf-b"] .opt.ans-opt', { hasText: '不通过' }).click();
-  await page.waitForFunction(() => document.querySelector('article[data-ack="ask-hf-b"] .ans-head') && !document.querySelector('article[data-ack="ask-hf-b"] .ans-head').hidden);
-  assert.equal(posts.length, 1);
-  const single = posts[0];
+  await grp.locator('article[data-ack="ask-hf-b"]').getByRole('button', { name: '立即发送' }).click();
+  await page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-hf-b"] .ans-hint')?.textContent || ''));
+  const singleSends = posts.filter(p => p.intent === 'send');
+  assert.equal(singleSends.length, 1);
+  const single = singleSends[0];
   // 「都通过」:只替没答的两张点「通过」,答过「不通过」的那张不动
   await grp.locator('.acc-grp-all').click();
   await page.waitForFunction(() => /已替你逐张点了 2 件/.test((document.querySelector('.acc-grp-hint') || {}).textContent || ''));
   await page.waitForFunction(() => document.querySelectorAll('section.acc-grp .ans-head:not([hidden])').length === 3);
-  const bulk = posts.slice(1);
+  const bulk = posts.filter(p => p.intent === 'send').slice(1);
   assert.deepEqual(bulk.map(b => b.id).sort(), ['ask-hf-a', 'ask-hf-c']);
   for (const b of bulk) {
     assert.equal(b.choice, '通过'); assert.ok(b.sub, '和单张点一样带 sub(=交)');
@@ -1585,7 +1605,7 @@ test('sweepkit1206 组卡等两张的提交回执，失败保留原答', { timeo
   assert.equal(posts.find(p => p.id === 'b').note, note);
   assert.equal(await card('b').locator('.ans-note').inputValue(), note);
   assert.equal(await card('b').getByRole('radio', { name: /^通过/ }).getAttribute('aria-checked'), 'true');
-  assert.match(await card('b').locator('.ans-hint.ans-fail').textContent(), /没交上,再点一次/);
+  assert.match(await card('b').locator('.ans-hint.ans-fail').textContent(), /没发出去.*草稿.*已保留.*再点一次重试/);
   if (process.env.KIT_TEST_GROUP_SHOT) await group.screenshot({ path: process.env.KIT_TEST_GROUP_SHOT });
 });
 
@@ -1618,11 +1638,12 @@ test('sweepkit1206 重载验收草稿只回填，明确点击后才交', { timeo
   });
   assert.equal(beforeReload, 0, '首次恢复不发 POST');
   assert.equal(posts.length, 0, '重载、失焦和收起面板不发 POST');
-  assert.match(await card('a').locator('.ans-hint').textContent(), /已找回.*点.*再交/);
+  assert.match(await card('a').locator('.ans-hint').textContent(), /已找回.*未自动发送.*稍后一起发.*立即发送/);
   const posted = page.waitForResponse(response => new URL(response.url()).pathname === '/_answer');
-  await card('a').getByRole('button', { name: '记下' }).click();
+  await card('a').getByRole('button', { name: '立即发送' }).click();
   await posted;
   assert.equal(posts.length, 1);
+  assert.equal(posts[0].intent, 'send');
   assert.equal(posts[0].choice, '不通过');
   assert.equal(posts[0].note, note);
   assert.ok(posts[0].sub);
@@ -1665,10 +1686,7 @@ test('deepans1205 深链卡只在方案页全答后显示整体结论', { timeou
   assert.equal(await badge.textContent(), '方案页答了 4/4 题:全部通过');
 });
 
-test('刷新闸跨卡保护没存上或还在自动交时间内的答复，到点算交后不再挡刷新', () => {
-  // 12-05 起:失焦的选项和文字不许被整页换新冲掉(当时否过只看焦点)。
-  // 12-12 负责人原话「这个状态板老是不刷新…你那个自动刷新到底在干什么」:只点选项、靠停手到点自动交的卡曾永远挡刷新。
-  //   改成:本地和服务器不一致(没存上)照挡;选项 1 分钟 / 文字 10 分钟内照挡;到点算交且已存上 ⇒ 换新也丢不了,放行。
+test('刷新闸跨卡保护未正式发送的答复，超时绝不自动算交，显式发送后才放行刷新', () => {
   const now = Date.now(), recent = new Date(now - 10e3).toISOString(), old = new Date(now - 11 * 60e3).toISOString();
   const a = { id: 'ask-a', pick: '继续', note: { value: '' } };
   const b = { id: 'ask-b', note: { value: 'draftkeep1205' } };
@@ -1676,15 +1694,18 @@ test('刷新闸跨卡保护没存上或还在自动交时间内的答复，到�
     [a.id]: { choice: a.pick, ts: recent },
     [b.id]: { note: b.note.value, ts: recent }
   } }, ['answeringNow', 'ansSig', 'ansEff', 'ansSubbed', 'ansCounted']);
-  assert.equal(ctx.answeringNow(), true, '刚答 10 秒,两张都还在自动交时间内');
+  assert.equal(ctx.answeringNow(), true, '刚答 10 秒,两张都未正式发送');
   ctx.ANS[a.id].sub = recent;
-  assert.equal(ctx.answeringNow(), true, 'b 的文字还在 10 分钟内');
+  assert.equal(ctx.answeringNow(), true, 'b 仍未正式发送');
   ctx.ANS[b.id].ts = old;
-  assert.equal(ctx.answeringNow(), false, 'a 已交、b 到点算交且已存上 ⇒ 放行刷新');
+  assert.equal(ctx.answeringNow(), true, '超时 11 分钟绝不自动算交 ⇒ 继续保护');
+  ctx.ANS[b.id].sub = recent;
+  assert.equal(ctx.answeringNow(), false, 'a、b 均已显式发送 ⇒ 放行刷新');
   ctx.ANS[a.id] = { choice: a.pick, ts: old };
-  assert.equal(ctx.answeringNow(), false, '只点选项没点交、过了 1 分钟 ⇒ 放行刷新(12-12 的毛病)');
+  assert.equal(ctx.answeringNow(), true, '仅点选项未发送且过了 11 分钟仍不算已交');
+  ctx.ANS[a.id].sub = recent;
   b.note.value = 'draftkeep1205 又补了一段';
-  assert.equal(ctx.answeringNow(), true, '本地多写的字还没存上 ⇒ 照挡');
+  assert.equal(ctx.answeringNow(), true, '本地多写的字还没发 ⇒ 照挡');
   b.note.value = '';
   assert.equal(ctx.answeringNow(), false, '卡上清空(没在本地改过) ⇒ 不挡,同 12-05');
   b.clearDraft = Promise.resolve();
@@ -1787,7 +1808,7 @@ test('copycard1208 粘贴发出去的卡:复制块首屏可见在答题框上方
   assert.equal(await done.isVisible(), true, '有「做完了」');
   await done.click();
   const posted = page.waitForResponse(r => new URL(r.url()).pathname === '/_answer');
-  await c.getByRole('button', { name: '记下' }).click();
+  await c.getByRole('button', { name: '立即发送' }).click();
   await posted;
   assert.equal(posts.at(-1).id, 'ask-copycard1208');
   assert.equal(posts.at(-1).choice, '做完了');
@@ -1895,12 +1916,12 @@ test('owe1208 普通卡停手到点显示已交、记下写明看得到;欠账�
   const mark = id => page.locator(`article[data-ack="${id}"] .ans-mark`);
   await mark('ask-owe-idle').waitFor();
   await page.waitForFunction(() => document.querySelectorAll('.ans-mark').length >= 3 && [...document.querySelectorAll('.ans-mark')].every(m => m.textContent));
-  assert.match(await mark('ask-owe-idle').textContent(), /交给这条线了/, '写了字停手 10 分钟 = 伺服算交 ⇒ 页面也算交');
-  assert.match(await mark('ask-owe-kept').textContent(), /记下了,这条线下次醒来会看到/);
-  assert.equal(await page.locator('article[data-ack="ask-owe-idle"] .ans-save').textContent(), '记下', '已交的卡同样只保留唯一「记下」按钮');
-  assert.equal(await page.locator('article[data-ack="ask-owe-draft"] .ans-save').textContent(), '记下');
-  assert.ok(Number(await page.locator('article[data-ack="ask-owe-idle"]').evaluate(el => getComputedStyle(el).opacity)) >= 0.9, '已交的卡别淡到读不清');
-  assert.match(await mark('ask-owe-draft').textContent(), /已存,还没交/);
+  assert.match(await mark('ask-owe-idle').textContent(), /已存\(未发\)/, '未显式发送即使超过 10 分钟也绝不自动算交');
+  assert.match(await mark('ask-owe-kept').textContent(), /已存\(未发\)|记下了/);
+  assert.equal(await page.locator('article[data-ack="ask-owe-idle"] .ans-save').textContent(), '立即发送', '卡片保留显式「立即发送」按钮');
+  assert.equal(await page.locator('article[data-ack="ask-owe-draft"] .ans-save').textContent(), '立即发送');
+  assert.ok(Number(await page.locator('article[data-ack="ask-owe-idle"]').evaluate(el => getComputedStyle(el).opacity)) >= 0.9, '卡片别淡到读不清');
+  assert.match(await mark('ask-owe-draft').textContent(), /已存\(未发\)/);
   const badge = ack => page.locator(`.crow[data-ack="${ack}"] .rowe`);
   assert.equal(await badge('r-owe-doing').textContent(), '你打回了 · 在改', '行上有预计日 ⇒ 小标不另写时刻(一行一个时间)');
   assert.match(await badge('r-owe-noeta').textContent(), /^你打回了 · 在改,\d\d-\d\d \d\d:\d\d 前交$/);
@@ -2293,28 +2314,30 @@ test('accept-note1212 验收卡可选补充框与旧会话面板接班提示', {
   await accCard.locator('.ans-note').fill('介于通过和不通过之间：样式可以，文案再改短');
   if (process.env.KIT_TEST_SHOTS) await accCard.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-1.png') });
   await accCard.locator('.opt.ans-opt', { hasText: '不通过' }).click();
-  await c1.page.waitForFunction(() => document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent?.includes('已交'));
+  await accCard.getByRole('button', { name: '立即发送' }).click();
+  await c1.page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent || ''));
   assert.equal(c1.posts.at(-1).choice, '不通过');
   assert.equal(c1.posts.at(-1).note, '介于通过和不通过之间：样式可以，文案再改短');
   assert.equal((await accCard.locator('.ans-hint').textContent()).includes('由 客户项目甲-总控 v1.6 处理'), false);
   await c1.ctx.close();
 
-  // 2) 不填补充点「不通过」：与旧行为一致
+  // 2) 不填补充点「不通过」+「立即发送」
   const c2 = await runCase('aaaaaaaaaa', { handed_off: false });
   const accCard2 = c2.page.locator('article[data-ack="ask-an121201"]');
   await accCard2.locator('.opt.ans-opt', { hasText: '不通过' }).click();
-  await c2.page.waitForFunction(() => document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent?.includes('已交'));
+  await accCard2.getByRole('button', { name: '立即发送' }).click();
+  await c2.page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent || ''));
   assert.equal(c2.posts.at(-1).choice, '不通过');
   assert.equal(c2.posts.at(-1).note, '');
   await c2.ctx.close();
 
-  // 2b) 先写补充再点「通过」(他 12-12:介于通过和不通过之间):记成通过,补充原样随答复送出
+  // 2b) 先写补充再点「通过」+「立即发送」(他 12-12:介于通过和不通过之间):记成通过,补充原样随答复送出
   const c2b = await runCase('aaaaaaaaaa', { handed_off: false });
   const accCard2b = c2b.page.locator('article[data-ack="ask-an121201"]');
   await accCard2b.locator('.ans-note').fill('先通过,下次文案再短一点');
-  assert.ok((await accCard2b.locator('.ans-hint').textContent()).includes('这段补充照样一起送'));
   await accCard2b.locator('.opt.ans-opt', { hasText: /^\s*通过/ }).click();
-  await c2b.page.waitForFunction(() => document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent?.includes('已交'));
+  await accCard2b.getByRole('button', { name: '立即发送' }).click();
+  await c2b.page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent || ''));
   assert.equal(c2b.posts.at(-1).choice, '通过');
   assert.equal(c2b.posts.at(-1).note, '先通过,下次文案再短一点');
   if (process.env.KIT_TEST_SHOTS) await accCard2b.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-pass.png') });
@@ -2327,6 +2350,7 @@ test('accept-note1212 验收卡可选补充框与旧会话面板接班提示', {
   assert.equal((await banner.textContent()).trim(), '已交给 客户项目甲-总控 v1.6,在那边的对话右侧看');
   const accCard3 = c3.page.locator('article[data-ack="ask-an121201"]');
   await accCard3.locator('.opt.ans-opt', { hasText: /^\s*通过/ }).click();
+  await accCard3.getByRole('button', { name: '立即发送' }).click();
   await c3.page.waitForFunction(() => document.querySelector('article[data-ack="ask-an121201"] .ans-hint')?.textContent?.includes('答复已送到这块板,由 客户项目甲-总控 v1.6 处理'));
   if (process.env.KIT_TEST_SHOTS) await c3.page.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-2.png') });
   await c3.ctx.close();
@@ -2419,7 +2443,8 @@ test('acc-batch1212 去掉 2 小时窗口合组与板级全部通过横条', { t
   const rejectCard = c2.page.locator('article[data-ack="ask-ab-a2"]');
   await rejectCard.locator('.ans-note').fill('这一件文案还要再改');
   await rejectCard.locator('.opt.ans-opt', { hasText: '不通过' }).click();
-  await c2.page.waitForFunction(() => document.querySelector('article[data-ack="ask-ab-a2"] .ans-hint')?.textContent?.includes('已交'));
+  await rejectCard.getByRole('button', { name: '立即发送' }).click();
+  await c2.page.waitForFunction(() => /已发|已交/.test(document.querySelector('article[data-ack="ask-ab-a2"] .ans-hint')?.textContent || ''));
   const postsBeforeBatch = c2.posts.length;
   await bar.locator('.acc-board-all').click();
   await c2.page.waitForFunction(() => /你答过的 1 件照你答的/.test(document.querySelector('.acc-board-hint')?.textContent || ''));
@@ -3834,9 +3859,13 @@ test('partial-progress 1214 混合板：部分完成进独立无按钮进展区�
   const ledgerOpen = await page.evaluate(() => !!document.querySelector('#fsx-ledger')?.open);
   assert.equal(ledgerOpen, true, '点原记录链接会展开台账定位原行');
 
-  // ③ 真正验收卡打回与撤回恢复正常
+  // ③ 真正验收卡打回：点选项绝不自动提交、未确认不计已交；点「立即发送」才计数，再撤回恢复
   const accCard = page.locator('article.card[data-ack="ask-real-acc"]');
   await accCard.locator('.opt', { hasText: '不通过' }).click();
+  await page.waitForTimeout(200);
+  assert.match(await page.locator('#zone-要你的 .n').textContent() || '', /4/, '点选不通过未确认前绝不计已交');
+  assert.equal(answerPosts.filter(p => p.intent === 'send' || p.sub).length, 0, '点选不通过绝不自动发送');
+  await accCard.getByRole('button', { name: '立即发送' }).click();
   await page.waitForFunction(() => /3/.test(document.querySelector('#zone-要你的 .n')?.textContent || ''));
   await accCard.locator('button', { hasText: '撤回' }).click();
   await page.waitForFunction(() => /4/.test(document.querySelector('#zone-要你的 .n')?.textContent || ''));
@@ -4928,7 +4957,9 @@ test('orphan-guard 1215: 点记下后收卡零误报，未交长文保留中性�
     if (u.pathname === '/_answer') {
       const data = JSON.parse(route.request().postData() || '{}');
       if (data.id === 'ask-keep-ok') {
-        savedAnswers[data.id] = { choice: data.choice || '', note: data.note || '', ts: data.ts, keep: data.keep };
+        if (data.intent === 'send' || data.sub) {
+          savedAnswers[data.id] = { choice: data.choice || '', note: data.note || '', ts: data.ts, sub: data.sub || data.ts, keep: data.keep };
+        }
         return route.fulfill({ json: { ok: true, answers: savedAnswers } });
       }
       return route.fulfill({ status: 500, json: { ok: false } });
@@ -4945,13 +4976,13 @@ test('orphan-guard 1215: 点记下后收卡零误报，未交长文保留中性�
   await page.reload();
   await page.locator('article.card[data-ack="ask-keep-ok"]').waitFor({ state: 'visible' });
 
-  // 1) 卡1 填字点「记下」收到 200 OK（无 sub，10 分钟内 cntd=false）
+  // 1) 卡1 填字点「立即发送」收到 200 OK（正式 sub 落库）
   const c1 = page.locator('article.card[data-ack="ask-keep-ok"]');
   await c1.locator('.ans-note').fill('先查日志再切，已确认无误');
   await c1.locator('.ans-save').click();
-  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-keep-ok"] .ans-hint')?.textContent.includes('已记下'));
+  await page.waitForFunction(() => /已发|已交|已送/.test(document.querySelector('article.card[data-ack="ask-keep-ok"] .ans-hint')?.textContent || ''));
 
-  // 2) 卡2 填一段未送出的长文（不点记下，处于本地未确认态）
+  // 2) 卡2 填一段未送出的长文（不点发送，处于本地未确认态）
   const unsentLong = '这是真正尚未送达服务端的长文回复：第一条请先核对 某店甲 店昨日对账差异，第二条确认回滚窗口不少于 24 小时，第三条不要自动触发全量发送。';
   const c2 = page.locator('article.card[data-ack="ask-unsent-edit"]');
   await c2.locator('.ans-note').fill(unsentLong);
@@ -4967,22 +4998,26 @@ test('orphan-guard 1215: 点记下后收卡零误报，未交长文保留中性�
 
   const res = await page.evaluate(() => {
     const raw = JSON.parse(localStorage.getItem('status-board-ans-draft:og.html') || '{}');
-    const box = document.querySelector('.ans-orphans');
+    const yellowBox = document.querySelector('.ans-orphans');
+    const box = document.querySelector('[data-offboard-drafts]');
     const head = box?.querySelector('.ans-orphan-h')?.textContent || '';
     const qs = Array.from(box?.querySelectorAll('.ans-orphan-q') || []).map(el => el.textContent || '');
-    const vals = Array.from(box?.querySelectorAll('.ans-orphan-t') || []).map(el => el.value || '');
+    const vals = Array.from(box?.querySelectorAll('.ans-note') || []).map(el => el.value || '');
     const btns = Array.from(box?.querySelectorAll('button') || []).map(el => el.textContent || '');
-    return { keys: Object.keys(raw).sort(), head, qs, vals, btns };
+    const allBtnText = Array.from(document.querySelectorAll('button')).map(el => el.textContent || '');
+    return { keys: Object.keys(raw).sort(), hasYellow: !!yellowBox, head, qs, vals, btns, allBtnText };
   });
-  assert.equal(res.keys.includes('ask-keep-ok'), false, '点过记下且无本地新编辑的卡收卡后零误报，不写回 localStorage');
+  assert.equal(res.keys.includes('ask-keep-ok'), false, '点过立即发送且无本地新编辑的卡收卡后零误报，不写回 localStorage');
   assert.equal(res.keys.includes('ask-unsent-edit'), true, '未送达长文必须保留在 localStorage');
   assert.equal(res.keys.includes('ask-old-30d'), true, '超过14天的旧草稿不得被自动删除');
-  assert.match(res.head, /原卡已收起，送达情况待核对。文字保留在这里，无需复制重发/);
+  assert.equal(res.hasYellow, false, '彻底取消 .ans-orphans 大黄框');
+  assert.match(res.head, /原卡已收起，未发草稿保留在原题下/);
   assert.doesNotMatch(res.head, /还没交出去|复制下来|丢掉/);
-  assert.equal(res.btns.length, 0, '旧版 ansOrphans 不再放误导性的复制或不要了按钮');
+  assert.ok(res.btns.length >= 2 && res.btns.every(t => t === '立即发送'), '每条未发草稿仅提供原题下的「立即发送」按钮');
+  assert.equal(res.allBtnText.some(t => /补交全部|补交这条/.test(t)), false, '绝无补交全部或补交这条按钮');
   assert.ok(res.qs.some(t => t.includes(q2)), '未送长文的原问题全文原样保留');
   assert.ok(res.qs.some(t => t.includes(qOld)), '30天前草稿的原问题全文原样保留');
-  assert.ok(res.vals.some(v => v.includes(unsentLong)), '未送长文正文完整可查');
+  assert.ok(res.vals.some(v => v.includes(unsentLong)), '未送长文正文完整可查且可继续编辑');
   assert.ok(res.vals.some(v => v.includes('30天前未送出的长文仍应保留')), '30天前草稿正文完整可查');
   assert.deepEqual(errors, []);
 });
@@ -5229,6 +5264,9 @@ test('orphan31 浏览器对账与恢复: 严格区分已投信箱/已接手/已�
   let failRecover = true;
   const recoverPosts = [];
   const seenDigests = new Set();
+  const srvAnswers = {
+    'ask-live-diff': { q: '板上并发卡片原题？', choice: '方案A', note: '服务端较新并发回复', ts: new Date(now + 60e3).toISOString(), sub: new Date(now + 60e3).toISOString() }
+  };
 
   const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
   t.after(() => browser.close());
@@ -5241,13 +5279,7 @@ test('orphan31 浏览器对账与恢复: 严格区分已投信箱/已接手/已�
     if (u.pathname === '/kit.css') return route.fulfill({ contentType: 'text/css', body: css });
     if (u.pathname === '/ops-demo.html') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: boardHtml });
     if (u.pathname === '/_answers') {
-      return route.fulfill({
-        json: {
-          answers: {
-            'ask-live-diff': { q: '板上并发卡片原题？', choice: '方案A', note: '服务端较新并发回复', ts: new Date(now + 60e3).toISOString(), sub: new Date(now + 60e3).toISOString() }
-          }
-        }
-      });
+      return route.fulfill({ json: { answers: srvAnswers } });
     }
     if (u.pathname === '/_answer') {
       const body = JSON.parse(route.request().postData() || '{}');
@@ -5261,17 +5293,14 @@ test('orphan31 浏览器对账与恢复: 严格区分已投信箱/已接手/已�
         });
         return route.fulfill({ json: { ok: true, orphan_support: true, page: 'ops-demo.html', owner_line: '示例-运维线', items, server_unpicked: [] } });
       }
-      if (body.orphan_recover) {
-        recoverPosts.push(body.orphan_recover);
+      if (body.intent === 'send' && body.id === 'ask-real-unsub') {
+        recoverPosts.push(body);
         if (failRecover) {
-          return route.fulfill({ status: 503, json: { ok: false, results: body.orphan_recover.map(x => ({ id: x.id, ok: false, delivery_status: 'failed', error: '信箱暂不可用' })) } });
+          return route.fulfill({ status: 503, json: { ok: false, error: '服务暂不可用' } });
         }
-        const results = body.orphan_recover.map(x => {
-          const dup = seenDigests.has(x.id);
-          seenDigests.add(x.id);
-          return { id: x.id, ok: true, duplicate: dup, delivery_status: 'delivered', q: x.q, choice: x.choice, note: x.note, target_line: '示例-运维线', progress: 'queued_inbox', picked_at: '2026-12-15T00:21:00+08:00', destination: '已投进 示例-运维线 信箱（待负责人实际接手）' };
-        });
-        return route.fulfill({ json: { ok: true, results } });
+        seenDigests.add(body.id);
+        srvAnswers[body.id] = { q: body.q, choice: body.choice || '', note: body.note || '', ts: body.ts, sub: body.sub };
+        return route.fulfill({ json: { ok: true, answers: srvAnswers } });
       }
     }
     return route.fulfill({ json: {} });
@@ -5290,57 +5319,831 @@ test('orphan31 浏览器对账与恢复: 严格区分已投信箱/已接手/已�
   await page.reload();
   await page.locator('article.card[data-ack="ask-live-diff"]').waitFor({ state: 'visible' });
 
-  // 1) 服务暂不可用(503) -> 明示待核对自动重查，不误删任何草稿；板上并发卡保留服务端文本并出 .ans-draft-diff 提示条
+  // 1) 服务暂不可用(503) -> 中性容器明示待核对自动重查，绝无大黄框/补交全部，不误删任何草稿；板上并发卡保留服务端文本并出 .ans-draft-diff 提示条
   const pendingState = await page.evaluate(() => ({
-    pendingCls: !!document.querySelector('.ans-orphans.ans-orphans-pending'),
+    hasYellow: !!document.querySelector('.ans-orphans'),
+    pendingAttr: document.querySelector('[data-offboard-drafts]')?.getAttribute('data-offboard-pending') || '',
     liveNote: document.querySelector('article.card[data-ack="ask-live-diff"] .ans-note')?.value || '',
     diffBar: document.querySelector('article.card[data-ack="ask-live-diff"] .ans-draft-diff')?.textContent || '',
   }));
-  assert.equal(pendingState.pendingCls, true, '503 未知状态明示待核对');
+  assert.equal(pendingState.hasYellow, false, '彻底取消 .ans-orphans 大黄框');
+  assert.equal(pendingState.pendingAttr, '1', '503 未知状态明示待核对');
   assert.equal(pendingState.liveNote, '服务端较新并发回复', '不静默覆盖服务端已有不同答复');
   assert.match(pendingState.diffBar, /本地另存有一份不同版本的草稿/);
 
-  // 2) 服务恢复在线并触发 visibility/online 自动重查 -> 3 条已确认相同移入单行折叠 .ans-settled-fold，仅剩 1 条真未交留在 .ans-orphans
+  // 2) 服务恢复在线并触发 visibility/online 自动重查 -> 3 条已确认相同移入单行折叠 .ans-settled-fold，仅剩 1 条真未交留在原题下可编辑区
   serverOnline = true;
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await page.waitForFunction(() => !!document.querySelector('.ans-settled-fold') && document.querySelectorAll('.ans-orphans .ans-orphan').length === 1);
+  await page.waitForFunction(() => !!document.querySelector('.ans-settled-fold') && document.querySelectorAll('[data-offboard-drafts] .ans-orphan').length === 1);
 
   const afterCheck = await page.evaluate(() => ({
     settledOpen: document.querySelector('.ans-settled-fold')?.open,
     settledSum: document.querySelector('.ans-settled-sum')?.textContent || '',
     badges: Array.from(document.querySelectorAll('.ans-settled-badge')).map(e => e.textContent),
     preTexts: Array.from(document.querySelectorAll('.ans-settled-ans-pre')).map(e => e.textContent),
-    orphanText: document.querySelector('.ans-orphans')?.textContent || '',
-    btnText: document.querySelector('.ans-orphan-one')?.textContent || '',
+    hasYellow: !!document.querySelector('.ans-orphans'),
+    orphanText: document.querySelector('[data-offboard-drafts]')?.textContent || '',
+    optTexts: Array.from(document.querySelectorAll('[data-offboard-drafts] .opt')).map(e => e.textContent),
+    btnTexts: Array.from(document.querySelectorAll('[data-offboard-drafts] button')).map(e => e.textContent),
+    allBtnTexts: Array.from(document.querySelectorAll('button')).map(e => e.textContent || ''),
     draftKeys: Object.keys(JSON.parse(localStorage.getItem('status-board-ans-draft:ops-demo.html') || '{}')).sort(),
   }));
   assert.equal(afterCheck.settledOpen, false, '已确认相同默认单行折叠不占首屏');
   assert.match(afterCheck.settledSum, /已办完 2 条.*已接手 1 条/);
   assert.ok(afterCheck.badges.includes('已办完') && afterCheck.badges.includes('已接手·处理中'));
   assert.ok(afterCheck.preTexts.some(t => t.includes(n440)), '440 字长文完整保留不折丢');
-  assert.equal(afterCheck.btnText, '补交这条');
+  assert.equal(afterCheck.hasYellow, false, '绝无大黄框');
+  assert.deepEqual(afterCheck.btnTexts, ['立即发送'], '原题下仅提供「立即发送」');
+  assert.equal(afterCheck.allBtnTexts.some(t => /补交全部|补交这条/.test(t)), false, '绝无补交全部或补交这条');
+  assert.deepEqual(afterCheck.optTexts, ['先补备份', '暂缓'], '原题选项完整恢复可切换');
   assert.match(afterCheck.orphanText, /真未交的20天前运维问题/);
   assert.match(afterCheck.orphanText, /超过 14 天仍保留/);
   assert.deepEqual(afterCheck.draftKeys, ['ask-live-diff', 'ask-real-unsub']);
 
-  // 3) 点击恢复但模拟失败 -> localStorage 必须保留 ask-real-unsub
-  await page.locator('.ans-orphan-one').click();
-  await page.waitForFunction(() => document.querySelector('.ans-orphans .ans-hint.ans-fail')?.textContent.includes('本地草稿已保留'));
-  const keysAfterFail = await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('status-board-ans-draft:ops-demo.html') || '{}')).sort());
-  assert.ok(keysAfterFail.includes('ask-real-unsub'), '补交失败后本地草稿必须保留至确认');
+  // 2b) 原题下直接切换选项并继续编辑文字，绝不自动发送，本地实时落盘
+  await page.locator('[data-offboard-drafts] .opt', { hasText: '暂缓' }).click();
+  await page.locator('[data-offboard-drafts] .ans-note').fill('这条确实没点提交且超过14天仍须保留（原题下续写补充）');
+  assert.equal(recoverPosts.length, 0, '原题下切换选项与编辑文字绝不自动发送');
 
-  // 4) 故障恢复后再次点击恢复 -> 成功后清除 ask-real-unsub、.ans-orphans 消失、并入 .ans-settled-fold 且标为「已投信箱·待接手」而非已办完
+  // 3) 显式点击「立即发送」但模拟 503 失败 -> localStorage 必须保留 ask-real-unsub
+  await page.locator('[data-offboard-drafts] [data-offboard-send="1"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-offboard-drafts] .ans-hint.ans-fail')?.textContent.includes('本地草稿已保留'));
+  const keysAfterFail = await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('status-board-ans-draft:ops-demo.html') || '{}')).sort());
+  assert.ok(keysAfterFail.includes('ask-real-unsub'), '发送失败后本地草稿必须保留至确认');
+
+  // 4) 故障恢复后再次点击「立即发送」 -> 走标准 POST /_answer (intent=send, sub=ts)，带原题选项+续写文字一起交，成功后清除草稿并隐藏容器
   failRecover = false;
-  await page.locator('.ans-orphan-one').click();
-  await page.waitForFunction(() => !document.querySelector('.ans-orphans'));
+  await page.locator('[data-offboard-drafts] [data-offboard-send="1"]').click();
+  await page.waitForFunction(() => !document.querySelector('[data-offboard-drafts]'));
   const finalCheck = await page.evaluate(() => ({
     draftKeys: Object.keys(JSON.parse(localStorage.getItem('status-board-ans-draft:ops-demo.html') || '{}')).sort(),
     settledSum: document.querySelector('.ans-settled-sum')?.textContent || '',
-    badges: Array.from(document.querySelectorAll('.ans-settled-badge')).map(e => e.textContent),
   }));
   assert.deepEqual(finalCheck.draftKeys, ['ask-live-diff']);
-  assert.match(finalCheck.settledSum, /已核对 4 条.*已投信箱·待接手 1 条/);
-  assert.ok(finalCheck.badges.includes('已投信箱·待接手'), '投进信箱严禁写成已接手或已办完');
+  assert.match(finalCheck.settledSum, /已核对 4 条/);
   assert.equal(recoverPosts.length, 2);
+  assert.equal(recoverPosts[1].intent, 'send');
+  assert.equal(recoverPosts[1].sub, recoverPosts[1].ts);
+  assert.equal(recoverPosts[1].choice, '暂缓', '原题选项随文字一起交');
+  assert.equal(recoverPosts[1].note, '这条确实没点提交且超过14天仍须保留（原题下续写补充）');
+  assert.deepEqual(errors, []);
+});
+
+// ── stage-send31ui: 草稿 / 入批 / 立即发送 / 右下角只发入批 验收单测（零跳过 mock DOM + 假时钟）──
+function makeSend31Harness(opts = {}) {
+  const page = opts.page || 'send31-board.html';
+  const lsMap = new Map(Object.entries(opts.initialLs || {}));
+  const ssMap = new Map();
+  const timers = new Map();
+  let nextTid = 1;
+  let fakeNow = Date.parse('2026-12-14T10:00:00+08:00');
+  const requests = [];
+
+  function mkEl(tag, text) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      type: '', name: '', value: '', placeholder: '', title: '', href: '', target: '', rel: '',
+      rows: 2, maxLength: 8000, hidden: false, disabled: false, tabIndex: 0,
+      style: {}, children: [], parentNode: null,
+      _text: text != null ? String(text) : '',
+      get textContent() {
+        if (this.children.length && !this._text) return this.children.map(c => c.textContent || '').join('');
+        return this._text;
+      },
+      set textContent(v) { this._text = v == null ? '' : String(v); this.children = []; },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach(c => classes.add(c)); },
+      classList: {
+        add(...ns) { ns.forEach(n => classes.add(n)); },
+        remove(...ns) { ns.forEach(n => classes.delete(n)); },
+        toggle(n, f) { const on = f === undefined ? !classes.has(n) : !!f; if (on) classes.add(n); else classes.delete(n); return on; },
+        contains(n) { return classes.has(n); }
+      },
+      get firstChild() { return this.children[0] || null; },
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.children.indexOf(this);
+        return i >= 0 ? (this.parentNode.children[i + 1] || null) : null;
+      },
+      get previousElementSibling() {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.children.indexOf(this);
+        return i > 0 ? this.parentNode.children[i - 1] : null;
+      },
+      appendChild(ch) {
+        if (ch.parentNode) ch.parentNode.removeChild(ch);
+        ch.parentNode = this;
+        this.children.push(ch);
+        return ch;
+      },
+      insertBefore(ch, ref) {
+        if (ch.parentNode) ch.parentNode.removeChild(ch);
+        ch.parentNode = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, ch);
+        else this.children.push(ch);
+        return ch;
+      },
+      removeChild(ch) {
+        const i = this.children.indexOf(ch);
+        if (i >= 0) this.children.splice(i, 1);
+        ch.parentNode = null;
+        return ch;
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+      dispatchEvent(evObj) {
+        const ev = typeof evObj === 'string' ? { type: evObj } : evObj;
+        ev.preventDefault = ev.preventDefault || (() => {});
+        ev.stopPropagation = ev.stopPropagation || (() => {});
+        for (const fn of (listeners.get(ev.type) || [])) fn.call(this, ev);
+      },
+      click() { this.dispatchEvent({ type: 'click' }); },
+      focus() { doc.activeElement = this; this.dispatchEvent({ type: 'focus' }); },
+      blur() { if (doc.activeElement === this) doc.activeElement = null; this.dispatchEvent({ type: 'blur' }); },
+      matches(sel) {
+        const s = sel.replace(/^:scope\s*>\s*/, '').trim();
+        if (s.startsWith('.')) {
+          const mAttr = s.match(/^\.([\w-]+)\[([^=\]]+)(?:="([^"]*)")?\]$/);
+          if (mAttr) return classes.has(mAttr[1]) && (mAttr[3] === undefined ? attrs.has(mAttr[2]) : attrs.get(mAttr[2]) === mAttr[3]);
+          return classes.has(s.slice(1));
+        }
+        const mTagCls = s.match(/^([a-z0-9]+)\.([\w-]+)$/i);
+        if (mTagCls) return this.tagName === mTagCls[1].toUpperCase() && classes.has(mTagCls[2]);
+        const mAttr = s.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+        if (mAttr) return mAttr[2] === undefined ? attrs.has(mAttr[1]) : attrs.get(mAttr[1]) === mAttr[2];
+        if (s.includes('>')) return false;
+        return this.tagName === s.toUpperCase();
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        if (sel.startsWith(':scope >')) {
+          for (const c of this.children) if (c.matches(sel)) out.push(c);
+          return out;
+        }
+        (function walk(n) {
+          for (const c of n.children) {
+            if (c.matches(sel)) out.push(c);
+            walk(c);
+          }
+        })(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    };
+    return el;
+  }
+
+  const doc = {
+    activeElement: null,
+    body: mkEl('body'),
+    createElement: (tag) => mkEl(tag),
+    querySelector: (sel) => doc.body.querySelector(sel),
+    querySelectorAll: (sel) => doc.body.querySelectorAll(sel),
+    addEventListener() {}
+  };
+  const ls = {
+    getItem: k => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: k => lsMap.delete(k)
+  };
+  const ss = {
+    getItem: k => (ssMap.has(k) ? ssMap.get(k) : null),
+    setItem: (k, v) => ssMap.set(k, String(v)),
+    removeItem: k => ssMap.delete(k)
+  };
+
+  function setTimer(fn, ms) {
+    const id = nextTid++;
+    timers.set(id, { fn, at: fakeNow + (Number(ms) || 0) });
+    return id;
+  }
+  function clearTimer(id) { timers.delete(id); }
+  async function advance(ms) {
+    fakeNow += ms;
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      const due = Array.from(timers.entries()).filter(([, t]) => t.at <= fakeNow).sort((a, b) => a[1].at - b[1].at);
+      if (due.length) {
+        const [id, t] = due[0];
+        timers.delete(id);
+        progressed = true;
+        t.fn();
+        await flush();
+      }
+    }
+    await flush();
+  }
+
+  const serverAnswers = structuredClone(opts.serverAnswers || {});
+  const serverDrafts = structuredClone(opts.serverDrafts || {});
+  let customFetch = opts.fetch || null;
+
+  const fab = mkEl('button');
+  fab.hidden = true;
+  fab.busy = false;
+  doc.body.appendChild(fab);
+
+  const ctx = load({
+    window: { localStorage: ls, sessionStorage: ss, location: { href: 'http://127.0.0.1/' + page }, addEventListener() {} },
+    localStorage: ls, sessionStorage: ss, document: doc, location: { href: 'http://127.0.0.1/' + page },
+    Date: Object.assign(function (...a) { return a.length ? new Date(...a) : new Date(fakeNow); }, { now: () => fakeNow, parse: Date.parse }),
+    setTimeout: setTimer, clearTimeout: clearTimer,
+    HTTP: true, ANS_CHAIN: Promise.resolve(), ANS_PAGE: page, ANS_FAB: fab,
+    ANS_CARDS: [], ANS_OWN: {}, ANS_P: {}, PROJ_IDS: {}, ANS: {},
+    ANS_DRAFTS_OWN: {}, ANS_DRAFTS_P: {}, ANS_DRAFTS: {}, ANS_LAST_RESP: {},
+    ANS_LINK: {}, ANS_PROP: {}, ANS_PROP_PEND: {}, ANS_BASE_TS: {}, ANS_WRITE_EPOCH: {}, ANS_FAIL: '草稿没存上',
+    ANS_JUST: null, ANS_SUB_CHOICE_MS: Infinity, ANS_SUB_NOTE_MS: Infinity,
+    DRAFT_KEY: 'status-board-ans-draft:', DRAFT_WATCH_PREFIX: 'status-board-ans-watch:', DRAFT_SETTLED_PREFIX: 'status-board-ans-settled:',
+    DRAFT_LEFT: {}, DRAFT_ORPHANS: {},
+    cardAgeMark() {}, ansDockWire() {}, ansPropFetch() {}, ansOrder() {}, ansTocNote() {}, ansCheckDirty() {}, ansOrphans() {}, orphanRunCheck() {}, smallPaint() {}, paintSettledDrafts() {}, paintOnBoardDraftDiff() {},
+    ansTouch() {}, ansPropPend: () => 0, projSubmitPages: () => [],
+    ansWhen: () => '10:00', ansEl: (tag, txt) => mkEl(tag, txt),
+    ansFlat: s => String(s || '').replace(/\s+/g, ' ').trim(),
+    ansAcceptChoice: rec => (rec && rec.pick) || '',
+    ansAcceptLabel: (rec, v) => (rec && rec.lab && rec.lab[v]) || v || '',
+    ansIsAccept: rec => !!(rec && rec.cd && rec.cd.getAttribute('data-accept') === '1'),
+    ansAutoOtherOn: rec => !!(rec && rec.other && !rec.small && !(rec.cd && rec.cd.getAttribute('data-accept') === '1')),
+    ansRefresh() { ctx.ANS_CARDS.forEach(r => ctx.ansPaintCard(r, false)); ctx.ansFab(); },
+    async fetch(url, reqOpts) {
+      const body = reqOpts && reqOpts.body ? JSON.parse(reqOpts.body) : null;
+      requests.push({ url, method: (reqOpts && reqOpts.method) || 'GET', body });
+      if (customFetch) {
+        const res = await customFetch(url, reqOpts, body, { serverAnswers, serverDrafts });
+        if (res !== undefined) return res;
+      }
+      if (url === '/_answer' && body) {
+        const pg = body.page || page;
+        if (!serverAnswers[pg]) serverAnswers[pg] = {};
+        if (!serverDrafts[pg]) serverDrafts[pg] = {};
+        if (body.intent === 'send') {
+          serverAnswers[pg][body.id] = { choice: body.choice || '', note: body.note || '', except: body.except || [], ts: body.ts, sub: body.sub };
+          delete serverDrafts[pg][body.id];
+        } else if (body.intent === 'queue' || body.intent === 'draft') {
+          serverDrafts[pg][body.id] = { choice: body.choice || '', note: body.note || '', except: body.except || [], ts: body.ts, base_ts: body.base_ts || '', queued: body.intent === 'queue' };
+        } else if (body.intent === 'discard') {
+          delete serverDrafts[pg][body.id];
+        }
+        return { ok: true, status: 200, json: async () => ({ answers: structuredClone(serverAnswers[pg]), drafts: structuredClone(serverDrafts[pg]) }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ answers: structuredClone(serverAnswers[page] || {}), drafts: structuredClone(serverDrafts[page] || {}) }) };
+    }
+  }, [
+    'ansPost', 'ansSubbed', 'ansCounted', 'ansSig', 'ansEff', 'ansNow', 'ansAdopt', 'ansAdoptDrafts',
+    'ansBumpWriteEpoch', 'ansApplyRemoteMap', 'ansHint', 'ansSubmitState',
+    'ansCurSig', 'ansHasContent', 'ansIsExactSent', 'ansIsQueuedReady', 'ansPaintButtons',
+    'ansStampMs', 'ansBaseSync', 'ansIsRemoteConflict', 'ansConflictMsg', 'ansMarkConflict', 'ansPaintOpts', 'ansPaintConflict', 'ansPaintCard', 'ansUnsub', 'ansFab', 'ansSubmitAll',
+    'ansTypeTick', 'ansSyncAutoOther', 'ansPick', 'ansWireOpt', 'ansSave', 'ansDiscardDraft', 'ansUndo',
+    'draftPageId', 'draftKey', 'draftWatchKey', 'draftSettledKey', 'draftReadJsonMap', 'draftWriteJsonMap', 'draftParseLegacySig',
+    'draftNormalizeEntry', 'draftNormText', 'draftExtractAtts', 'draftNormExc', 'draftCardContext',
+    'draftAll', 'draftPut', 'draftSet', 'draftDrop', 'draftMarkSaved',
+    'draftVersionsMatch', 'draftWatchDrop', 'draftSettledUpsert', 'ansDraftRestore',
+    'smallExcept', 'smallSig', 'smallWire', 'ansBuild', 'orphanEnsureState', 'orphanCollectOffboard', 'draftExtractOpts', 'offboardSrvAnswer', 'offboardIsConfirmedSame', 'offboardSendDraft', 'orphanRenderAll'
+  ]);
+
+  function addCard({ id, title, accept = false, small = false, options = [] }) {
+    const cd = mkEl('article');
+    cd.setAttribute('data-ack', id);
+    if (accept) cd.setAttribute('data-accept', '1');
+    if (small) cd.setAttribute('data-small', '1');
+    const h2 = mkEl('h2', title || id);
+    h2.classList.add('q');
+    cd.appendChild(h2);
+    if (options.length) {
+      const optsEl = mkEl('div');
+      optsEl.classList.add('opts');
+      for (const o of options) {
+        const opt = mkEl('div');
+        opt.classList.add('opt');
+        const b = mkEl('b', o);
+        opt.appendChild(b);
+        optsEl.appendChild(opt);
+      }
+      cd.appendChild(optsEl);
+    }
+    if (small) {
+      const row = mkEl('div');
+      row.classList.add('accept-small-i');
+      row.setAttribute('data-row', 'row-1');
+      cd.appendChild(row);
+    }
+    doc.body.appendChild(cd);
+    const rec = ctx.ansBuild(cd);
+    ctx.ANS_CARDS.push(rec);
+    return rec;
+  }
+
+  return { ctx, doc, fab, lsMap, requests, serverAnswers, serverDrafts, advance, addCard, setFetch: fn => { customFetch = fn; }, page };
+}
+
+test('stage-send31ui: 真输入+Tab+等5秒绝不发、验收卡不默认不通过、选选项也不发、普通卡自动选其他且单框保留已发原文与未发新稿', async () => {
+  const h = makeSend31Harness();
+  const acc = h.addCard({ id: 'ask-acc', title: '验收卡', accept: true, options: ['通过', '不通过'] });
+  const norm = h.addCard({ id: 'ask-norm', title: '普通卡', options: ['方案A', '方案B'] });
+  const sm = h.addCard({ id: 'ask-small', title: '小修卡', accept: true, small: true, options: ['都通过'] });
+
+  // 1) 验收卡：真输入 -> Tab(blur) -> 等 5 秒，绝不发送且不默认「不通过」
+  acc.note.focus();
+  acc.note.value = '这里细节还需要核对一下';
+  acc.note.dispatchEvent({ type: 'input' });
+  acc.note.blur();
+  await h.advance(5000);
+  const accReqs = h.requests.filter(r => r.body && r.body.id === 'ask-acc');
+  assert.ok(accReqs.length >= 1, '应自动存草稿');
+  assert.ok(accReqs.every(r => r.body.intent === 'draft' && !r.body.sub), '输入/失焦/5秒超时绝不能发送或带 sub');
+  assert.notEqual(acc.pick, '不通过', '验收卡写字绝不能默认不通过');
+  assert.ok(accReqs.every(r => r.body.choice !== '不通过'), '验收卡草稿 payload 绝不能默认不通过');
+
+  // 2) 验收卡：点选项「通过」也只存草稿，不发送
+  acc.opts[0].el.click();
+  await h.advance(5000);
+  const accAfterPick = h.requests.filter(r => r.body && r.body.id === 'ask-acc');
+  assert.equal(acc.pick, '通过');
+  assert.ok(accAfterPick.every(r => r.body.intent === 'draft' && !r.body.sub), '点选项绝不能自动发送');
+  assert.equal(h.serverAnswers[h.page]?.['ask-acc'], undefined, '正式 answers 不应写入');
+
+  // 3) 普通卡：打字保留自动选「其他(我自己写)」，单框不追加新框，Tab+5秒绝不发
+  norm.note.focus();
+  norm.note.value = '我自己写一个方案';
+  norm.note.dispatchEvent({ type: 'input' });
+  assert.equal(norm.autoOther, true, '普通卡打字应保留自动选其他');
+  assert.equal(norm.pick, '', '自动选其他时 pick 为空串');
+  assert.equal(norm.cd.querySelectorAll('.ans-note').length, 1, '单框，不得追加第二个输入框');
+  norm.note.blur();
+  await h.advance(5000);
+  const normReqs = h.requests.filter(r => r.body && r.body.id === 'ask-norm');
+  assert.ok(normReqs.length >= 1);
+  assert.ok(normReqs.every(r => r.body.intent === 'draft' && !r.body.sub));
+
+  // 4) 普通卡已有正式已发记录时，单框同时保留已发原文展示与未发新稿输入
+  h.ctx.ANS['ask-norm'] = { choice: '方案A', note: '已发原文', ts: '2026-12-14T09:50:00+08:00', sub: '2026-12-14T09:50:00+08:00' };
+  norm.note.value = '未发新稿补充';
+  norm.note.dispatchEvent({ type: 'input' });
+  h.ctx.ansPaintCard(norm, true);
+  assert.equal(norm.cd.querySelectorAll('.ans-note').length, 1, '已有正式答复时仍为单框');
+  assert.equal(norm.note.value, '未发新稿补充', '单框保留未发新稿');
+  assert.match(norm.mark.textContent, /方案A/, '卡头保留已发原文');
+
+  // 5) 小修卡：打回写字 + 失焦 + 5 秒，只存草稿绝不发
+  sm.smallUi[0].btn.click();
+  sm.smallUi[0].ta.value = '边框偏了';
+  sm.smallUi[0].ta.dispatchEvent({ type: 'input' });
+  sm.smallUi[0].ta.blur();
+  await h.advance(5000);
+  const smReqs = h.requests.filter(r => r.body && r.body.id === 'ask-small');
+  assert.ok(smReqs.length >= 1);
+  assert.ok(smReqs.every(r => r.body.intent === 'draft' && !r.body.sub));
+});
+
+test('stage-send31ui: 改字退批、刷新恢复草稿与批次态、旧GET失败不丢', async () => {
+  const h = makeSend31Harness();
+  const a = h.addCard({ id: 'ask-q1', title: '卡A', options: ['同意', '暂缓'] });
+  a.opts[0].el.click();
+  a.note.value = '初稿';
+  a.note.dispatchEvent({ type: 'input' });
+  a.queueBtn.click();
+  await flush();
+  assert.equal(a.queued, true, '点「稍后一起发」后应入批');
+  assert.equal(h.fab.hidden, false, '右下角应显示待发批次');
+  const qReq = h.requests.filter(r => r.body && r.body.id === 'ask-q1').at(-1);
+  assert.equal(qReq.body.intent, 'queue');
+  assert.equal(qReq.body.sub, undefined, '入批绝不带 sub');
+
+  // 改字立即退出批次
+  a.note.value = '初稿改了一字';
+  a.note.dispatchEvent({ type: 'input' });
+  assert.equal(a.queued, false, '改字后必须立即退出批次');
+  assert.equal(a.queuedSig, null);
+  assert.equal(h.fab.hidden, true, '退批后右下角不再显示该条');
+
+  // 重新入批后，模拟刷新恢复（服务器返回 { answers: {}, drafts: { ask-q1: { ..., queued: true } } }）
+  a.queueBtn.click();
+  await flush();
+  const savedDraft = structuredClone(h.serverDrafts[h.page]['ask-q1']);
+  assert.equal(savedDraft.queued, true);
+
+  const h2 = makeSend31Harness({ serverDrafts: { [h.page]: { 'ask-q1': savedDraft } } });
+  const a2 = h2.addCard({ id: 'ask-q1', title: '卡A', options: ['同意', '暂缓'] });
+  h2.ctx.ansApplyRemoteMap({}, h.page, { 'ask-q1': savedDraft });
+  h2.ctx.ansRefresh();
+  h2.ctx.ansDraftRestore(h.page, false);
+  assert.equal(a2.note.value, '初稿改了一字', '刷新后恢复草稿文本');
+  assert.equal(a2.pick, '同意', '刷新后恢复选项');
+  assert.equal(a2.queued, true, '刷新后恢复已入批状态');
+  assert.equal(a2.draftTsRaw, savedDraft.ts, '刷新后恢复 draft_ts');
+  assert.equal(h2.fab.hidden, false, '刷新后右下角恢复批次按钮');
+
+  // 旧 GET 失败时，本地草稿与入批态不丢且不自动提交
+  const rawLs = h.lsMap.get('status-board-ans-draft:' + h.page);
+  const h3 = makeSend31Harness({ initialLs: { ['status-board-ans-draft:' + h.page]: rawLs } });
+  const a3 = h3.addCard({ id: 'ask-q1', title: '卡A', options: ['同意', '暂缓'] });
+  h3.ctx.ansDraftRestore(h.page, true);
+  assert.equal(a3.note.value, '初稿改了一字', 'GET 失败后本地草稿不丢');
+  assert.equal(a3.queued, true, 'GET 失败后本地入批态不丢');
+  assert.ok(h3.lsMap.get('status-board-ans-draft:' + h.page), 'GET 失败后绝不清 localStorage');
+  assert.equal(h3.requests.length, 0, 'GET 失败恢复绝不自动提交');
+});
+
+test('stage-send31ui: A入批、B半句、C立即发送 -> 右下角只发A，失败不清draft_ts，重试不重复且已发不重投，discard正确', async () => {
+  const h = makeSend31Harness();
+  const a = h.addCard({ id: 'ask-A', title: '卡A', options: ['通过', '不通过'] });
+  const b = h.addCard({ id: 'ask-B', title: '卡B', options: ['继续', '暂停'] });
+  const c = h.addCard({ id: 'ask-C', title: '卡C', options: ['确认', '取消'] });
+
+  // A 入批
+  a.opts[0].el.click();
+  a.note.value = 'A 已定稿';
+  a.note.dispatchEvent({ type: 'input' });
+  a.queueBtn.click();
+  await flush();
+  const aDraftTs = a.draftTsRaw;
+  assert.ok(aDraftTs, 'A 入批后应记录 draft_ts');
+
+  // B 半句未入批
+  b.note.value = 'B 写到一半';
+  b.note.dispatchEvent({ type: 'input' });
+  await h.advance(1000);
+  assert.equal(b.queued, false);
+
+  // C 立即发送
+  c.opts[0].el.click();
+  c.note.value = 'C 马上发出';
+  c.note.dispatchEvent({ type: 'input' });
+  c.sendBtn.click();
+  await flush();
+  const cSend = h.requests.filter(r => r.body && r.body.id === 'ask-C' && r.body.intent === 'send');
+  assert.equal(cSend.length, 1, 'C 点立即发送应立刻发出 1 次');
+  assert.equal(cSend[0].body.sub, cSend[0].body.ts, 'send 必须带 sub=ts');
+  assert.ok(h.ctx.ansSubbed(h.ctx.ANS['ask-C']), 'C 已正式发送');
+
+  // 第一次点右下角：模拟 A 失败 (503) -> 只发 A、不发 B、不重投 C，且 A 的 draft_ts 失败不清
+  h.requests.length = 0;
+  let failA = true;
+  h.setFetch(async (url, _opts, body) => {
+    if (failA && body && body.id === 'ask-A' && body.intent === 'send') return { ok: false, status: 503 };
+    return undefined;
+  });
+  await h.ctx.ansSubmitAll();
+  await flush();
+  const post1 = h.requests.filter(r => r.url === '/_answer');
+  assert.deepEqual(post1.map(r => r.body.id), ['ask-A'], '右下角只能发已入批的 A');
+  assert.equal(post1[0].body.intent, 'send');
+  assert.equal(post1[0].body.draft_ts, aDraftTs, '发送应携带前次 draft_ts');
+  assert.equal(a.draftTsRaw, aDraftTs, '发送失败绝不能清空 draft_ts');
+  assert.equal(a.queued, true, '失败后 A 仍在待重发队列');
+
+  // 恢复后重试：只发 A 且携带原 draft_ts；再次点击右下角 0 请求（重试不重复、已发不重投）
+  failA = false;
+  h.requests.length = 0;
+  await h.ctx.ansSubmitAll();
+  await flush();
+  const post2 = h.requests.filter(r => r.url === '/_answer');
+  assert.deepEqual(post2.map(r => r.body.id), ['ask-A'], '重试只发 A，不碰 B 也不重投 C');
+  assert.equal(post2[0].body.draft_ts, aDraftTs, '重试仍携带未清空的 draft_ts');
+  assert.equal(post2[0].body.sub, post2[0].body.ts);
+  assert.ok(h.ctx.ansSubbed(h.ctx.ANS['ask-A']), 'A 重试成功已正式发送');
+  assert.equal(a.queued, false);
+
+  h.requests.length = 0;
+  await h.ctx.ansSubmitAll();
+  await flush();
+  assert.equal(h.requests.filter(r => r.url === '/_answer').length, 0, '已发不重投，重试不重复');
+
+  // discard: 失败不清 draft_ts，成功清草稿且不带 sub
+  const bDraftTs = b.draftTsRaw;
+  assert.ok(bDraftTs);
+  let failDiscard = true;
+  h.setFetch(async (url, _opts, body) => {
+    if (failDiscard && body && body.id === 'ask-B' && body.intent === 'discard') return { ok: false, status: 503 };
+    return undefined;
+  });
+  h.requests.length = 0;
+  await h.ctx.ansDiscardDraft(b);
+  const discReqs = h.requests.filter(r => r.url === '/_answer');
+  assert.equal(discReqs[0].body.intent, 'discard');
+  assert.equal(discReqs[0].body.sub, undefined);
+  assert.equal(b.draftTsRaw, bDraftTs, 'discard 失败不清 draft_ts');
+  failDiscard = false;
+  await h.ctx.ansDiscardDraft(b);
+  assert.equal(b.note.value, '');
+  assert.equal(b.draftTsRaw, '');
+});
+
+test('stage-send31ui: 真冲突留两版、旧接口无drafts不误清不自动交、原卡收起后未发可原地补发且已发不重投', async () => {
+  const h = makeSend31Harness();
+  const a = h.addCard({ id: 'ask-conf', title: '冲突卡', options: ['通过', '不通过'] });
+  a.opts[0].el.click();
+  a.note.value = '我的本地新版本';
+  a.note.dispatchEvent({ type: 'input' });
+
+  // 1) 真冲突返回 409 + remote current -> 保留两版，不覆盖不清空本地草稿
+  h.setFetch(async (url, _opts, body) => {
+    if (body && body.id === 'ask-conf' && body.intent === 'send') {
+      return {
+        ok: false, status: 409,
+        json: async () => ({
+          conflict: true,
+          current: { choice: '不通过', note: '另一端刚提交的新回复', ts: '2026-12-14T10:05:00+08:00', sub: '2026-12-14T10:05:00+08:00' },
+          answers: { 'ask-conf': { choice: '不通过', note: '另一端刚提交的新回复', ts: '2026-12-14T10:05:00+08:00', sub: '2026-12-14T10:05:00+08:00' } }
+        })
+      };
+    }
+    return undefined;
+  });
+  a.sendBtn.click();
+  await flush();
+  assert.ok(a.conflict, '真冲突应进入冲突态留两版');
+  assert.equal(a.note.value, '我的本地新版本', '冲突后本地草稿必须保留');
+  assert.equal(a.conflict.srv.note, '另一端刚提交的新回复', '冲突态同时保留远端版本');
+
+  // 2) 旧接口无 drafts 字段且 answers 里仅有未带 sub 的旧记录 -> 不自动提交、不误清本地草稿
+  const legacyDrafts = JSON.stringify({
+    'ask-legacy': { choice: '继续', note: '旧接口本地草稿', ts: '2026-12-14T09:00:00+08:00', queued: false }
+  });
+  const hLegacy = makeSend31Harness({ initialLs: { ['status-board-ans-draft:' + h.page]: legacyDrafts } });
+  const leg = hLegacy.addCard({ id: 'ask-legacy', title: '旧接口卡', options: ['继续', '停止'] });
+  hLegacy.ctx.ansApplyRemoteMap({ 'ask-legacy': { choice: '继续', note: '旧服务记录', ts: '2026-12-14T08:50:00+08:00' } }, h.page, undefined);
+  hLegacy.ctx.ansDraftRestore(h.page, false);
+  const legSaved = JSON.parse(hLegacy.lsMap.get('status-board-ans-draft:' + h.page) || '{}');
+  assert.equal(legSaved['ask-legacy']?.note, '旧接口本地草稿', '旧接口无 drafts 不误清本地草稿');
+  assert.equal(hLegacy.requests.length, 0, '旧接口恢复绝不自动提交');
+
+  // 3) 原卡收起后：未发草稿在原题下走标准 POST /_answer (intent=send, sub=ts) 显式发送；失败保留，确认已发不重投，绝无 orphan_recover
+  const collapsedDrafts = JSON.stringify({
+    'ask-off-unsent': { choice: '通过', note: '收起前未发草稿', ts: '2026-12-14T09:10:00+08:00', q: '已收起未发卡', opts: ['通过', '不通过'] },
+    'ask-off-sent': { choice: '通过', note: '收起前已发', ts: '2026-12-14T09:11:00+08:00', q: '已收起已发卡', opts: ['通过', '不通过'] }
+  });
+  const hOff = makeSend31Harness({
+    initialLs: { ['status-board-ans-draft:' + h.page]: collapsedDrafts },
+    serverAnswers: { [h.page]: { 'ask-off-sent': { choice: '通过', note: '收起前已发', ts: '2026-12-14T09:11:00+08:00', sub: '2026-12-14T09:11:00+08:00' } } }
+  });
+  hOff.ctx.ANS['ask-off-sent'] = { choice: '通过', note: '收起前已发', ts: '2026-12-14T09:11:00+08:00', sub: '2026-12-14T09:11:00+08:00' };
+  const collected = hOff.ctx.orphanCollectOffboard(h.page);
+  const unsentOnly = collected.payload.filter(x => !hOff.ctx.offboardIsConfirmedSame(hOff.ctx.offboardSrvAnswer(h.page, x.id), x));
+  assert.deepEqual(Array.from(unsentOnly, x => x.id), ['ask-off-unsent'], '已发记录绝不进入未发待交列表');
+
+  // 已发同版调 offboardSendDraft 直接跳过，0 次 POST /_answer
+  hOff.requests.length = 0;
+  const skipSent = await hOff.ctx.offboardSendDraft(h.page, collected.payload.find(x => x.id === 'ask-off-sent'), null, null);
+  assert.equal(skipSent, true);
+  assert.equal(hOff.requests.filter(r => r.url === '/_answer').length, 0, '确认已发同版绝不重投');
+
+  // 未发草稿首次发送 503 失败 -> 保留本地草稿不自动重发
+  let failOff = true;
+  hOff.setFetch(async (url, _opts, body) => {
+    if (failOff && url === '/_answer' && body && body.id === 'ask-off-unsent') return { ok: false, status: 503, json: async () => ({ ok: false }) };
+    return undefined;
+  });
+  hOff.requests.length = 0;
+  const failRes = await hOff.ctx.offboardSendDraft(h.page, unsentOnly[0], null, null);
+  assert.equal(failRes, false, '503 失败返回 false');
+  const afterFail = JSON.parse(hOff.lsMap.get('status-board-ans-draft:' + h.page) || '{}');
+  assert.equal(afterFail['ask-off-unsent']?.note, '收起前未发草稿', '失败必须保留本地草稿');
+
+  // 恢复后再次显式发送 -> 走标准 POST /_answer (intent=send, sub=ts)，成功后清本地草稿；再点不重投
+  failOff = false;
+  hOff.requests.length = 0;
+  const ok = await hOff.ctx.offboardSendDraft(h.page, unsentOnly[0], null, null);
+  assert.equal(ok, true, '原卡收起后未发草稿应可显式发送');
+  const sendReqs = hOff.requests.filter(r => r.url === '/_answer');
+  assert.equal(sendReqs.length, 1);
+  assert.equal(sendReqs[0].body.id, 'ask-off-unsent');
+  assert.equal(sendReqs[0].body.intent, 'send');
+  assert.equal(sendReqs[0].body.sub, sendReqs[0].body.ts);
+  assert.equal(sendReqs[0].body.choice, '通过');
+  assert.equal(sendReqs[0].body.note, '收起前未发草稿');
+  assert.equal(sendReqs[0].body.orphan_recover, undefined, '绝不走 orphan_recover 手工补交接口');
+  const afterLeft = JSON.parse(hOff.lsMap.get('status-board-ans-draft:' + h.page) || '{}');
+  assert.equal(afterLeft['ask-off-unsent'], undefined, '发送确认后清除该条本地草稿');
+
+  hOff.requests.length = 0;
+  const secondTry = await hOff.ctx.offboardSendDraft(h.page, unsentOnly[0], null, null);
+  assert.equal(secondTry, true);
+  assert.equal(hOff.requests.filter(r => r.url === '/_answer').length, 0, '已发后再次触发不重投');
+});
+
+test('stage-send31ui Playwright 实跑: 真输入Tab5秒不发、选选项不发、改字退批、刷新恢复、A入批B半句C立即右下只发A、409冲突留两版、收起原题下续写发送且绝无黄框补交', { timeout: 90000 }, async t => {
+  const s = hf1205Setup();
+  if (!s) return t.skip('安装 Playwright 后运行浏览器用例');
+  const http = require('node:http');
+  const { playwright, css, stamp, shell } = s;
+  const now = Date.now();
+  const cardAcc = `<article class="card" data-ack="ask-pw-acc" data-accept="1" data-since="${stamp(now - 120e3)}"><div class="body"><div class="top"><h2 class="q">验收卡实跑？</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt"><b>通过</b></div><div class="opt"><b>不通过</b></div></div></span></div></div></div></article>`;
+  const cardA = `<article class="card" data-ack="ask-pw-A" data-since="${stamp(now - 110e3)}"><div class="body"><div class="top"><h2 class="q">卡片A入批？</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt"><b>同意</b></div><div class="opt"><b>暂缓</b></div></div></span></div></div></div></article>`;
+  const cardB = `<article class="card" data-ack="ask-pw-B" data-since="${stamp(now - 100e3)}"><div class="body"><div class="top"><h2 class="q">卡片B半句收起？</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt"><b>继续</b></div><div class="opt"><b>暂停</b></div></div></span></div></div></div></article>`;
+  const cardC = `<article class="card" data-ack="ask-pw-C" data-since="${stamp(now - 90e3)}"><div class="body"><div class="top"><h2 class="q">卡片C立即发送？</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt"><b>确认</b></div><div class="opt"><b>取消</b></div></div></span></div></div></div></article>`;
+  const cardConf = `<article class="card" data-ack="ask-pw-conf" data-since="${stamp(now - 80e3)}"><div class="body"><div class="top"><h2 class="q">冲突卡测试？</h2></div><div class="checks"><div class="crow"><span class="mk">·</span><span class="txt"><b>选一个</b><div class="opts"><div class="opt"><b>方案1</b></div><div class="opt"><b>方案2</b></div></div></span></div></div></div></article>`;
+
+  let htmlVer = 1;
+  const htmlV1 = shell([cardAcc, cardA, cardB, cardC, cardConf].join('\n'), [], now).replace(/data-gen="[^"]+"/, 'data-gen="pw-v1"');
+  const htmlV2 = shell([cardAcc, cardA, cardC, cardConf].join('\n'), [], now + 20000).replace(/data-gen="[^"]+"/, 'data-gen="pw-v2"');
+
+  const answers = {};
+  const drafts = {};
+  const posts = [];
+  let failId = '';
+  let conflictId = '';
+
+  const server = http.createServer((req, res) => {
+    const pathname = (req.url || '/').split('?')[0];
+    if (pathname === '/kit.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      return res.end(kit);
+    }
+    if (pathname === '/kit.css') {
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
+      return res.end(css);
+    }
+    if (pathname === '/send31-e2e.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(htmlVer === 1 ? htmlV1 : htmlV2);
+    }
+    if (pathname === '/_answers') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ answers, drafts }));
+    }
+    if (pathname === '/_answer' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', ch => { raw += ch; });
+      req.on('end', () => {
+        const body = JSON.parse(raw || '{}');
+        posts.push(body);
+        if (body.orphan_check) {
+          const items = body.orphan_check.map(it => {
+            if (answers[it.id] && answers[it.id].sub) {
+              return { id: it.id, status: 'confirmed_same', card_on_board: false, q: it.q, choice: answers[it.id].choice, note: answers[it.id].note, progress: 'received' };
+            }
+            return { id: it.id, status: 'unsubmitted_offboard', card_on_board: false, q: it.q || '卡片B半句收起？', owner_line: '测试线' };
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: true, orphan_support: true, page: 'send31-e2e.html', owner_line: '测试线', items, server_unpicked: [] }));
+        }
+        if (body.intent === 'send' && failId === body.id) {
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: false, error: 'temporary_503' }));
+        }
+        if (body.intent === 'send' && conflictId === body.id) {
+          const remote = { choice: '方案2', note: '远端新版本', ts: new Date(now + 90e3).toISOString(), sub: new Date(now + 90e3).toISOString() };
+          answers[body.id] = remote;
+          res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ conflict: true, current: remote, answers }));
+        }
+        if (body.intent === 'send') {
+          answers[body.id] = { choice: body.choice || '', note: body.note || '', ts: body.ts, sub: body.sub };
+          delete drafts[body.id];
+        } else if (body.intent === 'queue' || body.intent === 'draft') {
+          drafts[body.id] = { choice: body.choice || '', note: body.note || '', ts: body.ts, base_ts: body.base_ts || '', queued: body.intent === 'queue' };
+        } else if (body.intent === 'discard') {
+          delete drafts[body.id];
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: true, answers, drafts }));
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end('{}');
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port;
+  assert.notEqual(port, 8777, '严禁使用 8777 端口');
+  const baseUrl = ['http', '://', '127.0.0.1', ':', port, '/send31-e2e.html'].join('');
+
+  const browser = await playwright.chromium.launch({ executablePath: process.env.KIT_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+
+  await page.goto(baseUrl, { waitUntil: 'networkidle' });
+
+  // 1) 验收卡：真输入 + Tab + 等 5.2 秒绝不发送、不默认不通过；点选项也不发送
+  const acc = page.locator('article.card[data-ack="ask-pw-acc"]');
+  await acc.locator('.ans-note').focus();
+  await acc.locator('.ans-note').type('验收卡实跑输入核对');
+  await page.keyboard.press('Tab');
+  await page.waitForTimeout(5200);
+  const accPosts = posts.filter(p => p.id === 'ask-pw-acc');
+  assert.ok(accPosts.length >= 1, '验收卡输入应自动存草稿');
+  assert.ok(accPosts.every(p => p.intent === 'draft' && !p.sub), '输入/Tab/5秒超时绝不发送或带sub');
+  assert.notEqual(await acc.getByRole('radio', { name: '不通过' }).getAttribute('aria-checked'), 'true', '验收卡写字绝不默认不通过');
+  await acc.locator('.opt.ans-opt', { hasText: /^\s*通过/ }).click();
+  await page.waitForTimeout(400);
+  assert.ok(posts.filter(p => p.id === 'ask-pw-acc').every(p => p.intent === 'draft' && !p.sub), '点选项绝不自动发送');
+  assert.equal(answers['ask-pw-acc'], undefined);
+
+  // 2) 普通卡 B：打字自动选「其他(我自己写)」，单框不追加，写半句不入批
+  const cardBLoc = page.locator('article.card[data-ack="ask-pw-B"]');
+  await cardBLoc.locator('.ans-note').fill('B写到一半');
+  await page.waitForTimeout(900);
+  assert.equal(await cardBLoc.locator('.ans-other').getAttribute('aria-checked'), 'true', '普通卡打字保留自动选其他');
+  assert.equal(await cardBLoc.locator('.ans-note').count(), 1, '单框不追加新框');
+
+  // 3) 卡片 A：选选项 + 写字 + 点「稍后一起发」入批 -> 改字退批 -> 再入批 -> 刷新页面恢复草稿与批次态
+  const cardALoc = page.locator('article.card[data-ack="ask-pw-A"]');
+  await cardALoc.locator('.opt.ans-opt', { hasText: '同意' }).click();
+  await cardALoc.locator('.ans-note').fill('A初稿');
+  await cardALoc.getByRole('button', { name: '稍后一起发' }).click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] [data-ans-action="queue"]')?.getAttribute('aria-pressed') === 'true');
+  assert.equal(await page.locator('.ans-subfab').isVisible(), true, 'A入批后右下角批次按钮可见');
+
+  // 改字立即退出批次
+  await cardALoc.locator('.ans-note').fill('A定稿');
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] [data-ans-action="queue"]')?.getAttribute('aria-pressed') === 'false');
+  assert.equal(await page.locator('.ans-subfab').isVisible(), false, '改字退批后右下角批次按钮隐藏');
+
+  // 再入批并刷新恢复
+  await cardALoc.getByRole('button', { name: '稍后一起发' }).click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] [data-ans-action="queue"]')?.getAttribute('aria-pressed') === 'true');
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] .ans-note')?.value === 'A定稿');
+  assert.equal(await cardALoc.getByRole('radio', { name: '同意' }).getAttribute('aria-checked'), 'true', '刷新后恢复A选项');
+  assert.equal(await cardALoc.locator('[data-ans-action="queue"]').getAttribute('aria-pressed'), 'true', '刷新后恢复A入批态');
+  assert.equal(await page.locator('.ans-subfab').isVisible(), true, '刷新后右下角恢复批次按钮');
+  assert.equal(await cardBLoc.locator('.ans-note').inputValue(), 'B写到一半', '刷新后恢复B半句草稿');
+  assert.equal(await cardBLoc.locator('[data-ans-action="queue"]').getAttribute('aria-pressed'), 'false', 'B未入批');
+
+  // 4) 卡片 C 立即发送；随后右下角提交：首次 A 503 失败保留 draft_ts，恢复后重试只发 A 不碰 B 不重投 C
+  const cardCLoc = page.locator('article.card[data-ack="ask-pw-C"]');
+  await cardCLoc.locator('.opt.ans-opt', { hasText: '确认' }).click();
+  await cardCLoc.locator('.ans-note').fill('C马上发');
+  await cardCLoc.getByRole('button', { name: '立即发送' }).click();
+  await page.waitForFunction(() => /已发送/.test(document.querySelector('article.card[data-ack="ask-pw-C"] .ans-hint')?.textContent || ''));
+  assert.ok(answers['ask-pw-C'] && answers['ask-pw-C'].sub, 'C立即发送成功落库');
+
+  posts.length = 0;
+  failId = 'ask-pw-A';
+  await page.locator('.ans-subfab').click();
+  await page.waitForFunction(() => document.querySelector('article.card[data-ack="ask-pw-A"] .ans-hint.ans-fail')?.textContent?.includes('没发出去'));
+  const batchTry1 = posts.filter(p => p.intent === 'send');
+  assert.deepEqual(batchTry1.map(p => p.id), ['ask-pw-A'], '右下角只能发已入批的A，绝不发B或重投C');
+  const firstDraftTs = batchTry1[0].draft_ts;
+  assert.ok(firstDraftTs, 'A发送应携带draft_ts');
+
+  posts.length = 0;
+  failId = '';
+  await page.locator('.ans-subfab').click();
+  await page.waitForFunction(() => /已发送/.test(document.querySelector('article.card[data-ack="ask-pw-A"] .ans-hint')?.textContent || ''));
+  const batchTry2 = posts.filter(p => p.intent === 'send');
+  assert.deepEqual(batchTry2.map(p => p.id), ['ask-pw-A'], '重试只发A，不重复不碰B不重投C');
+  assert.equal(batchTry2[0].draft_ts, firstDraftTs, '503失败未清空draft_ts，重试携带原draft_ts');
+  assert.ok(answers['ask-pw-A'] && answers['ask-pw-A'].sub);
+
+  // 5) 真冲突 409 留两版
+  const confLoc = page.locator('article.card[data-ack="ask-pw-conf"]');
+  await confLoc.locator('.opt.ans-opt', { hasText: '方案1' }).click();
+  await confLoc.locator('.ans-note').fill('本地新稿');
+  conflictId = 'ask-pw-conf';
+  await confLoc.getByRole('button', { name: '立即发送' }).click();
+  await page.waitForFunction(() => !!document.querySelector('article.card[data-ack="ask-pw-conf"] .ans-conflict'));
+  assert.equal(await confLoc.locator('.ans-note').inputValue(), '本地新稿', '409冲突保留本地草稿');
+  assert.match(await confLoc.locator('.ans-conflict').textContent() || '', /远端新版本/, '409冲突同时展示远端版本');
+  conflictId = '';
+
+  // 6) 原卡 B 收起后：绝无大黄框/补交全部/补交这条；原题下保留选项与文字继续编辑，503保留草稿，成功走标准 /_answer
+  posts.length = 0;
+  htmlVer = 2;
+  await page.evaluate(() => window.__reloadIfChanged && window.__reloadIfChanged(0, 'hint-only'));
+  await page.waitForFunction(() => document.querySelectorAll('article.card[data-ack="ask-pw-B"]').length === 0 && !!document.querySelector('[data-offboard-drafts] [data-offboard-id="ask-pw-B"]'));
+  const offCheck = await page.evaluate(() => ({
+    hasYellow: !!document.querySelector('.ans-orphans'),
+    allBtns: Array.from(document.querySelectorAll('button')).map(b => b.textContent || ''),
+    optTexts: Array.from(document.querySelectorAll('[data-offboard-id="ask-pw-B"] .opt')).map(el => el.textContent || ''),
+    val: document.querySelector('[data-offboard-id="ask-pw-B"] .ans-note')?.value || '',
+  }));
+  assert.equal(offCheck.hasYellow, false, '绝无大黄框 .ans-orphans');
+  assert.equal(offCheck.allBtns.some(t => /补交全部|补交这条/.test(t)), false, '绝无补交全部和补交这条');
+  assert.ok(offCheck.optTexts.includes('继续') && offCheck.optTexts.includes('暂停'), '原卡收起后保留原题选项');
+  assert.equal(offCheck.val, 'B写到一半', '原卡收起后保留未发原文');
+
+  await page.locator('[data-offboard-id="ask-pw-B"] .opt', { hasText: '继续' }).click();
+  await page.locator('[data-offboard-id="ask-pw-B"] .ans-note').fill('B收起后补完');
+  assert.equal(posts.filter(p => p.intent === 'send').length, 0, '收起后在原题下编辑绝不自动发送');
+
+  failId = 'ask-pw-B';
+  await page.locator('[data-offboard-id="ask-pw-B"] [data-offboard-send="1"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-offboard-id="ask-pw-B"] .ans-hint.ans-fail')?.textContent?.includes('本地草稿已保留'));
+  const lsFail = await page.evaluate(() => JSON.parse(localStorage.getItem('status-board-ans-draft:send31-e2e.html') || '{}'));
+  assert.equal(lsFail['ask-pw-B']?.note, 'B收起后补完', '收起卡发送失败必须保留草稿');
+
+  failId = '';
+  posts.length = 0;
+  await page.locator('[data-offboard-id="ask-pw-B"] [data-offboard-send="1"]').click();
+  await page.waitForFunction(() => !document.querySelector('[data-offboard-id="ask-pw-B"]'));
+  const offSend = posts.filter(p => p.intent === 'send' && p.id === 'ask-pw-B');
+  assert.equal(offSend.length, 1, '收起卡显式发送走标准 /_answer 一次');
+  assert.equal(offSend[0].choice, '继续', '原题选项一起提交');
+  assert.equal(offSend[0].note, 'B收起后补完', '原题续写文字一起提交');
+  assert.equal(offSend[0].sub, offSend[0].ts);
+  assert.equal(offSend[0].orphan_recover, undefined);
   assert.deepEqual(errors, []);
 });

@@ -7,7 +7,11 @@
   整页中文乱码。这里把 charset 补进响应头,**两道闸总比一道稳**
   —— 万一哪块板的 meta 被人改没了,还有这一层兜着。
 """
-import http.server, os, re, socketserver, sys, threading
+import contextlib, datetime, http.server, os, re, socketserver, sys, threading
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import board_paths as BP        # 落点表(缺省 = 本机现状),见 board_paths.py
@@ -43,17 +47,30 @@ _HARNESS_HELPERS_SOFT_TTL = 4.0       # 依据: 新鲜期过半(4 秒)提前单�
 _HARNESS_HELPERS_SWR_WAIT = 0.08      # 依据: 偶发跨过 8 秒 TTL 且上次健康时最多等 80ms 拿新快照, 超时或失败立刻降级 stale 不卡顿
 _HARNESS_HELPERS_STALE_TTL = 45.0     # 依据: 高负载抖动期允许最多 45 秒短暂旧缓存(SWR非阻塞+后台刷新), 超时停用旧缓存转 503 绝不永久挂起
 _HARNESS_HELPERS_TIMEOUT = 15.0       # 依据: 高负载下子进程回退兜底超时 15 秒
+_HARNESS_HELPERS_HTTP_WAIT = 0.65     # 依据: 同线已有刷新在飞且无可用缓存时合并等待上限 650ms, 正常 20-300ms 采集全部 200, 慢采集立刻释放连接防占满 6 连接
+_HARNESS_HELPERS_EXPIRED_WAIT = 0.35  # 依据: 陈旧缓存过期后触发后台刷新时 HTTP 最多等 350ms, 慢采集立刻回 503 释放连接
+_HARNESS_HELPERS_COLD_WAIT = 1.5      # 依据: 首次冷启动无历史缓存时单次 HTTP 最多等 1.5s, 后台继续刷完写缓存, 绝不挂死 15s
 _HARNESS_HELPERS_DONE_TTL = 180       # 依据: 已完成与失败任务在接口中保留 180 秒, 旧缓存输出时亦实时剔除超时项
 _HARNESS_HELPERS_RETRY_BASE = 1.0     # 依据: 后台限时重试初始退避 1 秒
 _HARNESS_HELPERS_RETRY_MAX = 8.0      # 依据: 后台限时重试最大退避 8 秒
-_HARNESS_HELPERS_MAX_RETRIES = 3      # 依据: 单轮失败最多连续退避重试 3 次, 避免高负载重试风暴
+_HARNESS_HELPERS_MAX_RETRIES = 3      # 依据: 保留旧常量名供兼容; 实际按退避上限持续单飞重试, 不在陈旧期内停止重试
 _HARNESS_HELPERS_COLD_RETRIES = 1     # 依据: 冷启动遇瞬时非超时错误有限重试 1 次
 _HARNESS_HELPERS_COLD_RETRY_DELAY = 0.15
 _BOARD_HELPERS_REGISTRY_TTL = 60.0    # 依据: line-registry 列表变化低频, 60 秒新鲜缓存
+_BOARD_HELPERS_REGISTRY_SOFT_TTL = 30.0    # 依据: registry 新鲜期过半提前单飞异步刷新, 避免高负载时等到过期才阻塞
 _BOARD_HELPERS_REGISTRY_STALE_TTL = 600.0  # 依据: registry 偶发慢/超时时允许 10 分钟内非阻塞复用旧映射并后台刷新
 _BOARD_HELPERS_REGISTRY_TIMEOUT = 15.0  # 依据: 高负载下 node line-registry.js list --json 兜底超时 15 秒
+_BOARD_HELPERS_REGISTRY_HTTP_WAIT = 0.5 # 依据: registry 无缓存且已有刷新在飞时的合并等待上限, 防占满同源连接
 _HELPERS_FAST_SCAN_TTL = 2.0          # 依据: 多板并发切换/轮询时 2 秒共享快速采集去重, 避免多板重复读盘
-_HELPERS_FAST_SCAN_LOOKBACK_DAYS = 3  # 依据: 仅检视近 3 天或近 1 小时活跃目录, 绝不遍翻 5500+ 历史任务
+_HELPERS_FAST_SCAN_STALE_TTL = 10.0   # 依据: 快扫正在后台慢扫时允许并发线程复用近 10 秒快照, 避免多线在全局锁排队
+_HELPERS_FAST_SCAN_LOOKBACK_DAYS = 3  # 依据: 仅检视近 3 天或非标准前缀近 1 小时活跃目录, 绝不遍翻 5500+ 历史任务
+_LATENCY_LOG_SLOW_MS = 300.0          # 依据: 仅记录超过 300ms 的慢请求/慢采集及降级恢复事件, 正常 20ms 请求不刷屏
+_LATENCY_LOG_MAX_BYTES = 2 * 1024 * 1024
+_LATENCY_LOG_LOCK = threading.Lock()
+_HELPERS_STALE_LOG_LAST = {}
+_HELPERS_DATE_DIR_RE = re.compile(r"^\d{8}-")
+_BOARD_MAP_FILE_CACHE = {}
+_BOARD_MAP_FILE_LOCK = threading.Lock()
 _HARNESS_HELPERS_LOCK = threading.Lock()
 _HARNESS_HELPERS_CACHE = {
     "ts": None, "updated_epoch": None, "tasks": None, "finished_epochs": None,
@@ -66,7 +83,8 @@ _HELPERS_LINE_LOCKS = {_HARNESS_HELPERS_LINE: _HARNESS_HELPERS_LOCK}
 _HELPERS_LINE_CONDS = {_HARNESS_HELPERS_LINE: threading.Condition(_HARNESS_HELPERS_LOCK)}
 _HELPERS_LINE_CACHE = {_HARNESS_HELPERS_LINE: _HARNESS_HELPERS_CACHE}
 _HELPERS_FAST_SCAN_LOCK = threading.Lock()
-_HELPERS_FAST_SCAN_CACHE = {"ts": None, "rows": None}
+_HELPERS_FAST_SCAN_COND = threading.Condition(_HELPERS_FAST_SCAN_LOCK)
+_HELPERS_FAST_SCAN_CACHE = {"ts": None, "rows": None, "refreshing": False, "last_error": None}
 _BOARD_REGISTRY_LOCK = threading.Lock()
 _BOARD_REGISTRY_COND = threading.Condition(_BOARD_REGISTRY_LOCK)
 _BOARD_REGISTRY_CACHE = {
@@ -821,6 +839,34 @@ def _helpers_iso_ts(epoch):
         return None
 
 
+def _latency_log(kind, **fields):
+    """克制记录慢请求/采集异常/降级与恢复原因, 写进隔离的 state/board-server/latency.log。"""
+    import time
+    try:
+        d = BP.state("board-server")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "latency.log")
+        parts = [time.strftime("%Y-%m-%d %H:%M:%S"), f"kind={kind}"]
+        for k, v in fields.items():
+            if v is None or v == "":
+                continue
+            sv = str(v).replace("\n", " ").replace("\r", " ")
+            if len(sv) > 120:
+                sv = sv[:117] + "..."
+            parts.append(f"{k}={sv}")
+        line = " ".join(parts) + "\n"
+        with _LATENCY_LOG_LOCK:
+            try:
+                if os.path.exists(path) and os.path.getsize(path) > _LATENCY_LOG_MAX_BYTES:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception:
+        pass
+
+
 def _helpers_line_slot(line):
     key = _harness_norm_line(line)
     if not key:
@@ -991,199 +1037,248 @@ def _helpers_fast_run_row(run_dir, meta, outcome=None):
     return row
 
 
-def _harness_fast_scan_rows(now=None):
-    """快速原生采集(绝不遍翻 5500+ 历史 summary.json): 仅读活跃槽位、排队元数据与近 3 天/近期活跃运行目录, 多板共享单飞缓存。"""
+def _harness_fast_scan_collect(now=None):
+    """在锁外执行原生快速采集: 跳过明确早于近 N 天的 YYYYMMDD- 历史目录(不做 entry.stat), 绝不遍翻 5500+ 历史任务。"""
     import datetime as _dt, json, stat as _stat, time
+    cur_now = float(now) if now is not None else time.time()
+    rows = []
+    seen = set()
+    running_pids = set()
+    done_window = float(_HARNESS_HELPERS_DONE_TTL) + 60.0
+    stats = {"scanned": 0, "skipped_old": 0}
+
+    # 1. 活跃运行槽位 (~/.status-board/codex-run.slots/*/ + ~/.status-board/codex-run.lock)
+    slot_dirs = []
+    if os.path.isdir(_HELPERS_SLOTS_DIR):
+        try:
+            with os.scandir(_HELPERS_SLOTS_DIR) as it:
+                slot_dirs = sorted(e.path for e in it if e.is_dir(follow_symlinks=False))
+        except OSError:
+            slot_dirs = []
+    if os.path.isdir(_HELPERS_LEGACY_LOCK):
+        slot_dirs.append(_HELPERS_LEGACY_LOCK)
+    for slot in slot_dirs:
+        try:
+            run_dir = _helpers_fast_read_small(os.path.join(slot, "run"))
+            pid_str = _helpers_fast_read_small(os.path.join(slot, "pid"))
+            if not run_dir or not pid_str:
+                continue
+            pid = int(pid_str)
+            os.kill(pid, 0)
+            running_pids.add(pid)
+            if run_dir in seen or os.path.exists(os.path.join(run_dir, "meta.json")):
+                continue
+            seen.add(run_dir)
+            try:
+                with open(os.path.join(run_dir, "meta.pending.json"), "r", encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (OSError, ValueError):
+                meta = {}
+            row = _helpers_fast_run_row(run_dir, meta)
+            row["state"] = "running"
+            if row["engine"] == "gemini-app":
+                q_path = os.path.join(run_dir, "gemini-app-queue.json")
+                started_flag = os.path.join(run_dir, "gemini-app-started")
+                if os.path.isfile(q_path) and not os.path.exists(started_flag):
+                    try:
+                        with open(q_path, "r", encoding="utf-8") as fh:
+                            qinfo = json.load(fh)
+                    except (OSError, ValueError):
+                        qinfo = {}
+                    if isinstance(qinfo, dict) and qinfo.get("status", "queued") == "queued":
+                        wr = str(qinfo.get("wait_reason") or "")
+                        if wr == "dispatch_lock":
+                            qlabel = "等送活锁"
+                        elif wr == "user_idle_for_folder_menu":
+                            qlabel = "等用户空闲(连文件夹)"
+                        else:
+                            qlabel = "等并发位"
+                        qsince = qinfo.get("queued_at")
+                        if qsince:
+                            try:
+                                row["started_epoch"] = float(qsince)
+                            except (ValueError, TypeError):
+                                pass
+                        row["state"] = "queued"
+                        row["app_state"] = ""
+                        row["last_event_epoch"] = 0
+                        row["last_activity"] = qlabel
+                        row["queue_status"] = qlabel
+                        if qinfo.get("position"):
+                            row["queue_position"] = qinfo["position"]
+                elif os.path.isfile(q_path):
+                    try:
+                        with open(q_path, "r", encoding="utf-8") as fh:
+                            qinfo = json.load(fh)
+                        if isinstance(qinfo, dict) and qinfo.get("dispatched_at"):
+                            row["started_epoch"] = float(qinfo["dispatched_at"])
+                    except (OSError, ValueError, TypeError):
+                        pass
+            rows.append(row)
+        except (OSError, ValueError, TypeError):
+            continue
+
+    # 2. 结构化排队元数据 (~/.status-board/codex-wait-meta/*/meta.json)
+    if os.path.isdir(_HELPERS_WAIT_META_DIR):
+        try:
+            with os.scandir(_HELPERS_WAIT_META_DIR) as it:
+                wait_entries = sorted(e.path for e in it if e.is_dir(follow_symlinks=False))
+        except OSError:
+            wait_entries = []
+        for wdir in wait_entries:
+            try:
+                pid = int(os.path.basename(wdir))
+                if pid in running_pids or not os.path.isfile(os.path.join(_HELPERS_WAIT_DIR, str(pid))):
+                    continue
+                os.kill(pid, 0)
+                with open(os.path.join(wdir, "meta.json"), "r", encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                if not isinstance(meta, dict):
+                    continue
+                qstatus = str(meta.get("queue_status") or "")
+                qrow = {
+                    "dir": wdir,
+                    "brief": str(meta.get("brief") or ""),
+                    "line": str(meta.get("line") or ""),
+                    "started_epoch": float(meta.get("queued_at", meta.get("started_epoch", cur_now)) or cur_now),
+                    "round": int(meta.get("round", 1) or 1),
+                    "state": "queued",
+                    "last_event_epoch": 0,
+                    "last_activity": qstatus,
+                    "engine": str(meta.get("engine") or "codex"),
+                    "app_state": "",
+                }
+                if qstatus:
+                    qrow["queue_status"] = qstatus
+                for wk in _HARNESS_WORK_NAME_KEYS:
+                    if meta.get(wk):
+                        qrow[wk] = meta[wk]
+                rows.append(qrow)
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+
+    # 3. 近期已完成/失败任务(按日期前缀近 N 天剪枝: 明确早于近 N 天的 YYYYMMDD- 历史目录直接跳过不做 stat)
+    if os.path.isdir(_HELPERS_RUNS_ROOT):
+        today = _dt.datetime.fromtimestamp(cur_now).date()
+        recent_prefixes = tuple(
+            (today - _dt.timedelta(days=d)).strftime("%Y%m%d-")
+            for d in range(max(1, int(_HELPERS_FAST_SCAN_LOOKBACK_DAYS)))
+        )
+
+        def _maybe_add_done(rdir):
+            if rdir in seen:
+                return
+            s_path = os.path.join(rdir, "summary.json")
+            try:
+                st = os.lstat(s_path)
+                if not _stat.S_ISREG(st.st_mode):
+                    return
+                if cur_now - st.st_mtime > max(done_window, 900.0):
+                    return
+                with open(s_path, "r", encoding="utf-8") as fh:
+                    summary = json.load(fh)
+                if not isinstance(summary, dict):
+                    return
+                finished = float(summary.get("finished_epoch", st.st_mtime))
+                if not (0 <= cur_now - finished <= done_window):
+                    return
+                with open(os.path.join(rdir, "meta.json"), "r", encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                if not isinstance(meta, dict):
+                    return
+                outcome = str(summary.get("outcome") or "")
+                drow = _helpers_fast_run_row(rdir, meta, outcome=outcome)
+                drow["state"] = "done"
+                drow["outcome"] = outcome
+                drow["finished_epoch"] = finished
+                seen.add(rdir)
+                rows.append(drow)
+            except (OSError, ValueError, TypeError, KeyError):
+                return
+
+        try:
+            with os.scandir(_HELPERS_RUNS_ROOT) as it:
+                for entry in it:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        name = entry.name
+                        if not name.startswith(recent_prefixes):
+                            if _HELPERS_DATE_DIR_RE.match(name):
+                                stats["skipped_old"] += 1
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            if cur_now - st.st_mtime > 3600.0:
+                                stats["skipped_old"] += 1
+                                continue
+                        stats["scanned"] += 1
+                        _maybe_add_done(entry.path)
+                        rsub = os.path.join(entry.path, "rounds")
+                        if os.path.isdir(rsub) and not os.path.islink(rsub):
+                            with os.scandir(rsub) as rit:
+                                for rentry in rit:
+                                    if rentry.is_dir(follow_symlinks=False):
+                                        _maybe_add_done(rentry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    return rows, stats
+
+
+def _harness_fast_scan_rows(now=None, timeout=None):
+    """快速原生采集(锁外扫盘 + singleflight 合并 + 近期快照防排队): 绝不让多线在全局锁上排长队。"""
+    import subprocess, time
     with _HELPERS_FAST_SCAN_LOCK:
         mono = time.monotonic()
         cached_ts = _HELPERS_FAST_SCAN_CACHE.get("ts")
         cached_rows = _HELPERS_FAST_SCAN_CACHE.get("rows")
         if cached_ts is not None and cached_rows is not None and (mono - cached_ts) < _HELPERS_FAST_SCAN_TTL:
             return cached_rows
+        if _HELPERS_FAST_SCAN_CACHE.get("refreshing"):
+            if (cached_ts is not None and cached_rows is not None
+                    and _HELPERS_FAST_SCAN_STALE_TTL > 0
+                    and (mono - cached_ts) <= _HELPERS_FAST_SCAN_STALE_TTL):
+                return cached_rows
+            wait_s = min(float(timeout), 1.5) if timeout is not None else 1.5
+            wait_s = max(0.05, wait_s)
+            t_wait = time.monotonic()
+            _HELPERS_FAST_SCAN_COND.wait(timeout=wait_s)
+            waited_ms = (time.monotonic() - t_wait) * 1000.0
+            mono2 = time.monotonic()
+            cur_ts = _HELPERS_FAST_SCAN_CACHE.get("ts")
+            cur_rows = _HELPERS_FAST_SCAN_CACHE.get("rows")
+            if (cur_ts is not None and cur_rows is not None
+                    and (mono2 - cur_ts) <= max(_HELPERS_FAST_SCAN_TTL, _HELPERS_FAST_SCAN_STALE_TTL)):
+                if waited_ms >= 100.0:
+                    _latency_log("fast_scan_wait", ms=int(waited_ms), reused=1)
+                return cur_rows
+            _latency_log("fast_scan_wait_timeout", ms=int(waited_ms), timeout_s=round(wait_s, 3))
+            raise subprocess.TimeoutExpired("fast_scan", wait_s)
+        _HELPERS_FAST_SCAN_CACHE["refreshing"] = True
 
-        cur_now = float(now) if now is not None else time.time()
-        rows = []
-        seen = set()
-        running_pids = set()
-        done_window = float(_HARNESS_HELPERS_DONE_TTL) + 60.0
-
-        # 1. 活跃运行槽位 (~/.status-board/codex-run.slots/*/ + ~/.status-board/codex-run.lock)
-        slot_dirs = []
-        if os.path.isdir(_HELPERS_SLOTS_DIR):
-            try:
-                with os.scandir(_HELPERS_SLOTS_DIR) as it:
-                    slot_dirs = sorted(e.path for e in it if e.is_dir(follow_symlinks=False))
-            except OSError:
-                slot_dirs = []
-        if os.path.isdir(_HELPERS_LEGACY_LOCK):
-            slot_dirs.append(_HELPERS_LEGACY_LOCK)
-        for slot in slot_dirs:
-            try:
-                run_dir = _helpers_fast_read_small(os.path.join(slot, "run"))
-                pid_str = _helpers_fast_read_small(os.path.join(slot, "pid"))
-                if not run_dir or not pid_str:
-                    continue
-                pid = int(pid_str)
-                os.kill(pid, 0)
-                running_pids.add(pid)
-                if run_dir in seen or os.path.exists(os.path.join(run_dir, "meta.json")):
-                    continue
-                seen.add(run_dir)
-                try:
-                    with open(os.path.join(run_dir, "meta.pending.json"), "r", encoding="utf-8") as fh:
-                        meta = json.load(fh)
-                    if not isinstance(meta, dict):
-                        meta = {}
-                except (OSError, ValueError):
-                    meta = {}
-                row = _helpers_fast_run_row(run_dir, meta)
-                row["state"] = "running"
-                if row["engine"] == "gemini-app":
-                    q_path = os.path.join(run_dir, "gemini-app-queue.json")
-                    started_flag = os.path.join(run_dir, "gemini-app-started")
-                    if os.path.isfile(q_path) and not os.path.exists(started_flag):
-                        try:
-                            with open(q_path, "r", encoding="utf-8") as fh:
-                                qinfo = json.load(fh)
-                        except (OSError, ValueError):
-                            qinfo = {}
-                        if isinstance(qinfo, dict) and qinfo.get("status", "queued") == "queued":
-                            wr = str(qinfo.get("wait_reason") or "")
-                            if wr == "dispatch_lock":
-                                qlabel = "等送活锁"
-                            elif wr == "user_idle_for_folder_menu":
-                                qlabel = "等用户空闲(连文件夹)"
-                            else:
-                                qlabel = "等并发位"
-                            qsince = qinfo.get("queued_at")
-                            if qsince:
-                                try:
-                                    row["started_epoch"] = float(qsince)
-                                except (ValueError, TypeError):
-                                    pass
-                            row["state"] = "queued"
-                            row["app_state"] = ""
-                            row["last_event_epoch"] = 0
-                            row["last_activity"] = qlabel
-                            row["queue_status"] = qlabel
-                            if qinfo.get("position"):
-                                row["queue_position"] = qinfo["position"]
-                    elif os.path.isfile(q_path):
-                        try:
-                            with open(q_path, "r", encoding="utf-8") as fh:
-                                qinfo = json.load(fh)
-                            if isinstance(qinfo, dict) and qinfo.get("dispatched_at"):
-                                row["started_epoch"] = float(qinfo["dispatched_at"])
-                        except (OSError, ValueError, TypeError):
-                            pass
-                rows.append(row)
-            except (OSError, ValueError, TypeError):
-                continue
-
-        # 2. 结构化排队元数据 (~/.status-board/codex-wait-meta/*/meta.json)
-        if os.path.isdir(_HELPERS_WAIT_META_DIR):
-            try:
-                with os.scandir(_HELPERS_WAIT_META_DIR) as it:
-                    wait_entries = sorted(e.path for e in it if e.is_dir(follow_symlinks=False))
-            except OSError:
-                wait_entries = []
-            for wdir in wait_entries:
-                try:
-                    pid = int(os.path.basename(wdir))
-                    if pid in running_pids or not os.path.isfile(os.path.join(_HELPERS_WAIT_DIR, str(pid))):
-                        continue
-                    os.kill(pid, 0)
-                    with open(os.path.join(wdir, "meta.json"), "r", encoding="utf-8") as fh:
-                        meta = json.load(fh)
-                    if not isinstance(meta, dict):
-                        continue
-                    qstatus = str(meta.get("queue_status") or "")
-                    qrow = {
-                        "dir": wdir,
-                        "brief": str(meta.get("brief") or ""),
-                        "line": str(meta.get("line") or ""),
-                        "started_epoch": float(meta.get("queued_at", meta.get("started_epoch", cur_now)) or cur_now),
-                        "round": int(meta.get("round", 1) or 1),
-                        "state": "queued",
-                        "last_event_epoch": 0,
-                        "last_activity": qstatus,
-                        "engine": str(meta.get("engine") or "codex"),
-                        "app_state": "",
-                    }
-                    if qstatus:
-                        qrow["queue_status"] = qstatus
-                    for wk in _HARNESS_WORK_NAME_KEYS:
-                        if meta.get(wk):
-                            qrow[wk] = meta[wk]
-                    rows.append(qrow)
-                except (OSError, ValueError, TypeError, KeyError):
-                    continue
-
-        # 3. 近期已完成/失败任务(仅按日期前缀近 N 天 + 近期 mtime 剪枝, 绝不遍翻 5500+ 历史目录)
-        if os.path.isdir(_HELPERS_RUNS_ROOT):
-            today = _dt.datetime.fromtimestamp(cur_now).date()
-            recent_prefixes = tuple(
-                (today - _dt.timedelta(days=d)).strftime("%Y%m%d-")
-                for d in range(max(1, int(_HELPERS_FAST_SCAN_LOOKBACK_DAYS)))
-            )
-
-            def _maybe_add_done(rdir):
-                if rdir in seen:
-                    return
-                s_path = os.path.join(rdir, "summary.json")
-                try:
-                    st = os.lstat(s_path)
-                    if not _stat.S_ISREG(st.st_mode):
-                        return
-                    if cur_now - st.st_mtime > max(done_window, 900.0):
-                        return
-                    with open(s_path, "r", encoding="utf-8") as fh:
-                        summary = json.load(fh)
-                    if not isinstance(summary, dict):
-                        return
-                    finished = float(summary.get("finished_epoch", st.st_mtime))
-                    if not (0 <= cur_now - finished <= done_window):
-                        return
-                    with open(os.path.join(rdir, "meta.json"), "r", encoding="utf-8") as fh:
-                        meta = json.load(fh)
-                    if not isinstance(meta, dict):
-                        return
-                    outcome = str(summary.get("outcome") or "")
-                    drow = _helpers_fast_run_row(rdir, meta, outcome=outcome)
-                    drow["state"] = "done"
-                    drow["outcome"] = outcome
-                    drow["finished_epoch"] = finished
-                    seen.add(rdir)
-                    rows.append(drow)
-                except (OSError, ValueError, TypeError, KeyError):
-                    return
-
-            try:
-                with os.scandir(_HELPERS_RUNS_ROOT) as it:
-                    for entry in it:
-                        try:
-                            if not entry.is_dir(follow_symlinks=False):
-                                continue
-                            name = entry.name
-                            if not name.startswith(recent_prefixes):
-                                st = entry.stat(follow_symlinks=False)
-                                if cur_now - st.st_mtime > 3600.0:
-                                    continue
-                            _maybe_add_done(entry.path)
-                            rsub = os.path.join(entry.path, "rounds")
-                            if os.path.isdir(rsub) and not os.path.islink(rsub):
-                                with os.scandir(rsub) as rit:
-                                    for rentry in rit:
-                                        if rentry.is_dir(follow_symlinks=False):
-                                            _maybe_add_done(rentry.path)
-                        except OSError:
-                            continue
-            except OSError:
-                pass
-
-        _HELPERS_FAST_SCAN_CACHE["ts"] = time.monotonic()
-        _HELPERS_FAST_SCAN_CACHE["rows"] = rows
+    t0 = time.monotonic()
+    try:
+        rows, stats = _harness_fast_scan_collect(now=now)
+        dt_ms = (time.monotonic() - t0) * 1000.0
+        with _HELPERS_FAST_SCAN_LOCK:
+            _HELPERS_FAST_SCAN_CACHE["ts"] = time.monotonic()
+            _HELPERS_FAST_SCAN_CACHE["rows"] = rows
+            _HELPERS_FAST_SCAN_CACHE["last_error"] = None
+            _HELPERS_FAST_SCAN_CACHE["refreshing"] = False
+            _HELPERS_FAST_SCAN_COND.notify_all()
+        if dt_ms >= _LATENCY_LOG_SLOW_MS:
+            _latency_log("fast_scan_slow", ms=int(dt_ms), scanned=stats["scanned"], skipped_old=stats["skipped_old"], rows=len(rows))
         return rows
+    except Exception as exc:
+        with _HELPERS_FAST_SCAN_LOCK:
+            _HELPERS_FAST_SCAN_CACHE["last_error"] = exc
+            _HELPERS_FAST_SCAN_CACHE["refreshing"] = False
+            _HELPERS_FAST_SCAN_COND.notify_all()
+        raise
 
 
 def _harness_run_ps(timeout, line=_HARNESS_HELPERS_LINE):
@@ -1191,7 +1286,7 @@ def _harness_run_ps(timeout, line=_HARNESS_HELPERS_LINE):
     if (_HARNESS_PS_SCRIPT == _DEFAULT_HARNESS_PS_SCRIPT
             and os.environ.get("BOARDS_HELPERS_USE_PS_SCRIPT") != "1"
             and os.path.isdir(_HELPERS_RUNS_ROOT)):
-        return _harness_fast_scan_rows()
+        return _harness_fast_scan_rows(timeout=timeout)
     proc = subprocess.run(
         [_HARNESS_PS_SCRIPT, "ps", "--json", "--line", line],
         stdin=subprocess.DEVNULL,
@@ -1239,6 +1334,7 @@ def _helpers_encode_response(line, tasks, include_line, updated_epoch, stale=Fal
 
 def _helpers_do_line_refresh(line, board_name, lock, cond, cache, is_background=False):
     import subprocess, time
+    t0 = time.monotonic()
     try:
         rows = _harness_run_ps(_HARNESS_HELPERS_TIMEOUT, line=line)
         wall_now = time.time()
@@ -1247,7 +1343,10 @@ def _helpers_do_line_refresh(line, board_name, lock, cond, cache, is_background=
         tasks = payload["tasks"]
         fin_epochs = meta_out.get("finished_epochs")
         mono_now = time.monotonic()
+        dt_ms = (mono_now - t0) * 1000.0
         with lock:
+            prev_err = cache.get("last_error")
+            prev_retries = int(cache.get("retry_count") or 0)
             cache["ts"] = mono_now
             cache["updated_epoch"] = wall_now
             cache["tasks"] = tasks
@@ -1262,6 +1361,10 @@ def _helpers_do_line_refresh(line, board_name, lock, cond, cache, is_background=
             cache["ever_succeeded"] = True
             cache["refreshing"] = False
             cond.notify_all()
+        if prev_err is not None or prev_retries > 0:
+            _latency_log("helpers_recovered", line=line, prev_err=prev_err, prev_retries=prev_retries, ms=int(dt_ms))
+        elif dt_ms >= _LATENCY_LOG_SLOW_MS:
+            _latency_log("helpers_refresh_slow", line=line, ms=int(dt_ms), bg=int(bool(is_background)), tasks=len(tasks))
         return True, None
     except subprocess.TimeoutExpired:
         err_kind = "timeout"
@@ -1270,13 +1373,16 @@ def _helpers_do_line_refresh(line, board_name, lock, cond, cache, is_background=
     except Exception:
         err_kind = "unavailable"
 
+    dt_ms = (time.monotonic() - t0) * 1000.0
     with lock:
         cache["last_error"] = err_kind
         cache["retry_count"] = int(cache.get("retry_count") or 0) + 1
-        backoff = min(_HARNESS_HELPERS_RETRY_MAX, _HARNESS_HELPERS_RETRY_BASE * (2 ** (cache["retry_count"] - 1)))
+        retry_n = cache["retry_count"]
+        backoff = min(_HARNESS_HELPERS_RETRY_MAX, _HARNESS_HELPERS_RETRY_BASE * (2 ** min(retry_n - 1, 6)))
         cache["next_retry_ts"] = time.monotonic() + backoff
         cache["refreshing"] = False
         cond.notify_all()
+    _latency_log("helpers_refresh_fail", line=line, err=err_kind, ms=int(dt_ms), retries=retry_n, backoff_s=round(backoff, 2))
     return False, err_kind
 
 
@@ -1287,6 +1393,39 @@ def _helpers_spawn_bg_refresh(line, board_name, lock, cond, cache):
         daemon=True,
     )
     t.start()
+
+
+def _helpers_do_cold_refresh_bg(line, board_name, lock, cond, cache):
+    import time
+    attempts = 1 + max(0, int(_HARNESS_HELPERS_COLD_RETRIES))
+    for attempt in range(attempts):
+        ok, err_kind = _helpers_do_line_refresh(line, board_name, lock, cond, cache, is_background=True)
+        if ok or err_kind == "timeout" or attempt + 1 >= attempts:
+            return
+        if _HARNESS_HELPERS_COLD_RETRY_DELAY > 0:
+            time.sleep(_HARNESS_HELPERS_COLD_RETRY_DELAY)
+        with lock:
+            if cache.get("refreshing"):
+                return
+            cache["refreshing"] = True
+
+
+def _helpers_spawn_cold_refresh(line, board_name, lock, cond, cache):
+    t = threading.Thread(
+        target=_helpers_do_cold_refresh_bg,
+        args=(line, board_name, lock, cond, cache),
+        daemon=True,
+    )
+    t.start()
+
+
+def _helpers_log_stale_throttled(line, age, reason, refreshing):
+    import time
+    mono = time.monotonic()
+    last = _HELPERS_STALE_LOG_LAST.get(line, 0.0)
+    if mono - last >= 10.0:
+        _HELPERS_STALE_LOG_LAST[line] = mono
+        _latency_log("helpers_stale", line=line, stale_age=int(age), reason=reason, refreshing=int(bool(refreshing)))
 
 
 def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, board_name=None):
@@ -1314,7 +1453,6 @@ def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, bo
                     should_pre = (
                         not cache.get("refreshing")
                         and mono >= float(cache.get("next_retry_ts") or 0.0)
-                        and int(cache.get("retry_count") or 0) <= _HARNESS_HELPERS_MAX_RETRIES
                     )
                     if should_pre:
                         cache["refreshing"] = True
@@ -1329,7 +1467,6 @@ def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, bo
                 should_refresh = (
                     not cache.get("refreshing")
                     and mono >= float(cache.get("next_retry_ts") or 0.0)
-                    and int(cache.get("retry_count") or 0) <= _HARNESS_HELPERS_MAX_RETRIES
                 )
                 if should_refresh:
                     cache["refreshing"] = True
@@ -1353,15 +1490,22 @@ def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, bo
                     wall_now = wall2
                     if cur_tasks is not None:
                         cached_tasks = cur_tasks
+                _helpers_log_stale_throttled(line, age, cache.get("last_error") or "slow_refresh", cache.get("refreshing"))
                 pruned = _helpers_prune_expired_tasks(cached_tasks, cache.get("finished_epochs"), wall_now)
                 return _helpers_encode_response(
                     line, pruned, include_line, cache.get("updated_epoch"),
                     stale=True, stale_age=age, retrying=True,
                 )
 
-        # 冷启动、换板或短暂旧缓存已过期: 单飞等待或同步刷新(限时重试, 绝不伪报 0)
+        # 冷启动、换板或短暂旧缓存已过期: 统一后台单飞 + 有界短等, 绝不让多请求阻塞占满浏览器同源 6 连接
         if cache.get("refreshing"):
-            cond.wait(timeout=_HARNESS_HELPERS_TIMEOUT + 1.0)
+            wait_s = min(_HARNESS_HELPERS_HTTP_WAIT, float(_HARNESS_HELPERS_TIMEOUT) + 0.15)
+            deadline = time.monotonic() + max(0.05, wait_s)
+            while cache.get("refreshing"):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                cond.wait(timeout=rem)
             mono2 = time.monotonic()
             wall2 = time.time()
             if (cache.get("ts") is not None and cache.get("tasks") is not None
@@ -1372,7 +1516,10 @@ def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, bo
                     line, pruned, include_line, cache.get("updated_epoch"),
                     stale=False, retrying=False,
                 )
-            err_kind = "loading" if cache.get("refreshing") and not cache.get("ever_succeeded") else (cache.get("last_error") or "unavailable")
+            still_running = bool(cache.get("refreshing"))
+            err_kind = ("loading" if still_running and not cache.get("ever_succeeded")
+                        else ("timeout" if still_running else (cache.get("last_error") or "unavailable")))
+            _latency_log("helpers_degraded_503", line=line, reason="coalesce_wait_timeout" if still_running else err_kind, initial=int(not cache.get("ever_succeeded")))
             raise _HelpersUnavailableError(
                 kind=err_kind,
                 initial_load=not cache.get("ever_succeeded"),
@@ -1380,32 +1527,39 @@ def _harness_helpers_snapshot(line=_HARNESS_HELPERS_LINE, include_line=False, bo
                 retrying=True,
             )
 
+        ever_ok = bool(cache.get("ever_succeeded"))
         cache["refreshing"] = True
+        if ever_ok:
+            _helpers_spawn_bg_refresh(line, board_name, lock, cond, cache)
+            wait_s = min(_HARNESS_HELPERS_EXPIRED_WAIT, float(_HARNESS_HELPERS_TIMEOUT) + 0.15)
+        else:
+            _helpers_spawn_cold_refresh(line, board_name, lock, cond, cache)
+            wait_s = min(_HARNESS_HELPERS_COLD_WAIT, float(_HARNESS_HELPERS_TIMEOUT) + 0.15)
 
-    # 释放锁执行 I/O, 不阻塞同线或别线读请求
-    attempts = 1 + max(0, int(_HARNESS_HELPERS_COLD_RETRIES))
-    err_kind = "unavailable"
-    for attempt in range(attempts):
-        ok, err_kind = _helpers_do_line_refresh(line, board_name, lock, cond, cache, is_background=False)
-        if ok:
-            with lock:
-                pruned = _helpers_prune_expired_tasks(cache["tasks"], cache.get("finished_epochs"), time.time())
-                return _helpers_encode_response(
-                    line, pruned, include_line, cache.get("updated_epoch"),
-                    stale=False, retrying=False,
-                )
-        if err_kind == "timeout" or attempt + 1 >= attempts:
-            break
-        if _HARNESS_HELPERS_COLD_RETRY_DELAY > 0:
-            time.sleep(_HARNESS_HELPERS_COLD_RETRY_DELAY)
-        with lock:
-            if cache.get("refreshing"):
+        deadline = time.monotonic() + max(0.05, wait_s)
+        while cache.get("refreshing"):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
                 break
-            cache["refreshing"] = True
+            cond.wait(timeout=rem)
 
-    with lock:
+        mono2 = time.monotonic()
+        wall2 = time.time()
+        if (cache.get("ts") is not None and cache.get("tasks") is not None
+                and (mono2 - cache["ts"]) < _HARNESS_HELPERS_TTL
+                and (board_name is None or cache.get("board_name") == board_name)):
+            pruned = _helpers_prune_expired_tasks(cache["tasks"], cache.get("finished_epochs"), wall2)
+            return _helpers_encode_response(
+                line, pruned, include_line, cache.get("updated_epoch"),
+                stale=False, retrying=False,
+            )
+
+        still_running = bool(cache.get("refreshing"))
+        err_kind = "timeout" if still_running else (cache.get("last_error") or "unavailable")
+        reason = ("expired_wait_timeout" if ever_ok else "cold_wait_timeout") if still_running else err_kind
+        _latency_log("helpers_degraded_503", line=line, reason=reason, initial=int(not cache.get("ever_succeeded")))
         raise _HelpersUnavailableError(
-            kind=err_kind or "unavailable",
+            kind=err_kind,
             initial_load=not cache.get("ever_succeeded"),
             last_updated_at=_helpers_iso_ts(cache.get("updated_epoch")),
             retrying=True,
@@ -1462,9 +1616,13 @@ def _board_registry_fetch_once():
 
 def _board_registry_do_refresh():
     import subprocess, time
+    t0 = time.monotonic()
     try:
         parsed = _board_registry_fetch_once()
+        dt_ms = (time.monotonic() - t0) * 1000.0
         with _BOARD_REGISTRY_LOCK:
+            prev_err = _BOARD_REGISTRY_CACHE.get("last_error")
+            prev_retries = int(_BOARD_REGISTRY_CACHE.get("retry_count") or 0)
             _BOARD_REGISTRY_CACHE["ts"] = time.monotonic()
             _BOARD_REGISTRY_CACHE["data"] = parsed
             _BOARD_REGISTRY_CACHE["retry_count"] = 0
@@ -1472,23 +1630,30 @@ def _board_registry_do_refresh():
             _BOARD_REGISTRY_CACHE["last_error"] = None
             _BOARD_REGISTRY_CACHE["refreshing"] = False
             _BOARD_REGISTRY_COND.notify_all()
+        if prev_err is not None or prev_retries > 0:
+            _latency_log("registry_recovered", prev_retries=prev_retries, ms=int(dt_ms))
+        elif dt_ms >= _LATENCY_LOG_SLOW_MS:
+            _latency_log("registry_slow", ms=int(dt_ms))
         return parsed, None
     except subprocess.TimeoutExpired as exc:
         err = exc
     except Exception as exc:
         err = exc
+    dt_ms = (time.monotonic() - t0) * 1000.0
     with _BOARD_REGISTRY_LOCK:
         _BOARD_REGISTRY_CACHE["retry_count"] = int(_BOARD_REGISTRY_CACHE.get("retry_count") or 0) + 1
-        backoff = min(30.0, 2.0 * (2 ** (_BOARD_REGISTRY_CACHE["retry_count"] - 1)))
+        retry_n = _BOARD_REGISTRY_CACHE["retry_count"]
+        backoff = min(30.0, 2.0 * (2 ** min(retry_n - 1, 5)))
         _BOARD_REGISTRY_CACHE["next_retry_ts"] = time.monotonic() + backoff
         _BOARD_REGISTRY_CACHE["last_error"] = err
         _BOARD_REGISTRY_CACHE["refreshing"] = False
         _BOARD_REGISTRY_COND.notify_all()
+    _latency_log("registry_fail", err=type(err).__name__, ms=int(dt_ms), retries=retry_n, backoff_s=round(backoff, 2))
     return None, err
 
 
 def _board_registry_load():
-    import time
+    import subprocess, time
     with _BOARD_REGISTRY_LOCK:
         mono = time.monotonic()
         cached_ts = _BOARD_REGISTRY_CACHE.get("ts")
@@ -1496,6 +1661,15 @@ def _board_registry_load():
         if cached_ts is not None and cached_data is not None:
             age = mono - cached_ts
             if age < _BOARD_HELPERS_REGISTRY_TTL:
+                soft_ttl = (
+                    min(_BOARD_HELPERS_REGISTRY_SOFT_TTL, _BOARD_HELPERS_REGISTRY_TTL * 0.5)
+                    if _BOARD_HELPERS_REGISTRY_SOFT_TTL > 0 else 0.0
+                )
+                if (soft_ttl > 0 and age >= soft_ttl
+                        and not _BOARD_REGISTRY_CACHE.get("refreshing")
+                        and mono >= float(_BOARD_REGISTRY_CACHE.get("next_retry_ts") or 0.0)):
+                    _BOARD_REGISTRY_CACHE["refreshing"] = True
+                    threading.Thread(target=_board_registry_do_refresh, daemon=True).start()
                 return cached_data
             if _BOARD_HELPERS_REGISTRY_STALE_TTL > 0 and age <= _BOARD_HELPERS_REGISTRY_STALE_TTL:
                 if (not _BOARD_REGISTRY_CACHE.get("refreshing")
@@ -1504,17 +1678,58 @@ def _board_registry_load():
                     threading.Thread(target=_board_registry_do_refresh, daemon=True).start()
                 return cached_data
         if _BOARD_REGISTRY_CACHE.get("refreshing"):
-            _BOARD_REGISTRY_COND.wait(timeout=_BOARD_HELPERS_REGISTRY_TIMEOUT + 1.0)
+            wait_s = min(_BOARD_HELPERS_REGISTRY_HTTP_WAIT, float(_BOARD_HELPERS_REGISTRY_TIMEOUT) + 0.15)
+            _BOARD_REGISTRY_COND.wait(timeout=max(0.05, wait_s))
             if _BOARD_REGISTRY_CACHE.get("ts") is not None and _BOARD_REGISTRY_CACHE.get("data") is not None:
                 return _BOARD_REGISTRY_CACHE["data"]
+            if _BOARD_REGISTRY_CACHE.get("refreshing"):
+                _latency_log("registry_wait_timeout", wait_s=round(wait_s, 3))
+                raise subprocess.TimeoutExpired("line-registry", wait_s)
             err = _BOARD_REGISTRY_CACHE.get("last_error")
             raise err if isinstance(err, Exception) else RuntimeError("line-registry unavailable")
         _BOARD_REGISTRY_CACHE["refreshing"] = True
+        threading.Thread(target=_board_registry_do_refresh, daemon=True).start()
+        wait_s = min(_HARNESS_HELPERS_COLD_WAIT, float(_BOARD_HELPERS_REGISTRY_TIMEOUT) + 0.15)
+        deadline = time.monotonic() + max(0.05, wait_s)
+        while _BOARD_REGISTRY_CACHE.get("refreshing"):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            _BOARD_REGISTRY_COND.wait(timeout=rem)
+        if _BOARD_REGISTRY_CACHE.get("ts") is not None and _BOARD_REGISTRY_CACHE.get("data") is not None:
+            return _BOARD_REGISTRY_CACHE["data"]
+        if _BOARD_REGISTRY_CACHE.get("refreshing"):
+            _latency_log("registry_cold_wait_timeout", wait_s=round(wait_s, 3))
+            raise subprocess.TimeoutExpired("line-registry", wait_s)
+        err = _BOARD_REGISTRY_CACHE.get("last_error")
+        raise err if isinstance(err, Exception) else RuntimeError("line-registry unavailable")
 
-    parsed, err = _board_registry_do_refresh()
-    if parsed is not None:
-        return parsed
-    raise err if isinstance(err, Exception) else RuntimeError("line-registry unavailable")
+
+def _board_load_json_file(path):
+    import json
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _board_read_cached_file(path, parser):
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        with _BOARD_MAP_FILE_LOCK:
+            _BOARD_MAP_FILE_CACHE.pop(path, None)
+        return None
+    with _BOARD_MAP_FILE_LOCK:
+        hit = _BOARD_MAP_FILE_CACHE.get(path)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+    try:
+        val = parser(path)
+    except (OSError, ValueError):
+        return None
+    with _BOARD_MAP_FILE_LOCK:
+        _BOARD_MAP_FILE_CACHE[path] = (sig, val)
+    return val
 
 
 def _board_helpers_referer_board(referer, root=None):
@@ -1559,22 +1774,18 @@ def _board_helpers_resolve_line(board_name):
         return None
 
     # 1. launch-titles.json: 权威标题/线名 -> 板文件名映射(多线撞同一块板时保守拒映射)
-    try:
-        with open(BP.state("launch-titles.json"), encoding="utf-8") as fh:
-            titles = json.load(fh)
-        if isinstance(titles, dict):
-            matched = set()
-            for k, v in titles.items():
-                if os.path.basename(str(v or "")) == board_name:
-                    canon = reg_lines.get(_harness_norm_line(k).lower())
-                    if canon:
-                        matched.add(canon)
-            if len(matched) == 1:
-                return next(iter(matched))
-            if len(matched) > 1:
-                return None
-    except (OSError, ValueError):
-        pass
+    titles = _board_read_cached_file(BP.state("launch-titles.json"), _board_load_json_file)
+    if isinstance(titles, dict):
+        matched = set()
+        for k, v in titles.items():
+            if os.path.basename(str(v or "")) == board_name:
+                canon = reg_lines.get(_harness_norm_line(k).lower())
+                if canon:
+                    matched.add(canon)
+        if len(matched) == 1:
+            return next(iter(matched))
+        if len(matched) > 1:
+            return None
 
     # 2. 精确板文件名(去 .html) 命中已登记工作线(不做显示名或模糊猜测)
     stem_canon = reg_lines.get(_harness_norm_line(board_name[:-5]).lower())
@@ -1582,48 +1793,46 @@ def _board_helpers_resolve_line(board_name):
         return stem_canon
 
     # 3. launch-sessions.json 关联 line-registry sessionId -> line
-    try:
-        with open(BP.state("launch-sessions.json"), encoding="utf-8") as fh:
-            sessions = json.load(fh)
-        if isinstance(sessions, dict):
-            matched = set()
-            for sid, val in sessions.items():
-                b = val.get("board") if isinstance(val, dict) else val
-                if os.path.basename(str(b or "")) == board_name:
-                    canon = sid_to_line.get(str(sid or "").strip())
-                    if canon:
-                        matched.add(canon)
-            if len(matched) == 1:
-                return next(iter(matched))
-            if len(matched) > 1:
-                return None
-    except (OSError, ValueError):
-        pass
+    sessions = _board_read_cached_file(BP.state("launch-sessions.json"), _board_load_json_file)
+    if isinstance(sessions, dict):
+        matched = set()
+        for sid, val in sessions.items():
+            b = val.get("board") if isinstance(val, dict) else val
+            if os.path.basename(str(b or "")) == board_name:
+                canon = sid_to_line.get(str(sid or "").strip())
+                if canon:
+                    matched.add(canon)
+        if len(matched) == 1:
+            return next(iter(matched))
+        if len(matched) > 1:
+            return None
 
     # 4. board-stop-hook/writes.jsonl 最近一次合法写板会话关联 line-registry
-    try:
-        writes_path = BP.state("board-stop-hook", "writes.jsonl")
-        with open(writes_path, encoding="utf-8") as fh:
-            lines = fh.readlines()
-        for raw in reversed(lines):
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                rec = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            b = os.path.basename(str(rec.get("board") or rec.get("file") or rec.get("path") or ""))
-            if b != board_name:
-                continue
-            sid = str(rec.get("session_id") or rec.get("sid") or rec.get("sessionId") or "").strip()
+    def _parse_writes_map(p):
+        latest = {}
+        with open(p, encoding="utf-8") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                b = os.path.basename(str(rec.get("board") or rec.get("file") or rec.get("path") or ""))
+                sid = str(rec.get("session_id") or rec.get("sid") or rec.get("sessionId") or "").strip()
+                if b and sid:
+                    latest.setdefault(b, []).append(sid)
+        return latest
+
+    writes_map = _board_read_cached_file(BP.state("board-stop-hook", "writes.jsonl"), _parse_writes_map)
+    if isinstance(writes_map, dict):
+        for sid in reversed(writes_map.get(board_name) or ()):
             canon = sid_to_line.get(sid)
             if canon:
                 return canon
-    except OSError:
-        pass
 
     return None
 
@@ -1634,8 +1843,13 @@ def _board_helpers_resolve_line(board_name):
 #     页面上由 /_page-prev.js 顶上写「这一页 X 改过」、旧回答灰着放在原题下。板(不在 /proposals/ 下)不受影响。
 def _ans_ts_sec(v):
     import datetime as _dt
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    if not s:
+        return None
     try:
-        return _dt.datetime.fromisoformat(str(v or "").strip().replace("Z", "+00:00")).timestamp()
+        return _dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
 
@@ -1761,6 +1975,80 @@ def _ans_is_prev(rec, pm):
     return pm is not None and t is not None and t < pm - 2   # 依据: 出页与写回答同一秒内常见,2 秒余量只防这一种;实测 retro-1029 回答 14:48、改页 14:55
 
 
+_VALID_INTENTS = frozenset(("draft", "queue", "send", "discard"))
+
+
+def _now_iso_utc():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _ts_compare(ts_a, ts_b):
+    a = str(ts_a or "").strip()
+    b = str(ts_b or "").strip()
+    if not a or not b:
+        return 0
+    ta = _ans_ts_sec(a)
+    tb = _ans_ts_sec(b)
+    if ta is not None and tb is not None:
+        if ta < tb:
+            return -1
+        if ta > tb:
+            return 1
+        return 0
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    return 0
+
+
+def _ans_content_key(rec):
+    if not isinstance(rec, dict):
+        return ("", "", (), ())
+    exc = tuple(str(x).strip() for x in rec.get("except", []) if str(x).strip()) if isinstance(rec.get("except"), list) else ()
+    att = tuple(str(x).strip() for x in rec.get("attachments", []) if str(x).strip()) if isinstance(rec.get("attachments"), list) else ()
+    return (str(rec.get("choice") or "").strip(), str(rec.get("note") or ""), exc, att)
+
+
+def _ans_conflict_entry(rec, *, source="draft"):
+    r = rec if isinstance(rec, dict) else {}
+    return {
+        "source": str(source),
+        "ts": str(r.get("ts") or ""),
+        "sub": str(r.get("sub") or ""),
+        "base_ts": str(r.get("base_ts") or ""),
+        "choice": str(r.get("choice") or ""),
+        "note": str(r.get("note") or ""),
+        "except": list(r.get("except")) if isinstance(r.get("except"), list) else [],
+    }
+
+
+def _merge_conflict_version(holder_rec, entry):
+    if not isinstance(holder_rec, dict) or not isinstance(entry, dict):
+        return
+    existing = holder_rec.get("conflicts")
+    if not isinstance(existing, list):
+        existing = []
+        holder_rec["conflicts"] = existing
+    sig = (
+        entry.get("source"),
+        entry.get("ts"),
+        entry.get("choice"),
+        entry.get("note"),
+        tuple(entry.get("except") or ()),
+    )
+    for item in existing:
+        if isinstance(item, dict) and (
+            item.get("source"),
+            item.get("ts"),
+            item.get("choice"),
+            item.get("note"),
+            tuple(item.get("except") or ()),
+        ) == sig:
+            return
+    existing.append(entry)
+
+
 def _ans_split(ans, pm):
     fresh, prev = {}, {}
     for k, v in (ans or {}).items():
@@ -1769,14 +2057,308 @@ def _ans_split(ans, pm):
 
 
 def _ans_is_submitted(rec, pm=None):
-    """记录是否已明确提交(sub >= ts)且不是方案页上一版旧答复。"""
+    """记录是否已明确提交(有效 sub >= 有效 ts)且不是方案页上一版旧答复。"""
     if not isinstance(rec, dict) or _ans_is_prev(rec, pm):
         return False
-    sub = _ans_ts_sec(rec.get("sub"))
+    raw_sub = rec.get("sub")
+    if not isinstance(raw_sub, str) or not raw_sub.strip():
+        return False
+    sub = _ans_ts_sec(raw_sub)
     if sub is None:
         return False
-    ts = _ans_ts_sec(rec.get("ts"))
-    return ts is None or sub >= ts
+    raw_ts = rec.get("ts")
+    if raw_ts is not None and str(raw_ts).strip():
+        if not isinstance(raw_ts, str):
+            return False
+        ts = _ans_ts_sec(raw_ts)
+        if ts is None:
+            return False
+        return sub >= ts
+    return True
+
+
+def _official_board_answers(ans, pm):
+    """方案页(pm is not None)保持原有 fresh/prev 拆分；状态板页(pm is None)仅返回正式已提交记录。"""
+    if pm is not None:
+        return _ans_split(ans, pm)
+    official = {}
+    for k, v in (ans or {}).items():
+        if not isinstance(v, dict):
+            continue
+        if ANNO_ID.fullmatch(str(k)) or _ans_is_submitted(v, None) or bool(v.get("copied")):
+            official[k] = v
+    return official, {}
+
+
+_LEGACY_MACHINE_CARD_RE = re.compile(
+    r"^(?:stale-generated|nudge-generated|blocked-on-you|queue-generated|rows-on-you|main-|yours-empty)"
+)
+
+
+def _extract_html_attr(tag, name):
+    import html as _h
+    m = re.search(rf'\b{re.escape(name)}\s*=\s*"([^"]*)"', tag)
+    if not m:
+        m = re.search(rf"\b{re.escape(name)}\s*=\s*'([^']*)'", tag)
+    return _h.unescape(m.group(1)).strip() if m else ""
+
+
+def _inspect_board_live_cards(page_name, web_root=None):
+    """只读解析单块状态板当前在板卡集合（含可选 data-since），返回 (has_board_file, {card_id: {since}})。"""
+    import urllib.parse
+    pg = os.path.basename(urllib.parse.unquote(str(page_name or ""))).strip()
+    if not pg or pg.startswith(".") or "/" in pg or "\\" in pg or ".." in pg:
+        return False, {}
+    wroot = web_root or ROOT
+    cand = os.path.join(wroot, pg)
+    try:
+        if os.path.islink(cand):
+            return False, {}
+        real_base = os.path.realpath(wroot)
+        real_cand = os.path.realpath(cand)
+        if os.path.commonpath([real_base, real_cand]) != real_base or not os.path.isfile(real_cand):
+            return False, {}
+        src = BP.read_board_snapshot(real_cand, errors="replace")
+    except (OSError, ValueError):
+        return False, {}
+
+    live = {}
+    # 1) 标准状态板：解析「要你的」区在板卡（同时兼容单/双引号 class）
+    has_yours_zone = False
+    if _orphan_drafts is not None:
+        try:
+            parsed = _orphan_drafts._parse_live_yours_cards(src)
+            if parsed:
+                has_yours_zone = True
+                for cid in parsed:
+                    live[cid] = {"since": None}
+        except Exception:
+            pass
+
+    if not has_yours_zone:
+        zone_re = re.compile(
+            r'<(?:section|div|header)\b[^>]*\bclass=["\'][^"\']*\b(?:zone|sec|b-zone)\b[^"\']*["\'][^>]*>[\s\S]*?</(?:section|div|header)>'
+        )
+        zones = list(zone_re.finditer(src))
+        yours_span = None
+        for idx, zm in enumerate(zones):
+            h2m = re.search(r"<h2\b[^>]*>([\s\S]*?)</h2>", zm.group(0))
+            if h2m and "要你的" in re.sub(r"<[^>]+>", " ", h2m.group(1)):
+                has_yours_zone = True
+                start = zm.end()
+                end = zones[idx + 1].start() if idx + 1 < len(zones) else len(src)
+                yours_span = src[start:end]
+                break
+        if yours_span:
+            for cm in re.finditer(r'(<article\b[^>]*\bclass=["\'][^"\']*\bcard\b[^"\']*["\'][^>]*>)([\s\S]*?)</article>', yours_span):
+                tag, body = cm.group(1), cm.group(2)
+                ack = _extract_html_attr(tag, "data-ack")
+                if not ack or _LEGACY_MACHINE_CARD_RE.match(ack):
+                    continue
+                if _extract_html_attr(tag, "data-proj-page") or _extract_html_attr(tag, "data-proj-from"):
+                    continue
+                qm = re.search(r'<h2\b[^>]*\bclass=["\'][^"\']*\bq\b[^"\']*["\'][^>]*>([\s\S]*?)</h2>', body)
+                q_text = re.sub(r"<[^>]+>", " ", qm.group(1)).strip() if qm else ""
+                if re.search(r"没有(?:要|需要)你的|此刻没有", q_text):
+                    continue
+                live[ack] = {"since": _ans_ts_sec(_extract_html_attr(tag, "data-since"))}
+
+    # 补充提取在板 <article class="card"> 的 data-since
+    for cm in re.finditer(r'<article\b[^>]*\bclass=["\'][^"\']*\bcard\b[^"\']*["\'][^>]*>', src):
+        tag = cm.group(0)
+        ack = _extract_html_attr(tag, "data-ack")
+        if not ack or _LEGACY_MACHINE_CARD_RE.match(ack):
+            continue
+        if _extract_html_attr(tag, "data-proj-page") or _extract_html_attr(tag, "data-proj-from"):
+            continue
+        if ack in live and live[ack].get("since") is None:
+            since_val = _ans_ts_sec(_extract_html_attr(tag, "data-since"))
+            if since_val is not None:
+                live[ack]["since"] = since_val
+
+    # 2) 兼容简化测试 HTML：<section class="yours">...</section> 内的 data-ack / data-id
+    if not has_yours_zone:
+        ym = re.search(r'<section\b[^>]*\bclass=["\'][^"\']*\byours\b[^"\']*["\'][^>]*>([\s\S]*?)</section>', src)
+        if ym:
+            yours_body = ym.group(1)
+            for tm in re.finditer(r"<[A-Za-z][A-Za-z0-9_-]*\b[^>]*>", yours_body):
+                tag = tm.group(0)
+                cid = _extract_html_attr(tag, "data-ack") or _extract_html_attr(tag, "data-id")
+                if not cid or _LEGACY_MACHINE_CARD_RE.match(cid):
+                    continue
+                if _extract_html_attr(tag, "data-proj-page") or _extract_html_attr(tag, "data-proj-from"):
+                    continue
+                since_val = _ans_ts_sec(_extract_html_attr(tag, "data-since"))
+                live[cid] = {"since": since_val}
+
+    return True, live
+
+
+def _load_board_settled_info(page_name, ans_dir):
+    """只读加载本板已消费/已结案/已确认补交记录，严格单板作用域，用于拦截过时或已核销旧稿回灌。"""
+    import json, urllib.parse
+    pg = os.path.basename(urllib.parse.unquote(str(page_name or ""))).strip()
+    if not pg:
+        return {}
+    sdir = os.path.dirname(os.path.abspath(ans_dir))
+    info = {}
+
+    def _record(cid, rec, ts_candidates):
+        if not cid:
+            return
+        slot = info.setdefault(cid, {"recs": [], "latest_ts": None})
+        if isinstance(rec, dict):
+            slot["recs"].append(rec)
+        for raw_t in ts_candidates:
+            t_sec = _ans_ts_sec(raw_t)
+            if t_sec is not None and (slot["latest_ts"] is None or t_sec > slot["latest_ts"]):
+                slot["latest_ts"] = t_sec
+
+    def _iter_jsonl(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(entry, dict) and str(entry.get("page") or "") == pg:
+                        yield entry
+        except OSError:
+            return
+
+    for e in _iter_jsonl(os.path.join(sdir, "answers-consumed.jsonl")):
+        cid = str(e.get("id") or "").strip()
+        rec = e.get("rec") if isinstance(e.get("rec"), dict) else None
+        _record(cid, rec, (e.get("dropped"), (rec or {}).get("ts"), (rec or {}).get("sub")))
+
+    for e in _iter_jsonl(os.path.join(sdir, "answer-settlements.jsonl")):
+        cid = str(e.get("id") or "").strip()
+        rec = e.get("rec") if isinstance(e.get("rec"), dict) else None
+        _record(cid, rec, (e.get("closed_at"), (rec or {}).get("ts"), (rec or {}).get("sub")))
+
+    recov_raw = list(_iter_jsonl(os.path.join(sdir, "orphan-recoveries.jsonl")))
+    if recov_raw:
+        if _orphan_drafts is not None:
+            collapsed = _orphan_drafts._collapse_recovery_entries(recov_raw)
+            confirmed = [e for e in collapsed if _orphan_drafts._is_confirmed_recovery(e)]
+        else:
+            confirmed = [e for e in recov_raw if str(e.get("delivery_status") or "") in ("delivered", "")]
+        for e in confirmed:
+            cid = str(e.get("id") or "").strip()
+            rec = e.get("rec") if isinstance(e.get("rec"), dict) else None
+            _record(cid, rec, (e.get("recovered_at"), (rec or {}).get("ts"), (rec or {}).get("sub")))
+
+    return info
+
+
+def _merge_legacy_board_drafts(page_name, cur, drafts, pm, *, ans_dir=None, web_root=None):
+    """状态板页(pm is None)将旧版 answers 中仍有效的未发在板答复/keep 回灌为未发草稿视图。
+
+    护栏：
+    - 独立方案页(pm is not None)直接原样返回 drafts；
+    - 绝不假提交（不加 sub、queued=False）；
+    - 无效时间、空内容、已离板、早于 data-since 或已核销/过时记录绝不回灌；
+    - 若隔离 drafts 已有不同内容的新稿，保留新稿为主稿并将旧稿记入 conflicts 保全两版。
+    """
+    merged = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (drafts or {}).items()}
+    legacy_only_ids = set()
+    if pm is not None or not isinstance(cur, dict) or not cur:
+        return merged, legacy_only_ids
+
+    candidates = []
+    for k, v in cur.items():
+        sk = str(k)
+        if not isinstance(v, dict):
+            continue
+        if ANNO_ID.fullmatch(sk) or _ans_is_submitted(v, None) or bool(v.get("copied")):
+            continue
+        if _LEGACY_MACHINE_CARD_RE.match(sk):
+            continue
+        candidates.append((sk, v))
+
+    if not candidates:
+        return merged, legacy_only_ids
+
+    has_board_file, live_cards = _inspect_board_live_cards(page_name, web_root=web_root)
+    settled_info = _load_board_settled_info(page_name, ans_dir) if ans_dir else {}
+
+    for sk, v in candidates:
+        choice = str(v.get("choice") or "")
+        note = str(v.get("note") or "")
+        exc = [str(x).strip() for x in v["except"] if str(x).strip()] if isinstance(v.get("except"), list) else []
+        if not choice.strip() and not note.strip() and not exc:
+            continue
+
+        raw_ts = v.get("ts")
+        ts_str = raw_ts.strip() if isinstance(raw_ts, str) else ""
+        ts_sec = _ans_ts_sec(ts_str) if ts_str else None
+        # 非空但无效的时间戳绝不回灌/不授权
+        if raw_ts is not None and str(raw_ts).strip() and ts_sec is None:
+            continue
+
+        # 离板答复不回灌
+        if has_board_file and sk not in live_cards:
+            continue
+
+        # 在板卡若带 data-since 且旧稿早于建卡时间（过时），不回灌
+        if has_board_file and sk in live_cards:
+            card_since = live_cards[sk].get("since")
+            if card_since is not None and ts_sec is not None and ts_sec < card_since - 2:
+                continue
+
+        # 已核销/过时答复不回灌
+        s_slot = settled_info.get(sk)
+        if s_slot is not None:
+            if not has_board_file:
+                continue
+            cand_key = _ans_content_key(v)
+            if any(_ans_content_key(sr) == cand_key for sr in s_slot["recs"]):
+                continue
+            if ts_sec is not None and s_slot["latest_ts"] is not None and ts_sec <= s_slot["latest_ts"]:
+                continue
+
+        # 构造标准未发草稿（绝不带 sub/keep，queued 固定 False）
+        base_ts = ""
+        if isinstance(v.get("history"), list) and v["history"]:
+            last_h = v["history"][-1]
+            if isinstance(last_h, dict) and _ans_is_submitted(last_h, None):
+                base_ts = str(last_h.get("ts") or "").strip()
+        legacy_d = {
+            "q": str(v.get("q") or ""),
+            "choice": choice,
+            "note": note,
+            "ts": ts_str,
+            "base_ts": base_ts,
+            "queued": False,
+        }
+        if exc:
+            legacy_d["except"] = exc
+        if isinstance(v.get("attachments"), list):
+            atts = [str(x).strip() for x in v["attachments"] if str(x).strip()]
+            if atts:
+                legacy_d["attachments"] = atts
+        if v.get("sug"):
+            legacy_d["sug"] = str(v["sug"])
+        if v.get("source"):
+            legacy_d["source"] = str(v["source"])
+
+        existing = merged.get(sk)
+        if not isinstance(existing, dict):
+            merged[sk] = legacy_d
+            legacy_only_ids.add(sk)
+        elif _ans_content_key(existing) != _ans_content_key(legacy_d):
+            # 旧稿与新稿不同：保留新稿为主稿，并将旧稿记入 conflicts 保全两版
+            ex_copy = dict(existing)
+            if isinstance(existing.get("conflicts"), list):
+                ex_copy["conflicts"] = list(existing["conflicts"])
+            _merge_conflict_version(ex_copy, _ans_conflict_entry(legacy_d, source="legacy"))
+            merged[sk] = ex_copy
+
+    return merged, legacy_only_ids
 
 
 def _ans_history_entry(rec, *, raw_note=None, append=False):
@@ -1946,9 +2528,52 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     #   ⛔ 只记,不发任何消息:把答复交给那条线必须是他手动粘、能攒着一批一起回(负责人同日原话:「自动去发肯定是有问题的」)。
     ANS_DIR = BP.state("board-server", "answers")
 
+    def _drafts_dir(self):
+        # 草稿严格隔离在非 answers 目录，避免任何消费者把草稿误当正式 answers。
+        return os.path.join(os.path.dirname(os.path.abspath(self.ANS_DIR)), "drafts")
+
     def _ans_file(self, page):
         n = BP.answers_file_name(page)        # 1115 大扫除 C4:算法只在 board_paths 一份(board.py _answers_file 用同一个)
         return os.path.join(self.ANS_DIR, n) if n else None
+
+    def _drafts_file(self, page):
+        n = BP.answers_file_name(page)
+        return os.path.join(self._drafts_dir(), n) if n else None
+
+    @contextlib.contextmanager
+    def _state_lock(self):
+        lock_dir = os.path.dirname(os.path.abspath(self.ANS_DIR))
+        os.makedirs(lock_dir, exist_ok=True)
+        lock_path = os.path.join(lock_dir, ".answers-drafts.lock")
+        with _ACK_LOCK:
+            fh = open(lock_path, "a+", encoding="utf-8")
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                yield
+            finally:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    fh.close()
+
+    def _atomic_save_json(self, path, payload, json):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def _ans_load(self, f, json):
         try:
@@ -1960,6 +2585,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             raise ValueError("答案文件应为 JSON 对象")
         return d
 
+    def _drafts_load(self, df, json):
+        if not df:
+            return {}
+        try:
+            with open(df, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(d, dict):
+            raise ValueError("草稿文件应为 JSON 对象")
+        return d
+
     def _ans_error(self, f, exc):
         name = os.path.basename(f)
         _server_log("答案文件操作失败 %s: %s" % (name, exc))
@@ -1969,15 +2606,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def _ans_get(self):
         import json, urllib.parse
         q = urllib.parse.urlparse(self.path)
-        f = self._ans_file((urllib.parse.parse_qs(q.query).get("page") or [""])[0])
+        raw_page = (urllib.parse.parse_qs(q.query).get("page") or [""])[0]
+        f = self._ans_file(raw_page)
+        df = self._drafts_file(raw_page)
         if f is None:
             return self._send_bytes(400, b'{"error":"bad page"}')
-        pm = _page_mtime((urllib.parse.parse_qs(q.query).get("page") or [""])[0])
+        pm = _page_mtime(raw_page)
         try:
-            fresh, prev = _ans_split(self._ans_load(f, json), pm)
+            with self._state_lock():
+                cur = self._ans_load(f, json)
+                drafts = self._drafts_load(df, json)
+            fresh, prev = _official_board_answers(cur, pm)
+            eff_drafts, _ = _merge_legacy_board_drafts(raw_page, cur, drafts, pm, ans_dir=self.ANS_DIR, web_root=ROOT)
         except (OSError, ValueError) as exc:
             return self._ans_error(f, exc)
-        out = {"answers": fresh}
+        out = {"answers": fresh, "drafts": eff_drafts}
         if pm is not None:
             out["mtime"] = int(pm * 1000)
         if prev:
@@ -2059,123 +2702,724 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         def cut(value, size):
             return as_text(value)[:size]
 
-        for field in ("ts", "sub", "keep"):
+        for field in ("ts", "sub", "keep", "base_ts", "draft_ts"):
             # 依据: 答案历史时间戳接口沿用 40 字符边界，足够带小数秒和偏移量的 ISO 时间。
             if len(as_text(data.get(field))) > 40:
                 return self._send_bytes(400, json.dumps({"error": f"时间戳 {field} 超过 40 字符，本次未保存"},
                                                        ensure_ascii=False).encode("utf-8"))
+        raw_intent = data.get("intent")
+        if raw_intent is not None:
+            if not isinstance(raw_intent, str) or raw_intent not in _VALID_INTENTS:
+                return self._send_bytes(400, b'{"error":"bad intent"}')
+        intent = raw_intent
+
+        raw_page = data.get("page")
+        df = self._drafts_file(raw_page)
         # 生产叫醒按单条答案的 source 排除测试，与 board.py _answers_save 一致。
         test_source = data.get("test_source") is True
-        pm = _page_mtime(data.get("page"))
-        with _ACK_LOCK:
-            try:
-                cur = self._ans_load(f, json)
-            except (OSError, ValueError) as exc:
-                return self._ans_error(f, exc)
-            if isinstance(data.get("submit"), list):      # 1026 晚:方案页右下「交给这条线」⇒ 这几题记成交了(时间由伺服定)
-                import datetime
-                now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                # 1028(AI Harness 全机数字普查):原来是 data["submit"][:200] —— 第 201 个起静默不交。逐个都处理;
-                #   依据:请求体上面已封顶 262144 字节,一次最多几千个短编号,循环有界;实测 10-28 答案目录 83 页,单页最多 17 题。
-                n_sub = 0
-                for k in data["submit"]:
-                    if isinstance(cur.get(str(k)), dict):
-                        if not ANNO_ID.fullmatch(str(k)):
-                            if _ans_is_submitted(cur[str(k)], pm):
-                                cur[str(k)].pop("append", None)
-                                if not cur[str(k)].get("history"):
-                                    cur[str(k)]["history"] = _ans_prior_history(cur[str(k)], pm)
-                                if test_source:
-                                    cur[str(k)]["source"] = "test"
-                            else:
-                                prior_hist = _ans_prior_history(cur[str(k)], pm)
-                                rec_append = cur[str(k)].pop("append", False) is True
-                                cur[str(k)]["sub"] = now
-                                if test_source:
-                                    cur[str(k)]["source"] = "test"
-                                _ans_commit_submission(cur[str(k)], prior_hist, append=rec_append)
-                        n_sub += 1
-            elif isinstance(data.get("copied"), list):
-                for k in data["copied"]:
-                    if isinstance(cur.get(str(k)), dict):
-                        cur[str(k)]["copied"] = as_text(data.get("ts"))
+        pm = _page_mtime(raw_page)
+
+        # ── 分支 A: 独立方案页(/proposals/*.html, pm is not None)且未传 intent → 保留原逻辑不变 ──
+        if pm is not None and intent is None:
+            with self._state_lock():
+                try:
+                    cur = self._ans_load(f, json)
+                    drafts = self._drafts_load(df, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(f, exc)
+                if isinstance(data.get("submit"), list):
+                    now = _now_iso_utc()
+                    n_sub = 0
+                    for k in data["submit"]:
+                        if isinstance(cur.get(str(k)), dict):
+                            if not ANNO_ID.fullmatch(str(k)):
+                                if _ans_is_submitted(cur[str(k)], pm):
+                                    cur[str(k)].pop("append", None)
+                                    if not cur[str(k)].get("history"):
+                                        cur[str(k)]["history"] = _ans_prior_history(cur[str(k)], pm)
+                                    if test_source:
+                                        cur[str(k)]["source"] = "test"
+                                else:
+                                    prior_hist = _ans_prior_history(cur[str(k)], pm)
+                                    rec_append = cur[str(k)].pop("append", False) is True
+                                    cur[str(k)]["sub"] = now
+                                    if test_source:
+                                        cur[str(k)]["source"] = "test"
+                                    _ans_commit_submission(cur[str(k)], prior_hist, append=rec_append)
+                            n_sub += 1
+                elif isinstance(data.get("copied"), list):
+                    for k in data["copied"]:
+                        if isinstance(cur.get(str(k)), dict):
+                            cur[str(k)]["copied"] = as_text(data.get("ts"))
+                            if test_source:
+                                cur[str(k)]["source"] = "test"
+                else:
+                    k = as_text(data.get("id")).strip()
+                    if not k:
+                        return self._send_bytes(400, b'{"error":"no id"}')
+                    if data.get("clear"):
+                        cur.pop(k, None)
+                    else:
+                        old = cur.get(k)
+                        annotation = ANNO_ID.fullmatch(k)
+                        is_append = (not annotation) and (data.get("append") is True)
+                        if annotation:
+                            quote = as_text(data.get("quote")).strip()
+                            if not quote or not as_text(data.get("note")).strip():
+                                return self._send_bytes(400, b'{"error":"missing quote or note"}')
+                        prior_hist = [] if annotation else _ans_prior_history(old, pm)
+                        cur[k] = {"q": as_text(data.get("q")), "choice": as_text(data.get("choice")),
+                                  "note": as_text(data.get("note")), "ts": as_text(data.get("ts"))}
                         if test_source:
-                            cur[str(k)]["source"] = "test"
+                            cur[k]["source"] = "test"
+                        if annotation:
+                            cur[k].update(quote=quote, section=as_text(data.get("section")).strip())
+                        if isinstance(data.get("except"), list):
+                            cur[k]["except"] = [value for x in data["except"] if (value := as_text(x).strip())]
+                        elif isinstance(old, dict) and isinstance(old.get("except"), list):
+                            cur[k]["except"] = old["except"]
+                        _sug = _ans_suggestion(raw_page, k) or (old.get("sug") if isinstance(old, dict) else "")
+                        if _sug:
+                            cur[k]["sug"] = _sug
+                        if data.get("sub"):
+                            cur[k]["sub"] = cut(data.get("sub"), 40)
+                        if data.get("keep"):
+                            cur[k]["keep"] = cut(data.get("keep"), 40)
+                        elif (not is_append and isinstance(old, dict) and old.get("sub") and old.get("choice") == cur[k]["choice"]
+                              and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, pm)):
+                            cur[k]["ts"], cur[k]["sub"] = old.get("ts") or cur[k]["ts"], old["sub"]
+                        if (not is_append and isinstance(old, dict) and old.get("keep") and not data.get("keep") and old.get("choice") == cur[k]["choice"]
+                                and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, pm)):
+                            cur[k]["ts"], cur[k]["keep"] = old.get("ts") or cur[k]["ts"], old["keep"]
+                        if not annotation:
+                            if _ans_is_submitted(cur[k], pm):
+                                _ans_commit_submission(cur[k], prior_hist, append=is_append)
+                            else:
+                                if is_append:
+                                    cur[k]["append"] = True
+                                if prior_hist:
+                                    cur[k]["history"] = prior_hist
+                try:
+                    self._atomic_save_json(f, cur, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(f, exc)
+            if (isinstance(data.get("submit"), list) or data.get("clear") or data.get("sub")
+                    or (data.get("id") and isinstance(cur.get(cut(data.get("id"), 80)), dict)
+                        and cur[cut(data.get("id"), 80)].get("sub"))):
+                _WAKE_EVENT.set()
+            out = {"answers": _ans_split(cur, pm)[0], "drafts": drafts}
+            if isinstance(data.get("submit"), list):
+                out["submitted"] = n_sub
+            return self._send_bytes(200, json.dumps(out, ensure_ascii=False).encode("utf-8"))
+
+        # ── 分支 B: 状态板显式 intent (draft / queue / send / discard) 及旧页兼容护栏 ──
+        # 严格校验状态板分支时间字段：非空但非有效 ISO 时间一律拒绝（绝不授权、绝不写入、绝不唤醒）
+        for field in ("ts", "base_ts", "draft_ts"):
+            raw_val = data.get(field)
+            if raw_val is not None and raw_val != "":
+                if not isinstance(raw_val, str) or _ans_ts_sec(raw_val) is None:
+                    return self._send_bytes(400, json.dumps({
+                        "ok": False,
+                        "error": f"时间戳 {field} 无效，未保存",
+                    }, ensure_ascii=False).encode("utf-8"))
+
+        def _eff_drafts(cur_map, drafts_map):
+            return _merge_legacy_board_drafts(raw_page, cur_map, drafts_map, pm, ans_dir=self.ANS_DIR, web_root=ROOT)
+
+        def _drop_legacy_unsubmitted(cur_map, key):
+            old_rec = cur_map.get(key)
+            if not isinstance(old_rec, dict):
+                return False
+            if ANNO_ID.fullmatch(str(key)) or _ans_is_submitted(old_rec, pm) or bool(old_rec.get("copied")):
+                return False
+            cur_map.pop(key, None)
+            return True
+
+        def _build_draft_record(k, existing_d, official_old, queued_flag):
+            rec_ts = cut(data.get("ts"), 40).strip() or _now_iso_utc()
+            if "base_ts" in data:
+                rec_base = cut(data.get("base_ts"), 40).strip()
+            elif isinstance(official_old, dict) and _ans_is_submitted(official_old, pm):
+                rec_base = as_text(official_old.get("ts")).strip()
+            elif isinstance(existing_d, dict):
+                rec_base = as_text(existing_d.get("base_ts")).strip()
             else:
+                rec_base = ""
+            rec = {
+                "q": as_text(data.get("q")),
+                "choice": as_text(data.get("choice")),
+                "note": as_text(data.get("note")),
+                "ts": rec_ts,
+                "base_ts": rec_base,
+                "queued": bool(queued_flag),
+            }
+            if test_source:
+                rec["source"] = "test"
+            if data.get("append") is True:
+                rec["append"] = True
+            if isinstance(data.get("except"), list):
+                rec["except"] = [v for x in data["except"] if (v := as_text(x).strip())]
+            elif isinstance(existing_d, dict) and isinstance(existing_d.get("except"), list):
+                rec["except"] = list(existing_d["except"])
+            elif isinstance(official_old, dict) and isinstance(official_old.get("except"), list):
+                rec["except"] = list(official_old["except"])
+            if isinstance(data.get("attachments"), list):
+                rec["attachments"] = [v for x in data["attachments"] if (v := as_text(x).strip())]
+            elif isinstance(existing_d, dict) and isinstance(existing_d.get("attachments"), list):
+                rec["attachments"] = list(existing_d["attachments"])
+            _sug = _ans_suggestion(raw_page, k) or (
+                existing_d.get("sug") if isinstance(existing_d, dict) else ""
+            ) or (official_old.get("sug") if isinstance(official_old, dict) else "")
+            if _sug:
+                rec["sug"] = _sug
+            return rec
+
+        # B1: 旧状态板页面未传 intent — 严禁自动提交/授权 keep/sub/submit/queued，兼容显式撤回 clear 与 copied
+        if intent is None:
+            with self._state_lock():
+                try:
+                    cur = self._ans_load(f, json)
+                    drafts = self._drafts_load(df, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(f, exc)
+                official = _official_board_answers(cur, pm)[0]
+                eff_drafts, legacy_only_ids = _eff_drafts(cur, drafts)
+                if isinstance(data.get("submit"), list):
+                    return self._send_bytes(403, json.dumps({
+                        "ok": False,
+                        "unauthorized": True,
+                        "error": "状态板旧页 submit 列表未授权，需显式 intent=send",
+                        "answers": official,
+                        "drafts": eff_drafts,
+                    }, ensure_ascii=False).encode("utf-8"))
+                if isinstance(data.get("copied"), list):
+                    changed = False
+                    for k in data["copied"]:
+                        sk = str(k)
+                        if isinstance(cur.get(sk), dict) and _ans_is_submitted(cur[sk], pm):
+                            cur[sk]["copied"] = as_text(data.get("ts"))
+                            if test_source:
+                                cur[sk]["source"] = "test"
+                            changed = True
+                    if changed:
+                        try:
+                            self._atomic_save_json(f, cur, json)
+                        except (OSError, ValueError) as exc:
+                            return self._ans_error(f, exc)
+                    eff_out, _ = _eff_drafts(cur, drafts)
+                    return self._send_bytes(200, json.dumps({
+                        "ok": True,
+                        "answers": _official_board_answers(cur, pm)[0],
+                        "drafts": eff_out,
+                    }, ensure_ascii=False).encode("utf-8"))
                 k = as_text(data.get("id")).strip()
                 if not k:
                     return self._send_bytes(400, b'{"error":"no id"}')
                 if data.get("clear"):
-                    cur.pop(k, None)
-                else:
-                    old = cur.get(k)
-                    annotation = ANNO_ID.fullmatch(k)
-                    is_append = (not annotation) and (data.get("append") is True)
-                    if annotation:
-                        quote = as_text(data.get("quote")).strip()
-                        if not quote or not as_text(data.get("note")).strip():
-                            return self._send_bytes(400, b'{"error":"missing quote or note"}')
-                    prior_hist = [] if annotation else _ans_prior_history(old, pm)
-                    cur[k] = {"q": as_text(data.get("q")), "choice": as_text(data.get("choice")),
-                              "note": as_text(data.get("note")), "ts": as_text(data.get("ts"))}
+                    had_official = k in cur and (ANNO_ID.fullmatch(k) or _ans_is_submitted(cur[k], pm))
+                    ans_changed = cur.pop(k, None) is not None
+                    draft_changed = drafts.pop(k, None) is not None
+                    try:
+                        if ans_changed:
+                            self._atomic_save_json(f, cur, json)
+                        if draft_changed:
+                            self._atomic_save_json(df, drafts, json)
+                    except (OSError, ValueError) as exc:
+                        return self._ans_error(f, exc)
+                    if had_official:
+                        _WAKE_EVENT.set()
+                    eff_out, _ = _eff_drafts(cur, drafts)
+                    return self._send_bytes(200, json.dumps({
+                        "ok": True,
+                        "answers": _official_board_answers(cur, pm)[0],
+                        "drafts": eff_out,
+                    }, ensure_ascii=False).encode("utf-8"))
+                if data.get("sub") or data.get("keep") or data.get("queued"):
+                    return self._send_bytes(403, json.dumps({
+                        "ok": False,
+                        "unauthorized": True,
+                        "error": "状态板旧页 keep/sub/queued 未授权，需显式 intent=send/queue",
+                        "answers": official,
+                        "drafts": eff_drafts,
+                    }, ensure_ascii=False).encode("utf-8"))
+                if ANNO_ID.fullmatch(k):
+                    quote = as_text(data.get("quote")).strip()
+                    if not quote or not as_text(data.get("note")).strip():
+                        return self._send_bytes(400, b'{"error":"missing quote or note"}')
+                    cur[k] = {
+                        "q": as_text(data.get("q")),
+                        "choice": as_text(data.get("choice")),
+                        "note": as_text(data.get("note")),
+                        "ts": as_text(data.get("ts")),
+                        "quote": quote,
+                        "section": as_text(data.get("section")).strip(),
+                    }
                     if test_source:
                         cur[k]["source"] = "test"
-                    if annotation:
-                        cur[k].update(quote=quote, section=as_text(data.get("section")).strip())
-                    # 1113 按组批量定(plan.py ```batch,负责人「我不可能点105次」):方案页带 except = 整组里勾成例外的条目名;
-                    #   没带(板上的卡点同一题、老页面)⇒ 留上次的例外,别被一次没带字段的点击清掉。
-                    if isinstance(data.get("except"), list):
-                        cur[k]["except"] = [value for x in data["except"] if (value := as_text(x).strip())]
-                    elif isinstance(old, dict) and isinstance(old.get("except"), list):
-                        cur[k]["except"] = old["except"]
-                    _sug = _ans_suggestion(data.get("page"), k) or (old.get("sug") if isinstance(old, dict) else "")   # 1105:当时建议的是哪项;页上读不到了就留上次读到的
-                    if _sug:
-                        cur[k]["sug"] = _sug
-                    if data.get("sub"):                    # 1026:他点了「交给这条线」(没有 = 草稿,见 board.py _ans_submitted)
-                        cur[k]["sub"] = cut(data.get("sub"), 40)  # 依据: 入口已校验时间戳边界
-                    if data.get("keep"):                   # 1027:他点了卡上「记下」= 这张写完了(board.py _ans_kept)
-                        cur[k]["keep"] = cut(data.get("keep"), 40)  # 依据: 入口已校验时间戳边界
-                    elif (not is_append and isinstance(old, dict) and old.get("sub") and old.get("choice") == cur[k]["choice"]
-                          and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, _page_mtime(data.get("page")))):
-                        cur[k]["ts"], cur[k]["sub"] = old.get("ts") or cur[k]["ts"], old["sub"]   # 交了以后同一份内容重存(失焦 / 再点一下已选的项)不算又改了
-                    elif (not is_append and not data.get("sub") and not annotation and pm is None
-                          and cur[k]["choice"].strip() and cur[k]["choice"].strip() not in ("其他", "(未选)")
-                          and not cur[k]["note"].strip()):
-                        # ⭐ 1213(AI Harness 转述 ask-ab62ed27):板上卡点「做完了」或选项按钮这类一键动作(纯 choice、无 note、非方案页、非批注)
-                        #   落盘即带 sub 算交卷,不再按草稿等 1 分钟;只有回复框里打字的(note 非空)才走草稿 + 停手到点 / 右下角「交给这条线」。
-                        #   否过什么、为什么:否过把有 note 的保存也自动带 sub —— 回复框每 5 秒自动存半截字必须仍是草稿;
-                        #   否过把方案页(/proposals/)纯选项也自动带 sub —— 方案页常有多题连答、统一交。
-                        import datetime
-                        cur[k]["sub"] = cut(cur[k]["ts"], 40) or (
-                            datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                        )
-                    if (not is_append and isinstance(old, dict) and old.get("keep") and not data.get("keep") and old.get("choice") == cur[k]["choice"]
-                            and old.get("note") == cur[k]["note"] and old.get("except") == cur[k].get("except") and not _ans_is_prev(old, _page_mtime(data.get("page")))):
-                        cur[k]["ts"], cur[k]["keep"] = old.get("ts") or cur[k]["ts"], old["keep"]   # 记下以后同一份内容重存,记下还算数
-                    if not annotation:
-                        if _ans_is_submitted(cur[k], pm):
-                            _ans_commit_submission(cur[k], prior_hist, append=is_append)
-                        else:
-                            if is_append:
-                                cur[k]["append"] = True
-                            if prior_hist:
-                                cur[k]["history"] = prior_hist
+                    try:
+                        self._atomic_save_json(f, cur, json)
+                    except (OSError, ValueError) as exc:
+                        return self._ans_error(f, exc)
+                    eff_out, _ = _eff_drafts(cur, drafts)
+                    return self._send_bytes(200, json.dumps({
+                        "ok": True,
+                        "answers": _official_board_answers(cur, pm)[0],
+                        "drafts": eff_out,
+                    }, ensure_ascii=False).encode("utf-8"))
+                # 旧页普通保存：只落隔离草稿(queued=False)，绝不写正式 answers、绝不叫醒、绝不误清已有草稿
+                existing_d = eff_drafts.get(k)
+                cand_d = _build_draft_record(k, existing_d, cur.get(k), False)
+                if not cand_d["choice"].strip() and not cand_d["note"].strip() and not cand_d.get("except"):
+                    return self._send_bytes(200, json.dumps({
+                        "ok": True,
+                        "preserved": True,
+                        "answers": official,
+                        "drafts": eff_drafts,
+                    }, ensure_ascii=False).encode("utf-8"))
+                if isinstance(existing_d, dict):
+                    ex_ts = as_text(existing_d.get("ts")).strip()
+                    if cand_d["ts"] == ex_ts and _ans_content_key(cand_d) == _ans_content_key(existing_d):
+                        return self._send_bytes(200, json.dumps({
+                            "ok": True,
+                            "idempotent": True,
+                            "answers": official,
+                            "drafts": eff_drafts,
+                        }, ensure_ascii=False).encode("utf-8"))
+                    if ex_ts and _ts_compare(cand_d["ts"], ex_ts) < 0:
+                        _merge_conflict_version(existing_d, _ans_conflict_entry(cand_d, source="legacy"))
+                        drafts[k] = existing_d
+                        try:
+                            self._atomic_save_json(df, drafts, json)
+                            if k in legacy_only_ids and _drop_legacy_unsubmitted(cur, k):
+                                self._atomic_save_json(f, cur, json)
+                        except (OSError, ValueError) as exc:
+                            return self._ans_error(df, exc)
+                        eff_out, _ = _eff_drafts(cur, drafts)
+                        return self._send_bytes(409, json.dumps({
+                            "ok": False,
+                            "conflict": True,
+                            "stale_rejected": True,
+                            "reason": "draft_conflict",
+                            "preserved_ts": ex_ts,
+                            "conflict_versions": [
+                                _ans_conflict_entry(existing_d, source="draft"),
+                                _ans_conflict_entry(cand_d, source="legacy"),
+                            ],
+                            "answers": official,
+                            "drafts": eff_out,
+                        }, ensure_ascii=False).encode("utf-8"))
+                if isinstance(existing_d, dict) and isinstance(existing_d.get("conflicts"), list):
+                    cand_d["conflicts"] = list(existing_d["conflicts"])
+                drafts[k] = cand_d
+                try:
+                    self._atomic_save_json(df, drafts, json)
+                    if k in legacy_only_ids and _drop_legacy_unsubmitted(cur, k):
+                        self._atomic_save_json(f, cur, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(df, exc)
+                eff_out, _ = _eff_drafts(cur, drafts)
+                return self._send_bytes(200, json.dumps({
+                    "ok": True,
+                    "answers": official,
+                    "drafts": eff_out,
+                }, ensure_ascii=False).encode("utf-8"))
+
+        # B2-B4: 显式 intent 必须带单卡 id
+        k = as_text(data.get("id")).strip()
+        if not k:
+            return self._send_bytes(400, b'{"error":"no id"}')
+
+        # B2: intent == "draft" 或 "queue" — 仅写隔离草稿目录，绝不碰 answers、绝不触发通知
+        if intent in ("draft", "queue"):
+            with self._state_lock():
+                try:
+                    cur = self._ans_load(f, json)
+                    drafts = self._drafts_load(df, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(f, exc)
+                official = _official_board_answers(cur, pm)[0]
+                eff_drafts, legacy_only_ids = _eff_drafts(cur, drafts)
+                if data.get("sub") or data.get("keep") or isinstance(data.get("submit"), list):
+                    return self._send_bytes(403, json.dumps({
+                        "ok": False,
+                        "unauthorized": True,
+                        "error": "仅 intent=send 可授权提交，非 send 不得携带 sub/keep/submit",
+                        "answers": official,
+                        "drafts": eff_drafts,
+                    }, ensure_ascii=False).encode("utf-8"))
+                existing_d = eff_drafts.get(k)
+                cand_d = _build_draft_record(k, existing_d, cur.get(k), intent == "queue")
+                has_draft_ts = "draft_ts" in data
+                req_draft_ts = cut(data.get("draft_ts"), 40).strip()
+                if isinstance(existing_d, dict):
+                    ex_ts = as_text(existing_d.get("ts")).strip()
+                    same_content = (_ans_content_key(cand_d) == _ans_content_key(existing_d))
+                    same_ts = (cand_d["ts"] == ex_ts)
+                    if same_ts and same_content:
+                        if bool(existing_d.get("queued")) == cand_d["queued"]:
+                            return self._send_bytes(200, json.dumps({
+                                "ok": True,
+                                "idempotent": True,
+                                "answers": official,
+                                "drafts": eff_drafts,
+                            }, ensure_ascii=False).encode("utf-8"))
+                        if (not has_draft_ts) or req_draft_ts == ex_ts or req_draft_ts == "":
+                            existing_d["queued"] = cand_d["queued"]
+                            drafts[k] = existing_d
+                            try:
+                                self._atomic_save_json(df, drafts, json)
+                                if k in legacy_only_ids and _drop_legacy_unsubmitted(cur, k):
+                                    self._atomic_save_json(f, cur, json)
+                            except (OSError, ValueError) as exc:
+                                return self._ans_error(df, exc)
+                            eff_out, _ = _eff_drafts(cur, drafts)
+                            return self._send_bytes(200, json.dumps({
+                                "ok": True,
+                                "answers": official,
+                                "drafts": eff_out,
+                            }, ensure_ascii=False).encode("utf-8"))
+                    ts_older = bool(ex_ts and _ts_compare(cand_d["ts"], ex_ts) < 0)
+                    draft_ts_mismatch = bool(has_draft_ts and req_draft_ts != ex_ts)
+                    if ts_older or draft_ts_mismatch:
+                        _merge_conflict_version(existing_d, _ans_conflict_entry(cand_d, source=intent))
+                        drafts[k] = existing_d
+                        try:
+                            self._atomic_save_json(df, drafts, json)
+                            if k in legacy_only_ids and _drop_legacy_unsubmitted(cur, k):
+                                self._atomic_save_json(f, cur, json)
+                        except (OSError, ValueError) as exc:
+                            return self._ans_error(df, exc)
+                        eff_out, _ = _eff_drafts(cur, drafts)
+                        return self._send_bytes(409, json.dumps({
+                            "ok": False,
+                            "conflict": True,
+                            "stale_rejected": True,
+                            "reason": "draft_conflict",
+                            "preserved_ts": ex_ts,
+                            "conflict_versions": [
+                                _ans_conflict_entry(existing_d, source="draft"),
+                                _ans_conflict_entry(cand_d, source=intent),
+                            ],
+                            "answers": official,
+                            "drafts": eff_out,
+                        }, ensure_ascii=False).encode("utf-8"))
+                if isinstance(existing_d, dict) and isinstance(existing_d.get("conflicts"), list):
+                    cand_d["conflicts"] = list(existing_d["conflicts"])
+                drafts[k] = cand_d
+                try:
+                    self._atomic_save_json(df, drafts, json)
+                    if k in legacy_only_ids and _drop_legacy_unsubmitted(cur, k):
+                        self._atomic_save_json(f, cur, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(df, exc)
+                eff_out, _ = _eff_drafts(cur, drafts)
+                return self._send_bytes(200, json.dumps({
+                    "ok": True,
+                    "answers": official,
+                    "drafts": eff_out,
+                }, ensure_ascii=False).encode("utf-8"))
+
+        # B3: intent == "discard" — 仅清草稿(核对 draft_ts/ts 防旧页误清)，绝不碰正式 answers、绝不触发通知
+        if intent == "discard":
+            with self._state_lock():
+                try:
+                    cur = self._ans_load(f, json)
+                    drafts = self._drafts_load(df, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(f, exc)
+                official = _official_board_answers(cur, pm)[0]
+                eff_drafts, legacy_only_ids = _eff_drafts(cur, drafts)
+                if data.get("sub") or data.get("keep") or isinstance(data.get("submit"), list):
+                    return self._send_bytes(403, json.dumps({
+                        "ok": False,
+                        "unauthorized": True,
+                        "error": "仅 intent=send 可授权提交，discard 不得携带 sub/keep/submit",
+                        "answers": official,
+                        "drafts": eff_drafts,
+                    }, ensure_ascii=False).encode("utf-8"))
+                existing_d = eff_drafts.get(k)
+                if not isinstance(existing_d, dict):
+                    return self._send_bytes(200, json.dumps({
+                        "ok": True,
+                        "discarded": False,
+                        "answers": official,
+                        "drafts": eff_drafts,
+                    }, ensure_ascii=False).encode("utf-8"))
+                ex_ts = as_text(existing_d.get("ts")).strip()
+                has_draft_ts = "draft_ts" in data
+                req_draft_ts = cut(data.get("draft_ts"), 40).strip()
+                req_ts = cut(data.get("ts"), 40).strip()
+                ts_older = bool(ex_ts and req_ts and _ts_compare(req_ts, ex_ts) < 0)
+                draft_ts_mismatch = bool(has_draft_ts and req_draft_ts != ex_ts)
+                if ts_older or draft_ts_mismatch:
+                    return self._send_bytes(409, json.dumps({
+                        "ok": False,
+                        "conflict": True,
+                        "stale_rejected": True,
+                        "reason": "draft_conflict",
+                        "preserved_ts": ex_ts,
+                        "answers": official,
+                        "drafts": eff_drafts,
+                    }, ensure_ascii=False).encode("utf-8"))
+                draft_changed = drafts.pop(k, None) is not None
+                cur_changed = _drop_legacy_unsubmitted(cur, k)
+                try:
+                    if draft_changed:
+                        self._atomic_save_json(df, drafts, json)
+                    if cur_changed:
+                        self._atomic_save_json(f, cur, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(df, exc)
+                eff_out, _ = _eff_drafts(cur, drafts)
+                return self._send_bytes(200, json.dumps({
+                    "ok": True,
+                    "discarded": True,
+                    "answers": official,
+                    "drafts": eff_out,
+                }, ensure_ascii=False).encode("utf-8"))
+
+        # B4: intent == "send" — 唯一可加 sub=ts 入正式 answers 或追补已收卡的入口
+        send_ts = cut(data.get("ts"), 40).strip() or _now_iso_utc()
+        cand = {
+            "q": as_text(data.get("q")),
+            "choice": as_text(data.get("choice")),
+            "note": as_text(data.get("note")),
+            "ts": send_ts,
+            "sub": send_ts,
+        }
+        if test_source:
+            cand["source"] = "test"
+        if isinstance(data.get("except"), list):
+            cand["except"] = [v for x in data["except"] if (v := as_text(x).strip())]
+        if isinstance(data.get("attachments"), list):
+            cand["attachments"] = [v for x in data["attachments"] if (v := as_text(x).strip())]
+
+        if not cand["choice"].strip() and not cand["note"].strip() and not cand.get("except"):
+            return self._send_bytes(400, json.dumps({
+                "ok": False,
+                "error": "发送内容为空，未提交且草稿未清除",
+            }, ensure_ascii=False).encode("utf-8"))
+
+        is_collected = False
+        with self._state_lock():
             try:
-                os.makedirs(self.ANS_DIR, exist_ok=True)
-                tmp = f"{f}.{os.getpid()}.{threading.get_ident()}.tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(cur, fh, ensure_ascii=False)
-                os.replace(tmp, f)
+                cur = self._ans_load(f, json)
+                drafts = self._drafts_load(df, json)
             except (OSError, ValueError) as exc:
                 return self._ans_error(f, exc)
-        if (isinstance(data.get("submit"), list) or data.get("clear") or data.get("sub")
-                or (data.get("id") and isinstance(cur.get(cut(data.get("id"), 80)), dict)
-                    and cur[cut(data.get("id"), 80)].get("sub"))):
-            _WAKE_EVENT.set()
-        out = {"answers": _ans_split(cur, _page_mtime(data.get("page")))[0]}   # 同 GET:上一版的回答不回给页面(否则「交给这条线」把旧的也算成交了)
-        if isinstance(data.get("submit"), list):
-            out["submitted"] = n_sub                       # 1028:交了几题,调用方可以核「交的 = 发的」
-        return self._send_bytes(200, json.dumps(out, ensure_ascii=False).encode("utf-8"))
+            official = _official_board_answers(cur, pm)[0]
+            eff_drafts, legacy_only_ids = _eff_drafts(cur, drafts)
+            old = cur.get(k)
+            existing_d = eff_drafts.get(k)
+            if "except" not in cand:
+                if isinstance(existing_d, dict) and isinstance(existing_d.get("except"), list):
+                    cand["except"] = list(existing_d["except"])
+                elif isinstance(old, dict) and isinstance(old.get("except"), list):
+                    cand["except"] = list(old["except"])
+            if "attachments" not in cand and isinstance(existing_d, dict) and isinstance(existing_d.get("attachments"), list):
+                cand["attachments"] = list(existing_d["attachments"])
+            _sug = _ans_suggestion(raw_page, k) or (
+                existing_d.get("sug") if isinstance(existing_d, dict) else ""
+            ) or (old.get("sug") if isinstance(old, dict) else "")
+            if _sug:
+                cand["sug"] = _sug
+
+            old_official = isinstance(old, dict) and _ans_is_submitted(old, pm)
+            # 1) 同版重试幂等：不重复写历史、不重复唤醒
+            if old_official:
+                cand_key = _ans_content_key(cand)
+                matched_old = (as_text(old.get("ts")).strip() == send_ts and _ans_content_key(old) == cand_key)
+                if not matched_old and isinstance(old.get("history"), list):
+                    matched_old = any(
+                        isinstance(h, dict) and as_text(h.get("ts")).strip() == send_ts and _ans_content_key(h) == cand_key
+                        for h in old["history"]
+                    )
+                if matched_old:
+                    if isinstance(existing_d, dict) and as_text(existing_d.get("ts")).strip() == send_ts and _ans_content_key(existing_d) == cand_key:
+                        drafts.pop(k, None)
+                        try:
+                            self._atomic_save_json(df, drafts, json)
+                        except (OSError, ValueError):
+                            pass
+                    eff_out, _ = _eff_drafts(cur, drafts)
+                    return self._send_bytes(200, json.dumps({
+                        "ok": True,
+                        "idempotent": True,
+                        "answers": official,
+                        "drafts": eff_out,
+                    }, ensure_ascii=False).encode("utf-8"))
+
+            # 2) base_ts / ts 校验正式 answers：真冲突留两版，绝不覆盖正式也不清草稿
+            has_base_ts = "base_ts" in data
+            req_base_ts = cut(data.get("base_ts"), 40).strip()
+            if old_official:
+                old_ts = as_text(old.get("ts")).strip()
+                base_mismatch = bool(has_base_ts and req_base_ts != old_ts)
+                ts_older = bool(old_ts and _ts_compare(send_ts, old_ts) < 0)
+                if base_mismatch or ts_older:
+                    if not isinstance(existing_d, dict):
+                        drafts[k] = _build_draft_record(k, None, old, False)
+                        drafts[k]["base_ts"] = req_base_ts
+                        existing_d = drafts[k]
+                    else:
+                        drafts[k] = existing_d
+                    _merge_conflict_version(existing_d, _ans_conflict_entry(old, source="official"))
+                    _merge_conflict_version(existing_d, _ans_conflict_entry(cand, source="send"))
+                    try:
+                        self._atomic_save_json(df, drafts, json)
+                    except (OSError, ValueError) as exc:
+                        return self._ans_error(df, exc)
+                    eff_out, _ = _eff_drafts(cur, drafts)
+                    return self._send_bytes(409, json.dumps({
+                        "ok": False,
+                        "conflict": True,
+                        "stale_rejected": True,
+                        "reason": "base_ts_conflict",
+                        "preserved_ts": old_ts,
+                        "conflict_versions": [
+                            _ans_conflict_entry(old, source="official"),
+                            _ans_conflict_entry(cand, source="send"),
+                        ],
+                        "answers": official,
+                        "drafts": eff_out,
+                    }, ensure_ascii=False).encode("utf-8"))
+
+            # 3) draft_ts / ts 校验隔离草稿：旧页不能发掉或清掉新草稿
+            if isinstance(existing_d, dict):
+                ex_ts = as_text(existing_d.get("ts")).strip()
+                has_draft_ts = "draft_ts" in data
+                req_draft_ts = cut(data.get("draft_ts"), 40).strip()
+                same_as_draft = (send_ts == ex_ts and _ans_content_key(cand) == _ans_content_key(existing_d))
+                ts_older = bool(ex_ts and _ts_compare(send_ts, ex_ts) < 0)
+                draft_ts_mismatch = bool(has_draft_ts and req_draft_ts != ex_ts and not same_as_draft)
+                if ts_older or draft_ts_mismatch:
+                    _merge_conflict_version(existing_d, _ans_conflict_entry(cand, source="send"))
+                    drafts[k] = existing_d
+                    try:
+                        self._atomic_save_json(df, drafts, json)
+                        if k in legacy_only_ids and _drop_legacy_unsubmitted(cur, k):
+                            self._atomic_save_json(f, cur, json)
+                    except (OSError, ValueError) as exc:
+                        return self._ans_error(df, exc)
+                    eff_out, _ = _eff_drafts(cur, drafts)
+                    return self._send_bytes(409, json.dumps({
+                        "ok": False,
+                        "conflict": True,
+                        "stale_rejected": True,
+                        "reason": "draft_conflict",
+                        "preserved_ts": ex_ts,
+                        "conflict_versions": [
+                            _ans_conflict_entry(existing_d, source="draft"),
+                            _ans_conflict_entry(cand, source="send"),
+                        ],
+                        "answers": official,
+                        "drafts": eff_out,
+                    }, ensure_ascii=False).encode("utf-8"))
+
+            # 4) 检查是否已收卡离板（若是，锁外走 submit_late_followup 送到原行仅一次）
+            is_collected = bool(
+                pm is None
+                and _orphan_drafts is not None
+                and _orphan_drafts.is_card_collected_offboard(raw_page, k, ans_dir=self.ANS_DIR, web_root=ROOT)
+            )
+            if not is_collected:
+                prior_hist = _ans_prior_history(old, pm)
+                is_append = (data.get("append") is True)
+                _ans_commit_submission(cand, prior_hist, append=is_append)
+                cur[k] = cand
+                try:
+                    self._atomic_save_json(f, cur, json)
+                except (OSError, ValueError) as exc:
+                    return self._ans_error(f, exc)
+                if k in drafts:
+                    drafts.pop(k, None)
+                    try:
+                        self._atomic_save_json(df, drafts, json)
+                    except (OSError, ValueError):
+                        pass
+                _WAKE_EVENT.set()
+                eff_out, _ = _eff_drafts(cur, drafts)
+                return self._send_bytes(200, json.dumps({
+                    "ok": True,
+                    "answers": _official_board_answers(cur, pm)[0],
+                    "drafts": eff_out,
+                }, ensure_ascii=False).encode("utf-8"))
+
+        # 5) 已收卡离板显式 send：追加送到原行仅一次（绝不自动投草稿，失败保留草稿）
+        lf = _orphan_drafts.submit_late_followup(
+            raw_page,
+            k,
+            cand,
+            ans_dir=self.ANS_DIR,
+            web_root=ROOT,
+            force_retry=bool(data.get("force_retry")),
+        )
+        with self._state_lock():
+            try:
+                cur = self._ans_load(f, json)
+                drafts = self._drafts_load(df, json)
+            except (OSError, ValueError) as exc:
+                return self._ans_error(f, exc)
+            official = _official_board_answers(cur, pm)[0]
+            if lf.get("stale_rejected"):
+                existing_d = drafts.get(k)
+                if isinstance(existing_d, dict):
+                    _merge_conflict_version(existing_d, _ans_conflict_entry(cand, source="send"))
+                    try:
+                        self._atomic_save_json(df, drafts, json)
+                    except (OSError, ValueError):
+                        pass
+                eff_out, _ = _eff_drafts(cur, drafts)
+                return self._send_bytes(409, json.dumps({
+                    "ok": False,
+                    "conflict": True,
+                    "stale_rejected": True,
+                    "reason": "late_followup_stale",
+                    "late_followup": lf,
+                    "conflict_versions": lf.get("conflict_versions") or [],
+                    "answers": official,
+                    "drafts": eff_out,
+                }, ensure_ascii=False).encode("utf-8"))
+            if lf.get("ok"):
+                existing_d = drafts.get(k)
+                if isinstance(existing_d, dict) and _ts_compare(existing_d.get("ts"), send_ts) <= 0:
+                    drafts.pop(k, None)
+                    try:
+                        self._atomic_save_json(df, drafts, json)
+                    except (OSError, ValueError):
+                        pass
+                if _drop_legacy_unsubmitted(cur, k):
+                    try:
+                        self._atomic_save_json(f, cur, json)
+                    except (OSError, ValueError):
+                        pass
+                eff_out, _ = _eff_drafts(cur, drafts)
+                out = {
+                    "ok": True,
+                    "late_followup": lf,
+                    "duplicate": bool(lf.get("duplicate")),
+                    "answers": official,
+                    "drafts": eff_out,
+                }
+                if lf.get("conflict"):
+                    out["conflict"] = True
+                    out["conflict_versions"] = lf.get("conflict_versions") or []
+                return self._send_bytes(200, json.dumps(out, ensure_ascii=False).encode("utf-8"))
+            # 投递失败/超时未知：绝不清草稿，若尚未落草稿则保底存一份未发草稿
+            if k not in drafts:
+                drafts[k] = _build_draft_record(k, None, cur.get(k), False)
+                try:
+                    self._atomic_save_json(df, drafts, json)
+                except (OSError, ValueError):
+                    pass
+            eff_out, _ = _eff_drafts(cur, drafts)
+            return self._send_bytes(503, json.dumps({
+                "ok": False,
+                "error": lf.get("error") or "收卡后追补投递失败，草稿已保留",
+                "late_followup": lf,
+                "answers": official,
+                "drafts": eff_out,
+            }, ensure_ascii=False).encode("utf-8"))
 
     # ⭐ 1022(示例-选品 v2.2 转,负责人 15:55:「你这两个证据图我根本没有办法保存啊……我右键只有复制啊」):
     #   publish 出来的页面图是 base64 内嵌的,桌面版内置浏览器右键没有「另存为」,下载也不一定走得通;他要把图传到 示例平台 后台申诉。
@@ -2916,16 +4160,26 @@ var st=document.createElement('style');st.textContent='img{cursor:zoom-in}a img,
             )
 
     def do_GET(self):
+        import time as _time
+        t0 = _time.monotonic()
+        path_only = self.path.split("?", 1)[0]
+        try:
+            return self._do_get_inner(path_only)
+        finally:
+            dt_ms = (_time.monotonic() - t0) * 1000.0
+            if dt_ms >= _LATENCY_LOG_SLOW_MS:
+                _latency_log("http_slow", path=path_only, ms=int(dt_ms))
+
+    def _do_get_inner(self, path_only):
         if self._host_redirect():
             return
-        if self.path.split("?", 1)[0] == "/__wake_health":
+        if path_only == "/__wake_health":
             import json
             return self._send_bytes(200, json.dumps(_wake_health_load()).encode("utf-8"))
-        if self.path.split("?", 1)[0] == "/_harness_helpers.json":
+        if path_only == "/_harness_helpers.json":
             return self._harness_helpers_get()
-        if self.path.split("?", 1)[0] == "/_board_helpers.json":
+        if path_only == "/_board_helpers.json":
             return self._board_helpers_get()
-        path_only = self.path.split("?", 1)[0]
         if path_only == "/_line_directory.json":
             return self._line_directory_get()
         if path_only == "/directory" or path_only.startswith("/directory/"):
