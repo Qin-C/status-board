@@ -648,6 +648,13 @@ function classifyMessage(m, ctx = {}) {
   if (stallDigestCtx) {
     textForSignalScan = stripTrustedStallDigestQuotedContent(textForSignalScan, stallDigestCtx.mode);
   }
+  // 联查要求中的统计项不是当前任务状态。只去掉被要求反馈的字段名，
+  // 保留同封信的独立故障、状态字段、非零退出和真实接手请求。
+  if (/^要你做(?:#[0-9a-f]{4})?$/i.test(String(m.tag || ''))) {
+    textForSignalScan = textForSignalScan.replace(
+      /((?:请)?(?:回报|反馈|回|列出|汇总|核对|统计|说明|分析|核查|排查)\s*(?:(?:数量|条数|卡号|明细|版本)[、和与及，,\s]*)*)未接手(?:归因|原因|的原因|情况|数量|统计|清单|分析)/g,
+      '$1统计项');
+  }
   const headlineFirstLine = textForSignalScan.split(/\r?\n/)[0] || '';
   const hasExplicitOkOutcome = Boolean(metaOutcome && SUCCESS_OUTCOMES.has(metaOutcome) && !FAILURE_OUTCOMES.has(metaOutcome));
   const hasOkHeadline = HEADLINE_OK_RE.test(headlineFirstLine);

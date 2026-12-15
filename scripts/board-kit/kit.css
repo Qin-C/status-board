@@ -827,24 +827,33 @@ a.autolink.plan-btn{display:inline-block;margin:2px 4px;padding:3px 12px;border-
 a.autolink.plan-btn:hover{filter:brightness(1.1)}
 /* ⭐⭐ 1006(负责人:「点了当场记到板上,这个我觉得是 OK 的」):「要你的」卡上直接答 —— 选项可点、补充框、已答标记、板顶「你已答 N 件」那一条。
    类全部由 kit.js 的 initAnswers 那一块运行时加上;⚠ 加类必须在这里有样式(lint 孤儿类),他的面板只有 700–900px 宽 ⇒ 一律不设定宽、不加侧栏。 */
-.opt.ans-opt{position:relative;padding-right:68px;box-sizing:border-box;cursor:pointer;user-select:none;-webkit-user-select:none;transition:border-color .12s,background .12s}
+.opt.ans-opt{position:relative;padding-right:84px;box-sizing:border-box;cursor:pointer;user-select:none;-webkit-user-select:none;transition:border-color .12s,background .12s}
 .opt.ans-opt:hover{border-color:var(--signal)}
 .opt.ans-opt:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
 .opt.ans-other{border-style:dashed}
 .opt.ans-other b{font-weight:500;color:var(--ink-2)}
-/* 选中 = 实心深底 + ✓:和「建议项」的浅绿底分得开(建议 ≠ 他选的) */
-/* 1006 负责人第一次用就说:「绿色那一个是它推荐的…我以为我是已经默认已经选了」「点了以后变成黑的有点奇怪」
-   ⇒ 能点的选项里:推荐 = 不上色,只挂一个「建议」小标;已选 = 绿底绿边 + 实心「✓ 已选」标。两种状态不再共用绿色。
-   ⚠ 只改 .ans-opt(能点的);不能点的展示用 .opt.pick 照旧是绿的(那里没有「选没选」这回事)。 */
+/* 选中 = 未发草稿(琥珀/暖橙，勿绿色成功感) vs 已发送(青) vs 真实接手/有回复(绿) vs 失败(红) */
 .opt.ans-opt.pick{border-color:var(--line);background:var(--card);color:inherit}
 .opt.ans-opt.pick small{color:var(--ink-2)}
 .opt.ans-opt.pick b::after{content:"建议";position:absolute;right:10px;top:50%;transform:translateY(-50%);padding:0 7px;border:1px solid var(--good);border-radius:999px;
   font-size:11px;line-height:17px;font-weight:500;color:var(--good);white-space:nowrap}
-.opt.ans-opt.ans-on{border-style:solid;border-color:var(--good);background:var(--good-soft);box-shadow:inset 0 0 0 1px var(--good)}
+.opt.ans-opt.ans-on{border-style:solid;border-color:var(--warn);background:var(--warn-soft);box-shadow:inset 0 0 0 1px var(--warn)}
 .opt.ans-opt.ans-on b{color:var(--ink)}
-.opt.ans-opt.ans-on small{color:var(--good)}
-.opt.ans-opt.ans-on b::after{content:"✓ 已选";position:absolute;right:10px;top:50%;transform:translateY(-50%);padding:0 8px;border:1px solid var(--good);border-radius:999px;
-  font-size:11px;line-height:17px;font-weight:600;color:var(--card);background:var(--good);white-space:nowrap}
+.opt.ans-opt.ans-on small{color:var(--warn)}
+.opt.ans-opt.ans-on b::after{content:"未发草稿";position:absolute;right:10px;top:50%;transform:translateY(-50%);padding:0 8px;border:1px solid var(--warn);border-radius:999px;
+  font-size:11px;line-height:17px;font-weight:600;color:var(--card);background:var(--warn);white-space:nowrap}
+.opt.ans-opt.ans-on.ans-on-sent{border-color:var(--signal);background:var(--signal-soft);box-shadow:inset 0 0 0 1px var(--signal)}
+.opt.ans-opt.ans-on.ans-on-sent small{color:var(--signal)}
+.opt.ans-opt.ans-on.ans-on-sent b::after{content:"已发送";border-color:var(--signal);color:#fff;background:var(--signal)}
+.opt.ans-opt.ans-on.ans-on-copied{border-color:var(--good);background:var(--good-soft);box-shadow:inset 0 0 0 1px var(--good)}
+.opt.ans-opt.ans-on.ans-on-copied small{color:var(--good)}
+.opt.ans-opt.ans-on.ans-on-copied b::after{content:"已接手";border-color:var(--good);color:var(--card);background:var(--good)}
+.opt.ans-opt.ans-on.ans-on-replied{border-color:var(--good);background:var(--good-soft);box-shadow:inset 0 0 0 1px var(--good)}
+.opt.ans-opt.ans-on.ans-on-replied small{color:var(--good)}
+.opt.ans-opt.ans-on.ans-on-replied b::after{content:"已有回复";border-color:var(--good);color:var(--card);background:var(--good)}
+.opt.ans-opt.ans-on.ans-on-fail{border-color:var(--crit);background:var(--crit-soft);box-shadow:inset 0 0 0 1px var(--crit)}
+.opt.ans-opt.ans-on.ans-on-fail small{color:var(--crit)}
+.opt.ans-opt.ans-on.ans-on-fail b::after{content:"发送失败";border-color:var(--crit);color:#fff;background:var(--crit)}
 .ans-box{display:flex;flex-direction:column;gap:7px;margin-top:10px;min-width:0}
 .ans-box-accept{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--sunk)}
 .ans-accept-lab{display:block;font-size:12.5px;font-weight:600;line-height:1.45;color:var(--ink-2)}
@@ -852,6 +861,7 @@ a.autolink.plan-btn:hover{filter:brightness(1.1)}
 .pane-handoff-banner strong{font-weight:700;color:var(--warn)}
 .card > .ans-box{flex:1 1 0;padding:14px 18px}
 .ans-note{display:block;width:100%;box-sizing:border-box;min-height:56px;resize:vertical;border:1.5px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font:inherit;font-size:14px;font-weight:400;line-height:1.5;padding:8px 11px}
+.card.ans-draft .ans-note{border-color:var(--warn);background:var(--warn-soft)}
 .ans-note:focus{outline:none;border-color:var(--signal)}
 .ans-note::placeholder{color:var(--ink-3)}
 /* 1113 夜负责人(语音转文字时往上拖被拽回框):框的原位滚出屏外时钉在屏幕底部,见 kit.js ansDockWire */
@@ -866,18 +876,20 @@ a.autolink.plan-btn:hover{filter:brightness(1.1)}
 .accept-pts>li{margin:2px 0}
 .ans-dock-ph{display:block;min-height:1px}   /* 钉底时框原位留的空位,高度由 kit.js 按框高写 */
 .ans-foot{display:flex;gap:10px;align-items:center;flex-wrap:nowrap;min-width:0}
-.ans-foot-status{display:flex;gap:8px;align-items:center;flex:1 1 0;min-width:0;min-height:24px;height:24px}
-.ans-foot-status:has(.ans-hint.ans-fail){height:auto}
-/* 5366:「记下」改成青底白字主按钮(与状态板主色一致);深色模式用深字保对比;窄屏加宽 */
-.ans-save{font:inherit;font-size:14px;font-weight:600;line-height:1.35;padding:7px 22px;border-radius:999px;border:1.5px solid var(--signal);background:var(--signal);color:#fff;cursor:pointer;flex:none;box-shadow:0 1px 3px rgba(0,0,0,.14)}
+.ans-foot-status{display:flex;gap:4px 8px;align-items:center;flex-wrap:wrap;flex:1 1 0;min-width:0}
+/* 5366:「记下」改成青底白字主按钮(与状态板主色一致);深色模式用深字保对比;485窄屏保持按钮与状态同行不留下方空档 */
+.ans-save{font:inherit;font-size:14px;font-weight:600;line-height:1.35;padding:7px 18px;border-radius:999px;border:1.5px solid var(--signal);background:var(--signal);color:#fff;cursor:pointer;flex:none;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,.14)}
 .ans-save:hover{filter:brightness(1.08)}
 @media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .ans-save{color:var(--ground)}}
 :root[data-theme="dark"] .ans-save{color:var(--ground)}
-@media (max-width:600px){.ans-foot{flex-wrap:wrap}.ans-foot > .ans-save{width:100%;padding:9px 20px;text-align:center}.ans-foot-status{flex:1 0 100%;width:100%}}
+@media (max-width:600px){.ans-foot{gap:8px;flex-wrap:nowrap}.ans-foot > .ans-save{font-size:13.5px;padding:7px 14px}.ans-foot-status{gap:2px 6px}}
 .ans-subfab{position:fixed;right:14px;bottom:58px;z-index:100;font:inherit;font-size:15px;font-weight:700;line-height:1.3;padding:11px 20px;border-radius:999px;border:0;background:var(--ink);color:var(--card);cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.22)}
 .ans-subfab:hover{background:var(--signal)}
 .ans-subfab[hidden]{display:none}
-.ans-hint{flex:1 1 0;min-width:0;font-size:12.5px;font-weight:400;color:var(--ink-3);line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ans-hint{flex:0 1 auto;min-width:0;font-size:12px;font-weight:400;color:var(--ink-3);line-height:17px;white-space:normal;overflow:visible;overflow-wrap:anywhere}
+.ans-hint:empty{display:none}
+.ans-hint.ans-hint-draft{color:var(--warn);font-weight:600}
+.ans-hint.ans-hint-sent{color:var(--signal);font-weight:600}
 .ans-hint.ans-fail{color:var(--crit);font-weight:600;white-space:normal;overflow:visible}
 .ans-orphans{margin:6px 0 10px;padding:8px 11px;border:1.5px solid var(--warn);border-radius:10px;background:var(--warn-soft);display:flex;flex-direction:column;gap:8px;min-width:0}
 .ans-orphan-h{font-size:13px;font-weight:600;color:var(--ink);min-width:0}
@@ -898,6 +910,7 @@ a.autolink.plan-btn:hover{filter:brightness(1.1)}
 .ans-settled-done{background:var(--good-soft);color:var(--good)}
 .ans-settled-recv{background:var(--signal-soft);color:var(--signal)}
 .ans-settled-inbox{background:var(--warn-soft);color:var(--warn)}
+.ans-settled-sent{background:var(--signal-soft);color:var(--signal)}
 .ans-settled-q{font-size:12.5px;font-weight:600;color:var(--ink);overflow-wrap:anywhere}
 .ans-settled-time{font-size:12px;color:var(--ink-3);overflow-wrap:anywhere}
 .ans-settled-dest{font-size:12px;color:var(--ink-2);line-height:1.45;overflow-wrap:anywhere}
@@ -912,12 +925,16 @@ a.autolink.plan-btn:hover{filter:brightness(1.1)}
 .ans-box.ans-dock .ans-draft-diff{max-height:24vh;overflow:auto}
 .ans-draft-diff-use{font:inherit;font-size:12px;font-weight:600;padding:3px 10px;border-radius:6px;border:1px solid var(--signal);background:var(--card);color:var(--signal);cursor:pointer}
 .ans-draft-diff-drop{font:inherit;font-size:12px;color:var(--ink-3);background:none;border:0;text-decoration:underline;cursor:pointer;padding:2px 4px}
-.ans-head{display:flex;gap:8px;align-items:center;flex-wrap:nowrap;min-width:0;min-height:24px;height:24px;line-height:24px;overflow:hidden}
-.ans-head[hidden]{display:flex;visibility:hidden}
+.ans-head{display:inline-flex;gap:4px 7px;align-items:center;flex-wrap:wrap;min-width:0;line-height:17px}
+.ans-head[hidden]{display:none}
 .ans-copied[hidden],.ans-undo[hidden]{display:none}
-.ans-mark{font-size:12px;font-weight:600;padding:1px 8px;border-radius:999px;background:var(--good-soft);color:var(--good);min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
-.ans-copied{font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto;min-width:0}
-.ans-undo{font:inherit;font-size:12px;color:var(--ink-3);background:none;border:0;padding:2px 0;text-decoration:underline;text-underline-offset:2px;cursor:pointer;flex:none;white-space:nowrap}
+.ans-mark{font-size:12px;font-weight:600;padding:1px 7px;border-radius:999px;background:var(--signal-soft);color:var(--signal);min-width:0;max-width:100%;white-space:normal;overflow:visible;overflow-wrap:anywhere;flex:0 1 auto;line-height:17px}
+.ans-mark.ans-mark-draft{background:var(--warn-soft);color:var(--warn)}
+.ans-mark.ans-mark-sent{background:var(--signal-soft);color:var(--signal)}
+.ans-mark.ans-mark-copied{background:var(--good-soft);color:var(--good)}
+.ans-mark.ans-mark-fail{background:var(--crit-soft);color:var(--crit)}
+.ans-copied{font-size:12px;color:var(--ink-3);white-space:normal;overflow:visible;overflow-wrap:anywhere;flex:0 1 auto;min-width:0;line-height:17px}
+.ans-undo{font:inherit;font-size:12px;color:var(--ink-3);background:none;border:0;padding:0;line-height:17px;text-decoration:underline;text-underline-offset:2px;cursor:pointer;flex:none;white-space:nowrap}
 .ans-undo:hover{color:var(--crit)}
 /* 已答的卡淡一档(比「已看过」的 .62 浅),鼠标 / 焦点进卡就回满 —— 仍可改 */
 /* 1208 盲读 ②:停手到点也算交以后,淡下去的卡多了;.74 字看不清 ⇒ 只淡一点点,仍一眼认得出已交 */
@@ -931,7 +948,7 @@ a.autolink.plan-btn:hover{filter:brightness(1.1)}
 .ans-q-sub{color:#1a7f37}
 .card.ans-done:hover,.card.ans-done:focus-within{opacity:1}
 /* 1014:方案页上答过(kit.js ansPaintCard)⇒ 选项和补充框收起,卡头那句说清楚已答、等这条线处理 */
-.card.ans-viaprop .opts,.card.ans-viaprop .ans-box > :not(.ans-head),.card.ans-viaprop .vz-action{display:none}
+.card.ans-viaprop .opts,.card.ans-viaprop .ans-note,.card.ans-viaprop .ans-accept-lab,.card.ans-viaprop .ans-save,.card.ans-viaprop .ans-hint,.card.ans-viaprop [data-ans-action="discard"],.card.ans-viaprop .vz-action{display:none}
 #ans-bar{display:flex;gap:8px 12px;align-items:center;flex-wrap:wrap;margin:14px 0 6px;padding:9px 14px;border:1.5px solid var(--signal);border-radius:12px;background:var(--signal-soft);color:var(--ink);font-size:14px}
 #ans-bar[hidden]{display:none}
 .ans-clip{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0}
@@ -1335,6 +1352,7 @@ a.accept-ans-v b{font-weight:700}
 .hbar-run{color:var(--good);font-weight:600}
 .hbar-fail{color:var(--crit);background:var(--crit-soft);border-radius:4px;padding:0 5px;font-weight:700}
 .hbar-hint{font-size:12px}
+.hbar-scope{font-size:12px;color:var(--ink-2);padding-left:8px;border-left:1px solid var(--line)}
 .hbar-fold{flex-shrink:0;font:inherit;font-size:12px;padding:2px 10px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--dim);cursor:pointer}
 .hbar-fold:hover{color:var(--ink);border-color:var(--ink)}
 .hbar-down{border-color:var(--warn);background:var(--warn-soft)}
@@ -1479,3 +1497,5 @@ html.hbar-lift-fab .ans-subfab{bottom:var(--hbar-lift-fab,58px)}
   .ans-hist-kv{padding-left:0}
   .ans-hist-when,.ans-hist-count{margin-left:0}
 }
+
+.card.ans-queued .ans-foot-status{color:var(--warn)}

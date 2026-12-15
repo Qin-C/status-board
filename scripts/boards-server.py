@@ -42,9 +42,9 @@ ANNO_ID = re.compile(r"anno-[0-9a-f]{8}\.[0-9]+\.[0-9]+")
 #   4. 否过异常回退 {tasks:[]} 或陈旧缓存 —— 超时/非零退出/坏 JSON 一律 503, 且只清该线缓存不波及别线;
 #   5. 否过另写目录扫描器 —— 直接复用 agent-run.sh ps --json --line, 与现役状态口径保持一致。
 _HARNESS_HELPERS_LINE = "AI Harness"
-_HARNESS_HELPERS_TTL = 8.0            # 依据: 前端 5 秒轮询与多标签并发时 8 秒短缓存保持近实时且避免高频重复刷新
-_HARNESS_HELPERS_SOFT_TTL = 4.0       # 依据: 新鲜期过半(4 秒)提前单飞异步刷新, 使 5 秒轮询正常换代零假黄条且不增加阻塞
-_HARNESS_HELPERS_SWR_WAIT = 0.08      # 依据: 偶发跨过 8 秒 TTL 且上次健康时最多等 80ms 拿新快照, 超时或失败立刻降级 stale 不卡顿
+_HARNESS_HELPERS_TTL = 18.0           # 依据: 高于前端失焦/退避 15 秒轮询周期, 避免失焦板与退避后每次请求必跨硬过期陷入永久假 stale 循环
+_HARNESS_HELPERS_SOFT_TTL = 6.0       # 依据: 6 秒触发非阻塞后台预刷新, 前台 5 秒轮询与失焦 15 秒轮询均在新鲜窗内平滑换代、零阻塞
+_HARNESS_HELPERS_SWR_WAIT = 0.08      # 依据: 偶发跨过 TTL 且上次健康时最多等 80ms 拿新快照, 超时或失败立刻降级 stale 不卡顿
 _HARNESS_HELPERS_STALE_TTL = 45.0     # 依据: 高负载抖动期允许最多 45 秒短暂旧缓存(SWR非阻塞+后台刷新), 超时停用旧缓存转 503 绝不永久挂起
 _HARNESS_HELPERS_TIMEOUT = 15.0       # 依据: 高负载下子进程回退兜底超时 15 秒
 _HARNESS_HELPERS_HTTP_WAIT = 0.65     # 依据: 同线已有刷新在飞且无可用缓存时合并等待上限 650ms, 正常 20-300ms 采集全部 200, 慢采集立刻释放连接防占满 6 连接
@@ -63,7 +63,9 @@ _BOARD_HELPERS_REGISTRY_TIMEOUT = 15.0  # 依据: 高负载下 node line-registr
 _BOARD_HELPERS_REGISTRY_HTTP_WAIT = 0.5 # 依据: registry 无缓存且已有刷新在飞时的合并等待上限, 防占满同源连接
 _HELPERS_FAST_SCAN_TTL = 2.0          # 依据: 多板并发切换/轮询时 2 秒共享快速采集去重, 避免多板重复读盘
 _HELPERS_FAST_SCAN_STALE_TTL = 10.0   # 依据: 快扫正在后台慢扫时允许并发线程复用近 10 秒快照, 避免多线在全局锁排队
+_HELPERS_FAST_SCAN_WAIT_MAX = 6.0     # 依据: 仅后台刷新线程调用快扫合并等待, 6 秒上限避免 2-4 秒盘抖动把多线同时打成 fast_scan_wait_timeout
 _HELPERS_FAST_SCAN_LOOKBACK_DAYS = 3  # 依据: 仅检视近 3 天或非标准前缀近 1 小时活跃目录, 绝不遍翻 5500+ 历史任务
+_HELPERS_FAST_SCAN_COLD_MAX = 4096    # 依据: 近期日期前缀中已完结超 15 分钟冷目录的 mtime 记忆表上限, 防止反复 stat summary.json 与 rounds/
 _LATENCY_LOG_SLOW_MS = 300.0          # 依据: 仅记录超过 300ms 的慢请求/慢采集及降级恢复事件, 正常 20ms 请求不刷屏
 _LATENCY_LOG_MAX_BYTES = 2 * 1024 * 1024
 _LATENCY_LOG_LOCK = threading.Lock()
@@ -85,6 +87,7 @@ _HELPERS_LINE_CACHE = {_HARNESS_HELPERS_LINE: _HARNESS_HELPERS_CACHE}
 _HELPERS_FAST_SCAN_LOCK = threading.Lock()
 _HELPERS_FAST_SCAN_COND = threading.Condition(_HELPERS_FAST_SCAN_LOCK)
 _HELPERS_FAST_SCAN_CACHE = {"ts": None, "rows": None, "refreshing": False, "last_error": None}
+_HELPERS_FAST_SCAN_COLD_CACHE = {}
 _BOARD_REGISTRY_LOCK = threading.Lock()
 _BOARD_REGISTRY_COND = threading.Condition(_BOARD_REGISTRY_LOCK)
 _BOARD_REGISTRY_CACHE = {
@@ -1045,7 +1048,7 @@ def _harness_fast_scan_collect(now=None):
     seen = set()
     running_pids = set()
     done_window = float(_HARNESS_HELPERS_DONE_TTL) + 60.0
-    stats = {"scanned": 0, "skipped_old": 0}
+    stats = {"scanned": 0, "skipped_old": 0, "skipped_cold": 0}
 
     # 1. 活跃运行槽位 (~/.status-board/codex-run.slots/*/ + ~/.status-board/codex-run.lock)
     slot_dirs = []
@@ -1167,27 +1170,29 @@ def _harness_fast_scan_collect(now=None):
             for d in range(max(1, int(_HELPERS_FAST_SCAN_LOOKBACK_DAYS)))
         )
 
+        cold_cutoff = max(done_window, 900.0)
+
         def _maybe_add_done(rdir):
             if rdir in seen:
-                return
+                return "active"
             s_path = os.path.join(rdir, "summary.json")
             try:
                 st = os.lstat(s_path)
                 if not _stat.S_ISREG(st.st_mode):
-                    return
-                if cur_now - st.st_mtime > max(done_window, 900.0):
-                    return
+                    return "pending"
+                if cur_now - st.st_mtime > cold_cutoff:
+                    return "expired"
                 with open(s_path, "r", encoding="utf-8") as fh:
                     summary = json.load(fh)
                 if not isinstance(summary, dict):
-                    return
+                    return "pending"
                 finished = float(summary.get("finished_epoch", st.st_mtime))
                 if not (0 <= cur_now - finished <= done_window):
-                    return
+                    return "expired" if (cur_now - finished) > cold_cutoff else "pending"
                 with open(os.path.join(rdir, "meta.json"), "r", encoding="utf-8") as fh:
                     meta = json.load(fh)
                 if not isinstance(meta, dict):
-                    return
+                    return "pending"
                 outcome = str(summary.get("outcome") or "")
                 drow = _helpers_fast_run_row(rdir, meta, outcome=outcome)
                 drow["state"] = "done"
@@ -1195,8 +1200,9 @@ def _harness_fast_scan_collect(now=None):
                 drow["finished_epoch"] = finished
                 seen.add(rdir)
                 rows.append(drow)
+                return "recent"
             except (OSError, ValueError, TypeError, KeyError):
-                return
+                return "pending"
 
         try:
             with os.scandir(_HELPERS_RUNS_ROOT) as it:
@@ -1213,14 +1219,45 @@ def _harness_fast_scan_collect(now=None):
                             if cur_now - st.st_mtime > 3600.0:
                                 stats["skipped_old"] += 1
                                 continue
+                        epath = entry.path
+                        cached_cold = _HELPERS_FAST_SCAN_COLD_CACHE.get(epath)
+                        if cached_cold is not None:
+                            c_dir_ns, c_rounds_ns = cached_cold
+                            cur_dir_ns = entry.stat(follow_symlinks=False).st_mtime_ns
+                            if cur_dir_ns == c_dir_ns:
+                                if c_rounds_ns is None:
+                                    stats["skipped_cold"] += 1
+                                    continue
+                                rsub_c = os.path.join(epath, "rounds")
+                                try:
+                                    if os.lstat(rsub_c).st_mtime_ns == c_rounds_ns:
+                                        stats["skipped_cold"] += 1
+                                        continue
+                                except OSError:
+                                    pass
+                            _HELPERS_FAST_SCAN_COLD_CACHE.pop(epath, None)
                         stats["scanned"] += 1
-                        _maybe_add_done(entry.path)
-                        rsub = os.path.join(entry.path, "rounds")
+                        root_state = _maybe_add_done(epath)
+                        rounds_all_expired = True
+                        rounds_mtime_ns = None
+                        rsub = os.path.join(epath, "rounds")
                         if os.path.isdir(rsub) and not os.path.islink(rsub):
+                            try:
+                                rounds_mtime_ns = os.lstat(rsub).st_mtime_ns
+                            except OSError:
+                                rounds_all_expired = False
                             with os.scandir(rsub) as rit:
                                 for rentry in rit:
                                     if rentry.is_dir(follow_symlinks=False):
-                                        _maybe_add_done(rentry.path)
+                                        if _maybe_add_done(rentry.path) != "expired":
+                                            rounds_all_expired = False
+                        if root_state == "expired" and rounds_all_expired:
+                            if len(_HELPERS_FAST_SCAN_COLD_CACHE) >= _HELPERS_FAST_SCAN_COLD_MAX:
+                                _HELPERS_FAST_SCAN_COLD_CACHE.clear()
+                            _HELPERS_FAST_SCAN_COLD_CACHE[epath] = (
+                                entry.stat(follow_symlinks=False).st_mtime_ns,
+                                rounds_mtime_ns,
+                            )
                     except OSError:
                         continue
         except OSError:
@@ -1243,7 +1280,7 @@ def _harness_fast_scan_rows(now=None, timeout=None):
                     and _HELPERS_FAST_SCAN_STALE_TTL > 0
                     and (mono - cached_ts) <= _HELPERS_FAST_SCAN_STALE_TTL):
                 return cached_rows
-            wait_s = min(float(timeout), 1.5) if timeout is not None else 1.5
+            wait_s = min(float(timeout), _HELPERS_FAST_SCAN_WAIT_MAX) if timeout is not None else _HELPERS_FAST_SCAN_WAIT_MAX
             wait_s = max(0.05, wait_s)
             t_wait = time.monotonic()
             _HELPERS_FAST_SCAN_COND.wait(timeout=wait_s)
@@ -2598,10 +2635,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return d
 
     def _ans_error(self, f, exc):
+        import errno as _errno
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)) or (
+            getattr(exc, "errno", None) in (_errno.EPIPE, _errno.ECONNRESET, _errno.ECONNABORTED)
+        ):
+            return
         name = os.path.basename(f)
         _server_log("答案文件操作失败 %s: %s" % (name, exc))
         _ANSWER_ERRORS.add(name)
-        return self._send_bytes(500, '{"error":"这次回答没存上，请稍后再点一次"}'.encode("utf-8"))
+        try:
+            return self._send_bytes(500, '{"error":"这次回答没存上，请稍后再点一次"}'.encode("utf-8"))
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
 
     def _ans_get(self):
         import json, urllib.parse
@@ -2649,11 +2694,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             raw_page = data.get("page")
             if _orphan_drafts.canonical_page(raw_page) is None:
                 return self._send_bytes(400, b'{"error":"bad page"}')
+            if "orphan_lookup" in data:
+                lk = data.get("orphan_lookup")
+                if not isinstance(lk, dict):
+                    return self._send_bytes(400, b'{"error":"bad orphan_lookup"}')
+            elif "orphan_check" in data:
+                if not isinstance(data.get("orphan_check"), list):
+                    return self._send_bytes(400, b'{"error":"bad orphan_check"}')
+            else:
+                rec_items = data.get("orphan_recover")
+                disc_ids = data.get("orphan_discard_unpicked")
+                if rec_items is not None and not isinstance(rec_items, list):
+                    return self._send_bytes(400, b'{"error":"bad orphan_recover"}')
+                if disc_ids is not None and not isinstance(disc_ids, list):
+                    return self._send_bytes(400, b'{"error":"bad orphan_discard_unpicked"}')
             try:
                 if "orphan_lookup" in data:
-                    lk = data.get("orphan_lookup")
-                    if not isinstance(lk, dict):
-                        return self._send_bytes(400, b'{"error":"bad orphan_lookup"}')
                     res = _orphan_drafts.lookup_page_recoveries(
                         raw_page,
                         recovery_id=lk.get("recovery_id") or None,
@@ -2661,10 +2717,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         ans_dir=self.ANS_DIR,
                         include_unconfirmed=bool(lk.get("include_unconfirmed")),
                     )
-                    return self._send_bytes(200, json.dumps(res, ensure_ascii=False).encode("utf-8"))
-                if "orphan_check" in data:
-                    if not isinstance(data.get("orphan_check"), list):
-                        return self._send_bytes(400, b'{"error":"bad orphan_check"}')
+                    status_code = 200
+                elif "orphan_check" in data:
                     res = _orphan_drafts.reconcile_page_drafts(
                         raw_page,
                         data["orphan_check"],
@@ -2672,30 +2726,26 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         web_root=ROOT,
                         include_server_unpicked=bool(data.get("include_server_unpicked", True)),
                     )
-                    return self._send_bytes(200, json.dumps(res, ensure_ascii=False).encode("utf-8"))
-                rec_items = data.get("orphan_recover")
-                disc_ids = data.get("orphan_discard_unpicked")
-                if rec_items is not None and not isinstance(rec_items, list):
-                    return self._send_bytes(400, b'{"error":"bad orphan_recover"}')
-                if disc_ids is not None and not isinstance(disc_ids, list):
-                    return self._send_bytes(400, b'{"error":"bad orphan_discard_unpicked"}')
-                res = _orphan_drafts.recover_page_drafts(
-                    raw_page,
-                    rec_items or [],
-                    ans_dir=self.ANS_DIR,
-                    web_root=ROOT,
-                    discard_unpicked_ids=disc_ids,
-                )
-                any_ok = (
-                    bool(res.get("ok"))
-                    or any(isinstance(r, dict) and r.get("ok") for r in (res.get("results") or []))
-                    or bool(res.get("discarded"))
-                )
-                return self._send_bytes(200 if any_ok else 503, json.dumps(res, ensure_ascii=False).encode("utf-8"))
+                    status_code = 200
+                else:
+                    res = _orphan_drafts.recover_page_drafts(
+                        raw_page,
+                        rec_items or [],
+                        ans_dir=self.ANS_DIR,
+                        web_root=ROOT,
+                        discard_unpicked_ids=disc_ids,
+                    )
+                    any_ok = (
+                        bool(res.get("ok"))
+                        or any(isinstance(r, dict) and r.get("ok") for r in (res.get("results") or []))
+                        or bool(res.get("discarded"))
+                    )
+                    status_code = 200 if any_ok else 503
             except ValueError as exc:
                 return self._send_bytes(400, json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8"))
             except OSError as exc:
                 return self._ans_error(f, exc)
+            return self._send_bytes(status_code, json.dumps(res, ensure_ascii=False).encode("utf-8"))
         def as_text(value):
             return str(value) if value is not None else ""
 
@@ -3598,29 +3648,71 @@ var page;try{page=decodeURIComponent(location.pathname.split('/').pop()||'')||'i
 var mt=document.querySelector('meta[name="reply-options"]');
 var opts=((mt&&mt.getAttribute('content'))||'可以|要改').split('|').map(function(x){return x.trim();}).filter(Boolean);
 var cur={choice:'',note:''},tm=null;
+function isNarrow(){return (window.innerWidth||document.documentElement.clientWidth||950)<=640;}
+var narrow=isNarrow(),open=!narrow,userToggled=false,origPad=null;
 var box=document.createElement('div');box.className='q-page-reply';
-box.setAttribute('style','position:fixed;right:16px;bottom:16px;width:300px;max-width:calc(100vw - 32px);z-index:2147482000;background:#fff;border:1px solid #d0d5dd;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.15);font:14px/1.5 system-ui,-apple-system,sans-serif;color:#1d2939');
-box.innerHTML='<div class="h" style="padding:10px 12px;font-weight:600;cursor:pointer;display:flex;justify-content:space-between"><span>回复这一页</span><span class="tg">▾</span></div>'+
+box.innerHTML='<div class="h" role="button" tabindex="0"><span class="tt">回复这一页</span><span class="tg">▾</span></div>'+
 '<div class="b" style="padding:0 12px 12px"><div class="o" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px"></div>'+
 '<textarea placeholder="补充:哪张、哪里要改(可以边看图边写)" style="width:100%;box-sizing:border-box;min-height:84px;border:1px solid #d0d5dd;border-radius:6px;padding:6px;font:inherit"></textarea>'+
 '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px"><span class="st" style="font-size:12px;color:#667085"></span>'+
 '<button class="sb" style="border:0;background:#1d4ed8;color:#fff;border-radius:6px;padding:6px 14px;font:inherit;cursor:pointer">交</button></div></div>';
 document.body.appendChild(box);
-var ob=box.querySelector('.o'),ta=box.querySelector('textarea'),st=box.querySelector('.st'),bd=box.querySelector('.b');
-box.querySelector('.h').onclick=function(){var h=bd.style.display==='none';bd.style.display=h?'':'none';box.querySelector('.tg').textContent=h?'▾':'▸';};
+var hd=box.querySelector('.h'),tt=box.querySelector('.tt'),tg=box.querySelector('.tg'),ob=box.querySelector('.o'),ta=box.querySelector('textarea'),st=box.querySelector('.st'),bd=box.querySelector('.b');
+function hasDraft(){return !!(cur.choice||(ta.value||'').trim());}
+function syncPad(){
+  if(narrow){
+    if(origPad===null)origPad=document.body.style.paddingBottom||'';
+    var need=Math.max(64,(open?64:(box.offsetHeight||34)+28));
+    var curPad=parseFloat(getComputedStyle(document.body).paddingBottom)||0;
+    if(curPad<need)document.body.style.paddingBottom=need+'px';
+  }else if(origPad!==null){
+    document.body.style.paddingBottom=origPad;origPad=null;
+  }
+}
+function syncLayout(){
+  box.setAttribute('data-mode',narrow?'narrow':'wide');
+  box.setAttribute('data-open',open?'1':'0');
+  hd.setAttribute('aria-expanded',open?'true':'false');
+  if(narrow&&!open){
+    bd.style.display='none';
+    box.setAttribute('style','position:fixed;right:12px;bottom:12px;width:auto;max-width:calc(100vw - 24px);z-index:2147482000;background:#fff;border:1px solid #1d4ed8;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,.14);font:13px/1.2 system-ui,-apple-system,sans-serif;color:#1d4ed8');
+    hd.setAttribute('style','padding:7px 12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;white-space:nowrap');
+    tt.textContent=hasDraft()?'回复·草稿':'回复';tg.textContent='▴';
+  }else if(narrow&&open){
+    bd.style.display='';
+    box.setAttribute('style','position:fixed;right:12px;bottom:12px;width:min(300px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;z-index:2147482000;background:#fff;border:1px solid #d0d5dd;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.18);font:14px/1.5 system-ui,-apple-system,sans-serif;color:#1d2939');
+    hd.setAttribute('style','padding:10px 12px;font-weight:600;cursor:pointer;display:flex;justify-content:space-between;align-items:center');
+    tt.textContent='回复这一页';tg.textContent='▾';
+  }else{
+    bd.style.display=open?'':'none';
+    box.setAttribute('style','position:fixed;right:16px;bottom:16px;width:300px;max-width:calc(100vw - 32px);z-index:2147482000;background:#fff;border:1px solid #d0d5dd;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.15);font:14px/1.5 system-ui,-apple-system,sans-serif;color:#1d2939');
+    hd.setAttribute('style','padding:10px 12px;font-weight:600;cursor:pointer;display:flex;justify-content:space-between;align-items:center');
+    tt.textContent='回复这一页';tg.textContent=open?'▾':'▸';
+  }
+  syncPad();
+}
+function toggle(){open=!open;userToggled=true;syncLayout();}
+hd.onclick=toggle;
+hd.onkeydown=function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}};
+window.addEventListener('resize',function(){
+  var nw=isNarrow();
+  if(nw!==narrow){narrow=nw;if(!userToggled)open=!narrow;else if(narrow)open=false;}
+  syncLayout();
+});
 function paint(){[].forEach.call(ob.children,function(b){var on=b.textContent===cur.choice;b.style.background=on?'#1d4ed8':'#fff';b.style.color=on?'#fff':'#1d2939';});}
 opts.forEach(function(o){var b=document.createElement('button');b.textContent=o;b.setAttribute('style','border:1px solid #1d4ed8;border-radius:16px;padding:3px 12px;font:inherit;cursor:pointer;background:#fff');
-b.onclick=function(){cur.choice=(cur.choice===o?'':o);paint();save();};ob.appendChild(b);});
+b.onclick=function(){cur.choice=(cur.choice===o?'':o);paint();save();syncLayout();};ob.appendChild(b);});
 function hm(){var d=new Date();return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);}
 function post(o){return fetch('/_answer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)});}
 function save(){clearTimeout(tm);cur.note=ta.value;if(!cur.choice&&!cur.note.trim())return;
 post({page:page,id:'page',q:'这一页',choice:cur.choice,note:cur.note,ts:new Date().toISOString()}).then(function(r){st.textContent=r.ok?'已记下 '+hm()+',点「交」才算答了':'没记下(服务没回应)';}).catch(function(){st.textContent='没记下(服务没回应)';});}
-ta.addEventListener('input',function(){clearTimeout(tm);tm=setTimeout(save,1500);});ta.addEventListener('blur',save);
+ta.addEventListener('input',function(){cur.note=ta.value;clearTimeout(tm);tm=setTimeout(save,1500);});ta.addEventListener('blur',save);
 box.querySelector('.sb').onclick=function(){cur.note=ta.value;if(!cur.choice&&!cur.note.trim()){st.textContent='先选一项或写一句';return;}
 post({page:page,id:'page',q:'这一页',choice:cur.choice,note:cur.note,ts:new Date().toISOString()}).then(function(){return post({page:page,submit:['page'],ts:new Date().toISOString()});})
 .then(function(r){st.textContent=r.ok?'交了 '+hm()+',回板上那张卡会显示你答了':'没交上(服务没回应)';}).catch(function(){st.textContent='没交上(服务没回应)';});};
+syncLayout();
 fetch('/_answers?page='+encodeURIComponent(page),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).then(function(j){
-var a=j&&j.answers&&j.answers.page;if(!a)return;cur.choice=a.choice||'';ta.value=cur.note=a.note||'';paint();st.textContent=a.sub?'已交过,改了再点「交」':'上次记下了,还没交';}).catch(function(){});
+var a=j&&j.answers&&j.answers.page;if(!a)return;cur.choice=a.choice||'';ta.value=cur.note=a.note||'';paint();st.textContent=a.sub?'已交过,改了再点「交」':'上次记下了,还没交';syncLayout();}).catch(function(){});
 })();"""
 
     PAGE_PREV_JS = r"""(function(){if(window.__qpv)return;window.__qpv=1;
@@ -3628,19 +3720,58 @@ if(location.pathname.indexOf('/proposals/')<0||!window.fetch)return;
 var page;try{page=decodeURIComponent(location.pathname.split('/').pop()||'')||'index.html';}catch(e){page='index.html';}
 function z(n){return (n<10?'0':'')+n;}
 function fm(ms){var d=new Date(ms);return isNaN(d.getTime())?'':z(d.getMonth()+1)+'-'+z(d.getDate())+' '+z(d.getHours())+':'+z(d.getMinutes());}
-function cut(t,n){t=String(t||'').replace(/\s+/g,' ').trim();return t.length>n?t.slice(0,n)+'…':t;}
+function isNarrow(){return (window.innerWidth||document.documentElement.clientWidth||950)<=640;}
 fetch('/_answers?page='+encodeURIComponent(page),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).then(function(j){
 var p=j&&j.prev,ks=p?Object.keys(p):[];if(!ks.length||document.querySelector('.q-prev-banner'))return;
 var bn=document.createElement('div');bn.className='q-prev-banner';
-bn.setAttribute('style','margin:0 0 16px;padding:10px 14px;border-radius:10px;background:#fff7e0;border:1px solid #f0c36d;color:#5c3d00;font:14px/1.6 system-ui,-apple-system,sans-serif');
-var h=document.createElement('b');h.textContent='这一页 '+fm(j.mtime)+' 改过,是新版。';bn.appendChild(h);
-bn.appendChild(document.createTextNode('你上一轮的回答灰着放在原题下面,这一版的题要重新答。'));
+var head=document.createElement('div');head.className='q-prev-head';
+head.setAttribute('style','display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap');
+var sum=document.createElement('div');sum.className='q-prev-summary';
+head.appendChild(sum);bn.appendChild(head);
 var host=document.getElementById('plan')||document.body;host.insertBefore(bn,host.firstChild);
+var orphans=[],list=null,btn=null;
 ks.forEach(function(k){var a=p[k]||{},el=document.createElement('div');el.className='q-prev';
-el.setAttribute('style','margin:6px 0 10px;padding:6px 10px;border-left:3px solid #c0c4cc;background:#f4f5f7;color:#667085;font-size:13px;line-height:1.5');
-el.textContent='上一版你答的('+fm(Date.parse(a.ts))+'):'+(a.choice||'(没选)')+(a.note?'　补充:'+cut(a.note,300):'');
+el.setAttribute('style','margin:6px 0 10px;padding:6px 10px;border-left:3px solid #c0c4cc;background:#f4f5f7;color:#667085;font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word');
+var note=String(a.note||'').trim();
+el.textContent='上一版你答的('+fm(Date.parse(a.ts))+'):'+(a.choice||'(没选)')+(note?'　补充:'+note:'');
 var d=null;[].forEach.call(document.querySelectorAll('.decision'),function(x){if(x.id===k)d=x;});
-if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSibling);else d.appendChild(el);}else bn.appendChild(el);});
+if(d){var t=d.querySelector('h3');if(t&&t.nextSibling)d.insertBefore(el,t.nextSibling);else d.appendChild(el);}else orphans.push(el);});
+var mtimeStr=fm(j.mtime),narrow=isNarrow(),expanded=!narrow,userToggled=false;
+if(orphans.length){
+  btn=document.createElement('button');btn.type='button';btn.className='q-prev-toggle';
+  btn.setAttribute('style','border:1px solid #d4a448;background:#fff;color:#5c3d00;border-radius:6px;padding:2px 8px;font:12px/1.5 system-ui,-apple-system,sans-serif;cursor:pointer;white-space:nowrap');
+  head.appendChild(btn);
+  list=document.createElement('div');list.className='q-prev-list';
+  orphans.forEach(function(el){list.appendChild(el);});
+  bn.appendChild(list);
+  btn.onclick=function(){expanded=!expanded;userToggled=true;syncPrev();};
+}
+function syncPrev(){
+  bn.setAttribute('data-mode',narrow?'narrow':'wide');
+  bn.setAttribute('data-expanded',expanded?'1':'0');
+  if(narrow){
+    bn.setAttribute('style','margin:0 0 12px;padding:8px 10px;border-radius:8px;background:#fff7e0;border:1px solid #f0c36d;color:#5c3d00;font:13px/1.45 system-ui,-apple-system,sans-serif');
+    sum.innerHTML='';
+    var hb=document.createElement('b');hb.textContent='新版('+mtimeStr+' 改过)';sum.appendChild(hb);
+    sum.appendChild(document.createTextNode(orphans.length?' · 需重答':' · 上一轮回答在原题下'));
+  }else{
+    bn.setAttribute('style','margin:0 0 16px;padding:10px 14px;border-radius:10px;background:#fff7e0;border:1px solid #f0c36d;color:#5c3d00;font:14px/1.6 system-ui,-apple-system,sans-serif');
+    sum.innerHTML='';
+    var hb2=document.createElement('b');hb2.textContent='这一页 '+mtimeStr+' 改过,是新版。';sum.appendChild(hb2);
+    sum.appendChild(document.createTextNode('你上一轮的回答灰着放在原题下面,这一版的题要重新答。'));
+  }
+  if(list&&btn){
+    list.style.display=expanded?'':'none';
+    btn.setAttribute('aria-expanded',expanded?'true':'false');
+    btn.textContent=expanded?'收起旧答复 ▾':('看旧答复'+(orphans.length>1?'('+orphans.length+')':'')+' ▸');
+  }
+}
+syncPrev();
+window.addEventListener('resize',function(){
+  var nw=isNarrow();
+  if(nw!==narrow){narrow=nw;if(!userToggled)expanded=!narrow;}
+  syncPrev();
+});
 }).catch(function(){});
 })();"""
 

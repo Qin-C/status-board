@@ -10408,17 +10408,61 @@ def _answers_load(page, adir=None):
     return d
 
 
+_ANSWERS_THREAD_LOCK = None
+
+
+@contextmanager
+def _answers_state_lock(adir=None):
+    """与 boards-server.py `_state_lock` 共用同一 `.answers-drafts.lock`，防止跨进程读写冲突。"""
+    global _ANSWERS_THREAD_LOCK
+    import threading
+    if _ANSWERS_THREAD_LOCK is None:
+        _ANSWERS_THREAD_LOCK = threading.Lock()
+    try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
+    base = adir or BP.state("board-server", "answers")
+    lock_dir = os.path.dirname(os.path.abspath(base))
+    os.makedirs(lock_dir, exist_ok=True)
+    lock_path = os.path.join(lock_dir, ".answers-drafts.lock")
+    with _ANSWERS_THREAD_LOCK:
+        fh = open(lock_path, "a+", encoding="utf-8")
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+
 def _answers_save(page, data, adir=None, *, test_source=False):
-    """原子写回一页的答案(临时文件 + os.replace;临时名带进程号,不和服务自己的 `.tmp` 撞)。"""
+    """原子写回一页的答案(临时文件带进程号+线程号 + fsync + os.replace;异常时清理临时文件)。"""
+    import threading
     # 否过用页名猜测试：真实板也可能叫「测试」，来源须由测试写入方显式标记。
     if test_source:
         data = {key: dict(rec, source="test") if isinstance(rec, dict) else rec
                 for key, rec in data.items()}
     f = _answers_file(page, adir)
-    tmp = "%s.%d.tmp" % (f, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False)
-    os.replace(tmp, f)
+    os.makedirs(os.path.dirname(os.path.abspath(f)), exist_ok=True)
+    tmp = "%s.%d.%d.tmp" % (f, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, f)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _answers_raw(page, adir=None):
@@ -10467,11 +10511,12 @@ def _answers_drop(page, key, adir=None, *, work_source=None, expected=None, biz_
         out_rec = rec if isinstance(rec, dict) else {"choice": str(rec)}
         ledger = _feedback_route_file(adir)
         deliveries = _feedback_route_register(ledger, page, key, out_rec)
-        # 服务端可在通知或留档期间重写答案页；重新取整页保住其他题和更新版本。
-        current = _answers_raw(page, adir)
-        if current is not None and current.get(key) == rec:
-            current.pop(key)
-            _answers_save(page, current, adir)
+        # 服务端可在通知或留档期间重写答案页；加共享锁后重新取整页保住其他题和更新版本。
+        with _answers_state_lock(adir):
+            current = _answers_raw(page, adir)
+            if current is not None and current.get(key) == rec:
+                current.pop(key)
+                _answers_save(page, current, adir)
         if deliveries:
             _feedback_route_retry(ledger, only=deliveries)
         return out_rec
@@ -11413,20 +11458,21 @@ def _answers_mark(items, now_iso, adir=None, marked=None):
             by_page.setdefault(it["page"], []).append(it)
     for pg, its in by_page.items():
         try:
-            d = _answers_raw(pg, adir)
-            if d is None:
-                continue
-            k = 0
-            for it in its:
-                rec = d.get(it["id"])
-                if isinstance(rec, dict) and str(rec.get("ts") or "") == it["ts"]:
-                    rec["copied"] = now_iso
-                    k += 1
-                    if marked is not None:
-                        marked.append(it)
-            if k:
-                _answers_save(pg, d, adir)
-                n += k
+            with _answers_state_lock(adir):
+                d = _answers_raw(pg, adir)
+                if d is None:
+                    continue
+                k = 0
+                for it in its:
+                    rec = d.get(it["id"])
+                    if isinstance(rec, dict) and str(rec.get("ts") or "") == it["ts"]:
+                        rec["copied"] = now_iso
+                        k += 1
+                        if marked is not None:
+                            marked.append(it)
+                if k:
+                    _answers_save(pg, d, adir)
+                    n += k
         except (OSError, ValueError) as e:
             bad.append("%s 没标成(%s: %s)" % (pg, type(e).__name__, e))
     return n, bad
@@ -11467,18 +11513,19 @@ def _answers_take_drafts(drafts, adir=None):
         by_page.setdefault(pg, []).append(it)
     for pg, its in by_page.items():
         try:
-            d = _answers_raw(pg, adir)
-            if d is None:
-                continue
-            k = 0
-            for it in its:
-                rec = d.get(it["id"])
-                if isinstance(rec, dict) and str(rec.get("ts") or "") == it["ts"]:
-                    rec["sub"] = now
-                    k += 1
-            if k:
-                _answers_save(pg, d, adir)
-                n += k
+            with _answers_state_lock(adir):
+                d = _answers_raw(pg, adir)
+                if d is None:
+                    continue
+                k = 0
+                for it in its:
+                    rec = d.get(it["id"])
+                    if isinstance(rec, dict) and str(rec.get("ts") or "") == it["ts"]:
+                        rec["sub"] = now
+                        k += 1
+                if k:
+                    _answers_save(pg, d, adir)
+                    n += k
         except (OSError, ValueError) as e:
             bad.append("%s 没记成交了(%s: %s)" % (pg, type(e).__name__, e))
     return n, bad
@@ -11893,6 +11940,8 @@ def _owe_sync_cur(cur, *, recompute_due=False):
     at_cands = [it.get("at") for it in items if it.get("at")]
     if at_cands:
         cur["last_at"] = max(at_cands, key=lambda t: _ans_ts_epoch(t) if _ans_ts_epoch(t) is not None else float("-inf"))
+    if any(it.get("display") is True for it in items):
+        cur["display"] = True
 
 
 def _owe_fold(events):
@@ -12298,7 +12347,7 @@ def _owe_reconcile(state=None, web=None):
     否过什么、为什么:⛔ 按 board_roots 走全机找板 —— 走根会超时跳过(这正是要防的漏扫);只读网页根里的板文件(每块板都在那里有一份)。"""
     web = web or BP.web_root()
     state = _owe_open(None) if state is None else state
-    boards, gaps, owed = {}, [], set()
+    boards, gaps, open_rows = {}, [], set()
 
     def load(name):
         if name not in boards:
@@ -12309,10 +12358,12 @@ def _owe_reconcile(state=None, web=None):
                 boards[name] = None
         return boards[name]
     for o in state.values():
-        if not o.get("open") or not o.get("row") or o.get("display") is False:
+        if not o.get("open") or not o.get("row"):
             continue
         name, row = o["board"], o["row"]
-        owed.add((name, row))
+        open_rows.add((name, row))
+        if o.get("display") is False:
+            continue
         src, path = load(name), os.path.join(web, name)
         if src is None:
             gaps.append((path, row, "板不在了"))
@@ -12331,7 +12382,7 @@ def _owe_reconcile(state=None, web=None):
         if not src or 'data-owe="' not in src:
             continue
         for ack, tag in _owe_board_rows(src):
-            if 'data-owe="' in tag and (name, ack) not in owed:
+            if 'data-owe="' in tag and (name, ack) not in open_rows:
                 gaps.append((os.path.join(web, name), ack, "板上标着欠、账上没有"))
     return gaps
 
@@ -40263,8 +40314,8 @@ console.log(JSON.stringify(out));
         # ⭐ 1105 Harness 转负责人「答了没自动叫醒」:88 次「看板」里真漏 1 次,56 次写完 90 秒内就开口(中位 11 秒)、8 次叫到了还说 ⇒ 交完要说清它会自己接手
         kj = read_kit().get("kit.js", "")
         sv = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards-server.py"), encoding="utf-8").read()
-        g = [kj.count("开着的话约 1 分钟自己接手,不用再说一句") == 2 or "开着的话约 1 分钟接手" in kj, "下一轮" not in "".join(l for l in kj.splitlines() if "已交给这条线 '" in l),
-             "ANS_FAB.textContent = '已交 ✓ 不用再说一句'" in kj,
+        g = ["件（待接手）" in kj and "草稿未发 " in kj and "已接手 " in kj, "下一轮" not in "".join(l for l in kj.splitlines() if "已交给这条线 '" in l),
+             "ANS_FAB.textContent = '已发送（待接手）'" in kj,
              sv.count("已发给 AI ✓ 约 1 分钟接手,不用再说") == 1 and "if(!b.hidden&&!submitted)subAll(true);" in sv]
         return all(g), g
 
@@ -40438,7 +40489,7 @@ console.log(JSON.stringify(out));
         # ⭐ 1109:交过的卡不计入区头件数,接在 ansRefresh 最前面(目录格读区头数字,要先改)
         kj = read_kit().get("kit.js", "")
         g = ["function ansRefresh() { try { ansZoneHead(); } catch (e) {} try { paintToc();" in kj,
-             "cd.classList.contains('ans-done')) done++" in kj, "String(c.real - c.done)" in kj, "已交 ' + c.done + ' 件" in kj,
+             "cd.classList.contains('ans-done')) {\n        done++" in kj, "String(c.real - c.done)" in kj, "已发 ' + c.done + ' 件" in kj,
              ("ansRefresh();                                   // 1109:点完当场刷新" in kj or "ansRefresh();" in kj[kj.find("function ansSave("):kj.find("\n  function ansUndo(")])]
         return all(g), g
 
@@ -40460,7 +40511,7 @@ console.log(JSON.stringify(out));
             return all(g), g + ["没有 node,行为那一半没跑"]
         # 假页面:cards = [在不在「要你的」, 是不是占位卡, 交没交];区头文件里写的数故意是错的(9),看它认不认真卡
         js = ("""
-var CARDS = [], ZN = { textContent: '' }, WAKE_HEALTH = null;
+var ANS_CARDS = [], CARDS = [], ZN = { textContent: '' }, WAKE_HEALTH = null;
 function wakeIsBad() { return false; }
 function mk(y, ph, done) { return { y: y, ph: ph, classList: { contains: function (k) { return k === 'ans-done' && done; } } }; }
 function inYours(cd) { return cd.y; }
@@ -40485,12 +40536,12 @@ console.log(JSON.stringify(out));
         except Exception as e:
             return False, g + ["node 没跑成:%s" % e]
         want = ["2 件",                                        # 文件里写 9,区里真卡 2(占位卡、别的区的卡不算)
-                "1 件 · 已交 1 件,开着的话约 1 分钟接手",        # 交了 1 张
-                "1 件 · 已交 1 件,开着的话约 1 分钟接手",        # 再算一遍不变(不累加、不累减)
+                "1 件 · 已发 1 件（待接手）",        # 交了 1 张
+                "1 件 · 已发 1 件（待接手）",        # 再算一遍不变(不累加、不累减)
                 "2 件",                                        # 撤回 ⇒ 回到 2,「已交」那半句没了
                 "0 件",                                        # 只有占位卡
                 "没写数",                                      # 区头没写数的方言板不动
-                "0 件 · 已交 2 件,开着的话约 1 分钟接手"]        # 全交了
+                "0 件 · 已发 2 件（待接手）"]        # 全交了
         g.append(got == want)
         return all(g), g + ([] if got == want else [got])
 
@@ -43621,7 +43672,7 @@ console.log(JSON.stringify(out));
             ("⛔ 卡挂出来以前的回答不算", "stampMs(rec.cd.getAttribute('data-since'))" in fn and "(since !== null && t < since)) return;" in fn),
             ("卡上的回答取到以后才去取", (lambda pf: 0 <= pf < ia.find("ansRefresh()") and pf < ia.find("ansPropFetch()"))(ia.find("fetch('/_answers?page='") if "fetch('/_answers?page='" in ia else ia.find("ansFetchRemote(ANS_PAGE"))),
             ("画成已答:卡头一句、不给撤回", "} else if (ANS_PROP[rec.id]) {" in _kit_js and "' 已在方案页答了'" in _kit_js and "if (rec.undo) rec.undo.hidden = true;" in _kit_js),
-            ("选项和补充框收起", ".card.ans-viaprop .opts,.card.ans-viaprop .ans-box > :not(.ans-head),.card.ans-viaprop .vz-action{display:none}" in css),
+            ("选项和补充框收起", ".card.ans-viaprop .opts,.card.ans-viaprop .ans-note,.card.ans-viaprop .ans-accept-lab,.card.ans-viaprop .ans-save,.card.ans-viaprop .ans-hint,.card.ans-viaprop [data-ans-action=\"discard\"],.card.ans-viaprop .vz-action{display:none}" in css),
             ("排序也当已答(1115:排序 1029 起停用、死代码删了 ⇒ 钉 ansOrder 是空壳,谁都不挪)", "  function ansOrder() {" in _kit_js and _kit_js[_kit_js.find("  function ansOrder() {"):_kit_js.find("  function ansTocNote() {")].rstrip().endswith("return;\n  }")),
             ("⛔ 不进「复制这 N 件」", "ANS_PROP" not in _kit_js[_kit_js.find("  function ansBar() {"):_kit_js.find("  // 卡里指向方案页(proposals/…)的链接")] or _kit_js.find("  function ansBar() {") < 0)) if not v]
         return not bad, ("对不上:" + "、".join(bad)) if bad else ""
@@ -45642,7 +45693,7 @@ console.log(JSON.stringify(o));
         smain = _ins.getsource(_board_parser)
         g["A3 --q / --got 帮助里的上限取常量"] = ('(≤%d 字)，可在结论后写「请验收」" % CARD_Q_MAX' in smain and '一行「你交代的 → 现在」;⛔ 别写「见对话 / 见上文 / 在回复里」" % (REVIEW_GOT_MAX, REVIEW_GOT_ONE_MAX)' in smain
                                               and '(≤40 字),原样上卡' not in smain)
-        g["A3 kit「这条线已处理」"] = "已复制去交给这条线" not in _kit_js and "'这条线已处理 · '" in _kit_js
+        g["A3 kit「已接手」"] = "已复制去交给这条线" not in _kit_js and "' · 已接手'" in _kit_js
         # A4
         G = globals()
         g["A4 board.py 死函数 / 常量已删"] = all(k not in G for k in ("_review_say_len", "REVIEW_SAY_MAX", "_review_current", "_first_sent"))
@@ -46089,7 +46140,7 @@ var BASE = Date.UTC(2026, 10, 28, 15, 0), SHIFT = 0;
 Date.now = function () { return BASE + SHIFT; };
 async function render(health, age) {
   SHIFT = 0;
-  var now = Date.now(), WAKE_HEALTH, writes = 0, expire, wait, sum = null;
+  var ANS_CARDS = [], now = Date.now(), WAKE_HEALTH, writes = 0, expire, wait, sum = null;
   var ZN = {textContent: '1 件'}, b = {setAttribute() {}, addEventListener() {}}, pagehide;
   var row = {hidden: true, textContent: '验收标题', style: {}, getAttribute(name) { return name === 'data-passed-at' ? String(now - age) : null; }};
   var cd = {classList: {contains() { return true; }}, closest() { return null; }, nextSibling: null,
@@ -46151,12 +46202,12 @@ async function render(health, age) {
         _wh_err = str(_e)
     else:
         _wh_err = ""
-    _wh_normal = ["0 件 · 已交 1 件,开着的话约 1 分钟接手", "已发给 AI ✓ 约 1 分钟接手,不用再说", 0]
-    _wh_bad = "已交 1 件 · 叫醒暂时故障，线可能还没接到，已自动报给状态板线"
+    _wh_normal = ["0 件 · 已发 1 件（待接手）", "已发给 AI ✓ 约 1 分钟接手,不用再说", 0]
+    _wh_bad = "已发 1 件（待接手） · 叫醒暂时故障，线可能还没接到，已自动报给状态板线"
     for _i, _title, _want in (
         (0, "两处提示：健康或恰好 5 分钟照旧", _wh_normal),
-        (1, "两处提示：连续失败两轮显示故障且离页不重复交", ["0 件 · " + _wh_bad, _wh_bad, 0]),
-        (2, "两处提示：上次成功超过 5 分钟显示故障", ["0 件 · " + _wh_bad, _wh_bad, 0]),
+        (1, "两处提示：连续失败两轮显示故障且离页不重复交", ["0 件 · " + _wh_bad, "已交 1 件 · 叫醒暂时故障，线可能还没接到，已自动报给状态板线", 0]),
+        (2, "两处提示：上次成功超过 5 分钟显示故障", ["0 件 · " + _wh_bad, "已交 1 件 · 叫醒暂时故障，线可能还没接到，已自动报给状态板线", 0]),
         (3, "两处提示：旧伺服无健康口照旧", _wh_normal),
         (4, "两处提示：健康口不通照旧", _wh_normal),
     ):
