@@ -98,6 +98,24 @@ const TRUSTED_DIGEST_SENDER_RE = /(?:沉底记账|sink-ledger|过期确认提醒
 const TRUSTED_DIGEST_HEADER_RE = /【(?:过期未处理[^】\r\n]{0,24}(?:合并|汇总|提醒)|沉底[^】\r\n]{0,24}(?:合并|汇总|提醒))】/;
 const DIGEST_QUOTED_ITEM_RE = /^(\s*\d+[.、)]\s+[^\r\n]*?(?:[·•—–-]\s*)?)(?:追问|原话|原文|提问|问题|卡题|标题|用户问|他问)\s*[:：].*$/;
 
+const TRUSTED_ROUTER_SENDER_RE = /^消息分发员(?:[（(]机器|\b|$)/i;
+const ASK_TAG_RE = /^要你做(?:#[0-9a-f]{4})?$/i;
+const ASK_LINE1_HEAD_RE = /^\s*【要你做(?:#[0-9a-f]{4})?】/i;
+const STALL_DIGEST_HEADER_RE = /【(?:停滞清单补发|每日停滞清单(?:\s*[·•]\s*机器发)?)】/;
+const STALL_DIGEST_STANDALONE_SIGNAL_RE = /^\s*(?:(?:任务\s+\S+\s+)?(?:状态|outcome|status|结果)\s*[:=：]|(?:退出码|exit[_\s-]?code|app_exit_code|rc)\s*[:=：]?\s*[1-9]\d*(?!\d)|(?:确认待接手|待接手|仍未接手|未接手|需(?:立即)?接手|请(?:立即)?接手))/i;
+const STALL_DIGEST_SECTION_LINE_RE = /^\s*(?:等你点的卡|机器叫过还没动的|原日正文未留存[^\r\n]*|还有\s*\d+\s*条[，,]?\s*见各线板|已暂停或[^\r\n]*(?:挂着卡|安静的线)[^\r\n]*|\d+\s*块板没读出来|…\s*\(原文超\s*\d+\s*字已截断[^\r\n]*\))\s*$/;
+const STALL_DIGEST_ITEM_LINE_RE = /^\s*[^\r\n·•:：]{1,40}\s*[·•]\s+.+$/;
+const ROUTER_MSG_LINE_RE = /^\s*\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\]\s+[^\r\n:：]{1,60}[:：]\s*/;
+const ROUTER_DISPATCH_ID_LINE_RE = /^\s*【分发编号\s+[^】\r\n]+】\s*$/;
+const EXPLICIT_TAKEOVER_REQUEST_RE = /(?:确认待接手|需(?:立即)?接手|请(?:立即)?接手)/i;
+const INLINE_STALL_QUOTE_RES = [
+  /“([^”\r\n]*【(?:停滞清单补发|每日停滞清单(?:\s*[·•]\s*机器发)?)】[^”\r\n]*)”/g,
+  /「([^」\r\n]*【(?:停滞清单补发|每日停滞清单(?:\s*[·•]\s*机器发)?)】[^」\r\n]*)」/g,
+  /『([^』\r\n]*【(?:停滞清单补发|每日停滞清单(?:\s*[·•]\s*机器发)?)】[^』\r\n]*)』/g,
+  /"([^"\r\n]*【(?:停滞清单补发|每日停滞清单(?:\s*[·•]\s*机器发)?)】[^"\r\n]*)"/g,
+];
+const INLINE_STALL_UNQUOTED_RE = /(?:正文\s*)?【(?:停滞清单补发|每日停滞清单(?:\s*[·•]\s*机器发)?)】[^。；;\r\n]*/g;
+
 const ENGINE_SPEC_RE = /(?:引擎|engine|model)\s*[:=：]?\s*[A-Za-z0-9._/-]+/gi;
 const ENGINE_OR_MODEL_NAME_RE = /^(?:gemini-\d[a-z0-9.-]*|claude-(?:opus|sonnet|haiku|\d)[a-z0-9.-]*|gpt-\d[a-z0-9.-]*|o[1-9](?:-[a-z0-9.-]+)?|agy|codex|qwen\d[a-z0-9.-]*|deepseek-[a-z0-9.-]+)$/i;
 const SAFE_RUN_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/;
@@ -460,6 +478,113 @@ function stripTrustedDigestQuotedContent(text) {
     .join('\n');
 }
 
+function getTrustedStallDigestContext(m, text) {
+  if (!isTrustedMachineSender(m?.from)) return null;
+  const rawText = String(text || '');
+  if (!STALL_DIGEST_HEADER_RE.test(rawText)) return null;
+  const from = String(m.from || '').trim();
+  const tag = String(m.tag || '').trim();
+  const firstLine = rawText.split(/\r?\n/)[0] || '';
+  if (TRUSTED_ROUTER_SENDER_RE.test(from) && (tag === '知会' || (!tag && /^\s*【分发员】/.test(firstLine)))) {
+    return { mode: 'router-digest' };
+  }
+  if (canonicalLine(from) === '状态板' && (ASK_TAG_RE.test(tag) || ASK_LINE1_HEAD_RE.test(firstLine))) {
+    return { mode: 'board-ask-relay' };
+  }
+  return null;
+}
+
+function stripInlineStallDigestQuotes(line) {
+  let out = String(line || '');
+  for (const re of INLINE_STALL_QUOTE_RES) {
+    out = out.replace(re, (full, inner) => {
+      if (NONZERO_EXIT_RE.test(inner) || EXPLICIT_TAKEOVER_REQUEST_RE.test(inner)) return full;
+      return ' ';
+    });
+  }
+  if (STALL_DIGEST_HEADER_RE.test(out)) {
+    out = out.replace(INLINE_STALL_UNQUOTED_RE, (full) => {
+      if (NONZERO_EXIT_RE.test(full) || EXPLICIT_TAKEOVER_REQUEST_RE.test(full)) return full;
+      return ' ';
+    });
+  }
+  return out;
+}
+
+function stripTrustedStallDigestQuotedContent(text, mode) {
+  const lines = String(text || '').split(/\r?\n/);
+  const out = [];
+  let inStallDigest = false;
+
+  for (const line of lines) {
+    if (ROUTER_DISPATCH_ID_LINE_RE.test(line)) {
+      inStallDigest = false;
+      out.push(line);
+      continue;
+    }
+    if (STALL_DIGEST_STANDALONE_SIGNAL_RE.test(line)) {
+      inStallDigest = false;
+      out.push(line);
+      continue;
+    }
+
+    const headerMatch = STALL_DIGEST_HEADER_RE.exec(line);
+    if (headerMatch) {
+      if (mode === 'board-ask-relay') {
+        // 修复要求中的「真正任务状态 partial 仍须报」是反例描述，不能吞掉其它句的实况。
+        const stripped = stripInlineStallDigestQuotes(line).replace(
+          /(?:真正|真实)(?:的)?任务状态\s*partial(?=[^。；;\r\n]{0,40}仍(?:然)?(?:须|需|要|应)(?:告警|报|提醒))/gi, ' '
+        );
+        const afterPrefix = line.replace(ROUTER_MSG_LINE_RE, '').trim();
+        if (STALL_DIGEST_HEADER_RE.test(afterPrefix) && afterPrefix.startsWith(headerMatch[0]) && !/命中/.test(afterPrefix)) {
+          inStallDigest = true;
+        }
+        out.push(stripped);
+        continue;
+      }
+      if (mode === 'router-digest') {
+        const prefix = line.slice(0, headerMatch.index);
+        if (
+          ROUTER_MSG_LINE_RE.test(line) ||
+          prefix.trim() === '' ||
+          /^\s*【分发员】/.test(prefix)
+        ) {
+          inStallDigest = true;
+          const tail = line.slice(headerMatch.index + headerMatch[0].length);
+          // 标题之外紧随的显式状态、接手请求或非零退出仍是告警。
+          const explicit = tail.split(/[。；;]/).filter(part =>
+            STALL_DIGEST_STANDALONE_SIGNAL_RE.test(part) || NONZERO_EXIT_RE.test(part) ||
+            EXPLICIT_TAKEOVER_REQUEST_RE.test(part) || /任务状态\s*[:：=]/.test(part)
+          );
+          out.push(prefix + explicit.join('。'));
+          continue;
+        }
+      }
+    }
+
+    if (inStallDigest) {
+      if (ROUTER_MSG_LINE_RE.test(line)) {
+        inStallDigest = false;
+        out.push(line);
+        continue;
+      }
+      if (!line.trim()) {
+        out.push(line);
+        continue;
+      }
+      if (STALL_DIGEST_SECTION_LINE_RE.test(line) || STALL_DIGEST_ITEM_LINE_RE.test(line)) {
+        out.push('');
+        continue;
+      }
+      inStallDigest = false;
+    }
+
+    out.push(line);
+  }
+
+  return out.join('\n');
+}
+
 /**
  * 判定单条消息是否为「可信机器失败/未完成/失联/确认待接手」回执，或「接手/成功闭环」证据。
  *
@@ -497,11 +622,15 @@ function classifyMessage(m, ctx = {}) {
   // 先剥离括号内的转派/上轮原因（如「(上一轮 partial 转派)」「(上一轮 partial 退出码 8 转派)」），
   // 防止新回执正文或括号引用旧轮 partial / 非零退出码时污染当前 ok 判定。
   const textWithoutTransferReason = (prWaitInfo ? prWaitInfo.nonPassText : text).replace(TRANSFER_REASON_PAREN_RE, '');
-  // 仅在可信合并提醒中隔离引用追问/原文行，保留结构化状态、非零退出码与非引用失败正文
+  // 仅在可信合并提醒或可信停滞清单引用中隔离引用追问/原文/原卡标题，保留结构化状态、非零退出码与非引用失败正文
   const isDigestReminder = Boolean(trustedMachine && isTrustedDigestReminder(m, textWithoutTransferReason));
-  const textForSignalScan = isDigestReminder
+  let textForSignalScan = isDigestReminder
     ? stripTrustedDigestQuotedContent(textWithoutTransferReason)
     : textWithoutTransferReason;
+  const stallDigestCtx = trustedMachine ? getTrustedStallDigestContext(m, textForSignalScan) : null;
+  if (stallDigestCtx) {
+    textForSignalScan = stripTrustedStallDigestQuotedContent(textForSignalScan, stallDigestCtx.mode);
+  }
   const headlineFirstLine = textForSignalScan.split(/\r?\n/)[0] || '';
   const hasExplicitOkOutcome = Boolean(metaOutcome && SUCCESS_OUTCOMES.has(metaOutcome) && !FAILURE_OUTCOMES.has(metaOutcome));
   const hasOkHeadline = HEADLINE_OK_RE.test(headlineFirstLine);
@@ -523,12 +652,13 @@ function classifyMessage(m, ctx = {}) {
     DELIVERY_VERIFIED_ONLY_RE.test(text)
   );
 
-  // 1. 显式接手有据 / 验收闭环（允许可信机器或同线显式 takeoverVerified 标记，绝不把 delivery.json=verified 当接手）
+  // 1. 显式接手有据 / 验收闭环（允许可信机器或同线显式 takeoverVerified 标记，绝不把 delivery.json=verified 当接手，
+  //    也绝不把已隔离的摘要/清单引用标题解析成成功核销）
   const hasExplicitTakeover = Boolean(
     m.takeoverVerified === true ||
     m.resolvedAt ||
     m.acceptedAt ||
-    (trustedMachine && TAKEOVER_VERIFIED_RE.test(text))
+    (trustedMachine && TAKEOVER_VERIFIED_RE.test(textForSignalScan))
   );
 
   // 2. 失败/未完成/退出码非零/失联/确认待接手（严格要求可信机器发件人）
@@ -543,6 +673,8 @@ function classifyMessage(m, ctx = {}) {
       failureKind = 'failed';
     } else if (exitCode !== null && exitCode !== 0) {
       failureKind = exitCode === 8 ? 'partial' : exitCode === 7 ? 'lost' : 'failed';
+    } else if (stallDigestCtx && EXPLICIT_TAKEOVER_REQUEST_RE.test(textForSignalScan)) {
+      failureKind = 'pending_handoff';
     } else if (!isExplicitOkHeadline && !(prWaitInfo && prWaitInfo.exitCode === 0)) {
       for (const pat of FAILURE_TEXT_PATTERNS) {
         if (pat.re.test(textForFailureScan)) {
@@ -577,15 +709,15 @@ function classifyMessage(m, ctx = {}) {
     };
   }
 
-  // 3. 可信成功闭环或显式接手有据（可抑制陈旧失败）
+  // 3. 可信成功闭环或显式接手有据（可抑制陈旧失败；仅扫描非引用正文，避免清单标题误核销）
   const isSuccessOutcome = Boolean(
     trustedMachine &&
     !failureKind &&
     (
       (metaOutcome && SUCCESS_OUTCOMES.has(metaOutcome)) ||
       (metaExitCode === 0 && !exitCode) ||
-      (SUCCESS_TEXT_RE.test(text) && !exitCode) ||
-      (ZERO_EXIT_RE.test(text) && !exitCode)
+      (SUCCESS_TEXT_RE.test(textForSignalScan) && !exitCode) ||
+      (ZERO_EXIT_RE.test(textForSignalScan) && !exitCode)
     )
   );
 

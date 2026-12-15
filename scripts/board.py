@@ -6846,6 +6846,12 @@ def _record_write_skip(path, sess):
 _CLAIM_EXPLICIT_ALIASES = (
     ("运维", "示例-运维", ("AI平台-运维", "ops-repo")),
 )
+# 明确「正式规范线名 → 历史异名板文件名」表（单向文件映射，不是线名别名，绝不把板名变成其他会话的授权）。
+# 仅收 line-routing.md 正式线名与板文件名/<title> 明确异名的两块同目录板（~/.claude/boards/）。
+_CLAIM_EXPLICIT_BOARDS = (
+    ("AI Harness", "示例项目-工具优化.html"),
+    ("状态板", "示例项目-状态板.html"),
+)
 _CLAIM_VER_TAIL_RE = re.compile(r"\s*v[0-9]+(?:\.[0-9]+)*$", re.I)
 
 
@@ -7070,6 +7076,23 @@ def _verify_board_claim(path, sid, sess, owner):
 
     canon, equivs = _claim_canonical_line(base)
     equiv_norms = {_claim_norm_line(x) for x in equivs if x}
+    explicit_boards = {
+        os.path.basename(bf.strip())
+        for ln, bf in _CLAIM_EXPLICIT_BOARDS
+        if bf and _claim_norm_line(ln) in equiv_norms
+    }
+    explicit_owners = {
+        _claim_norm_line(ln)
+        for ln, bf in _CLAIM_EXPLICIT_BOARDS
+        if os.path.basename(str(bf or "").strip()) == fn and _claim_norm_line(ln)
+    }
+    if explicit_owners and not (equiv_norms & explicit_owners):
+        return ("foreign", "board-mismatch")
+    explicit_to_this = fn in explicit_boards
+    explicit_to_other = bool(explicit_boards and not explicit_to_this)
+    if explicit_to_other:
+        return ("foreign", "mapped-other-board")
+
     direct_match = (_claim_norm_line(stem) in equiv_norms) or bool(btitle and _claim_norm_line(btitle) in equiv_norms)
 
     learned = _launch_json_load(_launch_titles_path())
@@ -7084,19 +7107,22 @@ def _verify_board_claim(path, sid, sess, owner):
         if _claim_norm_line(k) in equiv_norms or _claim_norm_line(kc) in equiv_norms:
             mapped_boards.add(os.path.basename(v.strip()))
     mapped_to_this = fn in mapped_boards
-    mapped_to_other = bool(mapped_boards and not mapped_to_this)
+    mapped_to_other = any(b != fn for b in mapped_boards)
 
-    if not (direct_match or mapped_to_this):
+    if not (direct_match or explicit_to_this or mapped_to_this):
         return ("foreign", "board-mismatch")
-    if mapped_to_other and not direct_match:
-        return ("foreign", "mapped-other-board")
+    if mapped_to_other:
+        return ("ambiguous", "board-mapping-conflict")
 
     stamp = str(_head_stamp(text) or "").strip().lower()
     baton = str(_board_baton(text) or "").strip().lower()
     if stamp and baton and stamp != baton:
         return ("ambiguous", "stale-board-header")
+    board_ver = stamp or baton
 
     my_ver = str(sess.get("ver") or "").strip().lower()
+    if board_ver and my_ver != board_ver:
+        return ("ambiguous", "baton-mismatch")
     peers = _claim_active_peers(canon, sess)
     dual_active = len(peers) >= 2
     same_ver_peers = [p for p in peers if my_ver and p.get("ver") == my_ver]
@@ -10804,11 +10830,33 @@ def _proposal_answer_page(url):
     return page if BP.answers_file_name(page) else None
 
 
+_HREF_RHS_RE = re.compile(r"""\s*["']([^"']+)["']""")
+_WORD_CHAR_RE = re.compile(r"\w")
+
+
+def _iter_href_values(text):
+    """等价于 re.finditer(r'\\bhref\\s*=\\s*["\\']([^"\\']+)["\\']', text, re.I)，用 '=' 定点跳过大段 base64。"""
+    pos = text.find("=")
+    while pos != -1:
+        j = pos - 1
+        while j >= 0 and text[j].isspace():
+            j -= 1
+        if j >= 3 and text[j - 3:j + 1].lower() == "href":
+            if j == 3 or not _WORD_CHAR_RE.match(text[j - 4]):
+                m = _HREF_RHS_RE.match(text, pos + 1)
+                if m:
+                    yield m.group(1)
+                    pos = text.find("=", m.end())
+                    continue
+        pos = text.find("=", pos + 1)
+
+
 def _proposal_answer_refs(src):
     """板正文里的页面链接，含卡上 --see 印出的本机网址（排除机器回填的截断预览）。"""
     visible = _NOTE_HTML.sub("", _mask_noncontent(src))
-    hrefs = (m[1] for m in re.finditer(r"""\bhref\s*=\s*["']([^"']+)["']""", visible, re.I))
-    urls = [*hrefs, *_local_urls(visible)]
+    hrefs = _iter_href_values(visible)
+    local = _local_urls(visible) if ("127.0.0.1" in visible or "localhost" in visible) else ()
+    urls = [*hrefs, *local]
     return dict.fromkeys(page for url in urls if (page := _proposal_answer_page(url)))
 
 
@@ -11093,13 +11141,13 @@ def _proposal_answer_items(pg, records, now=None, *, card_ack=None):
     return out
 
 
-def _answers_map(path, src, adir=None, *, include_index=True):
+def _answers_map(path, src, adir=None, *, include_index=True, index_cache=None):
     """读板及方案页的答案；只核卡片自身答复时无需展开方案索引。"""
     direct = dict.fromkeys([*_answers_proposal_pages(src),
                             *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)])
     pages = dict.fromkeys([os.path.basename(path), *direct])
     if include_index:
-        children, failed = _proposal_index_children(direct)
+        children, failed = _proposal_index_children(direct, cache=index_cache)
         pages.update(children)
         _proposal_index_report(failed)
     for _, card in _board_author_cards(src):
@@ -11445,7 +11493,8 @@ def cmd_answers(a):
             attached = _deep_card_answers(s, {page: records})
             ids = {it["id"] for it in attached}
             return attached + [it for it in _proposal_answer_items(page, records) if it["id"] not in ids]
-        items = _answers_pending(s, name, _answers_map(p, s))
+        index_cache = {}
+        items = _answers_pending(s, name, _answers_map(p, s, index_cache=index_cache), index_cache=index_cache)
         seen = {(it["page"], it["id"]) for it in items}
         report = _launch_json_load(BP.state("board-server", "answer-reconcile.json"))
         exact, closed = _answer_settlements(None)
