@@ -3040,9 +3040,12 @@ def _stuck_who_of(f):
     return _stuck_who(wait_for)
 
 
+MACHINE_ROW_ACK_RE = re.compile(r"ntc-[0-9a-f]{6,}(?:-[0-9]+)?$")
+
+
 def _notice_ack(ack):
     # 拉取器重复开行会在原机器编号后加 -2、-3 等。
-    return re.fullmatch(r"ntc-[0-9a-f]{6,}(?:-[0-9]+)?", ack or "")
+    return MACHINE_ROW_ACK_RE.fullmatch(ack or "")
 
 
 def _notice_group(f):
@@ -26687,7 +26690,6 @@ def _covered_cites(src, page, ids, adir=None, *, receipts=None):
 #   只认机器拉进来的行:编号 ntc- 开头(示例-基建 infra-notices/pull_to_board.py 的行号 = "ntc-" + 去重键哈希;board.py 里没有别的机器拉行标记)。
 #   否过什么:⛔ 他交代的行(r 开头)不许 —— 重复不重复、要不要由他定,走 --drop 挂「不做了,同意吗」卡让他点;
 #     ⛔ 不放在板上标做完 —— 首屏「最近做完的」会挂 24 小时,他看到一件「做完了」其实什么都没做。
-MACHINE_ROW_ACK_RE = re.compile(r"ntc-[0-9a-f]{6,}$")   # 依据: pull_to_board.py 行号 = "ntc-" + sha1(去重键)[:8]
 _HIS_ROW_ACK_RE = re.compile(r"r\d{4}-[0-9a-z]+$")
 DUP_SUM = "机器重复拉进来的一行，已并进同一件事"
 
@@ -26721,12 +26723,14 @@ def _dup_of_apply(src, ack, target, today=None, owed=()):
         raise ValueError("--dup-of 要写和哪一行是同一件(那一行的编号)")
     if _HIS_ROW_ACK_RE.match(ack):
         raise ValueError("%s 是他交代的行,重复不重复由他定 —— 用 `row <板> --ack %s --drop \"和 %s 是同一件\"` 挂卡让他点" % (ack, ack, target))
-    if not MACHINE_ROW_ACK_RE.match(ack):
+    if not _notice_ack(ack):
         raise ValueError("--dup-of 只用在机器拉进来的行(编号 ntc- 开头);%s 不是 —— 别的行要收,走 --review 或 --drop 让他点" % ack)
     if ack == target:
         raise ValueError("--dup-of 指向了这一行自己")
     ta, tb, tz = _row_span(src, target)
     a0, b0, z0 = _row_span(src, ack)
+    if 'data-origin="you"' in src[a0:b0]:
+        raise ValueError("本人交代的行不能按机器重复提醒收起，请走 --drop")
     if not _row_facts(src[a0:b0], src[b0:z0], today).get("open"):
         raise ValueError("%s 已经收了,不用再标重复" % ack)
     _lc = _row_linked_cards(src, ack)
@@ -50445,6 +50449,11 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
                 ('blocked', 'ntc-1234abcd', ' data-eta="11-20" data-you="wait" data-wait-for="示例-投流线修"', '定时程序请你看一眼', '每天一条提醒被拉成了新行'),
                 ('blocked', 'ntc-5678abcd', ' data-eta="11-20" data-you="do"', '另一个提醒', '要你看一眼', '<span class="act">看一眼</span>')]
 
+        for ident, attrs in [('ntc-75c466ca', ''), ('ntc-75c466ca-2', ''),
+                             ('ntc-75c466ca-10', ' data-owe="12-16" data-owe-kind="打回"'),
+                             ('ntc-75c466ca-3', ' data-origin="you"')]:
+            rows.append(('blocked', ident, ' data-eta="11-20" data-you="wait" data-wait-for="等复核"' + attrs, '定时检查', '等复核'))
+
         def run(ack, dup_of, yours=''):
             d = _tfd.mkdtemp(prefix="zz-dup1116-")
             stubs = {"assert_canonical": lambda p_: p_}
@@ -50489,6 +50498,13 @@ console.log(JSON.stringify({num:h.children[0].textContent,head:h.children[1].chi
         card = _ask_card_html('提醒要不要处理?', '不用', opts=['不用|示例-投流线在修', '要|我来看'], row='ntc-1234abcd')
         rc6, o6, a6, ar6, f6 = run('ntc-1234abcd', 'r1116-aaaa', yours=card)
         g["还挂着卡 ⇒ 拒、先收卡"] = rc6 == "exit" and a6 == f6 and "还挂着卡" in o6
+        rr, _, active, archived, _ = run("ntc-75c466ca-2", "ntc-75c466ca")
+        g["重开编号只归档副本"] = (rr != "exit" and 'data-ack="ntc-75c466ca-2"' not in active
+            and 'data-ack="ntc-75c466ca"' in active and 'data-dup="ntc-75c466ca"' in archived)
+        for ident, reason in [("ntc-75c466ca-10", "欠他新稿"), ("ntc-75c466ca-3", "本人交代")]:
+            rr, msg, active, archived, initial = run(ident, "ntc-75c466ca")
+            g["重开保护" + reason] = rr == "exit" and reason in msg and active == initial and not archived
+        g["拒绝非法后缀"] = not any(_notice_ack(x) for x in ("ntc-75c466ca-x","ntc-75c466ca-2-2","r1217-abcd-2"))
         bad = [k for k, v in g.items() if not v]
         return not bad, "坏了:%s o=%s o2=%s" % (bad, o[-200:], o2[-160:])
 
