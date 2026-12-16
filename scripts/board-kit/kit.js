@@ -703,7 +703,7 @@
       //   这里画一个小标「等 X 线验收 · 不用你 / 已由 X 线验收」+「我不认,打回」:他点打回写一句 ⇒ 记成回答 acc-<行号>(不通过),
       //   board.py 叫醒循环把这一行重新打开、以后的验收归他。
       //   否过什么、为什么:⛔ 只画小标不给打回 —— 他要随时能推翻;⛔ 打回不写原因也照收 —— 跟验收卡的「不通过」一样,写不写由他。
-      if (row.hasAttribute('data-accept-by') && !row.querySelector('.racc')) {
+      if (row.hasAttribute('data-accept-by') && row.getAttribute('data-status') === 'done' && row.getAttribute('data-accept-his') !== '1' && !row.querySelector('.racc')) {
         var acBy = row.getAttribute('data-accept-by') || '', acWait = row.getAttribute('data-accept-wait') === '1';
         var ac = document.createElement('span'); ac.classList.add('racc');
         // 12-08 冷读:「交给 X 线验收」配绿勾读不出验完没有、光写「打回」不知道是谁的按钮 ⇒ 没验完写「等 X 线验收 · 不用你」、行首换成空心圈;
@@ -712,6 +712,22 @@
         var acNote = row.getAttribute('data-accept-note') || '';
         ac.title = (acWait ? '这件事是 ' + acBy + ' 线提的、结果不落在你眼前,由它来验,还没验完;' : (acNote ? acBy + ' 线核了:' + acNote + ';' : '')) + '你觉得不对可以点「我不认,打回」';
         if (acWait) { var acMk = row.querySelector('.mk'); if (acMk) { acMk.textContent = '○'; acMk.classList.remove('mk-done'); acMk.classList.add('mk-todo'); acMk.title = '还没验完'; } }
+        else if (acBy) {
+          // 12-16 #bf19: 旧板在 accept-line 后 span.res 可能仍残留「等 X 线验收」;展示层直接按已验属性归一,不必重验收改板。
+          var acRes = row.querySelector('.res');
+          if (acRes) {
+            var acOld = String(acRes.textContent || '').replace(/\s+/g, ' ').trim();
+            if (acOld.indexOf('等 ' + acBy + ' 线验收') === 0) {
+              var acAt = (row.getAttribute('data-accept-at') || '').trim();
+              var acNoteS = String(acNote || '').replace(/\s+/g, ' ').trim();
+              var acGotM = /[;；]\s*做到\s*[:：]\s*(.+)$/.exec(acOld);
+              var acGot = acGotM ? acGotM[1].trim() : '';
+              var acTxt = '已由 ' + acBy + ' 线验收' + (acAt ? '(' + acAt + ')' : '') + (acNoteS ? ':' + acNoteS : '');
+              if (acGot) acTxt += ';做到:' + acGot;
+              acRes.textContent = acTxt;
+            }
+          }
+        }
         var acBtn = document.createElement('button'); acBtn.type = 'button'; acBtn.classList.add('racc-back'); acBtn.textContent = '我不认,打回';
         acBtn.title = '点了这件重新打开,以后验收归你';
         var acBox = document.createElement('span'); acBox.classList.add('racc-box'); acBox.hidden = true;

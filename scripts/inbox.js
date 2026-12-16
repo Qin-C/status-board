@@ -12,7 +12,8 @@
  *       【知会】里出现请你 / 要你 / 请核 / 讨论这类词会拒投(要对方做事 = 【要你做】);确实只是告知加 --fyi
  *       旧定时报告标签「定时对账」按【知会】校验和投递，成功后在 stderr 提醒发件方换标签。
  *      node ~/.claude/scripts/inbox.js send --to "<线名>" --tag 要你做#a1b2 --by today|MM-DD --text "要做什么 + 链接"
- *       today = 投递后 2 小时;MM-DD = 那天 09:00;到点没读 ⇒ 看门只叫醒平时活跃的收件线，idle 则留箱。没 --by / --by now / 已过 ⇒ 拒收,改 SendMessage 直发
+ *       12-16 负责人定规:要行动的直接唤醒/插进当前轮(1 档),普通知会/无人等回执只进信箱(3 档),不再默认排在忙会话末尾;旧 --level 2 按语义兼容(需行动/在等回执升 1 档直达,普通知会/普通回执静默 3 档)。
+ *       today = 投递后 2 小时;MM-DD = 那天 09:00;默认 1 档直达(忙时直插当前轮,闲时立即叫醒;仅显式 --level 3 或自发自收才留箱待看门)。Codex 支持 --by now 直达 1 档;Claude 没 --by / --by now(未显式 --level 1) / 已过 ⇒ 拒收,改 SendMessage 直发
  *      node ~/.claude/scripts/inbox.js withdraw --to "<线名>" --id a1b2   作废一条对方还没读的【要你做】(中途变急、改直发时用)
  *      回执#编号(或正文第一行带【回执#编号】):落信箱后机器判收件线在不在等(板上有行写着 #编号 / 在等发件线 / 它 3 天内发过同号【要你做】),
  *       在等 ⇒ 叫醒它一次(按派件去重:派件方+收件方+编号+派件 id 只叫一次;10 分钟内已叫过 ⇒ 合并给看门)。--wake 明知对方在等、强制叫一次;--no-wake 不叫。日志 ~/.status-board/inbox-receipt-wake.log
@@ -45,6 +46,7 @@ const lineAlias = require('./line-alias');
 const mailBoundary = require(process.env.INBOX_MAIL_BOUNDARY_MODULE || './mail-boundary');
 const claudeColdWake = require(process.env.INBOX_CLAUDE_COLD_WAKE_MODULE || './claude-cold-wake');
 const failNotice = require(process.env.INBOX_FAIL_NOTICE_MODULE || './fail-notice');
+const wakeActionBridge = require(process.env.INBOX_WAKE_ACTION_BRIDGE_MODULE || './wake-action-bridge');
 const {
   RECEIPT_TAG,
   RECEIPT_HEAD,
@@ -245,7 +247,7 @@ const MACHINE_FROM = /[（(]机器/;
 const isMachineFrom = (from) => MACHINE_FROM.test(String(from || ''));
 const isUrgent = (m) => /^急/.test(String(m.tag || ''));
 const isUrgentText = (text) => URGENT_TEXT_HEAD.test(String(text || ''));
-const isUrgentMessage = (m, ctx = {}) => Boolean(m && failNotice.isAuthorizedUrgent(m, ctx));
+const isUrgentMessage = (m, ctx = {}) => Boolean(m && failNotice.isAuthorizedUrgent(m.deliveryLevel === 1 ? { ...m, deliveryLevel: 2 } : m, ctx));
 const shouldSteerMessage = (tag, text, steerFlag = false) => Boolean(steerFlag || URGENT_TAG.test(String(tag || '')) || isUrgentText(text));
 const MACHINE_NOTICE_FROM = /机器|codex-run|gemini-app-run|持续故障看门/i;
 const isMachineNotice = (m, ctx = {}) => !isAsk(m) && !isUrgent(m) && MACHINE_NOTICE_FROM.test(String(m.from || '')) && !failNotice.isTrustedFailureNotice(m, ctx);
@@ -881,7 +883,7 @@ function send() {
   let requestedLevel = null;
   if (hasLevelFlag) {
     if (!/^[123]$/.test(String(rawLevel || '').trim())) {
-      console.error('⛔ --level 只接受 1、2、3(1=插进当前回合, 2=忙时排队/闲时缓存期内叫醒否则退3档, 3=只落信箱不叫醒)。');
+      console.error('⛔ --level 只接受 1、2、3(1=直达/插进当前回合或立即叫醒, 2=旧入口兼容:需行动/在等回执直达1档、普通知会/普通回执静默3档, 3=只落信箱不叫醒)。');
       process.exit(2);
     }
     requestedLevel = Number(String(rawLevel).trim());
@@ -906,7 +908,7 @@ function send() {
   }
   const wakeFlag = process.argv.includes('--wake'), noWake = process.argv.includes('--no-wake');
   if (wakeFlag && noWake) { console.error('⛔ --wake 和 --no-wake 只能选一个。'); process.exit(2); }
-  if ((wakeFlag || noWake) && !/^回执/.test(tag)) { console.error('⛔ --wake / --no-wake 只给【回执】用(【要你做】到期由看门按平时活跃筛选叫醒,【知会】不叫醒;急的 SendMessage 直发)。'); process.exit(2); }
+  if ((wakeFlag || noWake) && !/^回执/.test(tag)) { console.error('⛔ --wake / --no-wake 只给【回执】用(【要你做】默认直接 1 档直达,【知会】默认静默 3 档不叫醒;急的直达或 SendMessage)。'); process.exit(2); }
   if (noWake && (requestedLevel === 1 || requestedLevel === 2)) {
     console.error('⛔ --no-wake(不叫醒=3档)不能与 --level 1/2 或 --steer 同时传。');
     process.exit(2);
@@ -934,7 +936,7 @@ function send() {
   const ASK = /请你|请(?:帮|回|看|核|改|确认|分析|给)|帮我|你来|麻烦你|需要你|要你(?!的|做】)|讨论|给出|改法|怎么改|回执请|请回/;
   const hit = tag === '知会' && !process.argv.includes('--fyi') && text.match(ASK);
   if (hit) {
-    console.error(`⛔ 这条【知会】里有「${hit[0]}」,像在请对方做事 ⇒ 改投 --tag "要你做#编号" --by today|MM-DD(到点没读且收件线平时活跃才叫醒),急的 SendMessage 直发。\n   确实只是告知、对方读到即可不用做任何事 ⇒ 加 --fyi 再投。`);
+    console.error(`⛔ 这条【知会】里有「${hit[0]}」,像在请对方做事 ⇒ 改投 --tag "要你做#编号" --by today|MM-DD(默认 1 档直达),急的直达或 SendMessage。\n   确实只是告知、对方读到即可不用做任何事 ⇒ 加 --fyi 再投。`);
     process.exit(2);
   }
   const rawLine = lineOf(to);
@@ -1008,7 +1010,7 @@ function send() {
     process.exit(2);
   }
   if (isByNow && resolved.engine !== 'codex' && requestedLevel !== 1) {
-    console.error(`⛔ --by ${byArg}:现在就要 / 拿不准的不进信箱。${DIRECT}`);
+    console.error(`⛔ --by ${byArg}:现在就要 / 拿不准的不进信箱(跨引擎脚本直发加 --level 1)。${DIRECT}`);
     process.exit(2);
   }
   if (resolved.dualActive && resolved.warning && !alertId) {
@@ -1094,8 +1096,8 @@ function send() {
       defaultLevel = 1;
       defaultWhy = '【回执】正文带【急】默认 1 档';
     } else if (rcptPlan?.waiting) {
-      defaultLevel = 2;
-      defaultWhy = receiptMode === 'wake' ? '【回执】--wake 强制叫醒默认 2 档' : '【回执】对方在等默认 2 档';
+      defaultLevel = 1;
+      defaultWhy = receiptMode === 'wake' ? '【回执】--wake 强制叫醒默认 1 档(直达)' : '【回执】对方在等默认 1 档(直达)';
     } else {
       defaultLevel = 3;
       defaultWhy = rcptPlan?.kind === 'already'
@@ -1113,63 +1115,42 @@ function send() {
     if (isByNow) {
       defaultLevel = 1;
       defaultWhy = `【要你做】--by ${byArg}(现在就要)默认 1 档`;
-    } else if (isSelfTarget && requestedLevel == null) {
+    } else if (isSelfTarget && (requestedLevel == null || requestedLevel === 2)) {
       defaultLevel = 3;
       defaultWhy = '【要你做】自发自收留箱待到期看门默认 3 档';
     } else {
-      defaultLevel = 2;
-      defaultWhy = `【要你做】--by ${byArg}(当天/某天)默认 2 档`;
+      defaultLevel = 1;
+      defaultWhy = `【要你做】--by ${byArg}(当天/某天)默认 1 档(直达)`;
     }
   } else {
     defaultLevel = 3;
     defaultWhy = '【知会】默认 3 档';
   }
   if (failCls.isFailure && defaultLevel === 3 && !noWake) {
-    defaultLevel = 2;
-    defaultWhy = `【可信机器失败/待接手回执(${failCls.statusLabel})】默认 2 档(忙时下次工具边界独立可见)`;
+    defaultLevel = 1;
+    defaultWhy = `【可信机器失败/待接手回执(${failCls.statusLabel})】默认 1 档(直达)`;
   }
 
-  const candidateLevel = requestedLevel ?? defaultLevel;
-  let effectiveLevel = candidateLevel;
-  let degradedFromCache = false;
+  // 12-16 负责人定规：要么唤醒/直插当前轮（1档），要么静默进信箱（3档）。
+  // 旧入口显式 --level 2 按消息语义兼容：需行动/在等回执/失败通知升为直达 1 档（不再延至轮末），普通知会/无人等回执保持静默 3 档（不唤醒）。
+  const legacyLevel2Compat = requestedLevel === 2;
+  let effectiveLevel = legacyLevel2Compat ? defaultLevel : (requestedLevel ?? defaultLevel);
+  const degradedFromCache = false;
   const cacheWindow = cacheTtlMs(resolved.engine);
   const lastActiveAt = Math.max(Number(resolved.lastActivityAt || 0), Number(rcptPlan?.latestAskAt || 0));
   const elapsedIdle = lastActiveAt > 0 ? Math.max(0, t - lastActiveAt) : Infinity;
   const withinCache = elapsedIdle <= cacheWindow;
-  const forceWake = Boolean(wakeFlag && requestedLevel == null);
+  const ttlMinutes = Math.round(cacheWindow / MINUTE_MS);
   let codexBusy = resolved.engine === 'codex' && (resolved.status === 'busy' || hasCodexWriterLock(resolved, snap.codexPaths));
   const claudeBusy = resolved.engine !== 'codex' && resolved.status === 'busy';
-
-  if (candidateLevel === 2) {
-    if (resolved.engine === 'codex') {
-      if (!codexBusy && !withinCache && !forceWake) {
-        const paths = snap.codexPaths || lineRegistry.resolveCodexPaths();
-        const socketPath = resolved.wake?.socketPath ?? paths.socketPath ?? '';
-        const remote = resolved.wake?.remote || paths.remote;
-        if (isRealUnixSocket(socketPath)) {
-          const probeRes = runCodexSteer({ socketPath, remote, threadId: resolved.sessionId, probeOnly: true });
-          if (probeRes.state === 'busy') codexBusy = true;
-        }
-      }
-      if (!codexBusy && !withinCache && !forceWake) {
-        effectiveLevel = 3;
-        degradedFromCache = true;
-      }
-    } else if (!claudeBusy && !withinCache && !forceWake) {
-      effectiveLevel = 3;
-      degradedFromCache = true;
-    }
-  }
 
   const baseWhy = requestedLevel != null
     ? `${steerFlag ? '显式 --steer(=1 档)' : `显式 --level ${requestedLevel}`}，原${defaultWhy}`
     : defaultWhy;
-  const ttlMinutes = Math.round(cacheWindow / MINUTE_MS);
-  const idleSummary = Number.isFinite(elapsedIdle)
-    ? `已空闲 ${Math.floor(elapsedIdle / MINUTE_MS)}m > ${resolved.engine} 缓存 ${ttlMinutes}m`
-    : `无近期活动(> ${resolved.engine} 缓存 ${ttlMinutes}m)`;
-  let tierWhy = degradedFromCache
-    ? `${baseWhy}；空闲超过缓存时长,退 3 档(${idleSummary})`
+  let tierWhy = legacyLevel2Compat
+    ? (effectiveLevel === 1
+      ? `${baseWhy}；显式 --level 2 已按直达 1 档兼容(不再默认延至轮末)`
+      : `${baseWhy}；显式 --level 2 按知会/普通回执语义静默 3 档(不唤醒)`)
     : baseWhy;
   const recordSend = (outcome, extra = {}) => sendAuditLog({
     id: m.id,
@@ -1192,6 +1173,8 @@ function send() {
 
   // === 3 档: 只落信箱，绝不进 Codex 队列、绝不叫醒 ===
   if (effectiveLevel === 3) {
+    m.deliveryLevel = 3;
+    box = updateBoxMessage(line, m.id, { deliveryLevel: 3 });
     const unread = unreadOf(box);
     const stale = unread.filter((x) => t - x.at > STALE_MS).length;
     console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。它下次被叫醒时自动贴进去,不会为这条单独醒。`);
@@ -1264,7 +1247,7 @@ function send() {
       try {
         const runRcptWake = () => executeReceiptWake(line, m, codes, receiptMode, snap, rcptPlan, {
           steer: effectiveLevel === 1,
-          forceEligible: requestedLevel === 1 || requestedLevel === 2,
+          forceEligible: requestedLevel === 1,
           resolved,
           box,
           outResult: rcptWakeRes,
@@ -1290,7 +1273,7 @@ function send() {
           const patch = { deliveryState: 'enqueued', deliveryLevel: 2, wakeSid: resolved.sessionId, wakeEngine: 'claude' };
           Object.assign(m, patch);
           box = updateBoxMessage(line, m.id, patch);
-        } else if (effectiveLevel === 1 && !/已通过 turn\/steer|已叫醒对方/.test(msg) && rcptPlan?.kind !== 'self-receipt') {
+        } else if (effectiveLevel === 1 && !/已通过 turn\/steer|已叫醒对方|⇒ 合并:/.test(msg) && rcptPlan?.kind !== 'self-receipt') {
           const r = rcptWakeRes.wake || {};
           const targetSid = r.sid || resolved.sessionId;
           const patch = {
@@ -1313,6 +1296,8 @@ function send() {
             writeBox,
             now: t,
             fallbackQueueItemId: r.queueItemId || null,
+            fallbackFailed: resolved.engine === 'codex' && !r.queuedOnly && !r.queueItemId,
+            fallbackErr: r.err || null,
           });
           if (resolved.engine === 'codex' && r.status && r.status !== 'sent') {
             log('codex-wake-failed', m, line, {
@@ -1530,6 +1515,8 @@ function send() {
             writeBox,
             now: t,
             fallbackQueueItemId: wr.queueItemId || null,
+            fallbackFailed: !wr.queuedOnly && !wr.queueItemId,
+            fallbackErr: wr.err || null,
           });
         } catch (_) { /* fail-open */ }
       }
@@ -2142,7 +2129,7 @@ function buildCodexShortPointer({ line, sessionId, targetTitle = '', targetEngin
     unreadMap.set(m.id, m);
   }
   if (newMsg && !newMsg.readAt && !newMsg.withdrawnAt && matchesTarget(newMsg)) {
-    const copy = { ...newMsg, deliveryLevel: newLevel || newMsg.deliveryLevel || 2, steer: Boolean(newMsg.steer || newLevel === 1) };
+    const copy = { ...newMsg, deliveryLevel: newLevel || newMsg.deliveryLevel || 2, steer: Boolean(newMsg.steer) };
     unreadMap.set(copy.id || '__new__', copy);
   }
   const unreadMsgs = [...unreadMap.values()];
@@ -2165,7 +2152,7 @@ function buildCodexShortPointer({ line, sessionId, targetTitle = '', targetEngin
   return {
     text,
     count: Math.max(1, summary.total),
-    hasUrgent: summary.urgent > 0 || newLevel === 1,
+    hasUrgent: summary.urgent > 0 || Boolean(newMsg && isUrgentMessage(newMsg)),
     summary,
     openTodoCount: todos.open.length,
   };
@@ -2223,7 +2210,7 @@ function mergeCodexQueueBundle({ existingItem, line, newMsg, newLevel, newTextFa
       id: newMsg.id,
       tag: newMsg.tag,
       level: newLevel,
-      steer: Boolean(newMsg.steer || newLevel === 1),
+      steer: Boolean(newMsg.steer),
       by: newMsg.by,
       at: newMsg.at,
       textLine: rowOf(newMsg, newMsg.text),
@@ -2634,6 +2621,24 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
                 : `插队失败(${steerErr})；已保留人工排队首位(排在人工之后并登记最近工具边界优先送达，已更新单条短指针置顶)`),
           };
         }
+        const hasHumanBefore = Array.isArray(existingItems) && existingItems.some((it) => it && it.id !== ownItem.id && !mailBoundary.isMachineManagedQueueItem(it));
+        return {
+          status: 'error',
+          sid,
+          engine: 'codex',
+          steered: false,
+          queuedOnly: true,
+          steerFailed: true,
+          placedFirst: !hasHumanBefore,
+          placedAfterHuman: hasHumanBefore,
+          merged: true,
+          mergedPointerOnly: true,
+          mergedCount: ptr.count,
+          queueItemId: ownItem.id,
+          err: activeWriter
+            ? '对方被桌面版占着,插不进当前回合,已复用已有单条短指针不重复排队(正文留信箱,并登记最近安全工具边界优先送达)'
+            : `插队失败(${steerErr})；已复用已有单条短指针不重复排队(正文留信箱,并登记最近安全工具边界优先送达)`,
+        };
       }
       const fallbackQueueText = line
         ? buildCodexShortPointer({ line, sessionId: sid, targetTitle: resolved?.title, targetEngine: resolved?.engine, targetPlatform: resolved?.platform, box, newMsg, newLevel: 1 }).text
@@ -2935,10 +2940,8 @@ function wake(line, text, probe, registry, opts = {}) {
   const steer = Boolean(opts.steer || isUrgentText(text));
   const snap = (registry && !Array.isArray(registry) && Array.isArray(registry.lines)) ? registry : registrySnap();
   const resolved = opts.resolved || lineRegistry.resolveLine(line, snap);
-  if (!process.env.INBOX_WAKE_CMD) {
-    if (resolved?.engine === 'codex') {
-      return wakeCodex(resolved, text, !!probe, snap.codexPaths, { ...opts, steer });
-    }
+  if (resolved?.engine === 'codex' && (!process.env.INBOX_WAKE_CMD || process.env.INBOX_CODEX_CMD)) {
+    return wakeCodex(resolved, text, !!probe, snap.codexPaths, { ...opts, steer });
   }
   const pinClaudeTarget = Boolean(
     opts.resolved && resolved?.engine === 'claude' && resolved.sessionId
@@ -3492,32 +3495,19 @@ function receiptDue(dry, snap = null) {
       const currentSnap = getSnap();
       const targetRes = resolveBucketTarget(to, bucket, currentSnap);
       const resolved = targetRes.resolved;
-      const steer = bucketItems.some((x) => x.steer || isUrgentMessage(box.find((m) => m.id === x.msg)));
+      const steer = true;
       let r;
       if (!resolved && !targetRes.delegateToWakeCmd) {
         r = { status: 'dead', err: targetRes.reason || 'target-not-found' };
       } else {
         const firstMsg = unreadById.get(bucketItems[0].msg) || null;
         const codexBusy = resolved?.engine === 'codex' && isCodexSessionBusy(resolved, currentSnap);
-        const wakePayloadText = (!steer && codexBusy)
-          ? buildCodexShortPointer({
-            line: to,
-            sessionId: resolved.sessionId,
-            targetTitle: resolved.title,
-            targetEngine: resolved.engine,
-            targetPlatform: resolved.platform,
-            box,
-            newMsg: firstMsg,
-            newLevel: 2,
-            now: t,
-            snap: currentSnap,
-          }).text
-          : receiptWakeText(to, bucketItems);
+        const wakePayloadText = receiptWakeText(to, bucketItems);
         r = wake(to, wakePayloadText, false, currentSnap, {
           ...(resolved ? { resolved, pinTarget: Boolean(bucket.targeted) } : {}),
           steer,
           busy: codexBusy,
-          tier: steer ? 1 : 2,
+          tier: 1,
           line: to,
           msg: firstMsg,
           box,
@@ -3534,7 +3524,7 @@ function receiptDue(dry, snap = null) {
           const msg = unreadById.get(x.msg);
           if (msg && sid) {
             try {
-              mailBoundary.enqueueTier2Busy({
+              mailBoundary.queueUrgentFallback({
                 line: to,
                 engine: 'codex',
                 sessionId: sid,
@@ -3546,7 +3536,7 @@ function receiptDue(dry, snap = null) {
               });
             } catch (_) {}
           }
-          rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'queued-turn-end', sid });
+          rwLog({ code: x.code, from: x.from, to, msg: x.msg, result: 'queued-only', sid });
         }
         dirty = true;
         receiptProblem(to, null);
@@ -3733,31 +3723,18 @@ function dueBoxBucket(line, box, hit, bucket, t, dry, senders, snap) {
     bucketUnread.push(m);
   }
   const ids = hit.map((m) => '#' + m.ask).join(' ');
-  const steer = hit.some(isUrgentMessage) || bucketUnread.some(isUrgentMessage);
+  const steer = true;
   let r;
   if (!resolved && !targetRes.delegateToWakeCmd) {
     r = { status: 'dead', err: targetRes.reason || 'target-not-found' };
   } else {
     const codexBusy = !dry && resolved?.engine === 'codex' && isCodexSessionBusy(resolved, snap);
-    const wakePayloadText = (!dry && !steer && codexBusy)
-      ? buildCodexShortPointer({
-        line,
-        sessionId: resolved.sessionId,
-        targetTitle: resolved.title,
-        targetEngine: resolved.engine,
-        targetPlatform: resolved.platform,
-        box,
-        newMsg: hit[0],
-        newLevel: 2,
-        now: t,
-        snap,
-      }).text
-      : wakeText(line, bucketUnread);
+    const wakePayloadText = wakeText(line, bucketUnread);
     r = wake(line, wakePayloadText, dry, snap, {
       ...(resolved ? { resolved, pinTarget: Boolean(bucket.targeted) } : {}),
       steer,
       busy: codexBusy,
-      tier: steer ? 1 : 2,
+      tier: 1,
       line,
       msg: hit[0],
       box,
@@ -3775,8 +3752,9 @@ function dueBoxBucket(line, box, hit, bucket, t, dry, senders, snap) {
         for (const m of latest) {
           if (!m || m.readAt || m.withdrawnAt) continue;
           if (hitIdSet.has(m.id)) {
-            m.dueAt = t; m.dueResult = 'queued-turn-end'; if (sid) m.dueWakeSid = sid;
+            m.dueAt = t; m.dueResult = 'queued-only'; if (sid) m.dueWakeSid = sid;
             m.deliveryState = 'enqueued';
+            m.deliveryLevel = 1;
             if (r.queueItemId) m.codexQueueItemId = r.queueItemId;
             dirty = true;
           } else if (unreadIds.has(m.id) && m.deliveryLevel !== 3) {
@@ -3791,7 +3769,7 @@ function dueBoxBucket(line, box, hit, bucket, t, dry, senders, snap) {
         for (const um of bucketUnread) {
           if (!um || um.deliveryLevel === 3) continue;
           try {
-            mailBoundary.enqueueTier2Busy({
+            mailBoundary.queueUrgentFallback({
               line,
               engine: 'codex',
               sessionId: sid,
@@ -4573,7 +4551,31 @@ function main() {
       console.log(JSON.stringify({ status: 'error', errorCode: tRes.errorCode, err: tRes.error, candidates: tRes.candidates || [] }));
       process.exit(1);
     }
-    console.log(JSON.stringify(wake(tRes.target.line, text || '', process.argv.includes('--probe'), snap, { steer, resolved: tRes.target })));
+    const isProbe = process.argv.includes('--probe');
+    const explicitSteer = process.argv.includes('--steer');
+    const senderSid = (cli && from) ? cli : '';
+    const wakeOut = wakeActionBridge.runWakeWithActionBridge({
+      text: text || '',
+      probe: isProbe,
+      target: tRes.target,
+      snap,
+      from: from || arg('--from') || '(wake)',
+      senderSid,
+      explicitSteer,
+      now: now(),
+      canonicalLine,
+      readBox,
+      writeBox,
+      updateBoxMessage,
+      withBoxLock,
+      rowOf,
+      wake,
+      wakeCodex,
+      mailBoundary,
+      log,
+      fallbackWake: () => wake(tRes.target.line, text || '', isProbe, snap, { steer, resolved: tRes.target }),
+    });
+    console.log(JSON.stringify(wakeOut));
   }
   else if (cmd === 'report') report();
   else if (cmd === 'receipt-dry') receiptReplay();

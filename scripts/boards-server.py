@@ -4054,81 +4054,194 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     #   方案页(/proposals/ 下,plan.py 出的、各线手写的、老页都算)上点任一张图 ⇒ 全屏看原图;←/→ 翻同页别的图,Esc / 点一下关。
     #   ⛔ 只在 /proposals/ 下起作用:状态板自己的卡里有图、有点击(kit 管),别抢。链接里的图、按钮、右下浮框里的不接。
     # ⭐ 1029 负责人(经示例-选品 v2.9):「我没有办法在审图的方案板里面找到一个地方,我可以直接看着那些图,直接给你反馈。我必须得要退回原来的状态板上」
-    #   plan.py 出的页有题(.decision)和自己的答题框;别的方案页(示例-选品 review.py 的审图页、各线手写页)什么都没有 ⇒
-    #   /proposals/ 下没有 .decision 的页,右下角固定一个「回复这一页」:选项(页面 <meta name="reply-options" content="可以上|要改"> 可改,缺省 可以|要改)+ 补充 + 交。
-    #   答案记成这一页的题 id「page」,点「交」才算答了(同 1026 晚「没交不算已答」);板上用 --deep 连着这一页的卡照原样认它。
+    # ⭐ 1216 负责人(dock45):「不要放个右下角这么一个小方框」「像对话框一样的，我可以在下面输入」「不要占太多，而且一定要可以收起来」;
+    #   修复宿主全局 button{color:white} 导致选项白底白字、全局 keydown 翻页冲突、按钮缺 type="button" 及底部遮挡。
+    #   /proposals/ 下没有 .decision 的页,底部居中固定一条小巧现代圆角横向聊天输入栏:选项(<meta name="reply-options" content="可以上|要改"> 可改,缺省 可以|要改)+ 状态同排 + 收起/展开 + 输入框 + 发送。
+    #   答案记成这一页的题 id「page」,点「发送」才算答了(草稿不自动提交);板上用 --deep 连着这一页的卡照原样认它。
     PAGE_REPLY_JS = r"""(function(){if(window.__qpr)return;window.__qpr=1;
 if(location.pathname.indexOf('/proposals/')<0||!window.fetch)return;
 if(document.querySelector('.decision'))return;
+if(document.querySelector('.q-page-reply'))return;
 var page;try{page=decodeURIComponent(location.pathname.split('/').pop()||'')||'index.html';}catch(e){page='index.html';}
 var mt=document.querySelector('meta[name="reply-options"]');
 var opts=((mt&&mt.getAttribute('content'))||'可以|要改').split('|').map(function(x){return x.trim();}).filter(Boolean);
-var cur={choice:'',note:''},tm=null;
-function isNarrow(){return (window.innerWidth||document.documentElement.clientWidth||950)<=640;}
-var narrow=isNarrow(),open=!narrow,userToggled=false,origPad=null;
-var box=document.createElement('div');box.className='q-page-reply';
-box.innerHTML='<div class="h" role="button" tabindex="0"><span class="tt">回复这一页</span><span class="tg">▾</span></div>'+
-'<div class="b" style="padding:0 12px 12px"><div class="o" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px"></div>'+
-'<textarea placeholder="补充:哪张、哪里要改(可以边看图边写)" style="width:100%;box-sizing:border-box;min-height:84px;border:1px solid #d0d5dd;border-radius:6px;padding:6px;font:inherit"></textarea>'+
-'<div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px"><span class="st" style="font-size:12px;color:#667085"></span>'+
-'<button class="sb" style="border:0;background:#1d4ed8;color:#fff;border-radius:6px;padding:6px 14px;font:inherit;cursor:pointer">交</button></div></div>';
+if(!opts.length)opts=['可以','要改'];
+var cur={choice:'',note:'',sub:''},tm=null,sending=false,dirty=false,serverMtime=null,lastSentKey='';
+var storeKey='qpr-draft:'+page;
+function isNarrow(){return (window.innerWidth||document.documentElement.clientWidth||950)<=560;}
+var narrow=isNarrow(),open=true,basePad=null;
+if(!document.getElementById('q-page-reply-style')){
+  var stEl=document.createElement('style');stEl.id='q-page-reply-style';
+  stEl.textContent=
+    '#q-page-reply,#q-page-reply *{box-sizing:border-box !important;font-family:system-ui,-apple-system,"PingFang SC","Segoe UI",sans-serif !important;letter-spacing:normal !important;text-transform:none !important;text-shadow:none !important;text-decoration:none !important;}'+
+    '#q-page-reply{position:fixed !important;left:50% !important;right:auto !important;bottom:12px !important;transform:translateX(-50%) !important;z-index:2147482000 !important;margin:0 !important;color:#101828 !important;font-size:13px !important;line-height:1.4 !important;}'+
+    '#q-page-reply[data-open="1"]{width:min(680px,calc(100vw - 24px)) !important;max-width:calc(100vw - 24px) !important;padding:8px 10px !important;background:rgba(255,255,255,.97) !important;border:1px solid #d0d5dd !important;border-radius:16px !important;box-shadow:0 8px 28px rgba(16,24,40,.14),0 1px 3px rgba(16,24,40,.08) !important;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);}'+
+    '#q-page-reply[data-mode="narrow"][data-open="1"]{width:calc(100vw - 16px) !important;max-width:calc(100vw - 16px) !important;bottom:8px !important;padding:7px 8px !important;border-radius:14px !important;}'+
+    '#q-page-reply[data-open="0"]{width:auto !important;max-width:calc(100vw - 24px) !important;padding:0 !important;background:#ffffff !important;border:1px solid #1d4ed8 !important;border-radius:999px !important;box-shadow:0 4px 16px rgba(16,24,40,.14) !important;}'+
+    '#q-page-reply[data-mode="narrow"][data-open="0"]{bottom:8px !important;}'+
+    '#q-page-reply .qpr-top{display:flex !important;align-items:center !important;gap:6px !important;margin:0 0 6px !important;padding:0 !important;min-height:24px !important;flex-wrap:wrap !important;}'+
+    '#q-page-reply[data-open="0"] .qpr-top{margin:0 !important;min-height:0 !important;flex-wrap:nowrap !important;}'+
+    '#q-page-reply .o{display:flex !important;align-items:center !important;gap:6px !important;flex-wrap:wrap !important;flex-shrink:0 !important;margin:0 !important;padding:0 !important;}'+
+    '#q-page-reply[data-open="0"] .o,#q-page-reply[data-open="0"] .st,#q-page-reply[data-open="0"] .b{display:none !important;}'+
+    '#q-page-reply .qpr-opt{appearance:none !important;-webkit-appearance:none !important;display:inline-flex !important;align-items:center !important;justify-content:center !important;height:24px !important;min-height:24px !important;margin:0 !important;padding:0 10px !important;border:1px solid #98a2b3 !important;border-radius:999px !important;background:#f8fafc !important;background-color:#f8fafc !important;color:#1e293b !important;font-size:12px !important;font-weight:500 !important;line-height:22px !important;cursor:pointer !important;white-space:nowrap !important;box-shadow:none !important;transition:background-color .12s,border-color .12s,color .12s !important;}'+
+    '#q-page-reply .qpr-opt:hover{border-color:#1d4ed8 !important;background:#eff6ff !important;background-color:#eff6ff !important;color:#1d4ed8 !important;}'+
+    '#q-page-reply .qpr-opt[data-selected="1"]{border-color:#1d4ed8 !important;background:#1d4ed8 !important;background-color:#1d4ed8 !important;color:#ffffff !important;font-weight:600 !important;}'+
+    '#q-page-reply .st{flex:1 1 80px !important;min-width:0 !important;margin:0 !important;padding:0 2px !important;font-size:12px !important;line-height:18px !important;color:#475467 !important;background:transparent !important;overflow:hidden !important;text-overflow:ellipsis !important;white-space:nowrap !important;text-align:right !important;}'+
+    '#q-page-reply .st[data-tone="ok"]{color:#027a48 !important;}'+
+    '#q-page-reply .st[data-tone="err"]{color:#b42318 !important;}'+
+    '#q-page-reply .h{appearance:none !important;-webkit-appearance:none !important;display:inline-flex !important;align-items:center !important;justify-content:center !important;gap:4px !important;height:24px !important;min-height:24px !important;margin:0 0 0 auto !important;padding:0 9px !important;border:1px solid #d0d5dd !important;border-radius:999px !important;background:#f2f4f7 !important;background-color:#f2f4f7 !important;color:#344054 !important;font-size:12px !important;font-weight:500 !important;line-height:22px !important;cursor:pointer !important;white-space:nowrap !important;flex-shrink:0 !important;box-shadow:none !important;}'+
+    '#q-page-reply .h:hover{background:#e4e7ec !important;background-color:#e4e7ec !important;color:#101828 !important;}'+
+    '#q-page-reply[data-open="0"] .h{height:32px !important;min-height:32px !important;padding:0 14px !important;border:0 !important;background:#ffffff !important;background-color:#ffffff !important;color:#1d4ed8 !important;font-size:13px !important;font-weight:600 !important;line-height:32px !important;}'+
+    '#q-page-reply .b{display:flex !important;align-items:flex-end !important;gap:8px !important;margin:0 !important;padding:0 !important;}'+
+    '#q-page-reply .qpr-ta-wrap{flex:1 1 auto !important;min-width:0 !important;display:flex !important;flex-direction:column !important;margin:0 !important;padding:0 !important;}'+
+    '#q-page-reply textarea{display:block !important;width:100% !important;min-width:0 !important;height:34px;min-height:34px !important;max-height:96px !important;margin:0 !important;padding:6px 10px !important;border:1px solid #d0d5dd !important;border-radius:10px !important;background:#ffffff !important;background-color:#ffffff !important;color:#101828 !important;font-size:13px !important;font-weight:400 !important;line-height:20px !important;resize:none !important;overflow-y:auto !important;box-shadow:none !important;outline:none !important;}'+
+    '#q-page-reply textarea::placeholder{color:#667085 !important;opacity:1 !important;}'+
+    '#q-page-reply textarea:focus{border-color:#1d4ed8 !important;box-shadow:0 0 0 2px rgba(29,78,216,.16) !important;}'+
+    '#q-page-reply .sb{appearance:none !important;-webkit-appearance:none !important;display:inline-flex !important;align-items:center !important;justify-content:center !important;flex-shrink:0 !important;height:34px !important;min-height:34px !important;margin:0 !important;padding:0 14px !important;border:0 !important;border-radius:10px !important;background:#1d4ed8 !important;background-color:#1d4ed8 !important;color:#ffffff !important;font-size:13px !important;font-weight:600 !important;line-height:34px !important;cursor:pointer !important;white-space:nowrap !important;box-shadow:none !important;}'+
+    '#q-page-reply .sb:hover{background:#1e40af !important;background-color:#1e40af !important;}'+
+    '#q-page-reply .sb:disabled{opacity:.65 !important;cursor:wait !important;}'+
+    '#q-page-reply button:focus-visible{outline:2px solid #1d4ed8 !important;outline-offset:2px !important;}'+
+    '@media print{#q-page-reply{display:none !important;}}';
+  (document.head||document.documentElement).appendChild(stEl);
+}
+var box=document.createElement('div');box.className='q-page-reply';box.id='q-page-reply';box.setAttribute('role','region');box.setAttribute('aria-label','方案页反馈');
+box.innerHTML=
+  '<div class="qpr-top">'+
+    '<div class="o" role="group" aria-label="快捷选项"></div>'+
+    '<span class="st" role="status" aria-live="polite"></span>'+
+    '<button type="button" class="h" aria-expanded="true"><span class="tt">收起</span><span class="tg" aria-hidden="true">▾</span></button>'+
+  '</div>'+
+  '<div class="b">'+
+    '<div class="qpr-ta-wrap"><textarea rows="1" placeholder="边看边写反馈，点发送才提交（Ctrl/⌘+Enter）"></textarea></div>'+
+    '<button type="button" class="sb">发送</button>'+
+  '</div>';
 document.body.appendChild(box);
-var hd=box.querySelector('.h'),tt=box.querySelector('.tt'),tg=box.querySelector('.tg'),ob=box.querySelector('.o'),ta=box.querySelector('textarea'),st=box.querySelector('.st'),bd=box.querySelector('.b');
+var hd=box.querySelector('.h'),tt=box.querySelector('.tt'),tg=box.querySelector('.tg'),ob=box.querySelector('.o'),ta=box.querySelector('textarea'),st=box.querySelector('.st'),sb=box.querySelector('.sb');
 function hasDraft(){return !!(cur.choice||(ta.value||'').trim());}
+function setStatus(msg,tone){st.textContent=msg||'';st.title=msg||'';if(tone)st.setAttribute('data-tone',tone);else st.removeAttribute('data-tone');}
+function saveLocal(isDirty){try{if(!cur.choice&&!(ta.value||'').trim()&&!isDirty){sessionStorage.removeItem(storeKey);return;}sessionStorage.setItem(storeKey,JSON.stringify({choice:cur.choice,note:ta.value,dirty:!!isDirty,mtime:serverMtime}));}catch(e){}}
+function readLocal(){try{var raw=sessionStorage.getItem(storeKey);return raw?JSON.parse(raw):null;}catch(e){return null;}}
+function autoSize(){ta.style.height='34px';var h=Math.min(96,Math.max(34,ta.scrollHeight||34));ta.style.height=h+'px';syncPad();}
 function syncPad(){
-  if(narrow){
-    if(origPad===null)origPad=document.body.style.paddingBottom||'';
-    var need=Math.max(64,(open?64:(box.offsetHeight||34)+28));
-    var curPad=parseFloat(getComputedStyle(document.body).paddingBottom)||0;
-    if(curPad<need)document.body.style.paddingBottom=need+'px';
-  }else if(origPad!==null){
-    document.body.style.paddingBottom=origPad;origPad=null;
-  }
+  if(basePad===null)basePad=parseFloat(getComputedStyle(document.body).paddingBottom)||0;
+  var barH=Math.ceil(box.getBoundingClientRect().height||(open?84:34));
+  var need=barH+(narrow?8:12)+20;
+  document.body.style.paddingBottom=Math.max(basePad,need)+'px';
 }
 function syncLayout(){
   box.setAttribute('data-mode',narrow?'narrow':'wide');
   box.setAttribute('data-open',open?'1':'0');
   hd.setAttribute('aria-expanded',open?'true':'false');
-  if(narrow&&!open){
-    bd.style.display='none';
-    box.setAttribute('style','position:fixed;right:12px;bottom:12px;width:auto;max-width:calc(100vw - 24px);z-index:2147482000;background:#fff;border:1px solid #1d4ed8;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,.14);font:13px/1.2 system-ui,-apple-system,sans-serif;color:#1d4ed8');
-    hd.setAttribute('style','padding:7px 12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;white-space:nowrap');
-    tt.textContent=hasDraft()?'回复·草稿':'回复';tg.textContent='▴';
-  }else if(narrow&&open){
-    bd.style.display='';
-    box.setAttribute('style','position:fixed;right:12px;bottom:12px;width:min(300px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;z-index:2147482000;background:#fff;border:1px solid #d0d5dd;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.18);font:14px/1.5 system-ui,-apple-system,sans-serif;color:#1d2939');
-    hd.setAttribute('style','padding:10px 12px;font-weight:600;cursor:pointer;display:flex;justify-content:space-between;align-items:center');
-    tt.textContent='回复这一页';tg.textContent='▾';
+  if(open){
+    tt.textContent='收起';tg.textContent='▾';hd.setAttribute('aria-label','收起反馈栏');
   }else{
-    bd.style.display=open?'':'none';
-    box.setAttribute('style','position:fixed;right:16px;bottom:16px;width:300px;max-width:calc(100vw - 32px);z-index:2147482000;background:#fff;border:1px solid #d0d5dd;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.15);font:14px/1.5 system-ui,-apple-system,sans-serif;color:#1d2939');
-    hd.setAttribute('style','padding:10px 12px;font-weight:600;cursor:pointer;display:flex;justify-content:space-between;align-items:center');
-    tt.textContent='回复这一页';tg.textContent=open?'▾':'▸';
+    tt.textContent=hasDraft()?(cur.sub&&!dirty?'反馈·已发':'反馈·草稿'):'反馈';
+    tg.textContent='▴';hd.setAttribute('aria-label','展开反馈栏');
   }
   syncPad();
 }
-function toggle(){open=!open;userToggled=true;syncLayout();}
-hd.onclick=toggle;
-hd.onkeydown=function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}};
-window.addEventListener('resize',function(){
-  var nw=isNarrow();
-  if(nw!==narrow){narrow=nw;if(!userToggled)open=!narrow;else if(narrow)open=false;}
-  syncLayout();
+function setOpen(next,focusToggle){open=!!next;syncLayout();if(focusToggle){try{hd.focus();}catch(e){}}else if(open){try{ta.focus();}catch(e){}}}
+hd.onclick=function(){setOpen(!open,false);};
+window.addEventListener('resize',function(){narrow=isNarrow();syncLayout();});
+box.addEventListener('keydown',function(e){
+  e.stopPropagation();
+  if((e.metaKey||e.ctrlKey)&&e.key==='Enter'){e.preventDefault();submitNow();return;}
+  if(e.key==='Escape'&&open){e.preventDefault();setOpen(false,true);}
 });
-function paint(){[].forEach.call(ob.children,function(b){var on=b.textContent===cur.choice;b.style.background=on?'#1d4ed8':'#fff';b.style.color=on?'#fff':'#1d2939';});}
-opts.forEach(function(o){var b=document.createElement('button');b.textContent=o;b.setAttribute('style','border:1px solid #1d4ed8;border-radius:16px;padding:3px 12px;font:inherit;cursor:pointer;background:#fff');
-b.onclick=function(){cur.choice=(cur.choice===o?'':o);paint();save();syncLayout();};ob.appendChild(b);});
+box.addEventListener('keyup',function(e){e.stopPropagation();});
+box.addEventListener('keypress',function(e){e.stopPropagation();});
+function paint(){
+  [].forEach.call(ob.children,function(b){
+    var on=b.textContent===cur.choice;
+    b.setAttribute('data-selected',on?'1':'0');
+    b.setAttribute('aria-pressed',on?'true':'false');
+    b.style.setProperty('background-color',on?'#1d4ed8':'#f8fafc','important');
+    b.style.setProperty('color',on?'#ffffff':'#1e293b','important');
+    b.style.setProperty('border-color',on?'#1d4ed8':'#98a2b3','important');
+  });
+}
+opts.forEach(function(o){
+  var b=document.createElement('button');b.type='button';b.className='qpr-opt';b.textContent=o;
+  b.onclick=function(){cur.choice=(cur.choice===o?'':o);edited();paint();save();syncLayout();};
+  ob.appendChild(b);
+});
+paint();
 function hm(){var d=new Date();return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);}
 function post(o){return fetch('/_answer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)});}
-function save(){clearTimeout(tm);cur.note=ta.value;if(!cur.choice&&!cur.note.trim())return;
-post({page:page,id:'page',q:'这一页',choice:cur.choice,note:cur.note,ts:new Date().toISOString()}).then(function(r){st.textContent=r.ok?'已记下 '+hm()+',点「交」才算答了':'没记下(服务没回应)';}).catch(function(){st.textContent='没记下(服务没回应)';});}
-ta.addEventListener('input',function(){cur.note=ta.value;clearTimeout(tm);tm=setTimeout(save,1500);});ta.addEventListener('blur',save);
-box.querySelector('.sb').onclick=function(){cur.note=ta.value;if(!cur.choice&&!cur.note.trim()){st.textContent='先选一项或写一句';return;}
-post({page:page,id:'page',q:'这一页',choice:cur.choice,note:cur.note,ts:new Date().toISOString()}).then(function(){return post({page:page,submit:['page'],ts:new Date().toISOString()});})
-.then(function(r){st.textContent=r.ok?'交了 '+hm()+',回板上那张卡会显示你答了':'没交上(服务没回应)';}).catch(function(){st.textContent='没交上(服务没回应)';});};
+// Serialize draft and submit requests. A late response may not mark newer input as sent.
+var revision=0, pending=Promise.resolve(), savedRevision=0;
+function edited(){
+  revision++; dirty=true; cur.note=ta.value; cur.sub=''; lastSentKey='';
+  saveLocal(true);setStatus('草稿未发','');
+}
+function persist(send){
+  clearTimeout(tm);tm=null;
+  var rev=revision, note=ta.value, choice=cur.choice, key=choice+'\u0000'+note;
+  if(!choice&&!note.trim()){
+    if(send)setStatus('先选一项或写一句','err');
+    return;
+  }
+  if(send){
+    if(sending)return;
+    if(cur.sub&&!dirty&&lastSentKey===key){setStatus('已发送，改了再点发送','ok');return;}
+    sending=true;sb.disabled=true;sb.textContent='发送中…';
+  }else if(!dirty||sending&&rev===sendingRevision)return;
+  if(send)sendingRevision=rev;
+  pending=pending.then(async function(){
+    if(!send&&(revision!==rev||savedRevision===rev))return;
+    var now=new Date().toISOString();
+    try{
+      var r=await post({page:page,id:'page',q:'这一页',choice:choice,note:note,ts:now});
+      if(!r.ok)throw new Error('save');
+      if(send){
+        r=await post({page:page,submit:['page'],ts:now});
+        if(!r.ok)throw new Error('submit');
+      }
+      if(revision!==rev)return;
+      savedRevision=rev;dirty=false;
+      if(send){cur.sub=now;lastSentKey=key;}
+      saveLocal(false);setStatus(send?'已发送 '+hm()+' · 板上会同步':'已记下 '+hm()+' · 点发送才提交',send?'ok':'');
+      syncLayout();
+    }catch(e){
+      if(revision===rev){
+        dirty=true;saveLocal(true);
+        setStatus(send?'没发出去(服务没回应)，内容已保留':'没记下(服务没回应)，内容已保留','err');
+      }
+    }finally{
+      if(send){sending=false;sb.disabled=false;sb.textContent='发送';}
+    }
+  });
+}
+var sendingRevision=-1;
+function save(){persist(false);}
+function submitNow(){persist(true);}
+ta.addEventListener('input',function(){edited();autoSize();clearTimeout(tm);tm=setTimeout(save,1500);});
+ta.addEventListener('blur',save);
+sb.onclick=submitNow;
 syncLayout();
-fetch('/_answers?page='+encodeURIComponent(page),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).then(function(j){
-var a=j&&j.answers&&j.answers.page;if(!a)return;cur.choice=a.choice||'';ta.value=cur.note=a.note||'';paint();st.textContent=a.sub?'已交过,改了再点「交」':'上次记下了,还没交';syncLayout();}).catch(function(){});
+fetch('/_answers?page='+encodeURIComponent(page),{cache:'no-store'}).then(function(r){return r.ok?r.json():Promise.reject(new Error('http'));}).then(function(j){
+  serverMtime=(j&&j.mtime!=null)?j.mtime:null;
+  if(revision||sending)return;
+  var a=j&&j.answers&&j.answers.page;
+  var loc=readLocal();
+  if(loc&&loc.mtime!=null&&serverMtime!=null&&loc.mtime!==serverMtime){try{sessionStorage.removeItem(storeKey);}catch(e){}loc=null;}
+  if(loc&&loc.dirty&&(loc.choice||(loc.note||'').trim())){
+    cur.choice=loc.choice||'';ta.value=cur.note=loc.note||'';cur.sub='';dirty=true;
+    paint();autoSize();setStatus('本地草稿已保留(上次未存上)，点发送重试','err');syncLayout();return;
+  }
+  if(!a)return;
+  cur.choice=a.choice||'';ta.value=cur.note=a.note||'';cur.sub=a.sub||'';dirty=false;lastSentKey=a.sub?(cur.choice+'\u0000'+cur.note):'';
+  paint();autoSize();saveLocal(false);
+  setStatus(a.sub?'已交过，改了再点发送':'上次草稿已恢复，点发送才提交',a.sub?'ok':'');
+  syncLayout();
+}).catch(function(){
+  if(revision||sending)return;
+  var loc=readLocal();
+  if(loc&&(loc.choice||(loc.note||'').trim())){
+    cur.choice=loc.choice||'';ta.value=cur.note=loc.note||'';cur.sub='';dirty=true;
+    paint();autoSize();setStatus('离线草稿已保留，恢复后点发送','err');syncLayout();
+  }
+});
 })();"""
 
     PAGE_PREV_JS = r"""(function(){if(window.__qpv)return;window.__qpv=1;

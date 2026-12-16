@@ -2349,6 +2349,7 @@ def _row_facts(attrs, body, today=None):
                 eta_what=attr("data-eta-what"), eta_reason=attr("data-eta-reason"), eta_original=attr("data-eta-original"), eta_n=attr("data-eta-n"), upd=attr("data-upd"), fp0=attr("data-fp0"), txt_at=attr("data-txt-at"), txt=attr("data-txt"), chk_at=attr("data-chk-at"), card_at=attr("data-card-at"), chk=attr("data-chk"), df_at=attr("data-df-at"), hinted=attr("data-hinted"),   # 1116 板腐烂 6 / 7
                 notice_batches=tuple(m.groups() for m in _PRODUCT_NOTICE_BATCH.finditer(body)) if "data-product-report-day=" in body else (),
                 notice_rollup=attr("data-product-report-rollup") == "1",
+                accept=_accept_line_state(attrs),
                 work_source=attr("data-work-source"), machine_notes=_machine_notes(attr("data-machine-notes")), created=attr("data-created"), you_card=attr("data-you-card"), merged_into=attr("data-merged-into"), fp=attr("data-fp"), fp_now=_row_fp(attrs, body), txt_now=_row_txt_fp(attrs, body))
 
 
@@ -12707,14 +12708,20 @@ def _owe_answer_hook(a, s, out, page, notes):
         mine = {k: r for k, r in records.items() if k == (page, a.ack)} or records
         tag, rows = _owe_card_rows(s, a.ack, a.row)
         no_row = bool(getattr(a, "no_row", False))
+        preserved_row = getattr(a, "_norow_preserved_row", None)
+        owe_rows = list(rows)
+        if preserved_row and _owe_row_tag(out, preserved_row):
+            if preserved_row not in owe_rows:
+                owe_rows.append(preserved_row)
+        display_owe = (not no_row) or bool(preserved_row and _owe_row_tag(out, preserved_row))
         out2, events = _owe_plan(page, s, out, mine,
-                                 rows, tag=tag, card=a.ack, display=not no_row)
+                                 owe_rows, tag=tag, card=a.ack, display=display_owe)
         a._owe_events = events
         if no_row and any(e["ev"] == "open" for e in events):
             # ⭐ 方案页定「--no-row 禁止用于非通过的答复」;1208 起先只记不拦,跑一周看命中再改成拦(全机规矩:新闸先只记)
             _board_write_event(os.path.join(BP.web_root(), page), "answer", [], event="owe-no-row", card=a.ack,
                                kind=next(e["kind"] for e in events if e["ev"] == "open"))
-        notes.extend(_owe_notes(events, no_row))
+        notes.extend(_owe_notes(events, no_row and not display_owe))
         return out2
     except Exception as e:
         _sweep_alert("owe-answer", "%s: %s" % (type(e).__name__, e))
@@ -13364,8 +13371,17 @@ def _codex_steer_prune_delivered(socket_path, remote, sid, text, run_timeout, en
             )
 
 
+def _codex_has_writer_lock(codex_home, sid):
+    """检查 Codex 线程是否被桌面版/本地 active writer 占用（与 inbox.js hasCodexWriterLock 同口径）。"""
+    if not codex_home or not sid:
+        return False
+    locks_dir = os.path.join(codex_home, "thread-writer-locks")
+    return (os.path.exists(os.path.join(locks_dir, sid))
+            or os.path.exists(os.path.join(locks_dir, "%s.lock" % sid)))
+
+
 def _wake_send_codex(spec, text, timeout=3.0, *, steer=False, merge_keys=None):
-    """叫醒 Codex 线程：普通提醒沿用 --resume --remote 退回只排队；临期提醒(steer=True)走 inbox.js 公共一档(_codex-steer)。"""
+    """叫醒 Codex 线程：桌面占用时禁走裸 --resume 抢线程；普通空闲提醒沿用 --resume --remote 退回只排队；临期提醒(steer=True)走 inbox.js 公共一档(_codex-steer)。"""
     parts = spec.split("|", 3)
     sid = parts[1] if len(parts) > 1 else ""
     remote = parts[2] if len(parts) > 2 else ""
@@ -13381,6 +13397,7 @@ def _wake_send_codex(spec, text, timeout=3.0, *, steer=False, merge_keys=None):
         env["CODEX_HOME"] = codex_home
     run_timeout = max(float(timeout or 3.0), 15.0)
     socket_ok = (not socket_path) or os.path.exists(socket_path)
+    desktop_occupied = _codex_has_writer_lock(codex_home, sid)
     if steer:
         steer_reason = ""
         if socket_ok and (socket_path or remote):
@@ -13392,7 +13409,9 @@ def _wake_send_codex(spec, text, timeout=3.0, *, steer=False, merge_keys=None):
             if res.get("ok") and res.get("state") == "steered":
                 _codex_steer_prune_delivered(socket_path, remote, sid, text, run_timeout, env, merge_keys=merge_keys)
                 return ""
-            if res.get("state") == "idle" and remote:
+            if res.get("state") == "idle" and desktop_occupied:
+                steer_reason = "对方被桌面版占着(active writer)"
+            elif res.get("state") == "idle" and remote:
                 try:
                     p = subprocess.run(
                         [codex_bin, "queue", "--thread", sid, "--message", text, "--resume", "--remote", remote],
@@ -13437,6 +13456,8 @@ def _wake_send_codex(spec, text, timeout=3.0, *, steer=False, merge_keys=None):
             return "Codex 公共一档未送达(%s)，退回排队也失败(%s)" % (steer_reason, detail)
         except Exception as e:
             return "Codex 公共一档未送达(%s)，退回排队也失败(%s: %s)" % (steer_reason, type(e).__name__, e)
+    if desktop_occupied:
+        return "Codex 线程被桌面版占着(active writer)，不走 --resume 抢线程"
     remote_reason = ""
     if socket_ok and remote:
         try:
@@ -15301,6 +15322,120 @@ def _chase_scan_checkpoint(path, day, paths, scanned, groups, dispositions, head
 
 # 12-08:追办各段耗时(后台任务索引 / 卡号索引 / 逐板扫描),wake-lines 慢日志带出来,下次慢能直接看是哪段。
 _CHASE_PHASES = {}
+_CHASE_SENDER = "状态板(机器:到点该追)"
+
+
+def _chase_mail_record(line, code, digest):
+    """只认本机巡检产生且正文逐字相符的机器信，绝不用四位编号单独认领或混撤人工信。"""
+    try:
+        with open(_rot_inbox_file(line), encoding="utf-8") as fh:
+            hits = []
+            for raw in fh:
+                if not raw.strip():
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("ask") == code:
+                    hits.append(msg)
+    except OSError:
+        return None
+    for msg in reversed(hits):
+        if (msg.get("from") == _CHASE_SENDER and msg.get("tag") == "要你做#" + code
+                and hashlib.sha256(str(msg.get("text")).encode()).hexdigest() == digest):
+            if not msg.get("readAt") and sum(not m.get("readAt") for m in hits) != 1:
+                return None
+            return msg
+    return None
+
+
+def _chase_item_actionable(bp, f, why):
+    """判一条巡检项是否需要行动（非纯知会）。纯知会或已结且无待接/待答动作项不启动会话。"""
+    if not why or str(why).startswith("知会"):
+        return False
+    if why in (_ASKED_CHASE_WHY, _NOTE_CHASE_WHY):
+        return True
+    if not f.get("open", True):
+        return False
+    return True
+
+
+def _chase_codex_deliver(line, sid, code, text):
+    """普通到点巡检对 Codex 线走公共 inbox.js 一档统一交付：空闲直达，桌面占用时只登记工具边界优先送达，绝不走裸 --resume 抢线程。"""
+    inbox_js = _find_inbox_js()
+    if not inbox_js:
+        return "找不到 inbox.js", None
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    argv = [_node_bin(), inbox_js, "send", "--from", _CHASE_SENDER,
+            "--to", line, "--level", "1", "--by", "now", "--tag", "要你做#" + code, "--text", text]
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")}
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=CHASE_INBOX_TIMEOUT)
+        err = "信箱未确认写入(rc=%s)" % result.returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        err = type(exc).__name__
+    msg = _chase_mail_record(line, code, digest)
+    if not msg or msg.get("withdrawnAt") or msg.get("wakeSid") not in (None, sid):
+        return err, None
+    if msg.get("readAt"):
+        return "", None
+    return "已交一档信箱，等工具边界送达", (line, code, digest, msg.get("id"))
+
+
+def _chase_recheck_mail(woken, scanned_paths, still_due_by_path, now_dt):
+    """核对巡检待投机器信：已读转记已送，全已办则仅撤对应机器信；未办、漏扫或混入人工信一律保留。"""
+    pending = set()
+    changed = False
+    day = now_dt.date().isoformat()
+    for key in list(woken):
+        if not key.startswith("chase43|"):
+            continue
+        try:
+            line_key, line, code, digest, mid, refs = json.loads(key.split("|", 1)[1])
+        except (ValueError, TypeError):
+            continue
+        msg = _chase_mail_record(line, code, digest)
+        if not msg or msg.get("id") != mid:
+            for bp, ack, _why, _ver in refs:
+                pending.add((bp, ack))
+            continue
+        if msg.get("readAt") or msg.get("withdrawnAt"):
+            if not msg.get("withdrawnAt"):
+                woken[line_key] = day
+                receipts = woken.setdefault("__receipts__", {})
+                for bp, ack, why, _ver in refs:
+                    receipts.setdefault(bp, {})[ack] = day
+                    if _row_alert_reason(why):
+                        woken[_row_alert_key(bp, ack)] = day
+                    elif _stuck_chase_reason(why):
+                        woken[_stuck_wake_key(bp, ack)] = day
+                    elif why == _ASKED_CHASE_WHY:
+                        woken[_asked_chase_key(bp, ack)] = day
+            del woken[key]
+            changed = True
+            continue
+        still_needed = False
+        for bp, ack, _why, _ver in refs:
+            if bp not in scanned_paths or (bp, ack) in still_due_by_path:
+                still_needed = True
+                pending.add((bp, ack))
+        if still_needed:
+            continue
+        inbox_js = _find_inbox_js()
+        if not inbox_js:
+            continue
+        try:
+            env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")}
+            res = subprocess.run([_node_bin(), inbox_js, "withdraw", "--to", line, "--id", code],
+                                 env=env, capture_output=True, text=True, timeout=CHASE_INBOX_TIMEOUT)
+            if res.returncode == 0:
+                del woken[key]
+                changed = True
+                _wake_log("已核销巡检机器信 #%s 线=%s" % (code, line))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return pending, changed
 
 
 def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=None, completed=None):
@@ -15343,6 +15478,8 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
     phase_t["cards"] = time.monotonic() - t0
     _CHASE_PHASES.clear()
     _CHASE_PHASES.update(phase_t)
+    scanned_paths = set()
+    still_due_by_path = set()
     t_loop = time.monotonic()
     for bp in _sweep_order("chase-scan", set(boards) - seen):
         if _wake_time_left(deadline) <= 0:
@@ -15365,6 +15502,7 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
         if (_derived_copy(os.path.basename(bp)) or _ASK_BOARD_STATE.search(src)
                 or re.search(r"<title>[^<]*[（(]已退场[）)]</title>", src)):
             continue
+        scanned_paths.add(bp)
         facts = (scan.rows(bp, src, src_sig) or {}).get("facts", [])
         paused = _board_paused(facts, now_dt, src=src)
         peer_writes = _row_latest_peer_writes(facts, now_dt)
@@ -15416,6 +15554,8 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
             continue
         for f, why in due + aged_notes:
             dispositions[bp, f["ack"]] = ["paused" if paused else "due", why, f.get("wait_since") or f.get("eta_raw")]
+            if not paused:
+                still_due_by_path.add((bp, f["ack"]))
         _pz = paused
         if _pz:                                    # 1114(AI Harness #bc40):暂停的线叫不醒、退信没人读 ⇒ 跳过;重开那条线时 recheck 逐条拉回来
             if not dry and woken.get("paused:" + os.path.basename(bp)) != day:   # 1115 A6:原来每 10 分钟记一行(7 天 780 行)⇒ 一块板一天一行
@@ -15501,6 +15641,11 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
                 dispositions[bp, f["ack"]][0] = state
 
     # 否过什么、为什么(12-05 ask-1d1751b0):doing-today-idle 一周抽查 1/10 真,撤掉;别再加回同判法
+    pending_chase = set()
+    if not dry:
+        pending_chase, chase_mail_dirty = _chase_recheck_mail(woken, scanned_paths, still_due_by_path, now_dt)
+        if chase_mail_dirty:
+            dirty = True
     live = ctx[1] if ctx else {}
     n = 0
     unowned = []
@@ -15519,6 +15664,13 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
             disposition(g["items"] + g["notes"], "retry-wait")
             continue
         g["items"].extend(g["notes"])
+        if pending_chase:
+            waiting = [it for it in g["items"] if (it[0], it[1]["ack"]) in pending_chase]
+            if waiting:
+                disposition(waiting, "enqueued-boundary")
+                g["items"] = [it for it in g["items"] if (it[0], it[1]["ack"]) not in pending_chase]
+                if not g["items"]:
+                    continue
         if woken.get(key) == day:
             day_items = g["items"]
             # 延续旧状态的当日线级去重；新回执按行核对，漏扫行留给下一轮。
@@ -15531,11 +15683,43 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
             disposition([it for it in day_items if it not in g["items"]], "sent-today")
         if not g["items"]:
             continue
+        actionable = [it for it in g["items"] if _chase_item_actionable(*it)]
+        if not actionable:
+            # 纯知会不启动会话：只落信箱知会（3 档）。
+            if dry:
+                print("到点该追 %s → 纯知会不启动:%s" % (key, " ".join("%s/%s" % (os.path.basename(bp), f.get("ack")) for bp, f, _w in g["items"])))
+                continue
+            if g["line"]:
+                code = hashlib.sha1(("%s|%s" % (key, day)).encode("utf-8")).hexdigest()[:4]
+                events = {("chase-fyi", day, bp, f["ack"], why, f.get("eta_raw"), f.get("wait_since")): (bp, f, why)
+                          for bp, f, why in g["items"]}
+                err = _wake_idle_mail(g["line"], lambda items: _chase_text(g["line"], items, code), day, events=events)
+                disposition(g["items"], "fyi-no-wake" if not err else "send-failed")
+                if err:
+                    complete = False
+                    _sweep_alert("chase-send", "%s fyi: %s" % (key, err))
+            else:
+                disposition(g["items"], "fyi-no-wake")
+            continue
+        g["items"] = actionable
         sid = g["sid"]
         sid = sid if sid in live else None
         what = " ".join("%s/%s" % (os.path.basename(bp), f.get("ack")) for bp, f, _w in g["items"])
         active, reason = _wake_machine_activity((bp for bp, _, _ in g["items"]), now)
-        if active and sid and live.get(sid, ("", "", ""))[2] == "busy":
+        is_codex = bool(sid and isinstance(live.get(sid, ("", "", ""))[0], str) and live[sid][0].startswith("codex-queue|"))
+        codex_registry_ok = bool(
+            is_codex and g["line"] and ctx is not None and _line_registry_allowed(ctx[0]) and any(
+                e.get("sessionId") == sid and e.get("line") == g["line"] and not e.get("conflict")
+                for e in _line_registry_codex_lines()
+            )
+        )
+        codex_locked = False
+        if is_codex:
+            _cparts = live[sid][0].split("|", 3)
+            _csock = _cparts[3] if len(_cparts) > 3 else ""
+            _chome = os.environ.get("CODEX_HOME") or (os.path.dirname(os.path.dirname(_csock)) if _csock else "")
+            codex_locked = _codex_has_writer_lock(_chome, _cparts[1] if len(_cparts) > 1 else sid)
+        if active and sid and not codex_registry_ok and (live.get(sid, ("", "", ""))[2] == "busy" or codex_locked):
             disposition(g["items"], "busy")
             if dry:
                 print("到点该追 %s → 先不叫:那条线正在跑(下一轮再试)" % key)
@@ -15561,6 +15745,16 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
                 disposition(g["items"], "idle-mail-today")
                 continue
             outcome = "✓ 投了信箱(%s)" % reason
+        elif sid and codex_registry_ok:
+            err, mail = _chase_codex_deliver(g["line"], sid, code, text)
+            if mail:
+                refs = [[bp, f["ack"], why, _chase_row_version(f)] for bp, f, why in g["items"]]
+                woken["chase43|" + json.dumps([key, *mail, refs], ensure_ascii=False)] = day
+                _chase_save(woken)
+                disposition(g["items"], "enqueued-boundary")
+                _wake_log("到点该追 #%s 已登记工具边界优先投递，尚未确认接手 线=%s %s" % (code, g["line"], what))
+                continue
+            outcome = "✓ 叫了"
         elif sid:
             err = _wake_send(live[sid][0], live[sid][1], text)
             outcome = "✓ 叫了"
@@ -15679,7 +15873,7 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
                             for p, rows in woken["__receipts__"].items()}
             woken["__receipts__"] = {p: rows for p, rows in receipt_days.items() if rows}
         woken = {k: v for k, v in woken.items()
-                 if k in ("__backfill__", "__receipts__") or k.startswith(_STUCK_WAKE_PREFIX) or str(v) >= cut}
+                 if k in ("__backfill__", "__receipts__") or k.startswith((_STUCK_WAKE_PREFIX, "chase43|")) or str(v) >= cut}
         try:
             f = _chase_state_file()
             os.makedirs(os.path.dirname(f), exist_ok=True)
@@ -19273,6 +19467,344 @@ def _answer_norow_rows(src, card, ack, today=None):
     return src, notes
 
 
+# 12-16 #b91f: --no-row 收掉带「已正式提交人类实质反馈」的卡时，绝不静默吞掉结果：
+#   有原行（含无 href 但有同板 data-work-source / 换稿链关联）⇒ 在原行极简追加时间、简短处理结果(--res)与谁跟进，不覆盖原状态与其他新进展、不挤原行；
+#   无原行 ⇒ 自动留一条当天跟进的可追行（todo、无 data-you，不假装已执行、不重开已答卡、不新挂审批），重复幂等；
+#   来源链/时间/负责人证据放 data-* 属性，板面禁露卡号链、内部术语、内部命令与用户私密长文。
+#   纯撤卡 / 无答 / 未发送草稿 / 换稿中 / 纯通过 / 无需执行的纯知会 / 验收自动收 ⇒ 一律零污染。
+_NOROW_ACK_CHOICES = frozenset({"已知悉", "知道了", "收到", "好的", "好", "ok", "OK", "明白了", "了解"})
+_NOROW_ACK_NOTE_RE = re.compile(
+    r"^(?:好的?|好滴|可以|行|ok|OK|收到|谢谢|辛苦了?|👍|没问题|嗯+|对|是的?|已知悉|知道了|明白了?|了解了?|[。.!！~～\s])+$"
+)
+_NOROW_URL_RE = re.compile(r"https?://\S+", re.I)
+_NOROW_CARD_ID_RE = re.compile(r"\bask-[0-9a-f]{8}\b", re.I)
+_NOROW_CMD_RE = re.compile(
+    r"(?:python3?\s+\S*board\.py\b[^\n。；;]*|(?:^|\s)--[a-z][a-z0-9-]*(?:=\S+)?|\b(?:board\.py|scripts/board\.py)\b)",
+    re.I,
+)
+_NOROW_STOP_RES_RE = re.compile(r"不发|不执行|不做|停止|取消|放弃|作废|撤回")
+
+
+def _norow_clean_display(text, max_len=None):
+    """清洗板面可见短文：剥离内部路径、URL、卡号、内部命令行参数与多余空白。"""
+    raw = BAS.scrub_internal_paths(str(text or ""))
+    raw = _NOROW_URL_RE.sub("", raw)
+    raw = _NOROW_CMD_RE.sub(" ", raw)
+    raw = _NOROW_CARD_ID_RE.sub("", raw)
+    raw = re.sub(r"[→➡]+", " ", raw)
+    raw = re.sub(r"\s+", " ", raw).strip(" ·;；。,，:：")
+    if max_len and len(raw) > max_len:
+        return raw[:max_len].rstrip(" ·;；，,") + "…"
+    return raw
+
+
+def _norow_substantive_feedback(records, page, ack, card_tag=""):
+    """判断本次收卡是否存在已正式提交的人类实质反馈（不依赖否定词匹配）。纯函数。
+    草稿(未显式发送/queued/keep)、空白无答、纯通过、无需执行的纯知会均返回 None。"""
+    valid = []
+    for key, rec in (records or {}).items():
+        if not (isinstance(key, tuple) and len(key) == 2 and isinstance(rec, dict)):
+            continue
+        rpage, rid = key
+        if rpage == page:
+            if not (_production_answer(rid, rec) and _ans_card_submitted(rec)):
+                continue
+        else:
+            if not (_production_answer(rid, rec) and not rec.get("draft")
+                    and (_ans_submitted(rec) or _ans_card_submitted(rec))):
+                continue
+        valid.append((rpage, rid, rec))
+    if not valid:
+        return None
+    valid.sort(key=lambda item: (_ans_ts_epoch(item[2].get("ts")) or 0, item[0] == page and item[1] == ack))
+    rpage, rid, rec = valid[-1]
+    choice, note, exc = _late_answer_version(rec)
+    if not choice and not note and not exc:
+        return None
+    decision, kind = _owe_classify(rec, card_tag)
+    if decision == "close" and kind == "通过":
+        return None
+    quiet = not note or bool(_OWE_ACK_RE.fullmatch(note)) or bool(_NOROW_ACK_NOTE_RE.fullmatch(note))
+    if not exc and quiet and (not choice or choice in _OWE_PASS or choice in _NOROW_ACK_CHOICES):
+        return None
+    return {
+        "rec": rec,
+        "rec_page": rpage,
+        "rec_id": rid,
+        "choice": choice,
+        "note": note,
+        "exc": list(exc),
+        "decision": decision,
+        "kind": kind or ("选项反馈" if choice else "补充"),
+        "ts": str(rec.get("ts") or ""),
+    }
+
+
+def _norow_replacement_chain(page, ack, card_html=""):
+    """严格在同板内追溯换稿链路（旧 -> 新，以 ack 结尾）并收集同板 work-source 线索。"""
+    prev_by_new = {}
+    sources_by_card = {}
+    try:
+        with open(_answers_consumed_file(), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(entry, dict) or entry.get("page") != page:
+                    continue
+                old_id = str(entry.get("id") or "").strip()
+                rep = str(entry.get("replaced_by") or "").strip()
+                if old_id and rep and old_id != rep:
+                    prev_by_new[rep] = old_id
+                ws = _work_ref(entry.get("work_source"))
+                if old_id and ws:
+                    sources_by_card.setdefault(old_id, []).append(ws)
+    except OSError:
+        pass
+
+    tag = card_html.split(">", 1)[0] if card_html else ""
+    direct_prev = (_card_attr(tag, "data-replaces") or "").strip()
+    if direct_prev and direct_prev != ack and ack not in prev_by_new:
+        prev_by_new[ack] = direct_prev
+
+    card_sources = []
+    ws_cur = _work_ref(_card_attr(tag, _WORK_SOURCE_ATTR))
+    if ws_cur:
+        card_sources.append(ws_cur)
+        if ws_cur[0] == page and ws_cur[1] != ack and ws_cur[1].startswith("ask-") and ack not in prev_by_new:
+            prev_by_new[ack] = ws_cur[1]
+
+    chain_rev = [ack]
+    seen = {ack}
+    cur = ack
+    while True:
+        prv = prev_by_new.get(cur)
+        if not prv or prv in seen:
+            break
+        chain_rev.append(prv)
+        seen.add(prv)
+        cur = prv
+    chain = list(reversed(chain_rev))
+    for cid in chain:
+        for ws in sources_by_card.get(cid, ()):
+            if ws not in card_sources:
+                card_sources.append(ws)
+    return chain, card_sources
+
+
+def _norow_existing_row_for_card(src, ack):
+    for m in re.finditer(r'<div\b[^>]*\bclass\s*=\s*"[^"]*\bcrow\b[^"]*"[^>]*>', src or ""):
+        tag = m.group(0)
+        rack = _card_attr(tag, "data-ack")
+        if not rack:
+            continue
+        if _card_attr(tag, "data-norow-card") == ack:
+            return rack
+        logged = (_card_attr(tag, "data-norow-cards") or "").split()
+        if ack in logged:
+            return rack
+    return None
+
+
+def _norow_resolve_target_row(src, page, card_html, ack, explicit_row, chain, card_sources):
+    """在本板 src 内定位该卡唯一对应的原行；严格同板、绝不跨板或模糊猜行。找不到返回 None。"""
+    def _exists(r):
+        return bool(r and _owe_row_tag(src, r))
+
+    if _exists(explicit_row):
+        return explicit_row
+    existing = _norow_existing_row_for_card(src, ack)
+    if _exists(existing):
+        return existing
+    if card_html:
+        try:
+            rk = _answer_card_row(src, card_html, ack, None)
+            if _exists(rk):
+                return rk
+        except ValueError:
+            pass
+    for br in _accept_batch_rows(src, ack):
+        if _exists(br):
+            return br
+
+    # 无 href 但有同板 data-work-source 的原行匹配
+    for ws_board, ws_ack in card_sources:
+        if ws_board == page and _exists(ws_ack):
+            return ws_ack
+    items = _work_items(page, src)
+    row_items = [it for it in items.values() if it.get("kind") == "row" and _exists(it["key"][1])]
+    for cid in reversed(chain):
+        hits = [it for it in row_items if it.get("source") == (page, cid)]
+        if len(hits) == 1:
+            return hits[0]["key"][1]
+        open_hits = [it for it in hits if it.get("active")]
+        if len(open_hits) == 1:
+            return open_hits[0]["key"][1]
+    same_board_sources = [ws for ws in card_sources if ws[0] == page]
+    if same_board_sources:
+        hits = [it for it in row_items if it.get("source") in same_board_sources]
+        if len(hits) == 1:
+            return hits[0]["key"][1]
+        open_hits = [it for it in hits if it.get("active")]
+        if len(open_hits) == 1:
+            return open_hits[0]["key"][1]
+
+    # 同板换稿旧卡历史行线索（仅当该行仍在本板存在）
+    if len(chain) > 1:
+        for cid in reversed(chain[:-1]):
+            marked = _card_marked_rows(src, cid)
+            if len(marked) == 1 and _exists(marked[0]):
+                return marked[0]
+        for ev in reversed(_owe_events()):
+            if ev.get("board") == page and ev.get("card") in chain and _exists(ev.get("row")):
+                return ev.get("row")
+        _, closed = _answer_settlements(None)
+        for cid in reversed(chain):
+            r = ((closed.get((page, cid)) or {}).get("evidence") or {}).get("row")
+            if _exists(r):
+                return r
+    return None
+
+
+def _norow_owner_name(page, src):
+    owner = _withdraw_owner_line(page, src) or (page[:-5] if page.endswith(".html") else page)
+    return _norow_clean_display(owner, 24) or "本线"
+
+
+def _norow_feedback_text(fb, res, page, src, *, for_new_row=False, today=None):
+    """构造板面可见短文：仅含时间、简短实际处理结果(--res)与谁跟进。
+    绝不展示卡号链、内部术语、内部命令或用户私密原文；来源证据统一存 data-* 属性。"""
+    t_ep = _ans_ts_epoch(fb.get("ts"))
+    now_dt = datetime.datetime.now()
+    today = today or now_dt.date()
+    ts_short = time.strftime("%m-%d %H:%M", time.localtime(t_ep)) if t_ep is not None else now_dt.strftime("%m-%d %H:%M")
+    owner = _norow_owner_name(page, src)
+    res_short = _norow_clean_display(res, 48 if for_new_row else 36) or "已收正式回复，待核对"
+    if for_new_row:
+        today_s = today.strftime("%m-%d")
+        is_stop = (fb.get("decision") == "close" and fb.get("kind") == "不要了") or bool(_NOROW_STOP_RES_RE.search(res_short))
+        action = "确认收尾" if is_stop else "跟进"
+        return "%s %s。下一步:%s %s %s" % (ts_short, res_short, owner, today_s, action)
+    return "%s %s（%s跟进）" % (ts_short, res_short, owner)
+
+
+def _norow_append_on_row(src, row_ack, ack, chain, text, *, fb_ts="", owner=""):
+    """在原行安全极简追加可见结果，绝不覆盖原行 data-status 与原有现状/其他新进展；重复幂等。"""
+    a, b, z = _row_span(src, row_ack)
+    tag, body = src[a:b], src[b:z]
+    logged = (_card_attr(tag, "data-norow-cards") or "").split()
+    if ack in logged or _card_attr(tag, "data-norow-card") == ack:
+        return src, False
+    txt = _span_block(body, "txt")
+    if not txt:
+        return src, False
+    i0 = body.index(">", txt[0]) + 1
+    i1 = body.rindex("</", txt[0], txt[1])
+    inner = body[i0:i1]
+    escaped = _esc(text)
+    st = _card_attr(tag, "data-status") or "doing"
+    target_cls = "res" if st == "done" else "why"
+    sp = _span_block(inner, target_cls) or _span_block(inner, "why") or _span_block(inner, "res")
+    if sp:
+        close_idx = inner.rindex("</span>", sp[0], sp[1])
+        open_end = inner.index(">", sp[0]) + 1
+        existing_txt = inner[open_end:close_idx].strip()
+        sep = " · " if existing_txt else ""
+        new_inner = inner[:close_idx] + sep + escaped + inner[close_idx:]
+    else:
+        mt = re.match(r'\s*<b\b[^>]*>.*?</b>\s*(?:[（(][^）)<]{0,60}[）)])?', inner, re.S)
+        ins = mt.end() if mt else len(inner)
+        new_inner = inner[:ins] + '<span class="%s">%s</span>' % (target_cls, escaped) + inner[ins:]
+    new_body = body[:i0] + new_inner + body[i1:]
+    new_logged = " ".join(dict.fromkeys([*logged, ack]))
+    new_tag = _attr_set(tag, "data-norow-cards", new_logged)
+    new_tag = _attr_set(new_tag, "data-norow-source", "→".join(chain) if chain else ack)
+    if fb_ts:
+        new_tag = _attr_set(new_tag, "data-norow-at", fb_ts)
+    if owner:
+        new_tag = _attr_set(new_tag, "data-norow-owner", owner)
+    new_tag = _attr_set(new_tag, "data-card-at", None)
+    if st == "blocked" and not _card_attr(new_tag, "data-you"):
+        new_tag = _attr_set(new_tag, "data-you", "wait")
+        if not _card_attr(new_tag, "data-wait-for"):
+            new_tag = _attr_set(new_tag, "data-wait-for", "待跟进处理")
+    return src[:a] + new_tag + new_body + src[z:], True
+
+
+def _norow_create_tracking_row(src, page, card_html, ack, chain, text, *, fb_ts="", owner="", today=None):
+    """无原行时自动留一条当天跟进的可追行（status=todo、无 data-you、可过 lint、重复幂等）。"""
+    existing = _norow_existing_row_for_card(src, ack)
+    if existing and _owe_row_tag(src, existing):
+        return src, existing, False
+    q_m = re.search(r'<h2\b[^>]*\bclass="[^"]*\bq\b[^"]*"[^>]*>(.*?)</h2>', card_html or "", re.S)
+    q_raw = _html_unescape_attr(re.sub(r"<[^>]+>", "", q_m.group(1))) if q_m else ""
+    title = _norow_clean_display(q_raw, 28) or "待跟进事项"
+    now_dt = datetime.datetime.now()
+    if today is None:
+        today = now_dt.date()
+    eta = today.strftime("%m-%d")
+    now_tm = time.localtime()
+    try:
+        out, new_ack, _ = _row_new(src, title, status="todo", say=text, eta=eta, now=now_tm)
+    except ValueError as e:
+        if "同标题行" in str(e):
+            suffix = now_dt.strftime("%H:%M")
+            try:
+                out, new_ack, _ = _row_new(src, "%s（%s）" % (title, suffix), status="todo", say=text, eta=eta, now=now_tm)
+            except ValueError:
+                out, new_ack, _ = _row_new(src, "%s（%s）" % (title, now_dt.strftime("%H:%M:%S")), status="todo", say=text, eta=eta, now=now_tm)
+        else:
+            raise
+    a, b, z = _row_span(out, new_ack)
+    new_tag = _attr_set(out[a:b], "data-norow-card", ack)
+    new_tag = _attr_set(new_tag, "data-norow-cards", ack)
+    new_tag = _attr_set(new_tag, "data-norow-source", "→".join(chain) if chain else ack)
+    if fb_ts:
+        new_tag = _attr_set(new_tag, "data-norow-at", fb_ts)
+    if owner:
+        new_tag = _attr_set(new_tag, "data-norow-owner", owner)
+    return out[:a] + new_tag + out[b:], new_ack, True
+
+
+def _norow_preserve_feedback(a, p, s, out, page, notes):
+    """--no-row 收卡时的实质反馈兜底留痕：有原行极简追加，无原行新建当天可追行。"""
+    a._norow_preserved_row = None
+    if not getattr(a, "no_row", False) or getattr(a, "_auto_accept", False) or getattr(a, "withdraw", None) is not None:
+        return out
+    head, end = _yours_zone_span(s)
+    card_html = ""
+    if head:
+        card_html = next((c.group(0) for c in _yours_cards(s[head.end():end])
+                          if _card_attr(c.group(0).split(">", 1)[0], "data-ack") == a.ack), "")
+    card_tag = card_html.split(">", 1)[0] if card_html else ""
+    fb = _norow_substantive_feedback(getattr(a, "_settlement_records", None) or {}, page, a.ack, card_tag)
+    if fb is None:
+        return out
+    chain, card_sources = _norow_replacement_chain(page, a.ack, card_html)
+    target_row = _norow_resolve_target_row(out, page, card_html, a.ack, getattr(a, "row", None), chain, card_sources)
+    owner = _norow_owner_name(page, s)
+    fb_ts = fb.get("ts") or ""
+    if target_row and _span_block(out[slice(*_row_span(out, target_row)[1:])], "txt"):
+        text = _norow_feedback_text(fb, a.res, page, s, for_new_row=False)
+        out2, changed = _norow_append_on_row(out, target_row, a.ack, chain, text, fb_ts=fb_ts, owner=owner)
+        a._norow_preserved_row = target_row
+        if changed:
+            notes.append("✓ 已将处理结果保留到原行 %s（未覆盖原状态与原进展）" % target_row)
+            _board_write_event(p, "answer", [], event="norow-feedback-preserved", card=a.ack, row=target_row,
+                               mode="append", kind=fb["kind"])
+        return out2
+    text = _norow_feedback_text(fb, a.res, page, s, for_new_row=True)
+    out2, new_row, created = _norow_create_tracking_row(out, page, card_html, a.ack, chain, text, fb_ts=fb_ts, owner=owner)
+    if new_row:
+        a._norow_preserved_row = new_row
+        if created:
+            notes.append("✓ 无原行，已自动留当天跟进行 %s" % new_row)
+            _board_write_event(p, "answer", [], event="norow-feedback-preserved", card=a.ack, row=new_row,
+                               mode="new_row", kind=fb["kind"])
+    return out2
+
+
 # ⭐ 1027(示例-选品 v2.6 转):`answer --why` 整段换掉那一行的现状,两次被写成了这一张卡的事(对标监控那行第一句成了「加了 AI 代发后重新挂卡」)。
 #   ⇒ 印出旧 → 新第一句;新现状和行标题一个词都对不上 ⇒ 提醒(只提醒,不拦:机器分不清是不是换了说法)。
 def _answer_why_check(f, why):
@@ -21134,6 +21666,11 @@ def _answer_plan(a, p, s, why_rows, checks):
             if target in present:
                 out = _board_text_attr(out, target, live=evidence)
     if not checks.items:
+        try:
+            out = _norow_preserve_feedback(a, p, s, out, _answer_page, notes)
+        except ValueError as exc:
+            checks.add("answer-edit", "无法保留处理结果，原卡和回复未改动。请指定原行或修复板面。%s" % exc)
+            return _answer_page, s, notes
         out = _owe_answer_hook(a, s, out, _answer_page, notes)
         if out != s:
             _h_span, _e_span = _yours_zone_span(s)
@@ -21151,6 +21688,8 @@ def _answer_plan(a, p, s, why_rows, checks):
                 _targets.extend(_accept_batch_rows(s, a.ack))
             if a.row:
                 _targets.append(a.row)
+            if getattr(a, "_norow_preserved_row", None):
+                _targets.append(a._norow_preserved_row)
             _targets.extend(why_rows.keys())
             _ev_ts = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")
             for _t_ack in dict.fromkeys(x for x in _targets if x):
@@ -21280,7 +21819,7 @@ def _answer_after_write(a, p, _answer_page, s, notes):
         snapshot = _answer_card_snapshot(s, _answer_page, a.ack, _answers_load(_answer_page),
                                          getattr(a, "_deep_answers", ()))
     _resolved_tag, _resolved_rows = _owe_card_rows(s, a.ack, getattr(a, "row", None))
-    _resolved_row = getattr(a, "row", None) or (_resolved_rows[0] if _resolved_rows else None)
+    _resolved_row = getattr(a, "row", None) or getattr(a, "_norow_preserved_row", None) or (_resolved_rows[0] if _resolved_rows else None)
     _card_biz_key = _html_unescape_attr(_card_attr(_resolved_tag or "", _BIZ_KEY_ATTR) or "").strip() or None
     _card_dec_key = _html_unescape_attr(_card_attr(_resolved_tag or "", _DECISION_KEY_ATTR) or "").strip() or None
     _ev_dict = dict(command="answer", card=a.ack, row=_resolved_row, answer=a.res,
@@ -26434,8 +26973,71 @@ def _accept_set_attrs(src, row, **attrs):
     return src[:a] + tag + src[b:]
 
 
+def _accept_line_state(attrs):
+    """解析行开标签上的线验收状态 ⇒ None 或 dict(state='wait'|'accepted', by, kind, note, at)。
+    仅 data-status="done"、未被打回(非 data-accept-his="1")且带 data-accept-by 时生效;
+    data-accept-wait="1" 一律判 wait(未验),不误标已验。纯函数。"""
+    if "data-accept-by" not in attrs:
+        return None
+    def _g(name):
+        v = _card_attr(attrs, name)
+        return _html_unescape_attr(v).strip() if v else ""
+    by = _g("data-accept-by")
+    if not by or _g("data-accept-his") == "1" or _g("data-status") != "done":
+        return None
+    return {
+        "state": "wait" if _g("data-accept-wait") == "1" else "accepted",
+        "by": by,
+        "kind": _g("data-accept-kind"),
+        "note": _g("data-accept-note"),
+        "at": _g("data-accept-at"),
+    }
+
+
+def _accept_line_res_text(by, note="", at="", old_res=""):
+    """线验收完成后的 span.res 纯文本:「已由 <by> 线验收[(<at>)][:<note>][;做到:<got>]」,总长不超过 RES_MAX。纯函数。"""
+    old_plain = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", _html_unescape_attr(old_res or ""))).strip()
+    m_got = re.search(r"[;；]\s*做到\s*[:：]\s*(.+)$", old_plain)
+    got = m_got.group(1).strip() if m_got else ""
+    head = "已由 %s 线验收%s" % (by, ("(%s)" % at) if at else "")
+    note_s = _clause(" ".join(str(note or "").split()), 80)
+    parts = [head + ((":" + note_s) if note_s else "")]
+    if got:
+        budget = RES_MAX - len(parts[0]) - len(";做到:")
+        if budget > 6:
+            parts.append("做到:" + _clause(got, min(60, budget)))
+    return _clause(";".join(parts), RES_MAX)
+
+
+def _accept_line_sync_res(src, row, by, note="", at=""):
+    """线验收通过后同步行内 <span class="res">,消掉残留的「等 X 线验收」文案。纯函数。"""
+    _a0, a1, end = _row_span(src, row)
+    body = src[a1:end]
+    sp = _span_block(body, "res")
+    if sp:
+        old_inner = body[body.index(">", sp[0]) + 1:body.rindex("</", sp[0], sp[1])]
+        new_res = '<span class="res">%s</span>' % _esc(_accept_line_res_text(by, note, at, old_inner))
+        return src[:a1] + body[:sp[0]] + new_res + body[sp[1]:] + src[end:]
+    txt = _span_block(body, "txt")
+    if not txt:
+        return src
+    close_at = body.rindex("</", txt[0], txt[1])
+    new_res = '<span class="res">%s</span>' % _esc(_accept_line_res_text(by, note, at, ""))
+    return src[:a1] + body[:close_at] + new_res + body[close_at:] + src[end:]
+
+
+def _accept_line_clear_res(src, row):
+    """线验收被打回重开后清掉残留的线验收 <span class="res">,避免重开行仍残留「等/已由 X 线验收」。纯函数。"""
+    _a0, a1, end = _row_span(src, row)
+    body = src[a1:end]
+    sp = _span_block(body, "res")
+    if not sp:
+        return src
+    return src[:a1] + body[:sp[0]] + body[sp[1]:] + src[end:]
+
+
 def cmd_accept_line(a):
-    """提的那条线核过了 ⇒ 行上从「等 X 线验收 · 不用你」改成「已由 X 线验收」,记一句核了什么。"""
+    """提的那条线核过了 ⇒ 行上从「等 X 线验收 · 不用你」改成「已由 X 线验收」,记一句核了什么并同步 span.res。"""
     by = _origin_arg(a.by)[len(ORIGIN_LINE):] if not str(a.by).startswith(ORIGIN_MACHINE) else None
     text = " ".join(str(a.text or "").split())
     if not by or not text:
@@ -26455,8 +27057,12 @@ def cmd_accept_line(a):
         tag = src[ra:rb]
         if _card_attr(tag, "data-accept-by") != by:
             die("行 %s 不是交给 %s 线验收的(行上是「%s」),未写入。" % (a.ack, by, _card_attr(tag, "data-accept-by") or "没交给线验"))
-        out = _accept_set_attrs(src, a.ack, data_accept_wait=None, data_accept_note=_clause(text, 80),
-                                data_accept_at=datetime.datetime.now().strftime("%m-%d %H:%M"))
+        if _card_attr(tag, "data-accept-his") == "1" or _card_attr(tag, "data-status") != "done":
+            die("行 %s 已重开/归负责人验收，不能按线验收收口，未写入。" % a.ack)
+        note = _clause(text, 80)
+        at = datetime.datetime.now().strftime("%m-%d %H:%M")
+        out = _accept_set_attrs(src, a.ack, data_accept_wait=None, data_accept_note=note, data_accept_at=at)
+        out = _accept_line_sync_res(out, a.ack, by, note, at)
         if out != src:
             _board_replace(fh, _maintenance_genhash(src, out, mtime=os.fstat(fh.fileno()).st_mtime))
     _board_write_event(p, "accept-line", [], event="accept-line", row=a.ack, by=by)
@@ -26515,6 +27121,7 @@ def _accept_line_rejects(boards, now=None, dry=False, *, deadline=None):
                     out, _ch = _row_apply(src, row, say=say, status="doing", eta=datetime.date.today().strftime("%m-%d"))
                     out = _accept_set_attrs(out, row, data_accept_by=None, data_accept_wait=None, data_accept_kind=None,
                                             data_accept_note=None, data_accept_at=None, data_accept_his="1")
+                    out = _accept_line_clear_res(out, row)
                     _board_replace(fh, _maintenance_genhash(src, out, mtime=os.fstat(fh.fileno()).st_mtime))
             except (OSError, ValueError, BlockingIOError, SystemExit):
                 continue
@@ -27728,6 +28335,103 @@ def _ontime_already_woken(woken, bp, ack, f, attrs, hit):
     return key in woken or any(k.startswith(key + "|") for k in woken)
 
 
+_ONTIME_SENDER = "状态板(机器:钟点提醒)"
+
+
+def _ontime_mail_record(line, code, digest):
+    """只认本机产生且正文逐字相符的提醒，绝不用四位编号单独认领。"""
+    try:
+        with open(_rot_inbox_file(line), encoding="utf-8") as fh:
+            hits = []
+            for raw in fh:
+                if not raw.strip():
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("ask") == code:
+                    hits.append(msg)
+    except OSError:
+        return None
+    for msg in reversed(hits):
+        if (msg.get("from") == _ONTIME_SENDER and msg.get("tag") == "要你做#" + code
+                and hashlib.sha256(str(msg.get("text")).encode()).hexdigest() == digest):
+            if not msg.get("readAt") and sum(not m.get("readAt") for m in hits) != 1:
+                return None
+            return msg
+    return None
+
+
+def _ontime_priority(line, sid, code, text):
+    """用信箱一档统一管理桌面占用时的工具边界交付，避免再排第二份正文。"""
+    inbox_js = _find_inbox_js()
+    if not inbox_js:
+        return "找不到 inbox.js", None
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    argv = [_node_bin(), inbox_js, "send", "--from", _ONTIME_SENDER,
+            "--to", line, "--level", "1", "--by", "now", "--tag", "要你做#" + code, "--text", text]
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")}
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=CHASE_INBOX_TIMEOUT)
+        err = "信箱未确认写入(rc=%s)" % result.returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        err = type(exc).__name__
+    msg = _ontime_mail_record(line, code, digest)
+    if not msg or msg.get("withdrawnAt") or msg.get("wakeSid") not in (None, sid):
+        return err, None
+    if msg.get("readAt"):
+        return "", None
+    return "已交一档信箱，等工具边界送达", (line, code, digest, msg.get("id"))
+
+
+def _ontime_recheck_mail(woken, paths, states, now_dt):
+    # 跟踪单封机器信。缺行、混入别的消息或仍有一项待办都不撤。
+    pending = set()
+    for key in list(woken):
+        if not key.startswith("mail42|"):
+            continue
+        try:
+            line, code, digest, mid, refs = json.loads(key.split("|", 1)[1])
+        except (ValueError, TypeError):
+            continue
+        msg = _ontime_mail_record(line, code, digest)
+        if not msg or msg.get("id") != mid:
+            for _bp, _ack, _due, promise_key in refs:
+                pending.add(promise_key)
+            continue
+        if msg.get("readAt") or msg.get("withdrawnAt"):
+            if not msg.get("withdrawnAt"):
+                stamp = now_dt.isoformat(timespec="minutes")
+                for bp, ack, due, promise_key in refs:
+                    woken[promise_key] = stamp
+                    woken["%s|%s" % (bp, ack)] = stamp
+            del woken[key]
+            continue
+        still_needed = False
+        for bp, ack, due, promise_key in refs:
+            st = states.get((bp, ack))
+            if not st or bp not in paths or (st["open"] and not st["handed_off"] and
+                    st["due"] == due and not (st["ontime"] == "ok" and st["ontime_for"] == due)):
+                still_needed = True
+                pending.add(promise_key)
+        if still_needed:
+            continue
+        inbox_js = _find_inbox_js()
+        if not inbox_js:
+            continue
+        try:
+            env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")}
+            res = subprocess.run([_node_bin(), inbox_js, "withdraw", "--to", line, "--id", code],
+                                 env=env, capture_output=True, text=True, timeout=CHASE_INBOX_TIMEOUT)
+            if res.returncode == 0:
+                del woken[key]
+                _wake_log("已核销钟点机器信 #%s 线=%s" % (code, line))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return pending
+
+
 def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=None):
     """答应的钟点前 ONTIME_WARN_MIN 分钟叫醒(见上面 1208 那段)。送达复用到点该追那条路。返回叫了 / 投了几条线。"""
     now = time.time() if now is None else now
@@ -27740,7 +28444,16 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
     state_path = BP.state("board-server", "ontime-woken.json")
     woken = _launch_json_load(state_path) if not dry else {}
     today = now_dt.date().isoformat()
-    woken = {k: v for k, v in woken.items() if isinstance(v, str) and v.startswith(today)}
+    woken = {k: v for k, v in woken.items() if isinstance(v, str) and (v.startswith(today) or k.startswith("mail42|"))}
+    mail_rows = {}
+    for k in woken:
+        if k.startswith("mail42|"):
+            try:
+                refs = json.loads(k.split("|", 1)[1])[-1]
+            except (ValueError, TypeError, IndexError):
+                continue
+            for path, rid, *_ in refs:
+                mail_rows.setdefault(path, set()).add(rid)
     groups, ctx = {}, None
     row_states, row_states_by_path = {}, {}
     scanned_boards = []
@@ -27755,7 +28468,7 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
         if (_derived_copy(os.path.basename(bp)) or _ASK_BOARD_STATE.search(src)
                 or re.search(r"<title>[^<]*[（(]已退场[）)]</title>", src)):
             continue
-        tracked = {key.split("|")[2] for key in woken if key.startswith("recheck|%s|" % bp)}
+        tracked = {key.split("|")[2] for key in woken if key.startswith("recheck|%s|" % bp)} | mail_rows.get(bp, set())
         if "data-eta-at=" not in src and not tracked:
             continue
         facts = (_yours_zone_rows(src, today=now_dt.date()) or {}).get("facts", [])
@@ -27765,7 +28478,7 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
         has_eta_at = "data-eta-at=" in src
         for f in facts:
             ack = f.get("ack")
-            if not ack or (not f.get("open") and ack not in tracked):
+            if not ack or (not f.get("open") and ack not in tracked and not has_eta_at):
                 continue
             try:
                 ra, rb, _ = _row_span(src, ack)
@@ -27786,7 +28499,7 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
             }
             change = max(attrs.get("data-ontime-at") or "", attrs.get("data-eta-at-set") or "")
             if (change.startswith(today) or ack in tracked) and not paused and not dry:
-                check_key = "recheck|%s|%s|%s|%s" % (bp, ack, change, st_rec["due"])
+                check_key = "recheck|%s|%s|%s|%s|%s|%s" % (bp, ack, change, st_rec["due"], st_rec["open"], st_rec["handed_off"])
                 if check_key not in woken:
                     pending_checks.setdefault(bp, []).append(check_key)
             row_states_by_path[(bp, ack)] = st_rec
@@ -27805,6 +28518,7 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
                 due.append((f, attrs, hit, key, event))
         scanned_boards.append((bp, src, due))
 
+    pending_mail = _ontime_recheck_mail(woken, {bp for bp, _, _ in scanned_boards}, row_states_by_path, now_dt)
     # 延迟初始化会话上下文：有到期项或非 dry 扫描到板时，核对 Codex 待投队列中的旧钟点提醒
     has_any_due = any(due for _bp, _src, due in scanned_boards)
     if has_any_due or pending_checks:
@@ -27876,7 +28590,7 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
     for name, g in groups.items():
         active, reason = _wake_machine_activity((bp for bp, *_ in g["items"]), now)
         due = [(bp, f, attrs, hit, key, event) for bp, f, attrs, hit, key, event in g["items"]
-               if not _ontime_already_woken(woken, bp, f["ack"], f, attrs, hit)]
+               if key not in pending_mail and not _ontime_already_woken(woken, bp, f["ack"], f, attrs, hit)]
         if not due:
             continue
         items = [(bp, f, hit) for bp, f, _attrs, hit, _key, _event in due]
@@ -27899,7 +28613,20 @@ def _wake_ontime(dry=False, sess_dir=None, now=None, boards=None, *, deadline=No
         elif sid:
             if isinstance(live[sid][0], str) and live[sid][0].startswith("codex-queue|"):
                 merge_keys = [(os.path.basename(bp), f["ack"]) for bp, f, _h in items]
-                err = _wake_send_codex(live[sid][0], text, steer=True, merge_keys=merge_keys)
+                # 仅使用严格注册表确认的同一活跃会话；旧式无信箱路由保留原 RPC。
+                target = g["line"]
+                if target and _line_registry_allowed(sdir) and any(
+                    e.get("sessionId") == sid and e.get("line") == target and not e.get("conflict")
+                    for e in _line_registry_codex_lines()
+                ):
+                    err, mail = _ontime_priority(target, sid, code, text)
+                    if mail:
+                        refs = [(bp, f["ack"], hit[1], k) for bp, f, _, hit, k, _ in due]
+                        woken["mail42|" + json.dumps([*mail, refs], ensure_ascii=False)] = now_dt.isoformat(timespec="minutes")
+                        _wake_log("钟点提醒 #%s 已登记优先投递，尚未确认接手 线=%s %s" % (code, target, what))
+                        continue
+                else:
+                    err = _wake_send_codex(live[sid][0], text, steer=True, merge_keys=merge_keys)
             else:
                 err = _wake_send(live[sid][0], live[sid][1], text)
             outcome = "✓ 叫了"
@@ -30106,7 +30833,11 @@ def _rows_listing(src, name, done=False, *, now=None):
     if done:
         for f in facts:
             if not f["open"]:
-                out.append("  %s [%s] %s" % (f["ack"], f["st"], (f.get("title") or "")[:40]))
+                acc = f.get("accept")
+                st_tag = f["st"]
+                if acc:
+                    st_tag += "·" + (("等 %s 线验收" if acc["state"] == "wait" else "已由 %s 线验收") % acc["by"])
+                out.append("  %s [%s] %s" % (f["ack"], st_tag, (f.get("title") or "")[:40]))
     return "\n".join(out)
 
 
@@ -30168,7 +30899,18 @@ def _row_fulltext(src, ack):
     a0, a1, end = _row_span(src, ack)
     attrs, body = src[a0:a1], src[a1:end]
     g = lambda n: (re.search(r'\b%s\s*=\s*"([^"]*)"' % re.escape(n), attrs) or [None, None])[1]
-    head = " · ".join(x for x in (g("data-status"), g("data-you") and ("要他:" + g("data-you")), g("data-eta") and ("预计 " + g("data-eta")),
+    acc = _accept_line_state(attrs)
+    acc_head = None
+    if acc:
+        acc_head = ("等 %s 线验收" % acc["by"]) if acc["state"] == "wait" else ("已由 %s 线验收%s" % (acc["by"], (" " + acc["at"]) if acc["at"] else ""))
+        if acc["state"] == "accepted":
+            sp = _span_block(body, "res")
+            if sp:
+                old_inner = body[body.index(">", sp[0]) + 1:body.rindex("</", sp[0], sp[1])]
+                old_plain = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", _html_unescape_attr(old_inner))).strip()
+                if re.match(r"^等\s*%s\s*线验收" % re.escape(acc["by"]), old_plain):
+                    body = (body[:sp[0]] + '<span class="res">%s</span>' % _esc(_accept_line_res_text(acc["by"], acc["note"], acc["at"], old_inner)) + body[sp[1]:])
+    head = " · ".join(x for x in (g("data-status"), acc_head, g("data-you") and ("要他:" + g("data-you")), g("data-eta") and ("预计 " + g("data-eta")),
                                    g("data-wait-for") and ("在等:" + g("data-wait-for")), g("data-after") and ("排在 " + g("data-after") + " 后")) if x)
     body = _li_fold_done(body)                       # 1110 子项状态:没做完的带原标记,做完的收成一行(没有带状态的子项 ⇒ 原样)
     t = re.sub(r"<li\b[^>]*>", "\n    · ", body)

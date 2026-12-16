@@ -820,7 +820,8 @@ function isSafeToolBoundary(input) {
 
 function isUrgentMsg(m, ctx = {}) {
   if (!m) return false;
-  return failNotice.isAuthorizedUrgent(m, ctx);
+  const checkMsg = m.deliveryLevel === 1 ? { ...m, deliveryLevel: 2 } : m;
+  return failNotice.isAuthorizedUrgent(checkMsg, ctx);
 }
 
 function isReceiptMsg(m) {
@@ -2908,6 +2909,8 @@ function enqueueTier2Busy({
   receiptEntries = [],
   deliveryLevel = 2,
   fallbackQueueItemId = null,
+  fallbackFailed = false,
+  fallbackErr: fallbackErrOpt = null,
   now: nowOverride,
   env = process.env,
   statePath,
@@ -2933,7 +2936,6 @@ function enqueueTier2Busy({
       if (!targetMsg.readAt && !targetMsg.withdrawnAt) {
         // 送达与入队严格分开：绝不提前写 readAt
         targetMsg.deliveryLevel = effectiveLevel;
-        if (effectiveLevel === 1) targetMsg.steer = true;
         targetMsg.deliveryState = 'enqueued';
         targetMsg.enqueuedAt = targetMsg.enqueuedAt || t;
         targetMsg.targetKey = key;
@@ -3164,6 +3166,13 @@ function enqueueTier2Busy({
           fallbackAction = 'fallback-enqueue-failed';
         }
       }
+    } else if (fallbackFailed) {
+      fw.armed = false;
+      fw.queueItemId = null;
+      fw.textSha256 = null;
+      fw.lastErr = fallbackErrOpt || 'fallback-enqueue-failed';
+      fallbackErr = fw.lastErr;
+      fallbackAction = 'fallback-enqueue-failed';
     } else {
       // Claude（或已由外部排好单条保底项）：状态表内武装单条保底唤醒并记录已有 queueItemId
       if (fallbackQueueItemId) {
