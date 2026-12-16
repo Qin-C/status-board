@@ -969,7 +969,7 @@ function buildFallbackWakeText({
   if (starvingCount > 0) priorityParts.push(`含 ${starvingCount} 条久等提权`);
   if (askCount > 0) priorityParts.push(`含 ${askCount} 条要你做`);
   if (cleanReceipts.length > 0) priorityParts.push(`含回执 ${cleanReceipts.slice(0, 6).map((c) => `#${c}`).join(' ')}${cleanReceipts.length > 6 ? ` 等${cleanReceipts.length}条` : ''}`);
-  const parts = [`忙时有 ${effectiveUnread} 条二档新信/回执待读`];
+  const parts = [`忙时有 ${effectiveUnread} 条新信/回执待读`];
   if (priorityParts.length > 0) parts.push(...priorityParts);
   const todoSuffix = openTodoCount > 0 ? `；另有 ${openTodoCount} 项已读待办` : '';
   return `${prefix}: ${parts.join('，')}${todoSuffix}。若当前轮工具边界已读完请直接忽略；否则按钩子处理或 node ~/.claude/scripts/inbox.js read "${canonLine}" --unread。已读需查原文用 --id。`;

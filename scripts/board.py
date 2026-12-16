@@ -11129,6 +11129,11 @@ def _ans_card_submitted(rec):
     return t is not None and sub is not None and sub >= t
 
 
+def _ans_explicit_submitted(rec):
+    """明确提交(带有效 sub 且 sub >= ts、非排队草稿):首件即触发，不等 WAKE_SETTLE_S 静默窗。"""
+    return _ans_card_submitted(rec)
+
+
 def _is_proposal_answer_page(page, key=None, rec=None):
     """判断 answers/<page>.json 里的这条记录是否属于独立方案页(维持既有语义,不扩到非板卡)。"""
     if not page:
@@ -11783,9 +11788,9 @@ WAKE_RETRY_S = 5 * 60
 # ⭐ 1027 负责人在卡 ask-52243499 选 A(「正在跑的不发 + 连着交的合并」),补充:「这个东西只是说帮我把这句话变成了你去发……
 #   你现在发的这个形式是不是当前的这个最优解？……能不能有更高的信息效率」:
 #   ① 那条线正在跑(~/.claude/sessions/<pid>.json status=busy)⇒ 不发 —— 它这一轮收尾前的再查(board-answers-inject stop)会接住;
-#   ② 同一块板的答案文件最后一次写入不满 WAKE_SETTLE_S ⇒ 先不叫,连着交的并成一条;
+#   ② 旧方案页无显式 sub 的超时提交且答案文件最后一次写入不满 WAKE_SETTLE_S ⇒ 先不叫,连着交的并成一条;明确提交(_ans_explicit_submitted)首件即触发不等 60 秒(#d717);
 #   ③ 叫醒消息直接带上回答原文(和 answers 同一个 _answers_report),送到即记「AI 看过」⇒ 那条线不用再多跑一轮去读板。
-# 依据: 830db6d32 落实负责人2026-10-27选A，答案文件停写满60秒再叫醒以合并连续提交。
+# 依据: 830db6d32 落实负责人2026-10-27选A，#d717 保留 WAKE_SETTLE_S=60 给旧方案页隐式超时提交，明确提交直接触发。
 WAKE_SETTLE_S = 60
 
 
@@ -16004,8 +16009,8 @@ def _wake_chase(dry=False, sess_dir=None, now=None, boards=None, *, deadline=Non
     return n
 
 
-def cmd_wake_lines(dry=False, sess_dir=None, now=None):
-    """伺服的 wake-lines 入口，共用一个工作预算，超时从下一阶段重新起跑。"""
+def cmd_wake_lines(dry=False, sess_dir=None, now=None, answers_only=False):
+    """伺服的 wake-lines 入口，共用一个工作预算，超时从下一阶段重新起跑。answers_only=True 供明确提交快道直跑 answers，不等待整轮扫描。"""
     if BP._load().get("wake_lines", True) is False or os.environ.get("BOARD_WAKE") == "0":
         return 0
     now = time.time() if now is None else now
@@ -16031,24 +16036,26 @@ def cmd_wake_lines(dry=False, sess_dir=None, now=None):
         ("ontime", lambda: _wake_ontime(dry=dry, sess_dir=sess_dir, now=now, deadline=deadline)),   # 1208 答应的钟点(见 _wake_ontime)
         ("maintenance", lambda: None if dry else _wake_maintenance(now, deadline)),
     ]
-    # 否过什么、为什么：每轮固定从回答开头跑，会反复饿死后面的阶段。
-    phase = progress.get("phase", 0)
+    # 否过什么、为什么：每轮固定从回答开头跑，会反复饿死后面的阶段；但明确提交快道(answers_only)直跑 answers 且不改写周期 phase。
+    phase = 0 if answers_only else progress.get("phase", 0)
+    run_stages = stages[:1] if answers_only else stages
     times = {}
     try:
-        for i in range(len(stages)):
-            index = (phase + i) % len(stages)
-            name, run = stages[index]
+        for i in range(len(run_stages)):
+            index = (phase + i) % len(run_stages)
+            name, run = run_stages[index]
             if _wake_time_left(deadline) <= 0:
                 break
             t0 = time.monotonic()
-            progress["phase"] = (index + 1) % len(stages)
+            if not answers_only:
+                progress["phase"] = (index + 1) % len(stages)
             try:
                 run()
             except Exception as e:
                 _sweep_alert("wake-" + name, "%s: %s" % (type(e).__name__, e))
             times[name] = round(time.monotonic() - t0, 1)
         else:
-            if _wake_time_left(deadline) > 0:
+            if not answers_only and _wake_time_left(deadline) > 0:
                 progress["phase"] = 0
         if _wake_time_left(deadline) <= 0:
             message = "wake-lines 已用 %.0f 秒，续扫阶段 %s，进度 %s" % (
@@ -17629,9 +17636,10 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
             if dry:
                 print("%s → 先不叫:还有 %d 条他在写、没交" % (bname, held))
             continue
+        has_explicit = any(_ans_explicit_submitted((raw_ans.get(x["page"]) or {}).get(x["id"])) for x in items)
         newest = max([os.path.getmtime(_answers_file(pg, adir)) for pg in {x["page"] for x in items}
                       if os.path.exists(_answers_file(pg, adir))] or [0])
-        if now - newest < WAKE_SETTLE_S:
+        if not has_explicit and now - newest < WAKE_SETTLE_S:
             rem = max(1.0, WAKE_SETTLE_S - (now - newest))
             defer_s = rem if defer_s is None else min(defer_s, rem)
             if dry:
@@ -43093,9 +43101,24 @@ console.log(JSON.stringify(out));
 
     def _c7_wakeA1027():
         src = _wake_lines_src()
-        i_set, i_busy, i_send = src.find("if now - newest < WAKE_SETTLE_S:"), src.find('if sid and live[sid][2] == "busy":'), src.find("err = _wake_send(")
-        return (0 < i_set < i_busy < i_send and WAKE_SETTLE_S == 60 and "_answers_shown_mark(items)" in src[i_send:]
-                and src[i_busy:i_send].count("continue") >= 1 and src[i_set:i_busy].count("continue") >= 1), (i_set, i_busy, i_send)
+        i_set = src.find("if not has_explicit and now - newest < WAKE_SETTLE_S:")
+        i_busy = src.find('if sid and live[sid][2] == "busy":')
+        i_send = src.find("err = _wake_send(")
+        t0, t1 = "2026-10-27T16:40:00+08:00", "2026-10-27T16:40:05+08:00"
+        exp_ok = (
+            _ans_explicit_submitted({"choice": "A", "ts": t0, "sub": t0})
+            and _ans_explicit_submitted({"choice": "A", "ts": t0, "sub": t1, "intent": "send"})
+            and not _ans_explicit_submitted({"choice": "A", "ts": t0})
+            and not _ans_explicit_submitted({"choice": "A", "ts": t0, "keep": t0})
+            and not _ans_explicit_submitted({"choice": "A", "ts": t0, "sub": t0, "queued": True})
+            and not _ans_explicit_submitted({"choice": "A", "ts": t1, "sub": t0})
+            and not _ans_explicit_submitted({"choice": "A", "ts": t0, "sub": t0, "intent": "draft"})
+        )
+        return (0 < i_set < i_busy < i_send and WAKE_SETTLE_S == 60
+                and "has_explicit = any(_ans_explicit_submitted(" in src[:i_set]
+                and exp_ok and "_answers_shown_mark(items)" in src[i_send:]
+                and src[i_busy:i_send].count("continue") >= 1
+                and src[i_set:i_busy].count("continue") >= 1), (i_set, i_busy, i_send, exp_ok)
 
     def _c7_wakefail1027():
         src = _wake_lines_src()
@@ -58045,6 +58068,7 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     sub.add_parser("wake-refresh", help=argparse.SUPPRESS)
     p_wk = sub.add_parser("wake-lines", help="⭐ 1026 他在板上交了回答 ⇒ 叫醒那条线开着的会话(boards-server 每 30 秒叫一次;一条回答只叫一次)")
     p_wk.add_argument("--dry-run", action="store_true", help="只列会叫谁、叫什么,不发、不记")
+    p_wk.add_argument("--answers-only", action="store_true", help=argparse.SUPPRESS)
     p_active = sub.add_parser("line-active", help="查负责人最近是否在这条线亲手发话")
     p_active.add_argument("board", help="板路径或板名")
     p_reviewed = sub.add_parser("answer-reviewed", help="追加逐条人工核过的回答版本")
@@ -58120,7 +58144,7 @@ def main():
     if a.cmd == "launch-heal":
         return cmd_launch_heal(dry=a.dry_run, quiet=a.quiet)
     if a.cmd == "wake-lines":
-        return cmd_wake_lines(dry=a.dry_run)
+        return cmd_wake_lines(dry=a.dry_run, answers_only=a.answers_only)
     if a.cmd == "line-active":
         return cmd_line_active(a.board)
     if a.cmd == "wake-refresh":

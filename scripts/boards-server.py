@@ -6120,7 +6120,10 @@ def _wake_loop():
     `board.py wake-lines`(一条回答只叫一次,记 ~/.status-board/board-wake.log);这里只每 30 秒看一眼答案目录,
     近期未扫过的提交走快扫，另外每三分钟实跑一轮。"""
     import time
-    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board_run.py")
+    exe_dir = os.path.dirname(os.path.abspath(__file__))
+    exe = os.path.join(exe_dir, "board_run.py")
+    if os.path.islink(exe) and not os.path.islink(os.path.join(exe_dir, "board.py")):
+        exe = os.path.join(exe_dir, "board.py")
     adir = Handler.ANS_DIR
     # ⭐ 1113 等外部计时(负责人 11-13 18:17 卡 ask-ee1ae1b3):到点该追的叫醒不能等他刚在板上答过题 ⇒ 另外每 CHASE_TICK_S 无条件起一次 wake-lines
     #   (它一进来先跑 _wake_chase:一条线一天最多叫一次;没有到点的、没有回答的,子进程几百毫秒就退)。
@@ -6144,8 +6147,8 @@ def _wake_loop():
         poll_s = 30.0
     if start_delay > 0:
         _WAKE_EVENT.wait(start_delay)
-    _WAKE_EVENT.clear()
     while True:
+        _WAKE_EVENT.clear()
         notices = {}
         autoclose = {}
         try:
@@ -6158,14 +6161,16 @@ def _wake_loop():
                 if due:
                     last_chase = now
                 import subprocess
-                try:
-                    autoclose = _autoclose_tick(now, autoclose_hints)
-                except Exception as exc:
-                    detail = f"自动收尾轮次失败({type(exc).__name__}: {exc})"
-                    _server_log(detail)
-                    autoclose = {"autoclose_errors": [detail]}
+                if due:
+                    try:
+                        autoclose = _autoclose_tick(now, autoclose_hints)
+                    except Exception as exc:
+                        detail = f"自动收尾轮次失败({type(exc).__name__}: {exc})"
+                        _server_log(detail)
+                        autoclose = {"autoclose_errors": [detail]}
                 cursor = _wake_log_cursor()
-                r = subprocess.run([_child_python(), exe, "wake-lines"], capture_output=True, text=True, timeout=WAKE_CHILD_TIMEOUT_S)
+                wake_cmd = [_child_python(), exe, "wake-lines"] if due else [_child_python(), exe, "wake-lines", "--answers-only"]
+                r = subprocess.run(wake_cmd, capture_output=True, text=True, timeout=WAKE_CHILD_TIMEOUT_S)
                 notices = _wake_notices(r)
                 defer_s = _wake_defer_s(r)
                 next_defer_at = (time.time() + defer_s) if defer_s is not None else 0.0
@@ -6223,7 +6228,6 @@ def _wake_loop():
         if next_defer_at:
             wait_s = min(poll_s, max(0.2, next_defer_at - time.time()))
         _WAKE_EVENT.wait(wait_s)
-        _WAKE_EVENT.clear()
 
 
 if __name__ == "__main__":
