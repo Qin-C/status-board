@@ -10895,20 +10895,8 @@ _PAGE_ANSWER_REFS = re.compile(r"<!-- board-page-refs ([^<>]+?) -->")
 
 
 def _proposal_answer_page(url):
-    """板服务的方案页地址 → 答案记录所用的页面文件名。"""
-    from html import unescape
-    try:
-        u = _urlparse.urlsplit(unescape(url))
-    except ValueError:
-        return None
-    if u.netloc and (u.hostname not in ("localhost", "127.0.0.1") or
-                     u.scheme not in ("", "http", "https")):
-        return None
-    if not u.netloc and u.scheme:
-        return None
-    m = re.fullmatch(r"/?proposals/([^/]+)", _urlparse.unquote(u.path))
-    page = m.group(1) if m else ""
-    return page if BP.answers_file_name(page) else None
+    """板服务的方案页地址 → 答案记录所用的页面文件名（与一跳相对链接共用 board_paths.resolve_proposal_link）。"""
+    return BP.resolve_proposal_link(url, allow_relative=False)
 
 
 _HREF_RHS_RE = re.compile(r"""\s*["']([^"']+)["']""")
@@ -10932,13 +10920,22 @@ def _iter_href_values(text):
         pos = text.find("=", pos + 1)
 
 
-def _proposal_answer_refs(src):
-    """板正文里的页面链接，含卡上 --see 印出的本机网址（排除机器回填的截断预览）。"""
+def _proposal_answer_refs(src, *, allow_relative=False, proposals_dir=None):
+    """板正文里的页面链接，含卡上 --see 印出的本机网址（排除机器回填的截断预览）。
+    在方案页内解析一跳子页时传 allow_relative=True 与 proposals_dir，认同源本地相对链接并排除外链与路径逃逸。"""
     visible = _NOTE_HTML.sub("", _mask_noncontent(src))
     hrefs = _iter_href_values(visible)
     local = _local_urls(visible) if ("127.0.0.1" in visible or "localhost" in visible) else ()
-    urls = [*hrefs, *local]
-    return dict.fromkeys(page for url in urls if (page := _proposal_answer_page(url)))
+    out = {}
+    for url in hrefs:
+        page = BP.resolve_proposal_link(url, allow_relative=allow_relative, proposals_dir=proposals_dir)
+        if page:
+            out[page] = None
+    for url in local:
+        page = BP.resolve_proposal_link(url, allow_relative=False, proposals_dir=proposals_dir)
+        if page:
+            out[page] = None
+    return out
 
 
 def _heal_proposal_ref(pg, *, root=None):
@@ -10964,8 +10961,9 @@ def _past_proposal_answer_refs(src, *, root=None):
 
 
 def _proposal_index_children(pages, *, cache=None, root=None):
-    """往方案索引下认一层，返回 (子页, 读取失败的索引及错误)。"""
+    """往方案索引下认一层（含同源本地相对链接，严格一跳、排除外链与路径逃逸），返回 (子页, 读取失败的索引及错误)。"""
     base = os.path.join(root or BP.web_root(), "proposals")
+    base_real = os.path.realpath(base)
     healed = dict.fromkeys(_heal_proposal_ref(pg, root=root) for pg in pages)
     seen = set(healed)
     children, failed = {}, {}
@@ -10975,9 +10973,17 @@ def _proposal_index_children(pages, *, cache=None, root=None):
         if cache is not None and pg in cache:
             linked = cache[pg]
         else:
+            pg_path = os.path.join(base, pg)
+            if os.path.lexists(pg_path):
+                pg_real = os.path.realpath(pg_path)
+                try:
+                    if os.path.commonpath([base_real, pg_real]) != base_real or pg_real == base_real:
+                        continue
+                except ValueError:
+                    continue
             try:
-                with open(os.path.join(base, pg), encoding="utf-8") as fh:
-                    linked = tuple(_proposal_answer_refs(fh.read()))
+                with open(pg_path, encoding="utf-8") as fh:
+                    linked = tuple(_proposal_answer_refs(fh.read(), allow_relative=True, proposals_dir=base))
             except (OSError, UnicodeError) as exc:
                 failed[pg] = str(exc)
                 continue
@@ -10987,6 +10993,72 @@ def _proposal_index_children(pages, *, cache=None, root=None):
             if child not in seen:
                 children[child] = None
     return children, failed
+
+
+def _is_page_wide_answer(key, rec):
+    return key == "_overall" or (key == "page" and isinstance(rec, dict) and rec.get("q") == "这一页")
+
+
+def _board_direct_proposal_pages(src, *, root=None):
+    """块板直接挂出的方案页：(deep_pages, direct_refs, direct_all)。"""
+    deep_pages = _answers_proposal_pages(src)
+    direct_refs = {**_proposal_answer_refs(src), **_past_proposal_answer_refs(src, root=root)}
+    direct_all = dict.fromkeys([*deep_pages, *direct_refs])
+    return deep_pages, direct_refs, direct_all
+
+
+def _live_board_paths(web):
+    out = []
+    for path in glob.glob(os.path.join(web, "*.html")):
+        name = os.path.basename(path)
+        if name.startswith((".", "_")) or name.endswith("-留档.html"):
+            continue
+        out.append((name, path))
+    return out
+
+
+def _board_index_children_owned(board_name, direct_pages, *, root=None, index_cache=None,
+                                board_claims=None, candidate_pages=None):
+    """共用一跳子页唯一归属裁决（提醒/收件/lint/消化一致，禁串线、禁重复消费）：
+    直链优先于一跳；若其他活板直链或同样经一跳认领了该子页，则本板不通过一跳认领。"""
+    children, failed = _proposal_index_children(direct_pages, cache=index_cache, root=root)
+    if not children:
+        return {}, failed
+    targets = set(children) if candidate_pages is None else (set(children) & set(candidate_pages))
+    if not targets:
+        return {}, failed
+    web = root or BP.web_root()
+    conflicted = set()
+    if board_claims is not None:
+        for other_name, (o_direct, o_index) in board_claims.items():
+            if other_name == board_name:
+                continue
+            conflicted.update(targets & (o_direct | o_index))
+            if conflicted == targets:
+                break
+    else:
+        cache = {} if index_cache is None else index_cache
+        for other_name, other_path in _live_board_paths(web):
+            if other_name == board_name:
+                continue
+            try:
+                osrc = _read_board_path(other_path)
+            except (OSError, UnicodeError):
+                continue
+            _, _, o_direct = _board_direct_proposal_pages(osrc, root=web)
+            hit = targets & o_direct.keys()
+            if hit:
+                conflicted.update(hit)
+                if conflicted == targets:
+                    break
+            rem = targets - conflicted
+            if rem and o_direct:
+                o_index, _ = _proposal_index_children(o_direct, cache=cache, root=web)
+                conflicted.update(rem & o_index.keys())
+                if conflicted == targets:
+                    break
+    owned = {pg: None for pg in children if pg in targets and pg not in conflicted}
+    return owned, failed
 
 
 def _proposal_index_report(failed):
@@ -11176,7 +11248,7 @@ def _deep_card_answers(src, ans_map, now=None):
     return out
 
 
-def _answers_pending(src, board_page, ans_map, now=None, *, index_cache=None):
+def _answers_pending(src, board_page, ans_map, now=None, *, index_cache=None, board_claims=None, check_ownership=True):
     """这块板上【还没消化】的回答 —— 纯函数:吃板文本 + {页面文件名: 答案字典},吐列表(先板上的卡、按板上顺序;再各方案页)。
     每条 = dict(kind="card"|"page", page, id, title, choice, note, ts, machine, draft)。draft = 他还在写(见 _ans_submitted)。
       · card:答案里有记录、同 data-ack 的卡此刻还在「要你的」区里。卡已经不在板上的记录不算。
@@ -11209,11 +11281,16 @@ def _answers_pending(src, board_page, ans_map, now=None, *, index_cache=None):
     attached = _deep_card_answers(src, ans_map, now)
     out.extend(attached)
     attached_keys = {(it["page"], it["id"]) for it in attached}
-    deep_pages = _answers_proposal_pages(src)
-    direct_refs = {**_proposal_answer_refs(src), **_past_proposal_answer_refs(src)}
+    deep_pages, direct_refs, direct_all = _board_direct_proposal_pages(src)
     # 经索引页往下认一层的审稿页按 page_refs 规则收（只收 page_wide 总评与 quote 批注，不进 deep_pages）：
     # 索引页只是链接汇总，不是板上 <a class="deep"> 方案卡入口；放进 deep_pages 会把未挂卡的逐题误算成待收。
-    index_refs, failed = _proposal_index_children(dict.fromkeys([*deep_pages, *direct_refs]), cache=index_cache)
+    if check_ownership:
+        cand_pages = {pg for pg, recs in (ans_map or {}).items() if recs}
+        index_refs, failed = _board_index_children_owned(
+            board_page, direct_all, index_cache=index_cache, board_claims=board_claims, candidate_pages=cand_pages
+        )
+    else:
+        index_refs, failed = _proposal_index_children(direct_all, cache=index_cache)
     _proposal_index_report(failed)
     page_refs = {**direct_refs, **index_refs}
     for pg in dict.fromkeys([*deep_pages, *page_refs]):
@@ -11230,7 +11307,7 @@ def _proposal_answer_items(pg, records, now=None, *, card_ack=None):
         if not _production_answer(k, rec) or (rec.get("copied") and not card_ack):
             continue
         choice, note = str(rec.get("choice") or ""), str(rec.get("note") or "")
-        page_wide = k == "_overall" or (k == "page" and rec.get("q") == "这一页")
+        page_wide = _is_page_wide_answer(k, rec)
         if page_wide and not (choice.strip() or note.strip()):
             continue
         submitted = bool(card_ack and rec.get("copied")) or _ans_submitted(rec, now)
@@ -11247,8 +11324,7 @@ def _proposal_answer_items(pg, records, now=None, *, card_ack=None):
 
 def _answers_map(path, src, adir=None, *, include_index=True, index_cache=None):
     """读板及方案页的答案；只核卡片自身答复时无需展开方案索引。"""
-    direct = dict.fromkeys([*_answers_proposal_pages(src),
-                            *_proposal_answer_refs(src), *_past_proposal_answer_refs(src)])
+    _, _, direct = _board_direct_proposal_pages(src)
     pages = dict.fromkeys([os.path.basename(path), *direct])
     if include_index:
         children, failed = _proposal_index_children(direct, cache=index_cache)
@@ -11264,10 +11340,10 @@ def _answers_map(path, src, adir=None, *, include_index=True, index_cache=None):
     return {pg: _answers_load(pg, adir) for pg in pages}
 
 
-def _submitted_page_answers(pages, now=None):
+def _submitted_page_answers(pages, now=None, *, include_quotes=False):
     for pg in pages:
         for it in _proposal_answer_items(pg, _answers_load(pg), now):
-            if it["page_wide"] and not it["unsent"]:
+            if (it["page_wide"] or (include_quotes and it.get("quote"))) and not it["unsent"]:
                 yield it
 
 
@@ -11283,9 +11359,12 @@ def _page_answer_said(it):
 
 def _page_answer_lint_errors(src, path):
     now = time.time()
-    pages = dict.fromkeys([*_proposal_answer_refs(src), *_past_proposal_answer_refs(src)])
+    _, direct_refs, direct_all = _board_direct_proposal_pages(src)
+    index_refs, failed = _board_index_children_owned(os.path.basename(path), direct_all)
+    _proposal_index_report(failed)
+    pages = dict.fromkeys([*direct_refs, *index_refs])
     errors = []
-    for it in _submitted_page_answers(pages, now):
+    for it in _submitted_page_answers(pages, now, include_quotes=True):
         ts = _ans_ts_epoch(it["ts"])
         if ts is None or now - ts <= _PAGE_ANSWER_LINT_AGE_S:
             continue
@@ -16333,8 +16412,7 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now,
             src = _read_board_path(path)
         except (OSError, UnicodeError):
             continue
-        direct_proposals = dict.fromkeys([*_answers_proposal_pages(src),
-                                          *_proposal_answer_refs(src), *_past_proposal_answer_refs(src, root=web)])
+        _, _, direct_proposals = _board_direct_proposal_pages(src, root=web)
         direct_pages = {name, *direct_proposals}
         index_pages, failed = _proposal_index_children(direct_proposals, cache=index_cache, root=web)
         index_failed.update(failed)
@@ -16342,7 +16420,7 @@ def _answer_expired_routes(waiting, submitted, observed, closed, old_cards, now,
         if not pages.intersection(pending):
             continue
         boards[name] = src
-        for item in _answers_pending(src, name, pending, now=now, index_cache=index_cache):
+        for item in _answers_pending(src, name, pending, now=now, index_cache=index_cache, check_ownership=False):
             target = index_entrances if item["page"] in index_pages else direct_entrances
             target.setdefault((item["page"], item["id"]), set()).add(name)
     _proposal_index_report(index_failed)
@@ -16649,12 +16727,15 @@ def _reconcile_owner_reminders(routes, bstate, now, *, send_fn=None, owner_resol
         )
         text = "来源=%s｜责任线=%s｜事件=漏派或未回写提醒(合并%d条)｜%s" % (REPLY_BOUNDARY_FROM, target, len(items), summary)
         if send_fn is not None:
-            ok, _err, _rc = send_fn(target, "知会", 2, text)
+            ok, _err, _rc = send_fn(target, "知会", 1, text)
         else:
-            ok, _err, _rc = _reply_boundary_inbox_send(target, "知会", 2, text)
+            ok, _err, _rc = _reply_boundary_inbox_send(target, "知会", 1, text)
+        is_queued = (not ok) and isinstance(_err, str) and _err.startswith("queued:")
         if ok:
-            reminded[target] = {"sig": sig, "at": now, "count": len(items)}
+            reminded[target] = {"sig": sig, "at": now, "count": len(items), "delivery": "delivered"}
             sent.append({"target": target, "sig": sig, "count": len(items), "text": text})
+        elif is_queued:
+            reminded[target] = {"sig": sig, "at": now, "count": len(items), "delivery": "queued"}
     return sent, skipped
 
 
@@ -17047,6 +17128,46 @@ def _reply_boundary_inbox_js():
     return ""
 
 
+_INBOX_ONLY_RE = re.compile(
+    r"inbox-only|仅入箱|只落信箱|不会为这条单独醒|档位:\s*3\s*档|静默\s*3\s*档"
+)
+_INBOX_QUEUE_FAILED_RE = re.compile(
+    r"退回排队也失败|未入箱|无法冷唤醒|cold-wake-unavailable"
+)
+_INBOX_QUEUED_RE = re.compile(
+    r"queuedOnly|queued-only|仅排队|只排队|已退回(?:只)?排队|已排第一|已保留人工排队首位"
+    r"|排到当前回合结束|单条短指针|已有待发条目|已合并进\s*Codex\s*线程"
+    r"|登记(?:最近)?(?:安全)?工具边界|已留信箱并登记"
+)
+_INBOX_DELIVERED_RE = re.compile(
+    r"已通过\s*turn/steer\s*引导插进|已通过\s*codex\s+queue\s*叫醒"
+    r"|已通过\s*UDS\s*直发(?:插进|叫醒)|已立即叫醒\s*(?:Claude|Codex)"
+)
+
+
+def _classify_reply_boundary_send(rc, stdout, stderr, *, expected_level=None):
+    """核判 inbox.js send 真实交付结果：inbox-only 或仅排队(queuedOnly/enqueued)绝不报已送达。"""
+    out = str(stdout or "")
+    err = str(stderr or "")
+    combined = (err + "\n" + out).strip()
+    detail = re.sub(r"\s+", " ", ((err + " " + out).strip()))[:200]
+    if rc == 2:
+        return False, "目标/双活冲突(%s)" % (detail or "exit 2"), 2
+    if _INBOX_QUEUE_FAILED_RE.search(combined):
+        return False, detail or ("inbox.js 退出 %d" % rc), rc or 1
+    if _INBOX_ONLY_RE.search(combined):
+        if expected_level == 3 and rc == 0:
+            return True, "", 0
+        return False, "inbox-only:%s" % (detail or "仅入箱未送达"), rc
+    if _INBOX_QUEUED_RE.search(combined):
+        return False, "queued:%s" % (detail or "仅排队未送达"), rc
+    if rc == 0:
+        if expected_level in (1, 2) and not _INBOX_DELIVERED_RE.search(combined):
+            return False, "inbox-only:未确认送达(%s)" % (detail or "无送达回执"), 0
+        return True, "", 0
+    return False, detail or ("inbox.js 退出 %d" % rc), rc
+
+
 def _reply_boundary_inbox_send(target, tag, level, text, *, timeout=20.0):
     inbox_js = _reply_boundary_inbox_js()
     if not inbox_js:
@@ -17059,12 +17180,7 @@ def _reply_boundary_inbox_send(target, tag, level, text, *, timeout=20.0):
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except Exception as e:
         return False, "%s: %s" % (type(e).__name__, e), 1
-    if r.returncode == 0:
-        return True, "", 0
-    detail = re.sub(r"\s+", " ", ((r.stderr or "") + " " + (r.stdout or "")).strip())[:200]
-    if r.returncode == 2:
-        return False, "目标/双活冲突(%s)" % (detail or "exit 2"), 2
-    return False, detail or ("inbox.js 退出 %d" % r.returncode), r.returncode
+    return _classify_reply_boundary_send(r.returncode, r.stdout, r.stderr, expected_level=level)
 
 
 def _reply_boundary_text(bname, events, unhandled_count, *, urgent=False):
@@ -17190,7 +17306,7 @@ def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_
     if urgent_events:
         batches.append(("急", 1, urgent_events))
     if normal_events:
-        batches.append(("知会", 2, normal_events))
+        batches.append(("知会", 1, normal_events))
 
     for tag, level, batch in batches:
         if _wake_time_left(deadline) <= 0:
@@ -17199,14 +17315,37 @@ def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_
         last_fail = float(retry_state.get(batch_sig) or 0)
         if last_fail and (last_fail == now or now - last_fail < retry_s):
             continue
-        text = _reply_boundary_text(bname, batch, unhandled_count, urgent=(level == 1))
+        text = _reply_boundary_text(bname, batch, unhandled_count, urgent=(tag == "急"))
         ok, err, rc = _reply_boundary_inbox_send(target, tag, level, text)
+        is_queued = (not ok) and isinstance(err, str) and err.startswith("queued:")
+        is_inbox_only = (not ok) and isinstance(err, str) and err.startswith("inbox-only:")
+        if ok:
+            log_prefix = "✓ 边界通知"
+        elif is_queued:
+            log_prefix = "· 边界通知仅排队未送达"
+        elif is_inbox_only:
+            log_prefix = "✗ 边界通知仅入箱未送达"
+        else:
+            log_prefix = "✗ 边界通知失败"
         _wake_log("%s board=%s to=%s tag=%s level=%d count=%d%s" % (
-            "✓ 边界通知" if ok else "✗ 边界通知失败",
+            log_prefix,
             bname, target, tag, level, len(batch),
             (" (%s)" % err) if err else "",
         ))
         if not ok:
+            if is_queued:
+                # 已落箱并排入队列/边界优先送达：绝不报已送达，但登记当前版本已排队避免反复排队刷箱；
+                # 后续连续追加(新 key)/修订(ver 变化)/换主(sid 变化)/转闲补叫(不写 woken/shown)均不受阻。
+                retry_state.pop(batch_sig, None)
+                for ev in batch:
+                    cards_state[ev["key"]] = {
+                        "board": bname, "page": ev["page"], "id": ev["id"],
+                        "ver": ev["ver"], "ts": ev["ts"], "sid": sid, "target": target,
+                        "urgent": ev["urgent"], "withdrawn": ev["withdrawn"],
+                        "sent_at": now, "delivery": "queued", "queued_only": True,
+                    }
+                dirty = True
+                continue
             retry_state[batch_sig] = now
             dirty = True
             continue
@@ -17215,7 +17354,8 @@ def _wake_boundary_check_board(bname, bpath, src, adir, pend, raw_ans, consumed_
             cards_state[ev["key"]] = {
                 "board": bname, "page": ev["page"], "id": ev["id"],
                 "ver": ev["ver"], "ts": ev["ts"], "sid": sid, "target": target,
-                "urgent": ev["urgent"], "withdrawn": ev["withdrawn"], "sent_at": now,
+                "urgent": ev["urgent"], "withdrawn": ev["withdrawn"],
+                "sent_at": now, "delivery": "delivered",
             }
         dirty = True
     return dirty
@@ -17331,7 +17471,8 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
                 r for r in audit_routes
                 if not (isinstance(_cards_st.get("%s::%s" % (r.get("page"), r.get("id"))), dict)
                         and _cards_st["%s::%s" % (r.get("page"), r.get("id"))].get("ts") == r.get("ts")
-                        and not _cards_st["%s::%s" % (r.get("page"), r.get("id"))].get("withdrawn"))
+                        and not _cards_st["%s::%s" % (r.get("page"), r.get("id"))].get("withdrawn")
+                        and _cards_st["%s::%s" % (r.get("page"), r.get("id"))].get("delivery") != "queued")
             ]
             if _need_rem:
                 _rem_sent, _rem_skip = _reconcile_owner_reminders(_need_rem, bstate, now, sess_dir=sess_dir)
@@ -17363,17 +17504,28 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
         if os.path.isfile(os.path.join(web, pg)):
             boards[pg] = os.path.join(web, pg)
     proposal_due = set(due_any) - boards.keys()
-    annotation_due = {pg for pg in proposal_due if any(rec.get("quote") for rec in due.get(pg, {}).values())}
-    if proposal_due:                                 # 方案页 ⇒ 找挂着它的板(只在有方案页的回答时才扫全部板)
-        for f in glob.glob(os.path.join(web, "*.html")):
+    page_ref_due = {pg for pg in proposal_due
+                    if any(rec.get("quote") or _is_page_wide_answer(k, rec)
+                           for k, rec in (due.get(pg) or {}).items())}
+    wake_index_cache = {}
+    wake_board_claims = None
+    if proposal_due:                                 # 方案页 ⇒ 找挂着它的板(含一跳子页，共用归属裁决)
+        wake_board_claims = {}
+        wake_index_failed = {}
+        for bname_scan, f in _live_board_paths(web):
             try:
                 src = _read_board_path(f)
             except OSError:
                 continue
-            if (proposal_due.intersection(_answers_proposal_pages(src))
-                    or (annotation_due and annotation_due.intersection(
-                        {*_proposal_answer_refs(src), *_past_proposal_answer_refs(src)}))):
-                boards[os.path.basename(f)] = f
+            deep_pages, direct_refs, direct_all = _board_direct_proposal_pages(src, root=web)
+            index_children, failed = _proposal_index_children(direct_all, cache=wake_index_cache, root=web)
+            wake_index_failed.update(failed)
+            wake_board_claims[bname_scan] = (set(direct_all), set(index_children))
+            if (proposal_due.intersection(deep_pages)
+                    or (page_ref_due and (page_ref_due.intersection(direct_refs)
+                                          or page_ref_due.intersection(index_children)))):
+                boards[bname_scan] = f
+        _proposal_index_report(wake_index_failed)
     detached = {}
     for page, records in due.items():
         for key, rec in records.items():
@@ -17394,8 +17546,9 @@ def _wake_lines_answers_impl(dry=False, sess_dir=None, now=None, *, deadline=Non
             src = _read_board_path(bpath)
         except OSError:
             continue
-        raw_ans = _answers_map(bpath, src)
-        pend = _answers_pending(src, bname, raw_ans, now=now)
+        raw_ans = _answers_map(bpath, src, index_cache=wake_index_cache)
+        pend = _answers_pending(src, bname, raw_ans, now=now, index_cache=wake_index_cache,
+                                board_claims=wake_board_claims)
         present = {(it["page"], it["id"]) for it in pend}
         for page, records in detached.get(bname, {}).items():
             pend.extend(it for it in _proposal_answer_items(page, records, now)

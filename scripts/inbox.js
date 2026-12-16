@@ -57,6 +57,50 @@ const {
   isValidPendingReceiptCode,
 } = require('./receipt-parse');
 
+const BOARD_HUMAN_REPLY_FROM = '状态板(机器:真人回复)';
+const BOARD_REPLY_SUBMITTED_EVENT_RE = /(?:^|\/)(?:真人回复|修订|重新提交|已提交|急停\/打回(?:\((?:修订|重交)\))?)(?=$|\/)/;
+const BOARD_REPLY_DRAFT_RE = /草稿|未提交|暂存|未交|\bdraft\b|\bunsent\b/i;
+
+function parseBoardHumanReplyMeta({ from, explicitFrom, senderSid, tag, text } = {}) {
+  if (senderSid) return { matched: false, reason: 'agent-session-sender' };
+  if (from !== BOARD_HUMAN_REPLY_FROM || explicitFrom !== BOARD_HUMAN_REPLY_FROM) {
+    return { matched: false, reason: 'sender-mismatch' };
+  }
+  if (tag !== '知会') return { matched: false, reason: 'tag-mismatch' };
+  const firstLine = String(text || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean) || '';
+  if (!firstLine) return { matched: false, reason: 'empty-text' };
+  const fields = {};
+  for (const seg of firstLine.split(/[｜|]/)) {
+    const trimmed = seg.trim();
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    const v = trimmed.slice(eq + 1).trim();
+    if (k && !(k in fields)) fields[k] = v;
+  }
+  if (fields.来源 !== BOARD_HUMAN_REPLY_FROM) return { matched: false, reason: 'body-source-mismatch' };
+  if (!fields.板名 || !fields.事件 || !fields.卡号) return { matched: false, reason: 'missing-required-fields' };
+  if (!/^\d+$/.test(fields.未处理数 || '') || Number(fields.未处理数) <= 0) {
+    return { matched: false, reason: 'no-unhandled-replies' };
+  }
+  for (const flagKey of ['草稿', 'draft', 'unsent']) {
+    if (/^(1|true|yes|是)$/i.test(fields[flagKey] || '')) return { matched: false, reason: 'draft-flag' };
+  }
+  if (BOARD_REPLY_DRAFT_RE.test(fields.事件) || BOARD_REPLY_DRAFT_RE.test(fields.卡号) ||
+      BOARD_REPLY_DRAFT_RE.test(fields.状态 || '') || BOARD_REPLY_DRAFT_RE.test(fields.提交状态 || '')) {
+    return { matched: false, reason: 'draft-marker' };
+  }
+  const evBase = fields.事件.replace(/\(合并\d+条\)$/, '').trim();
+  if (!BOARD_REPLY_SUBMITTED_EVENT_RE.test(evBase)) return { matched: false, reason: 'event-not-submitted' };
+  return {
+    matched: true,
+    boardName: fields.板名,
+    event: fields.事件,
+    cards: fields.卡号,
+    unhandledCount: Number(fields.未处理数),
+  };
+}
+
 function withBoxLock(line, fn) {
   return mailBoundary.withTargetLock(`box::${canonicalLine(line)}`, fn);
 }
@@ -1089,6 +1133,7 @@ function send() {
     } catch (_) { /* fail-open */ }
   }
   const authorizedUrgentText = Boolean(sendOwnership.ok && isUrgentText(text));
+  const boardHumanReply = parseBoardHumanReplyMeta({ from, explicitFrom, senderSid, tag, text });
 
   let defaultLevel, defaultWhy;
   if (isReceipt) {
@@ -1122,6 +1167,9 @@ function send() {
       defaultLevel = 1;
       defaultWhy = `【要你做】--by ${byArg}(当天/某天)默认 1 档(直达)`;
     }
+  } else if (boardHumanReply.matched) {
+    defaultLevel = 1;
+    defaultWhy = '【状态板真人回复(已交答复)】默认 1 档(直达)';
   } else {
     defaultLevel = 3;
     defaultWhy = '【知会】默认 3 档';
@@ -1161,6 +1209,7 @@ function send() {
     defaultLevel,
     requestedLevel,
     level: effectiveLevel,
+    boardHumanReply: boardHumanReply.matched,
     degradedFromCache,
     withinCache,
     busy: resolved.engine === 'codex' ? codexBusy : claudeBusy,
@@ -1179,6 +1228,7 @@ function send() {
     const stale = unread.filter((x) => t - x.at > STALE_MS).length;
     console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。它下次被叫醒时自动贴进去,不会为这条单独醒。`);
     console.log(`  档位: 3 档(${tierWhy})`);
+    console.log('  投递结果: 入箱(inbox-only)');
     if (askId) console.log(`  最晚 ${stamp(by)} 前要;到点还没读 ⇒ 对方平时活跃才叫醒，idle 就只留信箱。中途变急 ⇒ inbox.js withdraw --to "${line}" --id ${askId},再直发。`);
     // 11-25 负责人:「你说你现在在等状态板回复……他根本就没在干活」—— 信箱里的活对方在到点前不会动。
     if (askId) console.log(`  ⚠ 到 ${stamp(by)} 之前「${line}」不会为这条动。他交代的事要等它的结果才能交差 ⇒ 这不是「当天内」,是「现在就要」:withdraw 后 SendMessage 直发。\n    回复和板上照实写「在 ${line} 的信箱,期限 ${stamp(by)},到点未读且对方平时活跃才叫醒」,⛔ 别写成「${line} 在做 / 等它回」。`);
@@ -1187,7 +1237,7 @@ function send() {
       const msg = finalizeTier3Receipt(line, m, codes, rcptPlan, { degradedFromCache, requestedLevel, elapsedIdle });
       console.log(`  回执:${msg}`);
     }
-    recordSend('inbox-only');
+    recordSend('inbox-only', { deliveryStatus: 'inbox-only' });
     return;
   }
 
@@ -1417,6 +1467,11 @@ function send() {
       box,
     });
     const wr = (codexBusy || effectiveLevel === 1) ? mailBoundary.withTargetLock(codexTargetKey, runCodexDelivery) : runCodexDelivery();
+    if (steer && wr.status === 'sent' && !wr.steered &&
+        (wr.queuedForTurnEnd || wr.queuedOnly || wr.merged || codexBusy)) {
+      Object.assign(wr, { status: 'error', queuedOnly: true, steerFailed: true,
+        err: '仅入队，尚未送达，等待最近工具边界' });
+    }
     if (wr.status === 'sent') {
       const deferredBusyTurnEnd = effectiveLevel === 2 && (codexBusy || wr.queuedForTurnEnd);
       const patch = {
@@ -1485,7 +1540,12 @@ function send() {
         : wr.merged
           ? 'codex-queued-merged'
           : (codexBusy || wr.queuedForTurnEnd ? 'codex-queued-turn-end' : 'codex-woken');
+      const deliveryStatus = (outcome === 'codex-steered' || outcome === 'codex-woken') ? 'delivered' : 'boundary-pending';
+      console.log(deliveryStatus === 'delivered'
+        ? `  投递结果: 已直达(delivered; via=${outcome})`
+        : `  投递结果: 边界待送(boundary-pending; via=${outcome})`);
       recordSend(outcome, {
+        deliveryStatus,
         sid: wr.sid,
         turnId: wr.turnId || null,
         merged: !!wr.merged,
@@ -1531,10 +1591,15 @@ function send() {
         err: wr.err,
       });
       const unread = unreadOf(box);
+      const deliveryStatus = wr.queuedOnly ? 'boundary-pending' : 'undelivered';
       console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。`);
       console.log(`  档位: ${effectiveLevel} 档(${tierWhy})`);
+      console.log(wr.queuedOnly
+        ? '  投递结果: 边界待送(boundary-pending; via=codex-wake-failed)'
+        : '  投递结果: 未送达(undelivered; via=codex-wake-failed)');
       console.error(`⛔ ${wr.err}`);
       recordSend('codex-wake-failed', {
+        deliveryStatus,
         err: wr.err,
         queuedOnly: !!wr.queuedOnly,
         steerFailed: !!wr.steerFailed,
@@ -1575,8 +1640,10 @@ function send() {
         ? `${tierWhy}；对方在忙，UDS 直发插进当前回合`
         : `${tierWhy}；对方空闲，UDS 直发立即叫醒`;
       console.log(`✓ 已投进「${line}」的信箱(剩余未读 ${unread.length} 条)，并已通过 UDS 直发${(wr.steered || claudeBusy) ? '插进' : '叫醒'} Claude 会话 ${wr.sid}${(wr.steered || claudeBusy) ? ' 当前回合' : ''}。`);
+      const outcome = (wr.steered || claudeBusy) ? 'claude-steered' : 'claude-woken';
       console.log(`  档位: 1 档(${tierWhy})`);
-      recordSend((wr.steered || claudeBusy) ? 'claude-steered' : 'claude-woken', { sid: wr.sid });
+      console.log(`  投递结果: 已直达(delivered; via=${outcome})`);
+      recordSend(outcome, { deliveryStatus: 'delivered', sid: wr.sid });
     } else {
       const isCold = wr.status === 'dead';
       const coldRes = isCold
@@ -1623,13 +1690,21 @@ function send() {
         const unread = unreadOf(box);
         console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)，1 档直发未送达(${wr.status}${wr.err ? ':' + wr.err : ''})，已留信箱并登记最近安全工具边界优先送达。`);
         console.log(`  档位: 1 档(${tierWhy})`);
-        recordSend('claude-wake-undelivered', { status: wr.status, err: wr.err || null, boundaryPriority: true });
+        console.log('  投递结果: 边界待送(boundary-pending; via=claude-wake-undelivered)');
+        if (boardHumanReply.matched) {
+          console.error(`⛔ 状态板真人回复 1 档直发未送达(${wr.status}${wr.err ? ':' + wr.err : ''})，已登记边界待送，绝不冒称已送达`);
+          process.exitCode = 1;
+        }
+        recordSend('claude-wake-undelivered', { deliveryStatus: 'boundary-pending', status: wr.status, err: wr.err || null, boundaryPriority: true });
       } else {
         const unread = unreadOf(box);
+        const coldOutcome = coldRes?.outcome || 'claude-cold-wake-unavailable';
         console.log(`✓ 已投进「${line}」的信箱(未读 ${unread.length} 条)。`);
         console.log(`  档位: 1 档(${tierWhy})`);
+        console.log(`  投递结果: 未送达(undelivered; via=${coldOutcome})`);
         console.error(`⛔ ${coldRes?.err || `1 档直发未送达(${wr.status}${wr.err ? ':' + wr.err : ''})`}`);
-        recordSend(coldRes?.outcome || 'claude-cold-wake-unavailable', {
+        recordSend(coldOutcome, {
+          deliveryStatus: 'undelivered',
           status: wr.status,
           err: coldRes?.err || wr.err || null,
           desktopSessionId: resolved.desktopSessionId || null,
@@ -2764,8 +2839,10 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
       encoding: 'utf8', timeout: WAKE_TIMEOUT_MS, killSignal: 'SIGKILL', env: spawnEnv,
     });
     const out = `${p.stdout || ''}\n${p.stderr || ''}`;
-    const queuedOk = (p.status === 0 && !/could not resume thread/i.test(out))
-      || (p.status === 0 && !steer && /already has an active writer/i.test(out));
+    // 探测空闲后桌面也可能抢先接管。CLI 退出 0 只表示接受入队。
+    const writerBusy = /already has an active writer/i.test(out);
+    const resumeFailed = /could not resume thread/i.test(out) || writerBusy;
+    const queuedOk = p.status === 0 && (!resumeFailed || (!steer && writerBusy));
     if (queuedOk) {
       let queueItemId = null;
       if (!steer && busy && socketOk && line) {
@@ -2783,7 +2860,7 @@ function wakeCodex(resolved, text, probe, codexPaths = null, opts = {}) {
         ...(queueItemId ? { queueItemId } : {}),
       };
     }
-    if (p.status === 0 && /could not resume thread/i.test(out)) {
+    if (p.status === 0 && resumeFailed) {
       const resumeErr = detail(p.stderr || p.stdout).replace(/\s+/g, ' ').trim();
       if (steer) {
         const isActiveWriter = /already has an active writer/i.test(out);
@@ -4623,4 +4700,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isMachineNotice, isReceiptTag, receiptIds, RECEIPT_HEAD, firstSentence, formatHookOutput, pilotInbox, parseSince, matchReadId, truncatedHint, mergeCodexQueueBundle, buildCodexShortPointer, resolveCodexRunReceiptOwner };
+module.exports = { lineOf, myTitle, tokenPilotLine, isMachineFrom, isMachineNotice, isReceiptTag, receiptIds, RECEIPT_HEAD, firstSentence, formatHookOutput, pilotInbox, parseSince, matchReadId, truncatedHint, mergeCodexQueueBundle, buildCodexShortPointer, resolveCodexRunReceiptOwner, parseBoardHumanReplyMeta };

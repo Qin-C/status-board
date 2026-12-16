@@ -3209,8 +3209,8 @@ def selftest():
                                 capture_output=True, text=True, timeout=30)
         return result.returncode == 0
 
-    tests.append(("划句批注:原句最多 200 字且不截断表情", lambda: annotation_js(
-        "annotationQuote('  '+ '字'.repeat(199)+'😀末尾 ') === '字'.repeat(199)+'😀'")))
+    tests.append(("划句批注:原句不截断并保留表情和尾字", lambda: annotation_js(
+        "annotationQuote('  '+ '字'.repeat(199)+'😀末尾 ') === '字'.repeat(199)+'😀末尾'")))
     tests.append(("划句批注:原句去首尾空格", lambda: annotation_js("annotationQuote('  原句  ') === '原句'")))
     tests.append(("划句批注:键稳定，同句不同位置可各自提交", lambda: annotation_js(
         "annotationId('a',0,0)==='anno-e40c292c.0.0' && annotationId('a',1,0)==='anno-e40c292c.1.0'"
@@ -3760,7 +3760,8 @@ var posts=[],answers={},done;
 function paint(){} function saveLocal(){} function note(d){return {value:d.extra};}
 function row(id,q,pick,extra){
  return {id:id,extra:extra,hasAttribute:function(k){return k==='data-row-of';},
-  getAttribute:function(){return q;},querySelector:function(){return pick?{value:pick}:null;}};
+  getAttribute:function(){return q;},querySelector:function(){return pick?{value:pick}:null;},
+  querySelectorAll:function(){return [];}};
 }
 var decs=ROWS.map(function(args){return row.apply(null,args);});
 function fetch(url,opts){

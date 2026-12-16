@@ -455,3 +455,69 @@ def answers_file_name(page):
     if not page or len(page) > 200 or page.startswith(".") or not re.search(r"\.html?$", page):
         return None
     return urllib.parse.quote(page, safe="") + ".json"
+
+
+def resolve_proposal_link(url, *, allow_relative=False, proposals_dir=None):
+    """同源方案页链接 → 方案页文件名；统一供直链解析与一跳相对链接解析共用。
+    - 拒绝外域、非 http/https 协议（mailto/javascript/data/file 等）、反斜杠、控制字符、路径穿越（..）、留档页。
+    - allow_relative=True 时额外允许 proposals_dir 下的同源本地相对链接（如 child-page.html、./child-page.html#s1），
+      并校验目标文件真实存在于 proposals_dir 内且不经符号链接逃逸。"""
+    import html as _html
+    import re
+    import urllib.parse
+
+    raw = _html.unescape(str(url or "")).strip()
+    if not raw or raw.startswith(("#", "?")):
+        return None
+    if "\x00" in raw or "\\" in raw or any(ord(ch) < 32 for ch in raw):
+        return None
+    try:
+        u = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return None
+    if u.netloc:
+        if u.hostname not in ("localhost", "127.0.0.1") or u.scheme not in ("", "http", "https"):
+            return None
+    elif u.scheme:
+        return None
+    path = urllib.parse.unquote(u.path)
+    if "\x00" in path or "\\" in path or ".." in path.split("/"):
+        return None
+    is_relative = False
+    m = re.fullmatch(r"/?proposals/([^/]+)", path)
+    if m:
+        page = m.group(1)
+    elif allow_relative and not u.netloc and not u.scheme and not path.startswith("/"):
+        rel = re.sub(r"^(?:\./)+", "", path)
+        if not rel or "/" in rel or rel in (".", ".."):
+            return None
+        page = rel
+        is_relative = True
+    else:
+        return None
+    if os.path.basename(page) != page or page.endswith("-留档.html") or not answers_file_name(page):
+        return None
+    if is_relative:
+        if not proposals_dir:
+            return None
+        base_real = os.path.realpath(proposals_dir)
+        cand_path = os.path.join(proposals_dir, page)
+        if not os.path.isfile(cand_path):
+            return None
+        cand_real = os.path.realpath(cand_path)
+        try:
+            if os.path.commonpath([base_real, cand_real]) != base_real or cand_real == base_real:
+                return None
+        except ValueError:
+            return None
+    elif proposals_dir:
+        cand_path = os.path.join(proposals_dir, page)
+        if os.path.lexists(cand_path):
+            base_real = os.path.realpath(proposals_dir)
+            cand_real = os.path.realpath(cand_path)
+            try:
+                if os.path.commonpath([base_real, cand_real]) != base_real or cand_real == base_real:
+                    return None
+            except ValueError:
+                return None
+    return page
