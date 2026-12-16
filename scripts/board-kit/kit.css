@@ -1550,3 +1550,10 @@ html.hbar-lift-fab .ans-subfab{bottom:var(--hbar-lift-fab,58px)}
 @container (max-width:550px){.ans-prior-row{flex-wrap:wrap}.ans-prior-sum{flex-basis:65%}}
 .ans-prior-toggle:hover{text-decoration:underline}
 .ans-prior-full{margin-top:5px;padding-top:5px;border-top:1px dashed rgba(15,23,42,.14);white-space:pre-wrap;word-break:break-word;color:#0f172a}
+
+/* 收卡后从原行与历史回答面板直达原方案 */
+.row-proposal-bar{display:inline-flex;flex-wrap:wrap;gap:6px;margin-left:8px;vertical-align:middle}
+.row-proposal-link,.fsx-dg-prop,.ans-hist-prop{display:inline-flex;align-items:center;gap:3px;padding:1px 8px;border-radius:999px;border:1px solid rgba(37,99,235,.32);background:rgba(239,246,255,.95);color:#1d4ed8;font-size:11.5px;font-weight:600;line-height:1.5;text-decoration:none;cursor:pointer;white-space:nowrap}
+.row-proposal-link:hover,.fsx-dg-prop:hover,.ans-hist-prop:hover{background:#dbeafe;border-color:#2563eb;text-decoration:none}
+.fsx-dg-prop{margin-left:6px;vertical-align:middle}
+.ans-hist-acts{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:2px}

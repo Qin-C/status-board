@@ -8,6 +8,7 @@
 import html as _html
 import json
 import re
+from urllib.parse import unquote as _unquote, urlsplit as _urlsplit
 
 RECORD_ATTR = "data-answer-record"
 SCHEMA_VERSION = 1
@@ -170,6 +171,112 @@ def classify_answer_state(row_tag, row_body="", open_card_tag=""):
     return "done"
 
 
+def normalize_proposal_url(raw_url):
+    """规范化方案页链接为相对路径 proposals/<slug>.html，拒绝外域、路径穿越与留档页。"""
+    s = _html.unescape(str(raw_url or "")).strip()
+    if not s or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return ""
+    try:
+        parts = _urlsplit(s)
+    except ValueError:
+        return ""
+    if parts.netloc and not parts.scheme:
+        return ""
+    scheme = (parts.scheme or "").lower()
+    if scheme:
+        if scheme not in ("http", "https"):
+            return ""
+        host = (parts.hostname or "").lower()
+        if not (host in ("127.0.0.1", "localhost", "::1") or host.endswith(".localhost")):
+            return ""
+    path = (parts.path or "").strip()
+    if path.startswith("./"):
+        path = path[2:]
+    elif path.startswith("/"):
+        path = path[1:]
+    if not path.startswith("proposals/"):
+        return ""
+    rel = path[len("proposals/"):]
+    dec = _unquote(rel)
+    if not rel or "/" in dec or "\\" in dec or ".." in dec or "\x00" in dec:
+        return ""
+    if not re.search(r"\.html?$", dec, re.I):
+        return ""
+    if re.search(r"-留档\.html?$", dec, re.I):
+        return ""
+    frag = ("#" + parts.fragment) if parts.fragment and re.fullmatch(r"[A-Za-z0-9._:-]{1,80}", parts.fragment) else ""
+    return "proposals/" + rel + frag
+
+
+def _extract_card_proposals(card_html, ctag, card_ack="", since=""):
+    """从卡片属性与正文链接提取所属方案页列表，按规范化 URL 去重。"""
+    by_url = {}
+    order = []
+
+    def _put(raw_url, label=""):
+        norm = normalize_proposal_url(raw_url)
+        if not norm:
+            return
+        lbl = scrub_internal_paths(re.sub(r"[↗→\s]+$", "", str(label or "")).strip())[:24]
+        if norm not in by_url:
+            by_url[norm] = {"url": norm, "label": lbl or "打开原方案"}
+            if card_ack:
+                by_url[norm]["card_ack"] = card_ack
+            if since:
+                by_url[norm]["ts"] = since
+            order.append(norm)
+        elif lbl and by_url[norm].get("label") in ("", "打开原方案"):
+            by_url[norm]["label"] = lbl
+
+    acc_url = _attr_get(ctag, "data-accept-url")
+    if acc_url:
+        _put(acc_url, "")
+    for am in re.finditer(r'<a\b([^>]*)>(.*?)</a>', card_html or "", re.S):
+        href = _attr_get(am.group(1), "href")
+        if not href:
+            continue
+        inner = am.group(2)
+        bm = re.search(r'<span\b[^>]*\bclass="[^"]*\bdeep-b\b[^"]*"[^>]*>(.*?)</span>', inner, re.S)
+        lbl = _strip_tags(bm.group(1)) if bm else _strip_tags(inner)
+        _put(href, lbl)
+    return [by_url[u] for u in order]
+
+
+def _merge_proposals(existing_list, incoming_list):
+    """合并同一行关联的方案页入口，按 URL 去重、保留最新标签与时间戳。"""
+    by_url = {}
+    order = []
+    for src_list in (existing_list or [], incoming_list or []):
+        if not isinstance(src_list, list):
+            continue
+        for item in src_list:
+            if not isinstance(item, dict):
+                continue
+            norm = normalize_proposal_url(item.get("url"))
+            if not norm:
+                continue
+            lbl = scrub_internal_paths(str(item.get("label") or "").strip())[:24]
+            cack = str(item.get("card_ack") or "").strip()
+            ts = scrub_internal_paths(str(item.get("ts") or "").strip())
+            if norm not in by_url:
+                rec = {"url": norm, "label": lbl or "打开原方案"}
+                if cack:
+                    rec["card_ack"] = cack
+                if ts:
+                    rec["ts"] = ts
+                by_url[norm] = rec
+                order.append(norm)
+            else:
+                cur = by_url[norm]
+                if lbl and (cur.get("label") in ("", "打开原方案") or lbl != "打开原方案"):
+                    cur["label"] = lbl
+                if cack:
+                    cur["card_ack"] = cack
+                if ts:
+                    cur["ts"] = ts
+    return [by_url[u] for u in order]
+
+
 def extract_card_answer_payload(card_html):
     """从一张在挂或即将收掉的 <article class="card"> 提取完整结构化回答分段。"""
     if not card_html:
@@ -330,6 +437,8 @@ def extract_card_answer_payload(card_html):
     time_parts = [p for p in (since.replace("T", " ")[:16] if since else "", live_text) if p]
     data_time = " · ".join(time_parts)
 
+    proposals = _extract_card_proposals(card_html, ctag, card_ack=card_ack, since=since)
+
     return {
         "card_ack": card_ack,
         "linked_rows": linked_rows,
@@ -343,6 +452,7 @@ def extract_card_answer_payload(card_html):
         "data_time": data_time,
         "question": orig_q,
         "basis": basis,
+        "proposals": proposals,
         "ts": since,
     }
 
@@ -659,7 +769,8 @@ def merge_answer_record(existing, dom_fields, card_payload=None, user_reply=None
         },
     )
 
-    return {
+    proposals = _merge_proposals(prev.get("proposals"), card.get("proposals"))
+    result = {
         "v": SCHEMA_VERSION,
         "ack": dom.get("ack") or prev.get("ack") or "",
         "short_title": short_title,
@@ -675,6 +786,9 @@ def merge_answer_record(existing, dom_fields, card_payload=None, user_reply=None
         "ts": now_ts,
         "history": history,
     }
+    if proposals:
+        result["proposals"] = proposals
+    return result
 
 
 def _find_crow_span(src, ack):
@@ -714,7 +828,7 @@ def record_answer_on_row(src, row_ack, card_html="", user_reply=None, event_ts="
     card_payload = extract_card_answer_payload(card_html) if card_html else None
     should_store = bool(
         existing
-        or (card_payload and (card_payload.get("asked") or card_payload.get("basis")))
+        or (card_payload and (card_payload.get("asked") or card_payload.get("basis") or card_payload.get("proposals")))
         or dom_fields.get("is_question_row")
     )
     if not should_store:

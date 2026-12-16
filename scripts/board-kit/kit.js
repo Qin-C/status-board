@@ -10171,6 +10171,43 @@
         x.shownW = src === '你问' ? (h && h.md) || '' : src;   // 日期统一 MM-DD;今天问的也写日期,不写钟点
         if (x.shownW) t.appendChild(el('span', 'fsx-dg-when', x.shownW));
         if (x.dups && x.dups.length) { var du = el('span', 'fsx-dg-dup', '同一件另有 ' + x.dups.length + ' 行'); du.title = '另外那几行在下面「其余」里,点开可跳到原行'; t.appendChild(du); }   // 1214 ③
+        (function () {
+          var rawRec = r.getAttribute('data-answer-record');
+          if (!rawRec) return;
+          var recObj = null;
+          try { recObj = JSON.parse(rawRec); } catch (e) { recObj = null; }
+          var props = recObj && Array.isArray(recObj.proposals) ? recObj.proposals : [];
+          if (!props.length) return;
+          var rAck = (r.getAttribute('data-ack') || '').trim();
+          props.forEach(function (p) {
+            var u = p && typeof p.url === 'string' ? p.url.trim() : '';
+            if (!/^proposals\/[^/\\\s?#]+\.html?(?:#[A-Za-z0-9._:-]{1,80})?$/i.test(u) || /\.\./.test(u)) return;
+            var lbl = (p.label && p.label !== '打开原方案') ? p.label : '原方案';
+            var btn = el('span', 'fsx-dg-prop', lbl + ' ↗');
+            btn.setAttribute('role', 'link');
+            btn.tabIndex = 0;
+            btn.setAttribute('data-proposal-url', u);
+            if (rAck) btn.setAttribute('data-row-ack', rAck);
+            btn.title = '从原行打开原方案页并继续补充';
+            var openProp = function (ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              var link = document.createElement('a');
+              link.href = u;
+              link.target = '_blank';
+              link.rel = 'noopener';
+              link.style.display = 'none';
+              document.body.appendChild(link);
+              try { link.click(); } finally { link.remove(); }
+            };
+            btn.addEventListener('click', openProp);
+            btn.addEventListener('keydown', function (ev) {
+              if (ev.key === 'Enter' || ev.key === ' ') openProp(ev);
+              else ev.stopPropagation();
+            });
+            t.appendChild(btn);
+          });
+        })();
         if (x.doneT) a.classList.add('fsx-dg-done');
         a.appendChild(t); a.appendChild(nowLine(x, S));
         deidNode(a); a.fsIt = it; a.nxRed = !!x.red;
@@ -12835,6 +12872,8 @@
       };
     }
 
+    var proposals = extractProposalsFromCard(cd, cid, since);
+
     return {
       cardAck: cid,
       cardNode: cd,
@@ -12848,9 +12887,69 @@
       dataTime: timeParts.join(' · '),
       question: origQ,
       basis: basis,
+      proposals: proposals,
       ts: since,
       userReply: userReply
     };
+  }
+
+  function normalizeProposalUrl(raw) {
+    var s = String(raw || '').trim();
+    if (!s || /[\x00-\x1f\x7f]/.test(s)) return '';
+    try {
+      var base = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : 'http://127.0.0.1';
+      var u = new URL(s, base + '/');
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      var host = (u.hostname || '').toLowerCase();
+      if (!(host === '127.0.0.1' || host === 'localhost' || host === '::1' || /\.localhost$/.test(host))) return '';
+      var p = (u.pathname || '').replace(/^\/+/, '');
+      if (p.indexOf('proposals/') !== 0) return '';
+      var rel = p.slice('proposals/'.length);
+      var dec = decodeURIComponent(rel);
+      if (!rel || /[\/\\]|\.\./.test(dec) || !/\.html?$/i.test(dec) || /-留档\.html?$/i.test(dec)) return '';
+      var frag = u.hash && /^#[A-Za-z0-9._:-]{1,80}$/.test(u.hash) ? u.hash : '';
+      return 'proposals/' + rel + frag;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function mergeProposalLists(listA, listB) {
+    var byUrl = Object.create(null);
+    var order = [];
+    [listA, listB].forEach(function (src) {
+      if (!Array.isArray(src)) return;
+      src.forEach(function (item) {
+        if (!item || typeof item !== 'object') return;
+        var norm = normalizeProposalUrl(item.url);
+        if (!norm) return;
+        var lbl = scrubPaths(String(item.label || '').replace(/[↗→\s]+$/, '').trim()).slice(0, 24);
+        if (!byUrl[norm]) {
+          byUrl[norm] = { url: norm, label: lbl || '打开原方案', card_ack: String(item.card_ack || ''), ts: String(item.ts || '') };
+          order.push(norm);
+        } else {
+          if (lbl && (byUrl[norm].label === '打开原方案' || lbl !== '打开原方案')) byUrl[norm].label = lbl;
+          if (item.card_ack) byUrl[norm].card_ack = String(item.card_ack);
+          if (item.ts) byUrl[norm].ts = String(item.ts);
+        }
+      });
+    });
+    return order.map(function (u) { return byUrl[u]; });
+  }
+
+  function extractProposalsFromCard(cd, cid, since) {
+    var out = [];
+    var accUrl = cd && cd.getAttribute ? cd.getAttribute('data-accept-url') : '';
+    if (accUrl) out.push({ url: accUrl, label: '打开原方案', card_ack: cid || '', ts: since || '' });
+    if (cd && cd.querySelectorAll) {
+      Array.prototype.forEach.call(cd.querySelectorAll('a[href]'), function (a) {
+        var href = a.getAttribute('href') || '';
+        var db = a.querySelector('.deep-b');
+        var lbl = (db ? db.textContent : a.textContent) || '';
+        out.push({ url: href, label: lbl, card_ack: cid || '', ts: since || '' });
+      });
+    }
+    return mergeProposalLists(out, []);
   }
 
   function isLedgerCrow(r) {
@@ -13137,6 +13236,8 @@
         });
       }
 
+      var proposals = mergeProposalLists(stored && stored.proposals, cardP && cardP.proposals);
+
       itemsByKey[rk] = {
         key: rk,
         ack: rk,
@@ -13148,6 +13249,7 @@
         left: leftTxt || (state === 'done' ? '无' : '无额外剩余项'),
         dataTime: dataTime || (ts ? ts.replace('T', ' ').slice(0, 16) : '未记录时间'),
         basis: basis,
+        proposals: proposals,
         history: history,
         ts: ts,
         isArchived: isArchived,
@@ -13384,14 +13486,29 @@
     secH.appendChild(hList);
     body.appendChild(secH);
 
-    if ((it.cardNode && document.contains(it.cardNode)) || (it.rowNode && document.contains(it.rowNode))) {
-      var jump = mk('a', 'ans-hist-jump', it.cardNode && !it.cardNode.classList.contains('partial-src-card') ? '定位在挂卡片 →' : '定位台账原行 →');
-      jump.href = '#' + (it.ack ? 'row-' + it.ack : '');
-      jump.addEventListener('click', function (ev) {
-        ev.preventDefault();
-        jumpToTarget(it);
+    var hasJump = (it.cardNode && document.contains(it.cardNode)) || (it.rowNode && document.contains(it.rowNode));
+    var props = Array.isArray(it.proposals) ? it.proposals : [];
+    if (hasJump || props.length) {
+      var acts = mk('div', 'ans-hist-acts');
+      props.forEach(function (p) {
+        var pl = mk('a', 'ans-hist-prop', (p.label || '打开原方案') + ' ↗');
+        pl.href = p.url;
+        pl.target = '_blank';
+        pl.rel = 'noopener';
+        pl.setAttribute('data-proposal-url', p.url);
+        if (it.ack) pl.setAttribute('data-row-ack', it.ack);
+        acts.appendChild(pl);
       });
-      body.appendChild(jump);
+      if (hasJump) {
+        var jump = mk('a', 'ans-hist-jump', it.cardNode && !it.cardNode.classList.contains('partial-src-card') ? '定位在挂卡片 →' : '定位台账原行 →');
+        jump.href = '#' + (it.ack ? 'row-' + it.ack : '');
+        jump.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          jumpToTarget(it);
+        });
+        acts.appendChild(jump);
+      }
+      body.appendChild(acts);
     }
 
     det.appendChild(body);
@@ -13608,7 +13725,40 @@
     }
   });
 
+  function paintRowProposals() {
+    Array.prototype.forEach.call(document.querySelectorAll('.crow[data-ack]'), function (r) {
+      if (!isLedgerCrow(r)) return;
+      var stored = parseStoredRecord(r);
+      var props = mergeProposalLists(stored && stored.proposals, []);
+      var existing = r.querySelector(':scope > .txt > .row-proposal-bar, :scope > .row-proposal-bar');
+      if (!props.length) {
+        if (existing) existing.remove();
+        return;
+      }
+      var sig = props.map(function (p) { return p.url + '|' + p.label; }).join(';');
+      if (existing && existing.getAttribute('data-prop-sig') === sig) return;
+      if (existing) existing.remove();
+      var bar = mk('span', 'row-proposal-bar');
+      bar.setAttribute('data-prop-sig', sig);
+      var rAck = (r.getAttribute('data-ack') || '').trim();
+      props.forEach(function (p) {
+        var a = mk('a', 'row-proposal-link', (p.label && p.label !== '打开原方案' ? p.label : '打开原方案') + ' ↗');
+        a.href = p.url;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.setAttribute('data-proposal-url', p.url);
+        if (rAck) a.setAttribute('data-row-ack', rAck);
+        a.title = '打开本行关联的原方案页并继续补充';
+        a.addEventListener('click', function (ev) { ev.stopPropagation(); });
+        bar.appendChild(a);
+      });
+      var host = r.querySelector(':scope > .txt') || r;
+      host.appendChild(bar);
+    });
+  }
+
   function refreshAll() {
+    try { paintRowProposals(); } catch (e) {}
     try { renderResults(); } catch (e) {}
   }
 

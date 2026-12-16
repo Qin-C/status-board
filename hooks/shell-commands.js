@@ -417,7 +417,7 @@ function runScript(src, st, onBad) {   // 交给 shell 执行的正文(bash -c /
   if (isU(src)) { if (onBad && st.on.script) st.on.script(src); return; }
   const ch = child(st); if (ch) run(parse(src), ch, false);
 }
-function evalCmd(c, st, stdin) {   // 一条简单命令 → 标准输出(字符串 | Unk)
+function evalCmd(c, st, stdin, standalone) {   // 一条简单命令 → 标准输出(字符串 | Unk)
   const rv = redirVals(c, st);   // 先于命令本身展开(重定向目标里的 $(…) 先走,列出的先后与合并前列命令那份一致)
   let w = c.words;
   if (w[0] === 'function') w = w.slice(2);
@@ -427,6 +427,17 @@ function evalCmd(c, st, stdin) {   // 一条简单命令 → 标准输出(字符
   const assigns = [];
   while (w.length && ASSIGN.test(w[0])) { assigns.push(w[0]); w = w.slice(1); }
   for (;;) {   // 前缀命令:env / command / sudo / timeout 5 / xargs -I{} …
+    // 客户项目甲 12-16：只查询命令位置时，目标是参数。继续逐词检查展开与其余命令。
+    // 管道、命令替换、输出至脚本等可能拿查询结果去执行，保留原来的严格判定。
+    if (standalone && w[0] === 'command' && c.redirs.every(r => r.op === '>' && r.target === '/dev/null')) {
+      let query = false;
+      for (const word of w.slice(1)) {
+        const option = word.replace(/^(['"])(-[pvV]+)\1$/, '$2');
+        if (!/^-[pvV]+$/.test(option)) break;
+        if (/[vV]/.test(option)) query = true;
+      }
+      if (query) break;
+    }
     if (PREFIX.has(w[0])) { w = w.slice(1); while (w.length && (/^-/.test(w[0]) || /^[A-Za-z_]\w*=/.test(w[0]))) w = w.slice(1); continue; }
     if (w[0] === 'timeout' || w[0] === 'gtimeout') { w = w.slice(1); while (w.length && /^-/.test(w[0])) w = w.slice(/^-[ks]$/.test(w[0]) ? 2 : 1); w = w.slice(1); continue; }
     if (w[0] === 'xargs') { w = w.slice(1); while (w.length && /^-/.test(w[0])) w = w.slice(/^-[IinPLsdE]$/.test(w[0]) ? 2 : 1); continue; }
@@ -473,7 +484,7 @@ function run(cmds, st, capture) {   // 依次执行;capture ⇒ 返回整段的�
     }
     let stdin;
     if (c.pipeIn && k > 0) stdin = outs.pop();
-    outs.push(evalCmd(c, st, stdin));
+    outs.push(evalCmd(c, st, stdin, !capture && !st.depth && !c.pipeIn && !cmds[k + 1]?.pipeIn));
   }
   if (!capture) return '';
   return joinU(outs);

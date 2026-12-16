@@ -16,7 +16,7 @@
  *       today = 投递后 2 小时;MM-DD = 那天 09:00;默认 1 档直达(忙时直插当前轮,闲时立即叫醒;仅显式 --level 3 或自发自收才留箱待看门)。Codex 支持 --by now 直达 1 档;Claude 没 --by / --by now(未显式 --level 1) / 已过 ⇒ 拒收,改 SendMessage 直发
  *      node ~/.claude/scripts/inbox.js withdraw --to "<线名>" --id a1b2   作废一条对方还没读的【要你做】(中途变急、改直发时用)
  *      回执#编号(或正文第一行带【回执#编号】):落信箱后机器判收件线在不在等(板上有行写着 #编号 / 在等发件线 / 它 3 天内发过同号【要你做】),
- *       在等 ⇒ 叫醒它一次(按派件去重:派件方+收件方+编号+派件 id 只叫一次;10 分钟内已叫过 ⇒ 合并给看门)。--wake 明知对方在等、强制叫一次;--no-wake 不叫。日志 ~/.status-board/inbox-receipt-wake.log
+ *       在等 ⇒ 1 档直达叫醒它一次(按派件去重:派件方+收件方+编号+派件 id 只叫一次;异号在等不再 10 分钟合并)。--wake 明知对方在等、强制叫一次;--no-wake 不叫。日志 ~/.status-board/inbox-receipt-wake.log
  *       自发自收的回执只进信箱、记跳过日志。自发自收的【要你做】到期未读照常叫醒。
  *      node ~/.claude/scripts/inbox.js receipt-dry --to "<收件线>" [--codes 9c41,d2e6]   只读回放:信箱里的真回执会不会叫醒、命中哪条(不送、不写)
  * 报警: node ~/.claude/scripts/inbox.js alert --to "<线名>" --key "<故障键>" --text "<详情>" [--recovered [--no-impact]] [--strict] [--dry-run] [--daily-fyi]
@@ -2982,13 +2982,11 @@ function wakeText(line, unread) {
 //     a. 收件线板上没做完的行,现状 / 在等里写着这个 #编号(或「回执 编号」);
 //     b. 收件线板上没做完的行,在等里写着发件线线名(去掉版本号);
 //     c. 收件线自己发过同号【要你做】,且不超过 3 天(信箱记录 / 它的会话转录里 SendMessage 头三行带【要你做#编号】)。
-//   在等 ⇒ 叫醒一次(叫醒语只指路,原文由信箱钩子在它醒来那一轮贴出,不另标已读);同一次派件只叫一次(按派件方+收件方+编号+派件 id 去重);同一收件线 10 分钟内
-//   已因回执叫醒过 ⇒ 记成待合并,看门(due)过了 10 分钟仍没读才一次叫醒;对方正在跑 ⇒ 同样留给看门。都读不到 ⇒ 只进信箱、记日志。
+//   在等 ⇒ 1 档直达叫醒一次(叫醒语只指路,原文由信箱钩子在它醒来那一轮贴出,不另标已读);同一次派件只叫一次(按派件方+收件方+编号+派件 id 去重);
+//   两档直达规则下不再对异号在等回执做 10 分钟合并;对方正在跑或未直达 ⇒ 登记安全边界保底并留给看门立即补发。都读不到 ⇒ 只进信箱、记日志。
 //   板只读:board.py 的 _board_claim / _wake_pick_sid / _yours_zone_rows(⛔ 不改 board.py)。
 // 依据: brief 11-17「发出不超过 3 天」—— 派活到回执超过 3 天的,多半已换棒或另有跟进,不再算在等。
 const ASK_WINDOW_MS = 3 * 86400e3;
-// 依据: brief 11-17「同一收件线 10 分钟内已因回执被叫醒过 ⇒ 合并」;与看门 10 分钟一轮对齐,合并的最多晚一轮送到。
-const MERGE_MS = 10 * 60e3;
 const RW_STATE = process.env.INBOX_RECEIPT_STATE || path.join(HOME, '.status-board', 'inbox-receipt-wake.json');
 const RW_LOG = process.env.INBOX_RECEIPT_LOG || path.join(HOME, '.status-board', 'inbox-receipt-wake.log');
 const TRANSCRIPTS = process.env.INBOX_TRANSCRIPTS_DIR || path.join(HOME, '.claude', 'projects');
@@ -3304,11 +3302,6 @@ function executeReceiptWake(to, m, codes, mode, registry, plan, opts = {}) {
     }
     rwSave(st);
   };
-  if (mode !== 'wake' && !opts.forceEligible && st.last[to] && t - st.last[to] < MERGE_MS) {
-    snooze();
-    rwLog({ ...base, hits, why, result: 'merged' });
-    return `对方在等(${why.join(';')}),但 ${stamp(st.last[to])} 刚因回执叫醒过它 ⇒ 合并:看门过了 10 分钟它还没读就一次叫醒。`;
-  }
   const r = wake(to, receiptWakeText(to, items), false, registry, {
     steer,
     ...(opts.resolved ? { resolved: opts.resolved } : {}),
@@ -3328,7 +3321,7 @@ function executeReceiptWake(to, m, codes, mode, registry, plan, opts = {}) {
   if (r.status === 'busy') {
     snooze();
     rwLog({ ...base, hits, why, result: 'busy-pending', sid: r.sid });
-    return `对方在等,但它正在跑 ⇒ 交给看门:10 分钟内它还没读就叫醒。`;
+    return `对方在等,但它正在跑 ⇒ 已登记边界保底并交给看门,待空闲或下一安全边界立即送达。`;
   }
   if (r.queuedOnly) {
     rwLog({ ...base, hits, why, result: 'queued-only', sid: r.sid, err: r.err || undefined });
@@ -3444,7 +3437,7 @@ function messageBelongsToBucket(m, bucket, resolved, snap, isPrimaryTarget) {
   return true;
 }
 
-// 看门每轮:合并 / 正在跑而留下的回执,过了 10 分钟还没读 ⇒ 一次叫醒
+// 看门每轮:正在跑或历史遗留待补发的回执,只要还没读即立即可试 ⇒ 一次叫醒(不再 10 分钟节流)
 function receiptDue(dry, snap = null) {
   const st = rwLoad(), t = now();
   let dirty = false;
@@ -3482,13 +3475,9 @@ function receiptDue(dry, snap = null) {
     const remainingPending = [];
     for (const { bucket, items: bucketItems } of buckets.values()) {
       const lastKey = bucket.targeted ? `${to}::${bucket.key}` : to;
-      if (st.last[lastKey] && t - st.last[lastKey] < MERGE_MS) {
-        remainingPending.push(...bucketItems);
-        continue;
-      }
       const codes = [...new Set(bucketItems.map((x) => '#' + x.code))].join(' ');
       if (dry) {
-        console.log(`[dry] ${to} → 会因合并的回执 ${codes} 叫醒一次`);
+        console.log(`[dry] ${to} → 会因待补发回执 ${codes} 叫醒一次`);
         remainingPending.push(...bucketItems);
         continue;
       }
@@ -3540,6 +3529,7 @@ function receiptDue(dry, snap = null) {
         }
         dirty = true;
         receiptProblem(to, null);
+        console.log(`… ${to} → 回执 ${codes} 对方忙/桌面独占未直达，已排保底并登记边界待达`);
         continue;
       }
       if (r.status === 'sent') {
@@ -3576,7 +3566,7 @@ function receiptDue(dry, snap = null) {
   }
   if (dirty && !dry) rwSave(st);
 }
-// 回放(只读):拿收件线信箱里的真回执跑判断,模拟按派件去重 / 10 分钟合并;⛔ 不叫醒、不写状态、不写日志。
+// 回放(只读):拿收件线信箱里的真回执跑判断,模拟按派件去重(两档直达,不再 10 分钟合并);⛔ 不叫醒、不写状态、不写日志。
 function receiptReplay() {
   const to = canonicalLine(arg('--to') || ''), want = String(arg('--codes') || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
   if (!to) { console.error('用法:inbox.js receipt-dry --to <收件线> [--codes 9c41,d2e6]'); process.exit(2); }
@@ -3598,7 +3588,6 @@ function receiptReplay() {
     if (sim.woken.has(wakeKey)) verdict = '同号已叫过,不再叫';
     else if (!j.hits.length) verdict = '不叫醒,只进信箱';
     else if (sim.lastMsg === m) { verdict = '随同一封回执一起叫醒'; sim.woken.add(wakeKey); }
-    else if (sim.last && m.at - sim.last < MERGE_MS) verdict = `合并(${stamp(sim.last)} 刚叫过,交看门)`;
     else { verdict = '叫醒'; sim.last = m.at; sim.lastMsg = m; sim.woken.add(wakeKey); }
     console.log(`  #${code} ${stamp(m.at)} 来自 ${fromLine}:命中 ${j.hits.join('+') || '无'} ⇒ ${verdict}${j.why.length ? '\n     ' + j.why.join('\n     ') : ''}`);
   }
@@ -3783,9 +3772,19 @@ function dueBoxBucket(line, box, hit, bucket, t, dry, senders, snap) {
         }
       }
       for (const m of hit) {
-        log('woken', m, line, { sid, queuedForTurnEnd: true, ...(r.queueItemId ? { queueItemId: r.queueItemId } : {}), lateMin: Math.round((t - m.by) / 60000) });
+        log(r.queuedOnly ? 'due-queued-only' : 'woken', m, line, {
+          sid,
+          queuedForTurnEnd: true,
+          ...(r.queuedOnly ? { queuedOnly: true } : {}),
+          ...(r.queueItemId ? { queueItemId: r.queueItemId } : {}),
+          lateMin: Math.round((t - m.by) / 60000),
+        });
       }
-      console.log(`✓ ${line} → 忙时已排短指针到 ${String(sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期(待读 ${bucketUnread.length} 条)`);
+      if (r.queuedOnly) {
+        console.log(`… ${line} → 对方忙/桌面独占未直达，已排短指针并登记边界待达(${String(sid).slice(0, SESSION_ID_PREVIEW)}:${ids}，待读 ${bucketUnread.length} 条)`);
+      } else {
+        console.log(`✓ ${line} → 忙时已排短指针到 ${String(sid).slice(0, SESSION_ID_PREVIEW)}:${ids} 到期(待读 ${bucketUnread.length} 条)`);
+      }
       return;
     }
     withBoxLock(line, () => {
