@@ -4818,6 +4818,7 @@
       // 否过什么、为什么：按版本内容精确核对（选项、全文、换行、附件、小修打回），绝不因 14 天过期或服务端时间戳较新就直接删掉不同草稿，也不静默覆盖服务端已有不同答复。
       if (rec.localEdit) return;
       var ef = ansEff(rec), a = ef && ef.a;
+      var priorRec = (typeof ansPagePriorRec === 'function') ? ansPagePriorRec(rec) : null;
       var srvDraft = srvDraftMap[id];
       var curCardVer = {
         choice: (a && a.choice !== undefined) ? a.choice : (rec.pick || ''),
@@ -4825,6 +4826,16 @@
         except: (a && Array.isArray(a.except)) ? a.except : (rec.small && typeof smallExcept === 'function' ? smallExcept(rec) : [])
       };
       if (!fetchFailed && a && (ansSubbed(a) || a.copied) && draftVersionsMatch(d, curCardVer, d.choice === undefined)) {
+        paintOnBoardDraftDiff(rec, null, pg);
+        delete o[id];
+        return;
+      }
+      if (!fetchFailed && priorRec && draftVersionsMatch(d, priorRec, d.choice === undefined)) {
+        paintOnBoardDraftDiff(rec, null, pg);
+        delete o[id];
+        return;
+      }
+      if (!fetchFailed && rec.lateFollowup && rec.lateFollowup.receipt && draftVersionsMatch(d, { choice: rec.lateFollowup.choice || '', note: rec.lateFollowup.note || '', except: [] }, d.choice === undefined)) {
         paintOnBoardDraftDiff(rec, null, pg);
         delete o[id];
         return;
@@ -4899,13 +4910,27 @@
       rec.draftNeedsClick = true;
       ansHint(rec, rec.queued ? '已恢复旧待发条目 · 点右下角「交给这条线」一起发' : '已存草稿，未发送 · 核对后点「保存并发送」');
     });
+    var isChildPage = !!(page && typeof ansNormPageName === 'function' && ansNormPageName(page) !== ansNormPageName(ANS_PAGE));
+    var offPageAns = isChildPage ? ((typeof ANS_P === 'object' && ANS_P && ANS_P[page]) || {}) : ((typeof ANS_OWN === 'object' && ANS_OWN) || (typeof ANS === 'object' && ANS) || {});
+    var offPagePrior = isChildPage ? ((typeof ANS_PRIOR_P === 'object' && ANS_PRIOR_P && ANS_PRIOR_P[page]) || {}) : ((typeof ANS_PRIOR_OWN === 'object' && ANS_PRIOR_OWN) || {});
+    var offSettled = (typeof draftReadJsonMap === 'function' && typeof draftSettledKey === 'function') ? draftReadJsonMap(draftSettledKey(pg)) : {};
     Object.keys(srvDraftMap).forEach(function (id) {
       if (byId[id]) return;
       var sd = srvDraftMap[id];
       if (!sd || typeof sd !== 'object') return;
       if (left.some(function (x) { return x.id === id; })) return;
       var norm = draftNormalizeEntry({ q: sd.q || id, choice: sd.choice, note: sd.note || '', except: sd.except, t: sd.ts ? (Date.parse(sd.ts) || 0) : 0, queued: !!sd.queued, draftTsRaw: sd.ts || '' });
-      if (norm) left.push({ id: id, d: norm, page: pg, fromServerDraft: true });
+      if (!norm) return;
+      var hasSdConflicts = Array.isArray(sd.conflicts) && sd.conflicts.length > 0;
+      if (!fetchFailed && !hasSdConflicts && typeof draftVersionsMatch === 'function') {
+        var oa = offPageAns[id];
+        if (oa && typeof oa === 'object' && ((typeof ansSubbed === 'function' && ansSubbed(oa)) || oa.copied) && draftVersionsMatch(norm, oa, false)) return;
+        var op = offPagePrior[id];
+        if (op && typeof op === 'object' && ((typeof ansSubbed === 'function' && ansSubbed(op)) || op.copied) && draftVersionsMatch(norm, op, false)) return;
+        var os = offSettled && offSettled[id];
+        if (os && typeof os === 'object' && (os.status === 'confirmed_same' || os.status === 'submitted_followup') && draftVersionsMatch(norm, os, false)) return;
+      }
+      left.push({ id: id, d: norm, page: pg, fromServerDraft: true });
     });
     if (fetchFailed) {
       var watch = draftReadJsonMap(draftWatchKey(pg));
@@ -5176,23 +5201,82 @@
     if (typeof ansSubbed === 'function' && ansSubbed(a)) return 'sent';
     return 'none';
   }
+  function ansPagePriorRec(rec) {
+    if (!rec || !rec.id) return null;
+    var isChild = !!(rec.page && typeof ansNormPageName === 'function' && ansNormPageName(rec.page) !== ansNormPageName(ANS_PAGE));
+    var pagePrior = isChild
+      ? ((typeof ANS_PRIOR_P === 'object' && ANS_PRIOR_P && ANS_PRIOR_P[rec.page]) || null)
+      : ((typeof ANS_PRIOR_OWN === 'object' && ANS_PRIOR_OWN) || null);
+    var p = pagePrior && pagePrior[rec.id];
+    if (!p || typeof p !== 'object') return null;
+    if ((typeof ansSubbed === 'function' && ansSubbed(p)) || p.copied) return p;
+    return null;
+  }
+  function ansResolvedSentStage(rec, a) {
+    var effA = a;
+    if (!effA && rec) {
+      var ef = (typeof ansEff === 'function') ? ansEff(rec) : null;
+      effA = (ef && ef.a) || ((typeof ANS === 'object' && ANS) ? ANS[rec.id] : null);
+    }
+    var st = (typeof ansSentStage === 'function') ? ansSentStage(effA) : (effA && effA.copied ? 'copied' : (effA && typeof ansSubbed === 'function' && ansSubbed(effA) ? 'sent' : 'none'));
+    if (st !== 'none') return st;
+    if (rec && rec.lateFollowup && rec.lateFollowup.receipt) {
+      if (!rec.lateFollowup.sig || (typeof ansCurSig === 'function' && ansCurSig(rec) === rec.lateFollowup.sig)) return 'sent';
+    }
+    var prior = (typeof ansPagePriorRec === 'function') ? ansPagePriorRec(rec) : null;
+    if (prior) {
+      var pst = (typeof ansSentStage === 'function') ? ansSentStage(prior) : (prior.copied ? 'copied' : 'sent');
+      return pst !== 'none' ? pst : 'copied';
+    }
+    return 'none';
+  }
+  function ansEffectiveSrvDraft(rec, a) {
+    if (!rec) return null;
+    var srvDraft = (typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null;
+    if (!srvDraft || typeof srvDraft !== 'object') return null;
+    var hasBody = !!(String(srvDraft.choice || '') || String(srvDraft.note || '').trim() || (Array.isArray(srvDraft.except) && srvDraft.except.length));
+    if (!hasBody) return null;
+    if (Array.isArray(srvDraft.conflicts) && srvDraft.conflicts.length) return srvDraft;
+    if (typeof draftVersionsMatch === 'function') {
+      var effA = a;
+      if (!effA) {
+        var ef = (typeof ansEff === 'function') ? ansEff(rec) : null;
+        effA = (ef && ef.a) || ((typeof ANS === 'object' && ANS) ? ANS[rec.id] : null);
+      }
+      if (effA && typeof effA === 'object' && ((typeof ansSubbed === 'function' && ansSubbed(effA)) || effA.copied) && draftVersionsMatch(srvDraft, effA, false)) {
+        return null;
+      }
+      if (rec.lateFollowup && rec.lateFollowup.receipt && draftVersionsMatch(srvDraft, { choice: rec.lateFollowup.choice || '', note: rec.lateFollowup.note || '', except: [] }, false)) {
+        return null;
+      }
+      var prior = (typeof ansPagePriorRec === 'function') ? ansPagePriorRec(rec) : null;
+      if (prior && draftVersionsMatch(srvDraft, prior, false)) {
+        return null;
+      }
+    }
+    return srvDraft;
+  }
   function ansRecFail(rec) {
     return !!(rec && (rec.submitError || rec.lastSaveFailed));
   }
   function ansCardDraftKind(rec) {
     if (!rec) return '';
     if (typeof ansIsQueuedReady === 'function' && ansIsQueuedReady(rec)) return 'queued';
-    var srvDraft = (typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null;
+    var srvDraft = (typeof ansEffectiveSrvDraft === 'function') ? ansEffectiveSrvDraft(rec) : ((typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null);
     var srvDraftHasBody = !!(srvDraft && typeof srvDraft === 'object' && (String(srvDraft.choice || '') || String(srvDraft.note || '').trim() || (Array.isArray(srvDraft.except) && srvDraft.except.length)));
     if (srvDraftHasBody) return 'draft';
     if (typeof ansHasContent === 'function' && ansHasContent(rec) && !(typeof ansIsExactSent === 'function' && ansIsExactSent(rec))) return 'draft';
     return '';
   }
   function ansPaintOpts(rec) {
-    var a = (typeof ANS === 'object' && ANS) ? ANS[rec.id] : null;
+    var ef = (typeof ansEff === 'function') ? ansEff(rec) : null;
+    var a = (ef && ef.a) || ((typeof ANS === 'object' && ANS) ? ANS[rec.id] : null);
     var isFail = (typeof ansRecFail === 'function') ? ansRecFail(rec) : !!(rec && (rec.submitError || rec.lastSaveFailed));
     var exactSent = (typeof ansIsExactSent === 'function' && ansIsExactSent(rec)) && !isFail && !rec.conflict && !rec.queued;
-    var stage = exactSent ? ((typeof ansSentStage === 'function') ? ansSentStage(a) : (a && a.copied ? 'copied' : 'sent')) : 'none';
+    var stage = exactSent
+      ? ((typeof ansResolvedSentStage === 'function') ? ansResolvedSentStage(rec, a) : ((typeof ansSentStage === 'function') ? ansSentStage(a) : (a && a.copied ? 'copied' : 'sent')))
+      : 'none';
+    if (exactSent && stage === 'none') stage = 'sent';
     function paintOne(el, on) {
       el.classList.remove('ans-on-sent', 'ans-on-copied', 'ans-on-replied', 'ans-on-fail');
       if (on) {
@@ -5200,7 +5284,7 @@
         if (exactSent) {
           if (stage === 'replied') el.classList.add('ans-on-replied');
           else if (stage === 'copied') el.classList.add('ans-on-copied');
-          else if (stage === 'sent') el.classList.add('ans-on-sent');
+          else el.classList.add('ans-on-sent');
         } else if (isFail) {
           el.classList.add('ans-on-fail');
         }
@@ -5240,7 +5324,7 @@
     } else {
       rec.hint.classList.remove('ans-fail');
       if (text && /未发|草稿|旧待发|保存并发送|点左钮/.test(text)) rec.hint.classList.add('ans-hint-draft');
-      else if (text && /^(已发送|补充已送达)/.test(text)) rec.hint.classList.add('ans-hint-sent');
+      else if (text && /^(已发送|补充已送达|同版本已)/.test(text)) rec.hint.classList.add('ans-hint-sent');
     }
   }
   function ansCurSig(rec) {
@@ -5256,13 +5340,25 @@
   }
   function ansIsExactSent(rec) {
     if (!rec) return false;
-    if (rec.lateFollowup && rec.lateFollowup.sig && typeof ansCurSig === 'function' && ansCurSig(rec) === rec.lateFollowup.sig) return true;
-    var a = (typeof ANS === 'object' && ANS) ? ANS[rec.id] : null;
-    if (!a || typeof a !== 'object' || (!ansSubbed(a) && !a.copied)) return false;
     var choice = rec.pick || '', note = (rec.note && rec.note.value) ? rec.note.value.trim() : '';
     var exc = (rec.small && typeof smallExcept === 'function') ? smallExcept(rec) : [];
-    if (typeof draftVersionsMatch === 'function') return draftVersionsMatch({ choice: choice, note: note, except: exc }, a, false);
-    return String(a.choice || '') === choice && String(a.note || '').trim() === note;
+    if (!choice && !note && !(exc && exc.length)) return false;
+    if (rec.lateFollowup && rec.lateFollowup.receipt && rec.lateFollowup.sig && typeof ansCurSig === 'function' && ansCurSig(rec) === rec.lateFollowup.sig) return true;
+    var ef = (typeof ansEff === 'function') ? ansEff(rec) : null;
+    var a = (ef && ef.a) || ((typeof ANS === 'object' && ANS) ? ANS[rec.id] : null);
+    if (a && typeof a === 'object' && ((typeof ansSubbed === 'function' && ansSubbed(a)) || a.copied)) {
+      if (typeof draftVersionsMatch === 'function') {
+        if (draftVersionsMatch({ choice: choice, note: note, except: exc }, a, false)) return true;
+      } else if (String(a.choice || '') === choice && String(a.note || '').trim() === note) {
+        return true;
+      }
+    }
+    var prior = (typeof ansPagePriorRec === 'function') ? ansPagePriorRec(rec) : null;
+    if (prior) {
+      if (typeof draftVersionsMatch === 'function') return draftVersionsMatch({ choice: choice, note: note, except: exc }, prior, false);
+      return String(prior.choice || '') === choice && String(prior.note || '').trim() === note;
+    }
+    return false;
   }
   function ansIsQueuedReady(rec) {
     if (!rec || !rec.queued || rec.conflict) return false;
@@ -5272,12 +5368,13 @@
     if (ansIsExactSent(rec)) return false;
     return true;
   }
-  /* direct35:#1c67 */
+  /* direct35:#1c67 + read37:asked-direct + confirm48:positive-direct */
   var ANS_DIRECT_BOOT = Object.create(null);
-  /* read37:asked-direct */
-  var ANS_DIRECT_RISK_RE = /(?:付款|支付|打款|转账|扣款|充值|续费|结账|结算|下单|购买|买单|开票|报销|退款|提现|汇款|刷卡|删除|清空|销毁|注销|永久移除|删库|删表|清理数据|卸载|强制覆盖|rm\s+-rf|对外发|外发|群发|发给客户|发给外部|发邮件|发送邮件|发飞书|发微信|发消息给|发布上线|正式发布|推送生产|推到生产|公开可见|特殊授权|需要授权|授权确认|授权给|权限审批|审批通过|批准业务|批准执行|同意执行|确认执行|授权执行|业务审批|高危|不可逆|签字确认|盖章)/i;
+  var ANS_DIRECT_RISK_RE = /(?:付款|支付|打款|转账|扣款|充值|续费|结账|结算|下单|购买|买单|开票|报销|退款|提现|汇款|刷卡|冲销|改表|删除|清空|销毁|注销|永久移除|删库|删表|清理数据|卸载|强制覆盖|rm\s+-rf|对外发|外发|群发|发给[\u4e00-\u9fa5A-Za-z0-9]|发邮件|发送邮件|发飞书|发微信|发消息给|发布上线|正式发布|推送生产|推到生产|公开可见|特殊授权|需要授权|授权确认|授权给|权限审批|审批通过|批准业务|批准执行|同意执行|确认执行|授权执行|业务审批|高危|不可逆|签字确认|盖章)/i;
   var ANS_DIRECT_ASKED_REJECT_RE = /^(?:没答到点上|没看懂|还没答完|继续追问|再补一下|暂?不通过|打回|退回|重做|继续改)(?:[（(][^）)]*[）)])?$/;
   var ANS_DIRECT_STD_OPT_RE = /^(?:(?:直接|验收)?通过|暂?不通过|打回|退回|重做|继续改)(?:[（(][^）)]*[）)])?$/;
+  var ANS_DIRECT_OPT_BLOCK_RE = /(?:^其他|^不|^没|^暂不|^先不|^别|^拒绝|^否定|^打回|^退回|^重做|^继续改|^维持|^保持现状|^延后|^搁置|^跳过|^取消|^放弃|^作废|补填|填写|在下面写|下面写|写一下|写明|注明|说明原因|附原因|备注|另写|自己写|待补|需补|仅标|先看|再看|待定|看情况|视情况|再议|待确认|需确认|再合并|再发|再说|再定|条件|前提|如果|除非|按[A-Za-z0-9一二三四甲乙丙丁]方案|方案[A-Za-z0-9一二三四甲乙丙丁]|只[选做续改发]|仅[选做续改发])/i;
+  var ANS_DIRECT_POSITIVE_OPT_RE = /^(?:看过了|已看过|已阅|已读|知道了|了解了?|收到了?|明白了?|(?:直接|验收|全部)?通过|同意(?:分开|拆分|这么做|这样|此方案|该方案|按此)?|赞同|赞成|确认(?:无误|通过|可以|收到)?|已确认|可以|好的?|行|没问题|照做|准了|放行|ok|OK|Ok)$/;
   var ANS_UNSENT_HINT = null;
   var ANS_UNSENT_JUMP_IDX = 0;
 
@@ -5303,63 +5400,109 @@
     return parts.join(' ');
   }
 
-  function ansDirectPassKind(rec) {
-    if (!rec || !rec.cd || !rec.cd.getAttribute) return '';
-    var cd = rec.cd;
-    if (cd.getAttribute('data-accept') !== '1') return '';
-    var isAsked = cd.getAttribute('data-asked') === '1';
-    if (cd.getAttribute('data-drop') === '1') return '';
-    if (rec.small || cd.getAttribute('data-small')) return '';
-    if (cd.getAttribute('data-do-card') === '1') return '';
-    if (rec.lq || cd.getAttribute('data-deep-q')) return '';
-    if (!isAsked) {
-      var ds = String(cd.getAttribute('data-done-state') || '').trim().toLowerCase();
-      if (ds === 'partial') return '';
-      if (String(cd.getAttribute('data-left') || '').trim()) return '';
-      if (cd.querySelector && cd.querySelector('.done-state.ds-partial')) return '';
-      if (typeof isPartialProgressInDoc === 'function' && isPartialProgressInDoc(cd)) return '';
+  function ansDirectOptOrigLabel(rec, opt) {
+    if (!opt) return '';
+    if (opt.origLabel !== undefined) return String(opt.origLabel || '').trim();
+    var mapLab = (rec && rec.lab && opt.title && rec.lab[opt.title]) ? String(rec.lab[opt.title]).trim() : '';
+    if (mapLab) return (mapLab === '直接通过' && opt.title === '通过') ? '通过' : mapLab;
+    var el = opt.el;
+    var b = (el && el.querySelector) ? el.querySelector('b') : null;
+    var target = b || el;
+    var raw = '';
+    if (target) {
+      if (typeof target.cloneNode === 'function') {
+        try {
+          var c = target.cloneNode(true);
+          if (c && c.querySelectorAll) {
+            Array.prototype.forEach.call(c.querySelectorAll('[data-direct-pass-badge="1"]'), function (n) {
+              if (n && n.parentNode) n.parentNode.removeChild(n);
+            });
+          }
+          raw = String(c.textContent || '').trim();
+        } catch (e) {
+          raw = String(target.textContent || '').trim();
+        }
+      } else {
+        raw = String(target.textContent || '').trim();
+      }
     }
-    if (cd.querySelector && cd.querySelector('.accept-todo')) return '';
-    if (cd.getAttribute('data-ask-to')) return '';
-    if (cd.querySelector && cd.querySelector('.otext.ocopy, .ocopy')) return '';
+    raw = raw.replace(/\s*(?:·\s*)?一点即发\s*$/, '').trim();
+    if (!raw) raw = String(opt.title || '').trim();
+    if (raw === '直接通过' && opt.title === '通过') return '通过';
+    return raw;
+  }
+
+  function ansDirectCardSafe(rec, opt) {
+    if (!rec || !rec.cd || !rec.cd.getAttribute) return false;
+    var cd = rec.cd;
+    var isAccept = cd.getAttribute('data-accept') === '1';
+    var isAsked = cd.getAttribute('data-asked') === '1';
+    if (cd.getAttribute('data-drop') === '1') return false;
+    if (rec.small || cd.getAttribute('data-small')) return false;
+    if (cd.getAttribute('data-do-card') === '1') return false;
+    if (rec.lq || cd.getAttribute('data-deep-q')) return false;
+    if (isAccept && !isAsked) {
+      var ds = String(cd.getAttribute('data-done-state') || '').trim().toLowerCase();
+      if (ds === 'partial') return false;
+      if (String(cd.getAttribute('data-left') || '').trim()) return false;
+      if (cd.querySelector && cd.querySelector('.done-state.ds-partial')) return false;
+      if (typeof isPartialProgressInDoc === 'function' && isPartialProgressInDoc(cd)) return false;
+    }
+    // 标准阅读回执只表示回答够了。正文中提到付款等历史事实不改变回执语义。
+    var detail = opt && opt.el && opt.el.querySelector && opt.el.querySelector('small');
+    var readAck = isAccept && isAsked && detail && detail.textContent.trim() === '这个回答够了' &&
+      opt.title === '通过' && ansDirectOptOrigLabel(rec, opt) === '看过了';
+    if (!readAck && cd.querySelector && cd.querySelector('.accept-todo')) return false;
+    if (cd.getAttribute('data-ask-to')) return false;
+    if (cd.querySelector && cd.querySelector('.otext.ocopy, .ocopy')) return false;
     if (
       cd.getAttribute('data-auth') === '1' ||
       cd.getAttribute('data-special-auth') === '1' ||
       cd.getAttribute('data-confirm') === '1' ||
       cd.getAttribute('data-sensitive') === '1' ||
       cd.getAttribute('data-no-direct-pass') === '1'
-    ) return '';
-    if (!Array.isArray(rec.opts) || !rec.opts.length) return '';
-    var hasPass = false;
-    if (isAsked) {
-      for (var j = 0; j < rec.opts.length; j++) {
-        var ao = rec.opts[j];
-        if (!ao || !ao.title) return '';
-        var aLab = rec.lab && rec.lab[ao.title] ? String(rec.lab[ao.title]).trim() : '';
-        if (ao.title === '通过') {
-          if (aLab !== '看过了') return '';
-          hasPass = true;
-        } else {
-          if (!ANS_DIRECT_STD_OPT_RE.test(ao.title)) return '';
-          if (aLab && !ANS_DIRECT_ASKED_REJECT_RE.test(aLab)) return '';
-        }
-      }
-      if (!hasPass) return '';
-      if (ANS_DIRECT_RISK_RE.test(ansDirectRiskText(cd, rec))) return '';
-      return 'asked';
+    ) return false;
+    if (!Array.isArray(rec.opts) || !rec.opts.length) return false;
+    if (readAck) {
+      if (/(?:是否|请批准|请确认|授权执行|请付款|请支付|请删除|请下单|可以.{0,10}吗|[?？])/.test(rec.q || '') && ANS_DIRECT_RISK_RE.test(rec.q || '')) return false;
+    } else if (ANS_DIRECT_RISK_RE.test(ansDirectRiskText(cd, rec))) return false;
+    return true;
+  }
+
+  function ansDirectOptKind(rec, opt) {
+    if (!opt || !opt.title || !ansDirectCardSafe(rec, opt)) return '';
+    var cd = rec.cd;
+    var isAccept = cd.getAttribute('data-accept') === '1';
+    var isAsked = cd.getAttribute('data-asked') === '1';
+    var lab = ansDirectOptOrigLabel(rec, opt);
+    var val = String(opt.title || '').trim();
+    if (!lab || !val) return '';
+    if (ANS_DIRECT_OPT_BLOCK_RE.test(lab) || ANS_DIRECT_RISK_RE.test(lab)) return '';
+    if (ANS_DIRECT_OPT_BLOCK_RE.test(val) || ANS_DIRECT_RISK_RE.test(val)) return '';
+    if (isAccept && isAsked && val === '通过' && lab === '看过了') return 'asked';
+    if (isAccept && !isAsked && val === '通过' && (lab === '通过' || lab === '直接通过')) {
+      var allStd = rec.opts.every(function (o) {
+        if (!o || !o.title) return false;
+        if (!ANS_DIRECT_STD_OPT_RE.test(o.title)) return false;
+        var cl = ansDirectOptOrigLabel(rec, o);
+        if (cl && !ANS_DIRECT_STD_OPT_RE.test(cl)) return false;
+        return true;
+      });
+      if (allStd) return 'accept';
     }
+    if (ANS_DIRECT_POSITIVE_OPT_RE.test(lab)) {
+      return (lab === '看过了') ? 'asked' : 'confirm';
+    }
+    return '';
+  }
+
+  function ansDirectPassKind(rec) {
+    if (!rec || !Array.isArray(rec.opts)) return '';
     for (var i = 0; i < rec.opts.length; i++) {
-      var o = rec.opts[i];
-      if (!o || !o.title) return '';
-      if (o.title === '通过') hasPass = true;
-      if (!ANS_DIRECT_STD_OPT_RE.test(o.title)) return '';
-      var customLab = rec.lab && rec.lab[o.title];
-      if (customLab && !ANS_DIRECT_STD_OPT_RE.test(String(customLab))) return '';
-      if (o.title === '通过' && customLab && customLab !== '通过' && customLab !== '直接通过') return '';
+      var k = ansDirectOptKind(rec, rec.opts[i]);
+      if (k) return k;
     }
-    if (!hasPass) return '';
-    if (ANS_DIRECT_RISK_RE.test(ansDirectRiskText(cd, rec))) return '';
-    return 'accept';
+    return '';
   }
 
   function ansIsDirectPassCard(rec) {
@@ -5367,9 +5510,26 @@
   }
 
   function ansDirectDraftState(rec) {
-    var out = { hasDraft: false, hasConflict: false, hasAtt: false, uncertain: false };
+    var out = { hasDraft: false, hasHiddenDraft: false, hasConflict: false, hasAtt: false, uncertain: false };
     if (!rec) return out;
     var pg = (typeof draftPageId === 'function') ? draftPageId(rec.page) : (rec.page || (typeof ANS_PAGE === 'string' ? ANS_PAGE : ''));
+    var domChoice = (rec.pick !== undefined && rec.pick !== null) ? String(rec.pick) : '';
+    var domNote = (rec.note && rec.note.value !== undefined) ? String(rec.note.value).trim() : '';
+    var domExc = (rec.small && typeof smallExcept === 'function') ? smallExcept(rec) : [];
+    var domAtts = (typeof draftExtractAtts === 'function') ? draftExtractAtts(domNote, rec.attachments) : (Array.isArray(rec.attachments) ? rec.attachments : []);
+    var domVer = { choice: domChoice, note: domNote, except: domExc, attachments: domAtts };
+    function matchesDom(d) {
+      if (!d || typeof d !== 'object') return false;
+      var dChoice = String(d.choice || '');
+      var dNote = String(d.note || '').trim();
+      var dExc = Array.isArray(d.except) ? d.except : [];
+      var dAtts = (typeof draftExtractAtts === 'function') ? draftExtractAtts(dNote, d.attachments) : (Array.isArray(d.attachments) ? d.attachments : []);
+      if (dChoice && dChoice !== domChoice) return false;
+      if (dNote !== domNote) return false;
+      if (dExc.length !== domExc.length) return false;
+      if (dAtts.join('\u0001') !== domAtts.join('\u0001')) return false;
+      return true;
+    }
     var srvDraft = null;
     if (rec.page && typeof ANS_DRAFTS_P === 'object' && ANS_DRAFTS_P && ANS_DRAFTS_P[rec.page]) srvDraft = ANS_DRAFTS_P[rec.page][rec.id] || null;
     else if (typeof ANS_DRAFTS_OWN === 'object' && ANS_DRAFTS_OWN && ANS_DRAFTS_OWN[rec.id]) srvDraft = ANS_DRAFTS_OWN[rec.id];
@@ -5377,13 +5537,17 @@
     if (srvDraft && typeof srvDraft === 'object' && srvDraft.handled_in_chat !== true) {
       if (Array.isArray(srvDraft.conflicts) && srvDraft.conflicts.length) out.hasConflict = true;
       if (Array.isArray(srvDraft.attachments) && srvDraft.attachments.length) out.hasAtt = true;
-      if (
+      var srvBody = !!(
         String(srvDraft.choice || '') ||
         String(srvDraft.note || '').trim() ||
         (Array.isArray(srvDraft.except) && srvDraft.except.length) ||
         srvDraft.queued ||
         out.hasAtt
-      ) out.hasDraft = true;
+      );
+      if (srvBody) {
+        out.hasDraft = true;
+        if (srvDraft.queued || !matchesDom(srvDraft)) out.hasHiddenDraft = true;
+      }
     }
     try {
       if (typeof draftKey === 'function' && typeof localStorage !== 'undefined' && localStorage) {
@@ -5425,13 +5589,17 @@
               }
               if (!isReviewedLocal) {
                 if (Array.isArray(ld.attachments) && ld.attachments.length) out.hasAtt = true;
-                if (
+                var localBody = !!(
                   String(ld.choice || '') ||
                   String(ld.note || '').trim() ||
                   (Array.isArray(ld.except) && ld.except.length) ||
                   ld.queued ||
                   out.hasAtt
-                ) out.hasDraft = true;
+                );
+                if (localBody) {
+                  out.hasDraft = true;
+                  if (ld.queued || !matchesDom(ld)) out.hasHiddenDraft = true;
+                }
               }
             }
           }
@@ -5443,8 +5611,12 @@
     return out;
   }
 
-  function ansCanDirectPass(rec) {
-    if (!ansIsDirectPassCard(rec)) return false;
+  function ansCanDirectPass(rec, opt) {
+    if (opt) {
+      if (!ansDirectOptKind(rec, opt)) return false;
+    } else {
+      if (!ansIsDirectPassCard(rec)) return false;
+    }
     if (typeof document !== 'undefined' && document.querySelector && document.querySelector('.pane-handoff-banner')) return false;
     if (typeof HTTP !== 'undefined' && !HTTP) return false;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
@@ -5454,22 +5626,17 @@
     if (bootState !== 'ready') return false;
     if (rec.draftNeedsClick || rec.watchRestored || rec.draftUncertain || rec.draftStorageFailure || rec.submitStorageFailure) return false;
     if (rec.staleDraftLocked) return false;
-    if (rec.saving || rec.submitting || rec.clearDraft || rec.linkSaving || rec.directPassing || rec.tm || rec.dirtyAt) return false;
+    var draftOnlySaving = !!(rec.saving && rec.savingIntent === 'draft');
+    if ((rec.saving && !draftOnlySaving) || rec.submitting || rec.clearDraft || rec.linkSaving || rec.directPassing) return false;
     if (typeof ACC_PASS_INFLIGHT !== 'undefined' && ACC_PASS_INFLIGHT && ACC_PASS_INFLIGHT.has && ACC_PASS_INFLIGHT.has(rec.id)) return false;
     if (typeof composingNow !== 'undefined' && composingNow) return false;
     if (rec.composing || rec.voiceInputActive) return false;
-    if (rec.note && typeof document !== 'undefined' && document.activeElement === rec.note) return false;
     var now = Date.now();
-    if (rec.lastNoteInputAt && (now - rec.lastNoteInputAt) < 1500) return false;
     if (rec.compEndAt && (now - rec.compEndAt) < 400) return false;
-    var noteVal = (rec.note && rec.note.value !== undefined) ? String(rec.note.value) : '';
-    if (noteVal.trim().length > 0) return false;
-    if (rec.pick !== undefined && rec.pick !== null) return false;
-    if (rec.localEdit || rec.queued || rec.draftTsRaw) return false;
-    if (typeof draftExtractAtts === 'function' && draftExtractAtts(noteVal, rec.attachments).length > 0) return false;
-    if (Array.isArray(rec.attachments) && rec.attachments.length > 0) return false;
+    if (rec.pick !== undefined && rec.pick !== null && rec.pick !== '' && (!opt || rec.pick !== opt.title)) return false;
+    if (rec.queued) return false;
     if (rec.uploading || rec.attUploading) return false;
-    if (rec.cd && rec.cd.querySelector && rec.cd.querySelector('.ans-att, .att-chip, [data-att], [data-uploading="1"], .ans-att-item')) return false;
+    if (rec.cd && rec.cd.querySelector && rec.cd.querySelector('[data-uploading="1"], [aria-busy="true"]')) return false;
     if (rec.conflict) return false;
     if (rec.cd && rec.cd.querySelector && rec.cd.querySelector('.ans-draft-diff')) return false;
     if (rec.lastSaveFailed || rec.submitError || rec.retryInput) return false;
@@ -5478,100 +5645,111 @@
     if (typeof ANS_SESSION_SENT === 'object' && ANS_SESSION_SENT && ANS_SESSION_SENT[rec.id]) return false;
     var ef = (typeof ansEff === 'function') ? ansEff(rec) : null;
     var a = ef && ef.a;
-    if (a && (ansSubbed(a) || a.copied || ansCounted(a) || a.choice || String(a.note || '').trim())) return false;
+    if (a && ((typeof ansSubbed === 'function' && ansSubbed(a)) || a.copied || (typeof ansCounted === 'function' && ansCounted(a)) || a.choice || String(a.note || '').trim())) return false;
+    if (typeof ansPagePriorRec === 'function' && ansPagePriorRec(rec)) return false;
     var ds = ansDirectDraftState(rec);
-    if (ds.hasDraft || ds.hasConflict || ds.hasAtt || ds.uncertain) return false;
+    if (ds.hasConflict || ds.uncertain || ds.hasHiddenDraft) return false;
     return true;
   }
 
   function ansPaintDirectPass(rec) {
     if (!rec || !Array.isArray(rec.opts) || !rec.opts.length) return;
-    var passOpt = null;
     for (var i = 0; i < rec.opts.length; i++) {
-      if (rec.opts[i] && rec.opts[i].title === '通过') { passOpt = rec.opts[i]; break; }
-    }
-    if (!passOpt || !passOpt.el) return;
-    var b = passOpt.el.querySelector ? passOpt.el.querySelector('b') : null;
-    var target = b || passOpt.el;
-    if (passOpt.origLabel === undefined) {
-      var labFromMap = (rec.lab && rec.lab['通过']) ? String(rec.lab['通过']).trim() : '';
-      var rawLab = labFromMap || String(target.textContent || '通过').trim();
-      passOpt.origLabel = (rawLab === '直接通过') ? '通过' : (rawLab || '通过');
-    }
-    var kind = ansDirectPassKind(rec);
-    if (kind) {
-      if (passOpt.el.style) passOpt.el.style.minWidth = '160px';
-      if (target.style) target.style.whiteSpace = 'nowrap';
-    }
-    var canDirect = kind ? ansCanDirectPass(rec) : false;
-    if (canDirect && kind === 'asked') {
-      var origAsked = passOpt.origLabel || '看过了';
-      var existingBadge = target.querySelector ? target.querySelector('[data-direct-pass-badge="1"]') : null;
-      if (!existingBadge) {
-        target.textContent = origAsked;
-        var badge = (typeof ansEl === 'function')
-          ? ansEl('span', '一点即发')
-          : (typeof document !== 'undefined' && document.createElement ? document.createElement('span') : null);
-        if (badge) {
-          if (badge.textContent !== '一点即发') badge.textContent = '一点即发';
-          if (badge.setAttribute) badge.setAttribute('data-direct-pass-badge', '1');
-          if (badge.style) {
-            badge.style.display = 'inline-block';
-            badge.style.marginLeft = '6px';
-            badge.style.padding = '0 6px';
-            badge.style.borderRadius = '999px';
-            badge.style.border = '1px solid var(--signal, #2563eb)';
-            badge.style.background = 'var(--signal-soft, rgba(37,99,235,.08))';
-            badge.style.color = 'var(--signal, #2563eb)';
-            badge.style.fontSize = '11px';
-            badge.style.lineHeight = '17px';
-            badge.style.fontWeight = '600';
-            badge.style.verticalAlign = '1px';
-            badge.style.whiteSpace = 'nowrap';
+      var passOpt = rec.opts[i];
+      if (!passOpt || !passOpt.el) continue;
+      var b = passOpt.el.querySelector ? passOpt.el.querySelector('b') : null;
+      var target = b || passOpt.el;
+      if (passOpt.origLabel === undefined) {
+        passOpt.origLabel = ansDirectOptOrigLabel(rec, passOpt);
+      }
+      var kind = ansDirectOptKind(rec, passOpt);
+      if (kind) {
+        if (passOpt.el.style) passOpt.el.style.minWidth = '160px';
+        if (target.style) target.style.whiteSpace = 'nowrap';
+      }
+      var canDirect = kind ? ansCanDirectPass(rec, passOpt) : false;
+      if (canDirect && (kind === 'asked' || kind === 'confirm')) {
+        var origLab = passOpt.origLabel || passOpt.title || '通过';
+        var existingBadge = target.querySelector ? target.querySelector('[data-direct-pass-badge="1"]') : null;
+        if (!existingBadge) {
+          target.textContent = origLab;
+          var badge = (typeof ansEl === 'function')
+            ? ansEl('span', '一点即发')
+            : (typeof document !== 'undefined' && document.createElement ? document.createElement('span') : null);
+          if (badge) {
+            if (badge.textContent !== '一点即发') badge.textContent = '一点即发';
+            if (badge.setAttribute) badge.setAttribute('data-direct-pass-badge', '1');
+            if (badge.style) {
+              badge.style.display = 'inline-block';
+              badge.style.marginLeft = '6px';
+              badge.style.padding = '0 6px';
+              badge.style.borderRadius = '999px';
+              badge.style.border = '1px solid var(--signal, #2563eb)';
+              badge.style.background = 'var(--signal-soft, rgba(37,99,235,.08))';
+              badge.style.color = 'var(--signal, #2563eb)';
+              badge.style.fontSize = '11px';
+              badge.style.lineHeight = '17px';
+              badge.style.fontWeight = '600';
+              badge.style.verticalAlign = '1px';
+              badge.style.whiteSpace = 'nowrap';
+            }
+            if (target.appendChild) target.appendChild(badge);
+          } else {
+            target.textContent = origLab + ' · 一点即发';
           }
-          if (target.appendChild) target.appendChild(badge);
-        } else {
-          target.textContent = origAsked + ' · 一点即发';
         }
-      }
-      if (passOpt.el.setAttribute) {
-        passOpt.el.setAttribute('data-direct-pass', '1');
-        passOpt.el.setAttribute('data-direct-pass-kind', 'asked');
-        passOpt.el.setAttribute('data-val', '通过');
-        passOpt.el.setAttribute('aria-label', origAsked + '，一点即发');
-      }
-    } else if (canDirect) {
-      if (target.textContent !== '直接通过') target.textContent = '直接通过';
-      if (passOpt.el.setAttribute) {
-        passOpt.el.setAttribute('data-direct-pass', '1');
-        passOpt.el.setAttribute('data-direct-pass-kind', 'accept');
-        passOpt.el.setAttribute('data-val', '通过');
-        passOpt.el.setAttribute('aria-label', '直接通过');
-      }
-    } else {
-      var orig = passOpt.origLabel || (kind === 'asked' ? '看过了' : '通过');
-      var oldBadge = target.querySelector ? target.querySelector('[data-direct-pass-badge="1"]') : null;
-      if (oldBadge || target.textContent !== orig) target.textContent = orig;
-      if (passOpt.el.removeAttribute) {
-        passOpt.el.removeAttribute('data-direct-pass');
-        passOpt.el.removeAttribute('data-direct-pass-kind');
-        passOpt.el.removeAttribute('aria-label');
+        if (passOpt.el.setAttribute) {
+          passOpt.el.setAttribute('data-direct-pass', '1');
+          passOpt.el.setAttribute('data-direct-pass-kind', kind);
+          passOpt.el.setAttribute('data-val', passOpt.title);
+          passOpt.el.setAttribute('aria-label', origLab + '，一点即发');
+        }
+      } else if (canDirect && kind === 'accept') {
+        if (target.textContent !== '直接通过') target.textContent = '直接通过';
+        if (passOpt.el.setAttribute) {
+          passOpt.el.setAttribute('data-direct-pass', '1');
+          passOpt.el.setAttribute('data-direct-pass-kind', 'accept');
+          passOpt.el.setAttribute('data-val', passOpt.title);
+          passOpt.el.setAttribute('aria-label', '直接通过');
+        }
+      } else {
+        var orig = passOpt.origLabel || (kind === 'asked' ? '看过了' : passOpt.title || '通过');
+        var oldBadge = target.querySelector ? target.querySelector('[data-direct-pass-badge="1"]') : null;
+        if (oldBadge || target.textContent !== orig) target.textContent = orig;
+        if (passOpt.el.removeAttribute) {
+          passOpt.el.removeAttribute('data-direct-pass');
+          passOpt.el.removeAttribute('data-direct-pass-kind');
+          passOpt.el.removeAttribute('aria-label');
+        }
       }
     }
   }
 
-  function ansDirectPass(rec, el) {
+  function ansDirectPass(rec, el, title) {
     if (!rec || rec.staleDraftLocked) return Promise.resolve(false);
-    if (rec.directPassing || rec.saving) return rec.saving || Promise.resolve(false);
-    if (el && el.getAttribute && el.getAttribute('data-direct-pass') !== '1') return ansPick(rec, '通过');
-    if (!ansCanDirectPass(rec)) return ansPick(rec, '通过');
+    var choiceVal = (title !== undefined && title !== null && title !== '')
+      ? String(title)
+      : ((el && el.getAttribute && el.getAttribute('data-val')) || '通过');
+    var draftOnlySaving = !!(rec.saving && rec.savingIntent === 'draft');
+    if (rec.directPassing || (rec.saving && !draftOnlySaving)) return rec.saving || Promise.resolve(false);
+    if (el && el.getAttribute && el.getAttribute('data-direct-pass') !== '1') return ansPick(rec, choiceVal);
+    var matchedOpt = null;
+    if (Array.isArray(rec.opts)) {
+      for (var i = 0; i < rec.opts.length; i++) {
+        if (rec.opts[i] && (rec.opts[i].el === el || rec.opts[i].title === choiceVal)) { matchedOpt = rec.opts[i]; break; }
+      }
+    }
+    if (!ansCanDirectPass(rec, matchedOpt)) return ansPick(rec, choiceVal);
+    clearTimeout(rec.tm);
+    rec.tm = null;
+    rec.dirtyAt = 0;
     rec.directPassing = true;
     rec.localEdit = true;
     rec.localRev = (rec.localRev || 0) + 1;
     var directRev = rec.localRev;
     rec.lastSaveFailed = false;
     rec.autoOther = false;
-    rec.pick = '通过';
+    rec.pick = choiceVal;
     rec.queued = false;
     rec.queuedSig = null;
     ansPaintOpts(rec);
@@ -5800,7 +5978,7 @@
     var pagePrior = isChild ? (ANS_PRIOR_P[rec.page] || {}) : ANS_PRIOR_OWN;
     var sameA = pageAns && pageAns[rec.id];
     if (ansIsOfficialReplyRec(sameA)) {
-      var srvDraft = (typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null;
+      var srvDraft = (typeof ansEffectiveSrvDraft === 'function') ? ansEffectiveSrvDraft(rec, sameA) : ((typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null);
       var srvDraftHasBody = !!(srvDraft && typeof srvDraft === 'object' && (String(srvDraft.choice || '').trim() || String(srvDraft.note || '').trim() || (Array.isArray(srvDraft.except) && srvDraft.except.length)));
       var exactInInput = !srvDraftHasBody && !rec.queued && ansIsExactSent(rec);
       if (!exactInInput) {
@@ -5922,9 +6100,10 @@
     if (!rec) return;
     if (rec.sendBtn) rec.sendBtn.textContent = '保存并发送';
     if (rec.discardBtn) {
-      var srvDraft = (typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null;
+      var srvDraft = (typeof ansEffectiveSrvDraft === 'function') ? ansEffectiveSrvDraft(rec) : ((typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null);
       var srvDraftHasBody = !!(srvDraft && typeof srvDraft === 'object' && (String(srvDraft.choice || '') || String(srvDraft.note || '').trim() || (Array.isArray(srvDraft.except) && srvDraft.except.length)));
-      var hasUnsentDraft = !!(srvDraftHasBody || (rec.draftTsRaw && ansHasContent(rec)) || rec.queued || (rec.localEdit && ansHasContent(rec) && !ansIsExactSent(rec)));
+      var exactSentNow = (typeof ansIsExactSent === 'function') ? ansIsExactSent(rec) : false;
+      var hasUnsentDraft = !!(srvDraftHasBody || (rec.draftTsRaw && ansHasContent(rec) && !exactSentNow) || rec.queued || (rec.localEdit && ansHasContent(rec) && !exactSentNow));
       rec.discardBtn.hidden = !hasUnsentDraft;
     }
     if (typeof ansPaintPriorReply === 'function') ansPaintPriorReply(rec);
@@ -5937,7 +6116,8 @@
     var pick = rec.pick, localEdit = rec.localEdit;
     keepInput = keepInput || localEdit;
     var ef = ansEff(rec), a = ef && ef.a;
-    var srvDraft = (typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null;
+    var srvDraft = (typeof ansEffectiveSrvDraft === 'function') ? ansEffectiveSrvDraft(rec, a) : ((typeof ANS_DRAFTS === 'object' && ANS_DRAFTS) ? ANS_DRAFTS[rec.id] : null);
+    var priorRec = (typeof ansPagePriorRec === 'function') ? ansPagePriorRec(rec) : null;
     if (a && typeof a === 'object') {
       var choice = String(a.choice || ''), note = String(a.note || '');
       var cnt = !!(ansCounted(a) || a.copied);
@@ -6047,7 +6227,7 @@
       rec.head.hidden = false;
     } else if (rec.lateFollowup && rec.lateFollowup.receipt) {
       var lfRec = rec.lateFollowup, lfObj = lfRec.receipt;
-      var lfHasNew = !!(rec.localEdit && ansHasContent(rec) && ansCurSig(rec) !== lfRec.sig) || !!rec.queued;
+      var lfHasNew = !!(srvDraft || (rec.localEdit && ansHasContent(rec) && ansCurSig(rec) !== lfRec.sig) || rec.queued);
       if (!lfHasNew && !rec.submitError) rec.cd.classList.add('ans-done'); else rec.cd.classList.remove('ans-done');
       rec.cd.classList.remove('ans-viaprop');
       if (rec.undo) rec.undo.hidden = true;
@@ -6062,6 +6242,45 @@
       rec.mark.title = rec.mark.textContent;
       rec.copied.textContent = lfHasNew ? '有未发新稿' : '';
       rec.copied.hidden = !lfHasNew;
+      rec.head.hidden = false;
+    } else if (priorRec) {
+      var pChoice = String(priorRec.choice || ''), pNote = String(priorRec.note || '');
+      if (!keepInput && !rec.conflict) {
+        if (typeof ansBaseSync === 'function') ansBaseSync(rec, priorRec);
+        rec.pick = pChoice || (rec.opts.length ? '' : undefined);
+        if (pChoice) rec.autoOther = false;
+        rec.note.value = pNote;
+        rec.lastNoteVal = pNote;
+        if (rec.small) smallPaint(rec, priorRec, false);
+        rec.draftTsRaw = '';
+        rec.queued = false;
+        rec.queuedSig = null;
+      } else if (!rec.baseLoaded) {
+        if (typeof ansBaseSync === 'function') ansBaseSync(rec, priorRec);
+      }
+      var pSig = ansSig(pChoice, pNote) + (rec.small ? smallPaint(rec, priorRec, true) : '');
+      rec.sent = pSig; rec.subSig = pSig; rec.skip = null;
+      var pHasNew = !!(rec.localEdit && ansHasContent(rec) && !ansIsExactSent(rec)) || !!rec.queued;
+      if (!pHasNew && !rec.submitError) rec.cd.classList.add('ans-done'); else rec.cd.classList.remove('ans-done');
+      rec.cd.classList.remove('ans-viaprop');
+      if (rec.undo) rec.undo.hidden = true;
+      rec.cntd = !pHasNew && !rec.submitError;
+      var pWhen = ansWhen(priorRec.sub || priorRec.ts, true);
+      var pStage = (typeof ansSentStage === 'function') ? ansSentStage(priorRec) : (priorRec.copied ? 'copied' : 'sent');
+      rec.mark.classList.remove('ans-mark-draft', 'ans-mark-sent', 'ans-mark-copied', 'ans-mark-fail');
+      if (pStage === 'replied') {
+        rec.mark.textContent = '已发 ' + pWhen + ' · 已有回复';
+        rec.mark.classList.add('ans-mark-copied');
+      } else if (pStage === 'copied' || priorRec.copied) {
+        rec.mark.textContent = '已发 ' + pWhen + ' · 已接手';
+        rec.mark.classList.add('ans-mark-copied');
+      } else {
+        rec.mark.textContent = '已发送 ' + pWhen + '（未接手）';
+        rec.mark.classList.add('ans-mark-sent');
+      }
+      rec.mark.title = rec.mark.textContent;
+      rec.copied.textContent = pHasNew ? '有未发新稿' : '';
+      rec.copied.hidden = !pHasNew;
       rec.head.hidden = false;
     } else {
       rec.cd.classList.remove('ans-done'); rec.cd.classList.remove('ans-viaprop'); if (rec.undo) rec.undo.hidden = false;
@@ -7358,7 +7577,8 @@
     }
     var localVer = { choice: choice, note: note, except: exc || [] };
     var knownSrv = curAnsMap[rec.id];
-    if (knownSrv && (knownSrv.copied || (isSend && typeof ansSubbed === 'function' && ansSubbed(knownSrv))) && typeof draftVersionsMatch === 'function' && draftVersionsMatch(localVer, knownSrv, false)) {
+    var knownPrior = (typeof ansPagePriorRec === 'function') ? ansPagePriorRec(rec) : null;
+    if (knownSrv && (knownSrv.copied || (isSend && typeof ansSubbed === 'function' && ansSubbed(knownSrv)) || (!isSend && typeof ansSubbed === 'function' && ansSubbed(knownSrv))) && typeof draftVersionsMatch === 'function' && draftVersionsMatch(localVer, knownSrv, false)) {
       rec.conflict = null;
       if (typeof ansPaintConflict === 'function') ansPaintConflict(rec);
       if (typeof ansBaseSync === 'function') ansBaseSync(rec, knownSrv);
@@ -7372,16 +7592,32 @@
       ansRefresh();
       return Promise.resolve(true);
     }
+    if (knownPrior && typeof draftVersionsMatch === 'function' && draftVersionsMatch(localVer, knownPrior, false)) {
+      rec.conflict = null;
+      if (typeof ansPaintConflict === 'function') ansPaintConflict(rec);
+      if (typeof ansBaseSync === 'function') ansBaseSync(rec, knownPrior);
+      rec.sent = sig; rec.subSig = sig;
+      rec.queued = false; rec.queuedSig = null; rec.draftTsRaw = '';
+      rec.localEdit = false;
+      draftDrop(rec.id, note, rec.page, choice, exc);
+      ansPaintCard(rec, false);
+      ansHint(rec, '同版本已被这条线收过，不重复提交');
+      ansRefresh();
+      return Promise.resolve(true);
+    }
     if (rec.saving && rec.savingSig === sig && rec.savingIntent === intent) {
       return rec.saving;
     }
-    if (isSend && sig === rec.sent && rec.subSig === sig) {
+    if (sig === rec.sent && rec.subSig === sig && !rec.conflict && !rec.lastSaveFailed) {
       if (!rec.saving) {
         rec.localEdit = false; rec.queued = false; rec.queuedSig = null;
         rec.lastSaveFailed = false; rec.retryInput = null;
         draftDrop(rec.id, note, rec.page, choice, exc);
+        ansPaintCard(rec, false);
         if (rec.lateFollowup && rec.lateFollowup.sig === sig && rec.lateFollowup.receipt) {
           ansHint(rec, '已发送 ' + ansWhen(rec.lateFollowup.ts, true) + ' · 补充已送达' + '（同版已收，未重复提交）');
+        } else if (isSend) {
+          ansHint(rec, '同版本已发送，不重复发送');
         }
       }
       return rec.saving || Promise.resolve(true);
@@ -7458,6 +7694,7 @@
         intent: intent
       };
       if (exc) body.except = exc;                                    // 1116 小修卡:每次都带(空的也带 —— 伺服没带就留上次的,撤掉的打回会复活)
+      if (Array.isArray(rec.attachments) && rec.attachments.length) body.attachments = rec.attachments.slice();
       if (isSend) { body.sub = ts; if (explicit) body.explicit_submit = true; }
       else if (typeof ansRecordOwnDraft === 'function') ansRecordOwnDraft(rec, ts, sig);
       var refreshLockTs = function (b) {
@@ -7725,6 +7962,29 @@
     return false;
   }
   function ansPick(rec, title) {
+    var prevPick = rec.pick;
+    rec.pick = title;
+    if (!rec.conflict && !rec.lastSaveFailed && typeof ansIsExactSent === 'function' && ansIsExactSent(rec)) {
+      rec.localEdit = false;
+      rec.autoOther = false;
+      rec.queued = false;
+      rec.queuedSig = null;
+      ansPaintOpts(rec);
+      if (typeof ansPaintButtons === 'function') ansPaintButtons(rec);
+      try { ansZoneHead(); } catch (e) {}
+      try { paintToc(); } catch (e) {}
+      try { ansFab(); } catch (e) {}
+      if (rec.lateFollowup && rec.lateFollowup.receipt && typeof ansCurSig === 'function' && ansCurSig(rec) === rec.lateFollowup.sig) {
+        ansHint(rec, '已发送 ' + ansWhen(rec.lateFollowup.ts, true) + ' · 补充已送达（同版已收，未重复提交）');
+      } else {
+        var efPick = (typeof ansEff === 'function') ? ansEff(rec) : null;
+        var aPick = (efPick && efPick.a) || ((typeof ANS === 'object' && ANS) ? ANS[rec.id] : null);
+        var pPick = (typeof ansPagePriorRec === 'function') ? ansPagePriorRec(rec) : null;
+        ansHint(rec, ((aPick && aPick.copied) || pPick) ? '同版本已被这条线收过，不重复提交' : '同版本已发送，不重复发送');
+      }
+      return Promise.resolve(true);
+    }
+    rec.pick = prevPick;
     rec.localEdit = true;                                        // 否过只追踪文本输入：选项本身也是未交输入
     rec.localRev = (rec.localRev || 0) + 1;
     rec.lastSaveFailed = false;
@@ -7750,19 +8010,28 @@
   function ansWireOpt(rec, el, title) {
     el.classList.add('ans-opt');
     el.setAttribute('role', 'radio'); el.setAttribute('tabindex', '0'); el.setAttribute('aria-checked', 'false');
+    function findOpt() {
+      if (!Array.isArray(rec.opts)) return null;
+      for (var i = 0; i < rec.opts.length; i++) {
+        if (rec.opts[i] && rec.opts[i].el === el) return rec.opts[i];
+      }
+      return null;
+    }
     el.addEventListener('mousedown', function () {
-      if (title === '通过') {
-        el._directPassArmed = !!(el.getAttribute('data-direct-pass') === '1' && typeof ansCanDirectPass === 'function' && ansCanDirectPass(rec));
+      if (title !== '') {
+        var optObj = findOpt();
+        el._directPassArmed = !!(el.getAttribute('data-direct-pass') === '1' && typeof ansCanDirectPass === 'function' && ansCanDirectPass(rec, optObj));
       }
     });
     el.addEventListener('click', function () {
       if (rec.staleDraftLocked) return;
-      if (title === '通过') {
-        if (rec.directPassing) return;
+      if (title !== '') {
+        var optObj = findOpt();
         var armed = (el._directPassArmed !== undefined) ? el._directPassArmed : (el.getAttribute('data-direct-pass') === '1');
         el._directPassArmed = undefined;
-        if (armed && el.getAttribute('data-direct-pass') === '1' && typeof ansCanDirectPass === 'function' && ansCanDirectPass(rec)) {
-          ansDirectPass(rec, el);
+        if (rec.directPassing && (armed || el.getAttribute('data-direct-pass') === '1' || (optObj && typeof ansDirectOptKind === 'function' && ansDirectOptKind(rec, optObj)))) return;
+        if (armed && el.getAttribute('data-direct-pass') === '1' && typeof ansCanDirectPass === 'function' && ansCanDirectPass(rec, optObj)) {
+          ansDirectPass(rec, el, title);
           return;
         }
       }
@@ -7772,8 +8041,9 @@
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         if (rec.staleDraftLocked) return;
-        if (title === '通过' && el.getAttribute('data-direct-pass') === '1' && typeof ansCanDirectPass === 'function' && ansCanDirectPass(rec)) {
-          ansDirectPass(rec, el);
+        var optObj = findOpt();
+        if (title !== '' && el.getAttribute('data-direct-pass') === '1' && typeof ansCanDirectPass === 'function' && ansCanDirectPass(rec, optObj)) {
+          ansDirectPass(rec, el, title);
           return;
         }
         ansPick(rec, title);

@@ -2331,13 +2331,14 @@ test('accept-note1212 验收卡可选补充框与旧会话面板接班提示', {
   assert.equal(c2.posts.at(-1).note, '');
   await c2.ctx.close();
 
-  // 2b) 先写补充再点「通过」+「保存并发送」(他 12-12:介于通过和不通过之间):记成通过,补充原样随答复送出
+  // 先写补充，再点通过应只发一次，带上完整补充。
   const c2b = await runCase('aaaaaaaaaa', { handed_off: false });
   const accCard2b = c2b.page.locator('article[data-ack="ask-an121201"]');
   await accCard2b.locator('.ans-note').fill('先通过,下次文案再短一点');
-  await accCard2b.locator('.opt.ans-opt', { hasText: /^\s*通过/ }).click();
-  await accCard2b.getByRole('button', { name: '保存并发送' }).click();
-  await c2b.page.waitForFunction(() => /已发送.*未接手/.test(document.querySelector('article[data-ack="ask-an121201"] .ans-foot-status')?.textContent || ''));
+  await accCard2b.locator('.opt.ans-opt[data-val="通过"]').click();
+  await c2b.page.waitForFunction(() => /已发送/.test(document.querySelector('article[data-ack="ask-an121201"] .ans-foot-status')?.textContent || ''), null, {timeout: 3500});
+  assert.equal(c2b.posts.filter(p=>p.intent==='send').length,1);
+  assert.ok(c2b.answers['ask-an121201'].sub);
   assert.equal(c2b.posts.at(-1).choice, '通过');
   assert.equal(c2b.posts.at(-1).note, '先通过,下次文案再短一点');
   if (process.env.KIT_TEST_SHOTS) await accCard2b.screenshot({ path: path.join(process.env.KIT_TEST_SHOTS, 'accept-note-pass.png') });
@@ -6018,7 +6019,7 @@ test('stage-send31ui Playwright 实跑: 真输入Tab5秒不发、选选项不发
 
   await page.goto(baseUrl, { waitUntil: 'networkidle' });
 
-  // 1) 验收卡：真输入 + Tab + 等 5.2 秒绝不发送、不默认不通过；点选项也不发送
+  // 1) 验收卡：真输入 + Tab + 等 5.2 秒绝不发送、不默认不通过；点否定选项「不通过」也只存草稿不发送（confirm48：点通过类会带已有文字一键发）
   const acc = page.locator('article.card[data-ack="ask-pw-acc"]');
   await acc.locator('.ans-note').focus();
   await acc.locator('.ans-note').type('验收卡实跑输入核对');
@@ -6028,9 +6029,9 @@ test('stage-send31ui Playwright 实跑: 真输入Tab5秒不发、选选项不发
   assert.ok(accPosts.length >= 1, '验收卡输入应自动存草稿');
   assert.ok(accPosts.every(p => p.intent === 'draft' && !p.sub), '输入/Tab/5秒超时绝不发送或带sub');
   assert.notEqual(await acc.getByRole('radio', { name: '不通过' }).getAttribute('aria-checked'), 'true', '验收卡写字绝不默认不通过');
-  await acc.locator('.opt.ans-opt', { hasText: /^\s*通过/ }).click();
+  await acc.locator('.opt.ans-opt', { hasText: /^\s*不通过/ }).click();
   await page.waitForTimeout(400);
-  assert.ok(posts.filter(p => p.id === 'ask-pw-acc').every(p => p.intent === 'draft' && !p.sub), '点选项绝不自动发送');
+  assert.ok(posts.filter(p => p.id === 'ask-pw-acc').every(p => p.intent === 'draft' && !p.sub), '点否定选项绝不自动发送');
   assert.equal(answers['ask-pw-acc'], undefined);
 
   // 2) 普通卡 B：打字自动选「其他(我自己写)」，单框不追加，写半句不入批
@@ -6062,13 +6063,12 @@ test('stage-send31ui Playwright 实跑: 真输入Tab5秒不发、选选项不发
   assert.equal(await page.locator('.ans-subfab').isVisible(), true, '刷新后右下角恢复旧队列批次按钮');
   assert.equal(await cardBLoc.locator('.ans-note').inputValue(), 'B写到一半', '刷新后恢复B半句草稿');
 
-  // 4) 卡片 C 保存并发送；随后右下角提交：首次 A 503 失败保留 draft_ts，恢复后重试只发 A 不碰 B 不重投 C
+  // 4) 卡片 C 写字后点「确认」一键发送（confirm48：已有文字随确认一并发）；随后右下角提交：首次 A 503 失败保留 draft_ts，恢复后重试只发 A 不碰 B 不重投 C
   const cardCLoc = page.locator('article.card[data-ack="ask-pw-C"]');
-  await cardCLoc.locator('.opt.ans-opt', { hasText: '确认' }).click();
   await cardCLoc.locator('.ans-note').fill('C马上发');
-  await cardCLoc.getByRole('button', { name: '保存并发送' }).click();
+  await cardCLoc.locator('.opt.ans-opt', { hasText: '确认' }).click();
   await page.waitForFunction(() => /已发送/.test(document.querySelector('article.card[data-ack="ask-pw-C"] .ans-foot-status')?.textContent || ''));
-  assert.ok(answers['ask-pw-C'] && answers['ask-pw-C'].sub, 'C保存并发送成功落库');
+  assert.ok(answers['ask-pw-C'] && answers['ask-pw-C'].sub && answers['ask-pw-C'].note === 'C马上发', 'C带文字点确认一键发送成功落库');
 
   posts.length = 0;
   failId = 'ask-pw-A';
@@ -6305,13 +6305,13 @@ test('compact31 Playwright 真点验收: 950/485 零跳动(含合批)、长文�
       return { vals, optHeights };
     });
 
-    // With a note the option stays editable until explicit send.
+    // With a note, toggling non-direct-pass options stays draft with 0 layout jump (confirm48: clicking「直接通过」one-click sends with note).
     await g1.locator('.ans-note').fill('附带说明');
     await g1.scrollIntoViewIfNeeded();
     await page.waitForTimeout(100);
     const m0 = await measure();
-    for (const label of ['通过', '不通过', '通过']) {
-      await g1.locator('.opt.ans-opt b').filter({ hasText: new RegExp(`^${label}$`) }).first().click();
+    for (const label of ['不通过', '其他(我自己写)', '不通过']) {
+      await g1.locator('.opt.ans-opt b').filter({ hasText: label }).first().click();
       await page.waitForTimeout(450);
       const m = await measure();
       assert.deepEqual(m.vals, m0.vals, `${width}px 合批卡点「${label}」后标题/按钮/下张卡top/scrollY 必须全 0 跳动`);
@@ -7032,7 +7032,12 @@ function createDirectHarness(opts = {}) {
     'draftPut',
     'draftSet',
     'draftDrop',
+    'ansNormPageName',
+    'ansLateFollowupReceipt',
     'ansSentStage',
+    'ansPagePriorRec',
+    'ansResolvedSentStage',
+    'ansEffectiveSrvDraft',
     'ansRecFail',
     'ansCardDraftKind',
     'ansPaintOpts',
@@ -7044,6 +7049,9 @@ function createDirectHarness(opts = {}) {
     'reviewedDraftMatch',
     'ansAdoptDrafts',
     'ansDirectRiskText',
+    'ansDirectOptOrigLabel',
+    'ansDirectCardSafe',
+    'ansDirectOptKind',
     'ansDirectPassKind',
     'ansIsDirectPassCard',
     'ansDirectDraftState',
@@ -7103,6 +7111,8 @@ function createDirectHarness(opts = {}) {
     ANS_DRAFTS: {},
     ANS_DRAFTS_OWN: {},
     ANS_DRAFTS_P: {},
+    ANS_PRIOR_OWN: {},
+    ANS_PRIOR_P: {},
     CHAT_DRAFTS: Object.create(null),
     ANS_PROP: {},
     ANS_LINK: {},
@@ -7123,7 +7133,10 @@ function createDirectHarness(opts = {}) {
     scrollPin: el => el.scrollIntoView(),
     ANS_DIRECT_BOOT: Object.create(null),
     ANS_DIRECT_RISK_RE: null,
+    ANS_DIRECT_ASKED_REJECT_RE: null,
     ANS_DIRECT_STD_OPT_RE: null,
+    ANS_DIRECT_OPT_BLOCK_RE: null,
+    ANS_DIRECT_POSITIVE_OPT_RE: null,
     ANS_UNSENT_HINT: null,
     ANS_UNSENT_JUMP_IDX: 0,
     setTimeout(fn, ms) {
@@ -7161,8 +7174,8 @@ function createDirectHarness(opts = {}) {
 
   vm.createContext(ctx);
   // Extract the direct35 regex constants verbatim from transformed kitSource
-  const directConstsMatch = kitSource.match(/var ANS_DIRECT_RISK_RE =[\s\S]*?var ANS_DIRECT_STD_OPT_RE =[^\n]+;/);
-  assert.ok(directConstsMatch, 'missing ANS_DIRECT_RISK_RE / ANS_DIRECT_STD_OPT_RE in transformed kit.js');
+  const directConstsMatch = kitSource.match(/var ANS_DIRECT_RISK_RE =[\s\S]*?var ANS_DIRECT_POSITIVE_OPT_RE =[^\n]+;/);
+  assert.ok(directConstsMatch, 'missing ANS_DIRECT_* regexes in transformed kit.js');
   const bundle = directConstsMatch[0] + '\n\n' + fnNames.map((n) => extractFunction(kitSource, n)).join('\n\n');
   vm.runInContext(bundle, ctx);
 
@@ -7223,6 +7236,7 @@ function createDirectHarness(opts = {}) {
       if (item.val) opt.setAttribute('data-val', item.val);
       const b = makeNode('b', item.label, doc);
       opt.appendChild(b);
+      if (item.detail) opt.appendChild(makeNode('small', item.detail, doc));
       optsWrap.appendChild(opt);
     });
     cd.appendChild(optsWrap);
@@ -7367,7 +7381,7 @@ test('late async direct-pass response does not overwrite newer user typing or sw
 });
 
 test('all dynamic negative gates block「直接通过」and never direct-send', async () => {
-  // 1) Text / supplement & no auto-sending half-sentence
+  // 1) Text / supplement: typing+blur never auto-sends half-sentence; confirm48: clicking「直接通过」sends existing text together with choice
   {
     const h = createDirectHarness();
     const { rec } = h.addCard({ id: 'neg-text', title: '普通验收' });
@@ -7376,20 +7390,24 @@ test('all dynamic negative gates block「直接通过」and never direct-send', 
     rec.note.dispatchEvent({ type: 'input' });
     rec.note.blur();
     await h.flushTimers();
-    assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
     assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0, 'must never auto-send half-sentence');
     assert.ok(h.requests.some((r) => r.intent === 'draft'), 'typing must auto-save draft');
+    rec.opts[0].el.dispatchEvent({ type: 'mousedown' });
     rec.opts[0].el.click();
     await new Promise((r) => setTimeout(r, 15));
-    assert.equal(h.requests.filter((r) => r.intent === 'send').length, 0, 'with supplement text, click must not direct-send');
+    const textSends = h.requests.filter((r) => r.intent === 'send');
+    assert.equal(textSends.length, 1, 'confirm48: clicking 直接通过 sends existing text together with choice');
+    assert.equal(textSends[0].choice, '通过');
+    assert.equal(textSends[0].note, '半句话还没写完');
   }
 
-  // 2) Attachments (inline token, rec.attachments, DOM chip, uploading)
+  // 2) Uploading attachment blocks direct-send (confirm48: finished attachments send with option, uploading blocks)
   {
     const h = createDirectHarness();
     const { rec, cd } = h.addCard({ id: 'neg-att', title: '普通验收' });
     const chip = h.doc.createElement('span');
     chip.classList.add('att-chip');
+    chip.setAttribute('data-uploading', '1');
     cd.appendChild(chip);
     h.ctx.ansPaintDirectPass(rec);
     assert.equal(rec.opts[0].el.querySelector('b').textContent, '通过');
@@ -7499,7 +7517,7 @@ test('all excluded card types (auth, Q&A, reject, partial, small, drop, payment/
   const cases = [
     { id: 'ex-todo', title: '特殊授权卡', acceptTodo: '需要你手工授权 token' },
     { id: 'ex-auth', title: '权限审批卡', auth: true },
-    { id: 'ex-qa', title: '普通问答卡', accept: false, options: ['通过', '不通过'] },
+    { id: 'ex-qa', title: '普通问答卡', accept: false, options: ['方案A（推荐）', '方案B'] },
     { id: 'ex-asked-biz', title: '你问的业务动作卡', asked: true, options: [{ label: '同意执行', val: '通过' }, { label: '暂不执行', val: '不通过' }] },
     { id: 'ex-partial', title: '部分完成验收', doneState: 'partial', left: '还剩接口未联调' },
     { id: 'ex-small', title: '小修批量验收', small: true, options: ['都通过'] },
@@ -7740,17 +7758,19 @@ test('read37: asked card blocks direct-send on note, image/att, voice/IME, confl
   const passEl = dyn.rec.opts[0].el;
   assert.equal(passEl.getAttribute('data-direct-pass'), '1');
 
-  // Supplement note
+  // confirm48: existing note & finished attachment stay eligible to send together with option; uploading still blocks
   dyn.rec.note.value = '补一句追问';
   h.ctx.ansPaintDirectPass(dyn.rec);
-  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'note text must block direct-send');
-  assert.equal(passEl.querySelector('b').textContent, '看过了', 'blocked asked card must revert to plain 看过了');
+  assert.equal(passEl.getAttribute('data-direct-pass'), '1', 'confirm48: existing note text sends together with option');
   dyn.rec.note.value = '';
 
-  // Image / attachment
+  // Uploading image / attachment blocks; finished attachment does not
   dyn.rec.attachments = ['shot-1.png'];
+  dyn.rec.attUploading = true;
   h.ctx.ansPaintDirectPass(dyn.rec);
-  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'attachment must block direct-send');
+  assert.equal(passEl.getAttribute('data-direct-pass'), null, 'uploading attachment must block direct-send');
+  assert.equal(passEl.querySelector('b').textContent, '看过了', 'blocked asked card must revert to plain 看过了');
+  dyn.rec.attUploading = false;
   dyn.rec.attachments = [];
 
   // Voice / IME composing
@@ -7789,7 +7809,7 @@ test('read37: asked card blocks direct-send on note, image/att, voice/IME, confl
     { id: 'ask-ex-biz', title: '是否批准执行调价动作', asked: true, options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
     { id: 'ask-ex-opt', title: '自定义选项回答卡', asked: true, options: [{ label: '同意按A方案', val: '通过' }, { label: '不同意', val: '不通过' }] },
     { id: 'ask-ex-ackonly', title: '仅标已看过卡片', asked: true, options: [{ label: '仅标已看过', val: '通过' }] },
-    { id: 'ask-ex-noaccept', title: '非验收提问卡', accept: false, asked: true, options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
+    { id: 'ask-ex-fill', title: '需要补填说明的提问卡', accept: false, asked: true, options: [{ label: '同意（需补填原因）', val: '通过' }, { label: '没答到点上', val: '不通过' }] },
   ];
   for (const cfg of excluded) {
     const c = h.addCard(cfg);
@@ -7876,6 +7896,284 @@ test('read37: ordinary full acceptance「直接通过」remains intact and ordin
   assert.equal(sends.length, 1);
   assert.equal(sends[0].id, 'acc-keep-1');
   assert.equal(sends[0].choice, '通过');
+});
+
+// confirm48: unified sent/badge/same-version-draft suppression + all positive approval one-click send
+test('confirm48: ask-48aa00bb full scenario — consumed formal 通过 + stale same-version draft never resurfaces as 未发草稿, while genuine new draft is separated', async () => {
+  const h = createDirectHarness();
+  const { rec } = h.addCard({
+    id: 'ask-48aa00bb',
+    title: '示例卡回归',
+    asked: true,
+    options: [
+      { label: '看过了', val: '通过' },
+      { label: '没答到点上', val: '不通过' },
+    ],
+  });
+
+  // 1) Server has 13:53:40 formal 通过 (consumed 13:55:21) AND stale 13:56:48 same-version draft
+  h.ctx.ANS['ask-48aa00bb'] = {
+    choice: '通过',
+    note: '',
+    ts: '2026-12-16T13:53:40+08:00',
+    sub: '2026-12-16T13:53:40+08:00',
+    copied: '2026-12-16T13:55:21+08:00',
+  };
+  h.ctx.ANS_DRAFTS['ask-48aa00bb'] = {
+    choice: '通过',
+    note: '',
+    ts: '2026-12-16T13:56:48+08:00',
+  };
+  h.ctx.ansPaintCard(rec, false);
+
+  assert.equal(rec.cd.classList.contains('ans-done'), true, 'same-version stale draft must not strip ans-done');
+  assert.equal(rec.cd.classList.contains('ans-draft'), false, 'same-version stale draft must not mark card as ans-draft');
+  assert.equal(rec.opts[0].el.classList.contains('ans-on'), true);
+  assert.equal(rec.opts[0].el.classList.contains('ans-on-copied'), true, 'option badge must reflect 已接手 from same source as footer');
+  assert.equal(rec.discardBtn.hidden, true, 'discard draft button must stay hidden for same-version stale draft');
+  assert.equal(rec.copied.textContent.includes('有未发新稿'), false);
+
+  // Repeat click on「看过了」must NOT post intent=draft or duplicate intent=send
+  const beforeReqs = h.requests.length;
+  rec.opts[0].el.dispatchEvent({ type: 'mousedown' });
+  rec.opts[0].el.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.requests.length, beforeReqs, 'repeat click on already-consumed same version must send 0 network requests');
+  assert.equal(rec.opts[0].el.classList.contains('ans-on-copied'), true, 'badge must stay 已接手 after repeat click');
+  assert.match(rec.hint.textContent, /同版本已被这条线收过/);
+
+  // 2) Genuine new draft (user adds new note text) IS separated cleanly as unsent draft
+  rec.note.value = '补充一个新排查点';
+  rec.note.dispatchEvent({ type: 'input' });
+  h.ctx.ansPaintCard(rec, true);
+  assert.equal(rec.cd.classList.contains('ans-draft'), true, 'genuine new draft must mark ans-draft');
+  assert.equal(rec.opts[0].el.classList.contains('ans-on-copied'), false, 'genuine new draft must show 未发草稿 on option');
+  assert.equal(rec.opts[0].el.classList.contains('ans-on-sent'), false);
+  assert.equal(rec.discardBtn.hidden, false, 'genuine new draft shows discard button');
+  assert.match(rec.copied.textContent, /有未发新稿/);
+});
+
+test('confirm48: late_followup duplicate receipt with empty answers keeps option badge and footer strictly synced (never 未发草稿)', async () => {
+  const h = createDirectHarness({
+    fetchImpl: async (url, init) => {
+      if (String(url).startsWith('/_answers')) {
+        return { ok: true, status: 200, json: async () => ({ answers: {}, drafts: {} }) };
+      }
+      const body = JSON.parse((init && init.body) || '{}');
+      h.requests.push(body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          duplicate: true,
+          late_followup: {
+            handled: true,
+            ok: true,
+            duplicate: true,
+            already_received: true,
+            status: 'confirmed_same',
+            delivery_status: 'already_received',
+            row_ack: '48',
+          },
+          answers: {},
+          drafts: {},
+        }),
+      };
+    },
+  });
+  const { rec } = h.addCard({
+    id: 'ask-lf-sync',
+    title: '示例迟到同版回执同步',
+    asked: true,
+    options: [
+      { label: '看过了', val: '通过' },
+      { label: '没答到点上', val: '不通过' },
+    ],
+  });
+
+  rec.opts[0].el.dispatchEvent({ type: 'mousedown' });
+  rec.opts[0].el.click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(h.requests.filter((r) => r.intent === 'send').length, 1);
+  assert.equal(rec.opts[0].el.classList.contains('ans-on'), true);
+  assert.equal(rec.opts[0].el.classList.contains('ans-on-sent'), true, 'late_followup exactSent option MUST have ans-on-sent (never bare 未发草稿)');
+  assert.equal(rec.cd.classList.contains('ans-done'), true);
+  assert.equal(rec.cd.classList.contains('ans-draft'), false);
+  assert.match(rec.hint.textContent, /补充已送达.*同版已收，未重复提交/);
+
+  // Clicking「看过了」again must NOT re-submit or flip option back to 未发草稿
+  rec.opts[0].el.dispatchEvent({ type: 'mousedown' });
+  rec.opts[0].el.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.requests.length, 1, 'repeat click after late_followup duplicate must not POST again');
+  assert.equal(rec.opts[0].el.classList.contains('ans-on-sent'), true);
+  assert.equal(rec.cd.classList.contains('ans-draft'), false);
+
+  // Typing new text after late_followup separates as genuine new draft
+  rec.note.value = '再补一句新问题';
+  rec.note.dispatchEvent({ type: 'input' });
+  assert.equal(rec.opts[0].el.classList.contains('ans-on-sent'), false, 'new text after late_followup must separate from sent badge');
+  assert.equal(rec.cd.classList.contains('ans-draft'), true);
+});
+
+test('confirm48: all positive approval-class options one-click send with existing text & finished images, while unsafe/ambiguous/negative/uploading stay blocked', async () => {
+  const h = createDirectHarness();
+
+  // Positive approval-class cards (including non-data-accept and non-first position)
+  const positives = [
+    { id: 'c48-agree', title: '分组方案确认', accept: false, options: ['同意', '不同意'], idx: 0, expectChoice: '同意', note: '按这个来' },
+    { id: 'c48-split', title: '列表结构调整', accept: false, options: ['同意分开', '保持现状'], idx: 0, expectChoice: '同意分开', note: '' },
+    { id: 'c48-confirm', title: '参数核对', accept: false, options: ['再改改', '确认'], idx: 1, expectChoice: '确认', note: '已核对 〔图:ev-1.png〕' },
+    { id: 'c48-ok', title: '节奏确认', accept: false, options: ['可以', '不行'], idx: 0, expectChoice: '可以', note: '', atts: ['img-2.png'] },
+    { id: 'c48-seen', title: '非验收提问看过了', accept: false, asked: true, options: [{ label: '看过了', val: '通过' }, { label: '没答到点上', val: '不通过' }], idx: 0, expectChoice: '通过', note: '顺带记一句' },
+    { id: 'c48-pass', title: '普通卡通过', accept: false, options: ['通过', '不通过'], idx: 0, expectChoice: '通过', note: '' },
+  ];
+
+  for (const p of positives) {
+    const { rec } = h.addCard(p);
+    if (p.note) {
+      rec.note.value = p.note;
+      rec.note.dispatchEvent({ type: 'input' });
+    }
+    if (p.atts) rec.attachments = p.atts.slice();
+    h.ctx.ansPaintDirectPass(rec);
+    const optEl = rec.opts[p.idx].el;
+    assert.equal(optEl.getAttribute('data-direct-pass'), '1', `${p.id} positive option must expose data-direct-pass`);
+    optEl.dispatchEvent({ type: 'mousedown' });
+    optEl.click();
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  const sends = h.requests.filter((r) => r.intent === 'send');
+  assert.equal(sends.length, positives.length, 'each positive approval click must send exactly 1 request');
+  assert.equal(sends[0].choice, '同意');
+  assert.equal(sends[0].note, '按这个来');
+  assert.equal(sends[1].choice, '同意分开');
+  assert.equal(sends[2].choice, '确认');
+  assert.equal(sends[2].note, '已核对 〔图:ev-1.png〕');
+  assert.equal(sends[3].choice, '可以');
+  assert.deepEqual(sends[3].attachments, ['img-2.png']);
+  assert.equal(sends[4].choice, '通过');
+  assert.equal(sends[4].note, '顺带记一句');
+  assert.equal(sends[5].choice, '通过');
+
+  // Ambiguous / conditional / fill-in / recommended-first / business-risk options must NEVER direct-send
+  const blocked = [
+    { id: 'c48-rec-first', title: '不要按首项或推荐猜', accept: false, options: ['方案A（推荐）', '方案B'] },
+    { id: 'c48-cond', title: '合并节奏', accept: false, options: ['复审和测试通过再合并', '暂不合并'] },
+    { id: 'c48-ambig', title: '检查策略', accept: false, options: ['先记录一周', '暂不增加检查'] },
+    { id: 'c48-fill', title: '需要补填', accept: false, options: ['同意（需补填说明）', '不同意'] },
+    { id: 'c48-money', title: '冲销两笔示例款', accept: false, options: ['同意', '暂不改表'] },
+    { id: 'c48-install', title: '环境操作', accept: false, options: ['允许安装', '暂不安装'] },
+    { id: 'c48-send-ext', title: '发给同事确认', accept: false, options: ['同意', '暂不发'] },
+  ];
+  const beforeBlocked = h.requests.filter((r) => r.intent === 'send').length;
+  for (const b of blocked) {
+    const { rec } = h.addCard(b);
+    assert.equal(rec.opts[0].el.getAttribute('data-direct-pass'), null, `${b.id} must NOT direct-pass`);
+    rec.opts[0].el.dispatchEvent({ type: 'mousedown' });
+    rec.opts[0].el.click();
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.requests.filter((r) => r.intent === 'send').length, beforeBlocked, 'no blocked/ambiguous/risk option may direct-send');
+});
+
+test('confirm48: typing auto-selects「其他」+ blur starts draft save in flight -> 1 click on approval option sends immediately (not blocked into 2 clicks)', async () => {
+  let resolveDraft;
+  const h = createDirectHarness({
+    fetchImpl: (url, init) => {
+      if (String(url).startsWith('/_answers')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ answers: {}, drafts: {} }) });
+      }
+      const body = JSON.parse((init && init.body) || '{}');
+      h.requests.push(body);
+      if (body.intent === 'draft') {
+        return new Promise((resolve) => {
+          resolveDraft = () => resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, answers: {}, drafts: { [body.id]: body } }),
+          });
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          answers: { [body.id]: { choice: body.choice, note: body.note, ts: body.ts, sub: body.sub } },
+          drafts: {},
+        }),
+      });
+    },
+  });
+
+  const { rec } = h.addCard({
+    id: 'c48-blur-race',
+    title: '打字自动选其他+失焦存稿中点同意',
+    accept: false,
+    options: ['同意', '不同意'],
+  });
+
+  // 1) User types text + uploaded image token -> autoOther sets rec.pick = ''
+  rec.note.focus();
+  rec.note.value = '已核对数据 〔图:proof-48.png〕';
+  rec.note.dispatchEvent({ type: 'input' });
+  assert.equal(rec.pick, '', 'typing on plain card auto-selects 其他');
+  assert.equal(rec.autoOther, true);
+
+  // 2) Real browser sequence: mousedown on「同意」-> blur on textarea (fires draft save in flight!) -> click on「同意」
+  const agreeEl = rec.opts[0].el;
+  assert.equal(agreeEl.getAttribute('data-direct-pass'), '1', 'autoOther + typed text + uploaded image must keep 一点即发 armed');
+  agreeEl.dispatchEvent({ type: 'mousedown' });
+  rec.note.blur();
+  await new Promise((r) => setTimeout(r, 10));
+  // Draft save is now in-flight (rec.saving && rec.savingIntent === 'draft')
+  assert.equal(rec.savingIntent, 'draft', 'blur must have triggered in-flight draft save');
+  agreeEl.click();
+  await new Promise((r) => setTimeout(r, 15));
+  // Draft POST finishes on serialized ANS_CHAIN -> queued send POST fires immediately from the SAME 1 click (no 2nd click!)
+  assert.ok(resolveDraft, 'blur draft POST should be in flight');
+  resolveDraft();
+  await new Promise((r) => setTimeout(r, 35));
+
+  const sends = h.requests.filter((r) => r.intent === 'send');
+  assert.equal(sends.length, 1, '1 click during in-flight blur draft save must send immediately without requiring a 2nd click');
+  assert.equal(sends[0].choice, '同意');
+  assert.equal(sends[0].note, '已核对数据 〔图:proof-48.png〕');
+  assert.equal(rec.opts[0].el.classList.contains('ans-on-sent'), true, 'sent option badge must be 已发送');
+});
+
+
+test('confirm48: 已选同一通过草稿仅在用户主动再点后发送一次', async () => {
+  const h=createDirectHarness();
+  const {rec}=h.addCard({id:'resume-positive', title:'上次未发送', asked:true, options:[{label:'看过了',val:'通过'}]});
+  rec.pick='通过';
+  h.ctx.ansPaintDirectPass(rec);
+  await h.flushTimers();
+  assert.equal(h.requests.length,0);
+  rec.opts[0].el.click();
+  await h.flushTimers();
+  assert.equal(h.requests.filter(p=>p.intent==='send').length,1);
+});
+
+test('confirm48: 标准阅读回执可确认历史事实，授权、动作请求仍不自动发', async () => {
+  const h = createDirectHarness();
+  for (const [id, title, extra, eligible] of [
+    ['read-payment','已核对付款凭证',{},true],
+    ['read-order','已查下单流程',{acceptTodo:'后续还有资料待看'},true],
+    ['read-auth','已核对付款凭证',{auth:true},false],
+    ['read-request','是否批准付款？',{},false],
+  ]) {
+    const {rec} = h.addCard({id,title,asked:true,...extra,options:[
+      {label:'看过了',val:'通过',detail:'这个回答够了'}, {label:'没答到点上',val:'不通过'}]});
+    assert.equal(rec.opts[0].el.getAttribute('data-direct-pass')==='1',eligible,id);
+    rec.opts[0].el.click();
+    await h.flushTimers();
+    assert.equal(h.requests.filter(p=>p.intent==='send' && p.id===id).length,eligible?1:0,id);
+  }
 });
 
 })();
