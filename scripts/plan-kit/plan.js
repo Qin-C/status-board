@@ -414,15 +414,37 @@
     else fallback();
   });
 
+  var ANNO_V2_PREFIX='anno52:';
+  var ANNO_SERVER_MAX_BYTES=65536;
+
+  function utf8ByteLength(text){
+    var s=String(text||'');
+    if(typeof TextEncoder==='function')return new TextEncoder().encode(s).length;
+    return unescape(encodeURIComponent(s)).length;
+  }
+
   function annotationQuote(text){
-    return Array.from(text.trim()).slice(0,200).join('').trimEnd();
+    return String(text||'').trim();
+  }
+
+  function annotationHash(text){
+    var hash=2166136261;
+    for(var i=0;i<text.length;i++)hash=Math.imul(hash^text.charCodeAt(i),16777619);
+    return (hash>>>0).toString(16).padStart(8,'0');
   }
 
   function annotationId(quote,block,offset){
     // The suffix distinguishes repeated copies of the same quote.
-    var hash=2166136261;
-    for(var i=0;i<quote.length;i++)hash=Math.imul(hash^quote.charCodeAt(i),16777619);
-    return 'anno-'+(hash>>>0).toString(16).padStart(8,'0')+'.'+block+'.'+offset;
+    return 'anno-'+annotationHash(quote)+'.'+block+'.'+offset;
+  }
+
+  function parseAnnotationMeta(record){
+    if(!record||typeof record.choice!=='string'||record.choice.indexOf(ANNO_V2_PREFIX)!==0)return null;
+    try{
+      var meta=JSON.parse(record.choice.slice(ANNO_V2_PREFIX.length));
+      if(meta&&meta.v===2)return meta;
+    }catch(e){}
+    return null;
   }
 
   function annotations(pick){
@@ -431,19 +453,61 @@
     var sendButton=document.getElementById('anno-send'),remove=document.getElementById('anno-remove');
     var close=document.getElementById('anno-close'),status=document.getElementById('anno-status');
     var blocksSelector='.lead,p,li,h3,h4,td,th,figcaption,pre,.t';
-    var excluded='.decision,.batch-rows,.toc,.anno-badge,button,input,textarea,select,summary,[contenteditable]';
-    var blocks=Array.from(main.querySelectorAll(blocksSelector)).filter(function(b){return !b.closest(excluded);});
+    var excluded='.decision,.batch-rows,.toc,.anno-badge,.anno-orphan-bar,.sf-panel,.sf-versions,.sf-status-bar,nav,button,input,textarea,select,option,summary,svg,[contenteditable],[hidden]';
     var keyPattern=/^anno-([0-9a-f]{8})\.(\d+)\.(\d+)$/;
-    var cacheKey=LS+':annotations',records={},candidate,active,pointerOnPick=false,request=false,changed=false;
+    var cacheKey=LS+':annotations',records={},candidate,active,pointerOnPick=false,request=false,changed=false,lastSubmittedKey='';
 
     function elementFor(node){
-      return node.nodeType===Node.ELEMENT_NODE?node:node.parentElement;
+      return node&&node.nodeType===Node.ELEMENT_NODE?node:(node?node.parentElement:null);
+    }
+    function isHiddenNode(el){
+      for(var cur=el;cur&&cur!==main&&cur!==document.body;cur=cur.parentElement){
+        if(cur.hidden||cur.getAttribute('aria-hidden')==='true')return true;
+        if(cur.style&&cur.style.display==='none')return true;
+      }
+      return false;
     }
     function owner(node){
       var element=elementFor(node);
-      return element&&!element.closest(excluded)?element.closest(blocksSelector):null;
+      if(!element||element.closest(excluded)||isHiddenNode(element))return null;
+      return element.closest(blocksSelector);
     }
-
+    function sectionVersion(sec){
+      if(!sec)return 0;
+      var activeBtn=sec.querySelector('.sf-versions .sf-ver-btn[aria-pressed="true"]');
+      if(activeBtn){
+        var v=Number(activeBtn.getAttribute('data-ver'));
+        if(!isNaN(v))return v;
+      }
+      var rev=sec.querySelector('.sf-body-rev');
+      if(rev&&!isHiddenNode(rev)){
+        var rv=Number(rev.getAttribute('data-ver')||'1');
+        if(!isNaN(rv)&&rv>0)return rv;
+      }
+      return 0;
+    }
+    function scopeForSection(sec){
+      if(!sec)return main;
+      var ver=sectionVersion(sec);
+      if(ver>0){
+        var rev=sec.querySelector('.sf-body-rev');
+        if(rev&&!isHiddenNode(rev))return rev;
+      }
+      return sec;
+    }
+    function visibleBlocks(root){
+      var base=root||main;
+      if(!base)return [];
+      var inRev=base.classList&&base.classList.contains('sf-body-rev');
+      return Array.from(base.querySelectorAll(blocksSelector)).filter(function(b){
+        if(b.closest(excluded)||isHiddenNode(b))return false;
+        if(!inRev&&b.closest('.sf-body-rev'))return false;
+        return true;
+      });
+    }
+    function blockText(block){
+      return pieces(block).map(function(span){return span.node.data;}).join('');
+    }
     function selectedText(range,node){
       if(!node.length||!range.intersectsNode(node))return null;
       var start=node===range.startContainer?range.startOffset:0;
@@ -451,7 +515,6 @@
       if(start>=end)return null;
       return {start:start,end:end,text:node.data.slice(start,end)};
     }
-
     function pieces(block){
       var nodes=[],length=0,walk=document.createTreeWalker(block,NodeFilter.SHOW_TEXT);
       while(walk.nextNode()){
@@ -470,38 +533,93 @@
       if(!main.contains(start)||!main.contains(range.endContainer))return null;
       var startElement=elementFor(start);
       if(startElement&&startElement.closest(excluded))return null;
-      // A drag can begin at the end of a heading or between blocks. Use the
-      // first body text the range actually covers, even if its boundary is elsewhere.
+      // Collect all body blocks covered by the range (supports both single-block and cross-paragraph selections).
       var common=range.commonAncestorContainer;
       var walk=document.createTreeWalker(common,NodeFilter.SHOW_TEXT);
       var node=common.nodeType===Node.TEXT_NODE?common:walk.nextNode();
-      var block,index=-1;
+      var hitBlocks=[],seen=new Set(),anchorSection=null;
       for(;node;node=walk.nextNode()){
         var piece=selectedText(range,node);
         if(!piece||!piece.text.trim())continue;
-        block=owner(node);index=blocks.indexOf(block);
-        if(index>=0)break;
-      }
-      if(index<0)return null;
-      var text='',offset=null,rect;
-      pieces(block).forEach(function(span){
-        var hit=selectedText(range,span.node);
-        if(!hit)return;
-        if(offset===null)offset=span.start+hit.start;
-        if(!rect&&hit.text.trim()){
-          var first=document.createRange();
-          first.setStart(span.node,hit.start+hit.text.length-hit.text.trimStart().length);
-          first.setEnd(span.node,hit.end);
-          rect=first.getClientRects()[0];
+        var block=owner(node);
+        if(!block)continue;
+        var sec=block.closest('section[id]');
+        if(!hitBlocks.length){
+          anchorSection=sec;
+        }else if(anchorSection&&sec!==anchorSection){
+          break;
         }
-        text+=hit.text;
+        if(!seen.has(block)){
+          seen.add(block);
+          hitBlocks.push(block);
+        }
+      }
+      if(!hitBlocks.length)return null;
+      var scope=scopeForSection(anchorSection);
+      var scopeBlocks=visibleBlocks(scope);
+      var segments=[],firstRect=null;
+      hitBlocks.forEach(function(blk){
+        var bIdx=scopeBlocks.indexOf(blk);
+        if(bIdx<0)return;
+        var text='',startOff=null,endOff=0;
+        pieces(blk).forEach(function(span){
+          var hit=selectedText(range,span.node);
+          if(!hit)return;
+          if(startOff===null)startOff=span.start+hit.start;
+          endOff=span.start+hit.end;
+          if(!firstRect&&hit.text.trim()){
+            var r=document.createRange();
+            r.setStart(span.node,hit.start+hit.text.length-hit.text.trimStart().length);
+            r.setEnd(span.node,hit.end);
+            firstRect=r.getClientRects()[0];
+          }
+          text+=hit.text;
+        });
+        if(startOff===null||!text.trim())return;
+        segments.push({block:blk,index:bIdx,start:startOff,end:endOff,text:text});
       });
-      var quote=annotationQuote(text);
-      if(!quote||!rect)return null;
-      offset+=text.length-text.trimStart().length;
-      var section=block.closest('section[id]'),title=section&&section.querySelector('h2 .t');
+      if(!segments.length||!firstRect)return null;
+      // Trim leading whitespace on first segment and trailing whitespace on last segment.
+      var firstSeg=segments[0];
+      var leadTrim=firstSeg.text.length-firstSeg.text.trimStart().length;
+      firstSeg.start+=leadTrim;
+      firstSeg.text=firstSeg.text.trimStart();
+      var lastSeg=segments[segments.length-1];
+      var trailTrim=lastSeg.text.length-lastSeg.text.trimEnd().length;
+      lastSeg.end-=trailTrim;
+      lastSeg.text=lastSeg.text.trimEnd();
+      segments=segments.filter(function(seg){return seg.text.length>0;});
+      if(!segments.length)return null;
+      firstSeg=segments[0];
+      lastSeg=segments[segments.length-1];
+      var rawQuote=segments.map(function(seg){return seg.text;}).join('\n');
+      var quote=annotationQuote(rawQuote);
+      if(!quote)return null;
+      var title=anchorSection&&anchorSection.querySelector('h2 .t');
       var heading=title?pieces(title).map(function(span){return span.node.data;}).join(''):'结论';
-      return {id:annotationId(quote,index,offset),quote:quote,section:heading,rect:rect};
+      var secId=anchorSection?anchorSection.id:'';
+      var ver=sectionVersion(anchorSection);
+      var firstBlockFull=blockText(firstSeg.block);
+      var lastBlockFull=blockText(lastSeg.block);
+      var preCtx=firstBlockFull.slice(Math.max(0,firstSeg.start-24),firstSeg.start);
+      var sufCtx=lastBlockFull.slice(lastSeg.end,lastSeg.end+24);
+      var meta={
+        v:2,sec:secId,ver:ver,
+        sb:firstSeg.index,so:firstSeg.start,
+        eb:lastSeg.index,eo:lastSeg.end,
+        lens:segments.map(function(seg){return seg.text.length;}),
+        pre:preCtx,suf:sufCtx,bh:annotationHash(firstBlockFull)
+      };
+      var globalBlocks=visibleBlocks(main);
+      var idBlockIdx=globalBlocks.indexOf(firstSeg.block);
+      if(idBlockIdx<0)idBlockIdx=firstSeg.index;
+      return {
+        id:annotationId(quote,idBlockIdx,firstSeg.start),
+        quote:quote,
+        section:heading,
+        choice:ANNO_V2_PREFIX+JSON.stringify(meta),
+        rect:firstRect
+      };
     }
 
     function position(){
@@ -520,42 +638,187 @@
       pick.hidden=!candidate;
       position();
     }
+
+    function buildSegMatch(scopeBlocks,blockIdx,startOff,parts){
+      var segs=[];
+      for(var k=0;k<parts.length;k++){
+        var blk=scopeBlocks[blockIdx+k];
+        if(!blk)return null;
+        var text=blockText(blk);
+        var part=parts[k];
+        var sOff=k===0?startOff:text.indexOf(part);
+        if(k>0&&sOff<0)return null;
+        if(text.slice(sOff,sOff+part.length)!==part)return null;
+        segs.push({block:blk,start:sOff,end:sOff+part.length,fullText:text});
+      }
+      return segs;
+    }
+
+    function scoreContext(segs,meta){
+      var score=0;
+      var first=segs[0],last=segs[segs.length-1];
+      if(meta.pre){
+        var gotPre=first.fullText.slice(Math.max(0,first.start-meta.pre.length),first.start);
+        if(gotPre===meta.pre)score+=4;
+        else if(meta.pre.length>=4&&gotPre.endsWith(meta.pre.slice(-4)))score+=1;
+      }
+      if(meta.suf){
+        var gotSuf=last.fullText.slice(last.end,last.end+meta.suf.length);
+        if(gotSuf===meta.suf)score+=4;
+        else if(meta.suf.length>=4&&gotSuf.startsWith(meta.suf.slice(0,4)))score+=1;
+      }
+      if(meta.bh&&annotationHash(first.fullText)===meta.bh)score+=3;
+      return score;
+    }
+
     function anchor(record,id){
       var key=keyPattern.exec(id);
       if(!key||!record||typeof record.quote!=='string'||!record.quote)return null;
-      var block=blocks[Number(key[2])],start=Number(key[3]),end=start+record.quote.length;
-      if(!block)return null;
-      var spans=pieces(block);
-      var text=spans.map(function(span){return span.node.data;}).join('');
-      if(text.slice(start,end)!==record.quote)return null;
-      return {spans:spans.filter(function(span){return span.start<end&&span.end>start;}),start:start,end:end};
+      var meta=parseAnnotationMeta(record);
+      var parts=record.quote.split('\n');
+      if(meta){
+        var sec=meta.sec?main.querySelector('section[id="'+meta.sec.replace(/"/g,'\\"')+'"]'):null;
+        if(meta.sec&&!sec)return null;
+        if(sec&&sectionVersion(sec)!==Number(meta.ver||0))return {hiddenByVersion:true,sec:sec};
+        var scopeBlocks=visibleBlocks(scopeForSection(sec));
+        // 1. Exact coordinate match (supports both single-block and cross-paragraph spans).
+        if(typeof meta.sb==='number'&&typeof meta.so==='number'){
+          var exact=buildSegMatch(scopeBlocks,meta.sb,meta.so,parts);
+          if(exact){
+            var okCtx=true;
+            if(meta.pre&&exact[0].fullText.slice(Math.max(0,exact[0].start-meta.pre.length),exact[0].start)!==meta.pre)okCtx=false;
+            if(meta.suf&&exact[exact.length-1].fullText.slice(exact[exact.length-1].end,exact[exact.length-1].end+meta.suf.length)!==meta.suf)okCtx=false;
+            if(okCtx||parts.length>1)return {segments:exact,sec:sec};
+          }
+        }
+        // 2. Context-disambiguated relocation within the exact same section & version.
+        var candidates=[];
+        for(var bi=0;bi<=scopeBlocks.length-parts.length;bi++){
+          var t0=blockText(scopeBlocks[bi]);
+          var pos=t0.indexOf(parts[0]);
+          while(pos>=0){
+            var m=buildSegMatch(scopeBlocks,bi,pos,parts);
+            if(m)candidates.push({segments:m,score:scoreContext(m,meta)});
+            pos=t0.indexOf(parts[0],pos+1);
+          }
+        }
+        if(!candidates.length)return null;
+        if(candidates.length===1){
+          var only=candidates[0];
+          // If short phrase and context completely mismatched, refuse to mis-anchor.
+          if(record.quote.length<12&&(meta.pre||meta.suf)&&only.score===0)return null;
+          return {segments:only.segments,sec:sec};
+        }
+        candidates.sort(function(a,b){return b.score-a.score;});
+        if(candidates[0].score>0&&candidates[0].score>candidates[1].score){
+          return {segments:candidates[0].segments,sec:sec};
+        }
+        return null;
+      }
+      // Legacy annotation (no anno52: metadata) — preserve full readability & backward compatibility.
+      var allBlocks=visibleBlocks(main);
+      var legacyBlk=allBlocks[Number(key[2])],legacyStart=Number(key[3]);
+      if(legacyBlk){
+        var legacySec=legacyBlk.closest('section[id]');
+        if(legacySec&&sectionVersion(legacySec)>0)return {hiddenByVersion:true,sec:legacySec};
+        var legacyText=blockText(legacyBlk);
+        if(legacyText.slice(legacyStart,legacyStart+record.quote.length)===record.quote){
+          return {segments:[{block:legacyBlk,start:legacyStart,end:legacyStart+record.quote.length,fullText:legacyText}],sec:legacySec};
+        }
+      }
+      // Unique unambiguous fallback for legacy quotes when block indices shifted slightly.
+      var legacyMatches=[];
+      allBlocks.forEach(function(blk){
+        var lSec=blk.closest('section[id]');
+        if(lSec&&sectionVersion(lSec)>0)return;
+        var txt=blockText(blk);
+        var p=txt.indexOf(record.quote);
+        while(p>=0){
+          legacyMatches.push({block:blk,start:p,end:p+record.quote.length,fullText:txt,sec:lSec});
+          p=txt.indexOf(record.quote,p+1);
+        }
+      });
+      if(legacyMatches.length===1){
+        return {segments:[legacyMatches[0]],sec:legacyMatches[0].sec};
+      }
+      return null;
+    }
+
+    function renderOrphanBars(orphans){
+      main.querySelectorAll('.anno-orphan-bar').forEach(function(el){el.remove();});
+      if(!orphans.length)return;
+      var groups=new Map();
+      orphans.forEach(function(item){
+        var meta=parseAnnotationMeta(item.record);
+        var host=(meta&&meta.sec&&main.querySelector('section[id="'+meta.sec.replace(/"/g,'\\"')+'"]'))||main;
+        if(!groups.has(host))groups.set(host,[]);
+        groups.get(host).push(item);
+      });
+      groups.forEach(function(items,host){
+        var bar=document.createElement('div');
+        bar.className='anno-orphan-bar';
+        bar.setAttribute('role','region');
+        bar.setAttribute('aria-label','未定位的历史批注');
+        bar.style.cssText='margin:10px 0;padding:8px 12px;border:1px solid #e6c67c;background:#fffaf0;border-radius:8px;font-size:13px;color:#5a4107;';
+        var title=document.createElement('div');
+        title.style.cssText='font-weight:600;margin-bottom:6px;';
+        title.textContent='有 '+items.length+' 条批注因正文变动未自动高亮（仍可查看或撤回）：';
+        bar.appendChild(title);
+        items.forEach(function(item){
+          var btn=document.createElement('button');
+          btn.type='button';
+          btn.className='anno-orphan-btn';
+          btn.dataset.anno=item.id;
+          btn.style.cssText='display:inline-block;margin:2px 6px 2px 0;padding:4px 8px;border:1px solid #d9b45b;background:#fff;border-radius:6px;cursor:pointer;font-size:12px;color:#3d2b05;text-align:left;';
+          var qPreview=item.record.quote.length>36?item.record.quote.slice(0,36)+'…':item.record.quote;
+          btn.textContent='「'+qPreview+'」— '+(item.record.note||'');
+          btn.addEventListener('click',function(){open(Object.assign({id:item.id},item.record));});
+          bar.appendChild(btn);
+        });
+        host.insertBefore(bar,host.firstChild);
+      });
     }
 
     function paintMarks(){
       main.querySelectorAll('.anno-badge').forEach(function(b){b.remove();});
+      main.querySelectorAll('.anno-orphan-bar').forEach(function(el){el.remove();});
       main.querySelectorAll('mark.anno-mark').forEach(function(mark){
         var parent=mark.parentNode;
         mark.replaceWith.apply(mark,Array.from(mark.childNodes));parent.normalize();
       });
+      var orphans=[];
       Object.keys(records).forEach(function(id){
-        var bounds=anchor(records[id],id);
-        if(!bounds)return;
-        bounds.spans.forEach(function(span,i){
-          var text=span.node;
-          var start=Math.max(0,bounds.start-span.start),end=Math.min(text.length,bounds.end-span.start);
-          if(end<text.length)text.splitText(end);
-          if(start>0)text=text.splitText(start);
-          var mark=document.createElement('mark');
-          mark.className='anno-mark';mark.dataset.anno=id;
-          text.replaceWith(mark);mark.appendChild(text);
-          if(i===bounds.spans.length-1){
-            var badge=document.createElement('button');
-            badge.type='button';badge.className='anno-badge';badge.dataset.anno=id;
-            badge.textContent='批';badge.setAttribute('aria-label','查看批注：'+records[id].quote);
-            mark.after(badge);
-          }
+        var record=records[id];
+        var res=anchor(record,id);
+        if(res&&res.hiddenByVersion)return;
+        if(!res||!res.segments||!res.segments.length){
+          orphans.push({id:id,record:record});
+          return;
+        }
+        var lastMark=null;
+        res.segments.forEach(function(seg){
+          var spans=pieces(seg.block).filter(function(span){return span.start<seg.end&&span.end>seg.start;});
+          spans.forEach(function(span){
+            var text=span.node;
+            var start=Math.max(0,seg.start-span.start),end=Math.min(text.length,seg.end-span.start);
+            if(end<text.length)text.splitText(end);
+            if(start>0)text=text.splitText(start);
+            var mark=document.createElement('mark');
+            mark.className='anno-mark';mark.dataset.anno=id;
+            var meta=parseAnnotationMeta(record);
+            if(meta)mark.dataset.annoVer=String(meta.ver||0);
+            text.replaceWith(mark);mark.appendChild(text);
+            lastMark=mark;
+          });
         });
+        if(lastMark){
+          var badge=document.createElement('button');
+          badge.type='button';badge.className='anno-badge';badge.dataset.anno=id;
+          badge.textContent='批';badge.setAttribute('aria-label','查看批注：'+record.quote);
+          lastMark.after(badge);
+        }
       });
+      renderOrphanBars(orphans);
     }
 
     function restore(data){
@@ -571,7 +834,8 @@
     function open(item){
       active=item;candidate=null;pick.hidden=true;
       window.getSelection().removeAllRanges();
-      excerpt.textContent=item.quote;input.value=item.note||'';status.textContent='';
+      excerpt.textContent=item.quote;excerpt.style.maxHeight='30vh';excerpt.style.overflow='auto';
+      input.value=item.note||'';status.textContent='';
       remove.hidden=!records[item.id];
       sendButton.textContent=remove.hidden?'交':'保存修改';
       editor.showModal();
@@ -582,26 +846,57 @@
       if(request||!active)return;
       var value=input.value.trim();
       if(!clear&&!value){status.textContent='先写一句意见';input.focus();return;}
-      var now=new Date().toISOString(),id=active.id;
+      var id=active.id,existing=records[id];
+      // Prevent redundant duplicate POST when editing an unchanged saved annotation.
+      if(!clear&&existing&&existing.quote===active.quote&&existing.note===value&&(existing.choice||'')===(active.choice||'')){
+        status.textContent='内容未变化，无需重复提交';
+        editor.close();
+        return;
+      }
+      var submitKey=id+'|'+(clear?'CLEAR':'SAVE')+'|'+active.quote+'|'+value;
+      if(submitKey===lastSubmittedKey&&!clear&&existing&&existing.note===value){
+        editor.close();
+        return;
+      }
+      var now=new Date().toISOString();
       var body=clear?{page:page,id:id,clear:true}:{
         page:page,id:id,q:'划句批注',quote:active.quote,section:active.section,note:value,ts:now,sub:now
       };
+      if(!clear&&active.choice)body.choice=active.choice;
+      if(window.__planKitTestSource===true)body.test_source=true;
+      if(!clear){
+        var payloadBytes=utf8ByteLength(JSON.stringify(body));
+        if(payloadBytes>ANNO_SERVER_MAX_BYTES){
+          status.textContent='批注内容超过服务端 '+ANNO_SERVER_MAX_BYTES+' 字节限制（当前 '+payloadBytes+' 字节），本次未保存，原文和意见已保留，请缩小划选范围或精简意见后重试';
+          return;
+        }
+      }
       request=true;changed=true;sendButton.disabled=remove.disabled=close.disabled=true;
       status.textContent=clear?'正在撤回…':'正在提交…';
       Promise.resolve().then(function(){
         if(!online)throw new Error('offline');
-        return postAnswer(body).then(checkResponse);
-      }).then(function(r){return r.json();}).then(function(data){
+        return postAnswer(body).then(function(r){
+          if(r.ok)return r.json();
+          return r.json().catch(function(){return null;}).then(function(errData){
+            var msg=errData&&typeof errData.error==='string'&&errData.error?errData.error:'';
+            if(!msg&&r.status===413)msg='批注内容超过服务端 '+ANNO_SERVER_MAX_BYTES+' 字节限制，本次未保存';
+            var e=new Error(msg||('HTTP '+r.status));
+            e.userMessage=msg?(msg+'，原文和意见已保留'):'';
+            throw e;
+          });
+        });
+      }).then(function(data){
         var saved=data.answers&&data.answers[id];
         if(!data.answers||(clear?saved:!saved||saved.quote!==body.quote||saved.note!==body.note||!saved.sub)){
           throw new Error('annotation was not saved');
         }
+        lastSubmittedKey=clear?'':submitKey;
         restore(data.answers);
         editor.close();
         var badge=Array.from(main.querySelectorAll('.anno-badge')).find(function(b){return b.dataset.anno===id;});
         if(badge)badge.focus({preventScroll:true});
-      }).catch(function(){
-        status.textContent=clear?'撤回失败，请重试':'提交失败，请重试';
+      }).catch(function(err){
+        status.textContent=(err&&err.userMessage)?err.userMessage:(clear?'撤回失败，请重试':'提交失败，请重试');
       }).finally(function(){
         request=false;sendButton.disabled=remove.disabled=close.disabled=false;
       });
@@ -612,6 +907,8 @@
     pick.addEventListener('click',function(){pointerOnPick=false;if(candidate)open(records[candidate.id]?
       Object.assign({id:candidate.id},records[candidate.id]):candidate);});
     main.addEventListener('click',function(e){
+      var verBtn=e.target&&e.target.closest?e.target.closest('.sf-ver-btn'):null;
+      if(verBtn){setTimeout(paintMarks,30);return;}
       var hit=e.target.closest('.anno-mark,.anno-badge');
       if(!hit||!window.getSelection().isCollapsed)return;
       var id=hit.dataset.anno;
@@ -629,6 +926,13 @@
     remove.addEventListener('click',function(){write(true);});
     close.addEventListener('click',function(){editor.close();});
     editor.addEventListener('cancel',function(e){if(request)e.preventDefault();});
+
+    // Expose hook for version-aware plugins and self-tests.
+    window.__planKitAnnoV2={
+      version:'anno54-plan-kit-v2',
+      repaint:paintMarks,
+      restore:restore
+    };
 
     function loadCached(){
       try{restore(JSON.parse(localStorage.getItem(cacheKey)||'null'));}catch(e){}
