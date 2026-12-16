@@ -5624,7 +5624,8 @@ def _alarm_where(board_path, ack):
 
 
 def _alarm_answer_gap():
-    """读 board.py 回答对账(answer-reconcile.json):超出叫醒窗口还没送到的回答 → (条数, 线名)。读不到 ⇒ None。"""
+    """读 board.py 回答对账(answer-reconcile.json):逐条按(页,id,ts)核实 answers-shown.json 与 woken.json，
+    仅统计既未展示也未唤醒的真实超时未送达回答 → (条数, 线名)。读不到 ⇒ None。"""
     import json
     try:
         with open(BP.state("board-server", "answer-reconcile.json"), encoding="utf-8") as fh:
@@ -5633,9 +5634,49 @@ def _alarm_answer_gap():
         routes = data.get("routes") or []
     except (OSError, ValueError, AttributeError):
         return None
-    lines = [r.get("line") for r in routes if isinstance(r, dict) and r.get("line")]
-    lines = lines or _alarm_lines_of(w[1] for w in waiting if isinstance(w, (list, tuple)) and len(w) > 1)
-    return len(waiting), [x for i, x in enumerate(lines) if x not in lines[:i]]
+    if not waiting:
+        return 0, []
+
+    def _load_ver_map(filename):
+        try:
+            with open(BP.state("board-server", filename), encoding="utf-8") as fh:
+                obj = json.load(fh)
+            return obj if isinstance(obj, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    shown = _load_ver_map("answers-shown.json")
+    woken = _load_ver_map("woken.json")
+    route_by_ver = {}
+    for r in routes:
+        if isinstance(r, dict):
+            route_by_ver[(r.get("page"), r.get("id"), r.get("ts"))] = r
+
+    missing = []
+    lines = []
+    for w in waiting:
+        if not isinstance(w, (list, tuple)) or len(w) < 4:
+            missing.append(w)
+            if isinstance(w, (list, tuple)) and len(w) > 1:
+                lines.extend(_alarm_lines_of([w[1]]))
+            continue
+        page, key, ts = w[1], w[2], w[3]
+        s_page = shown.get(page)
+        w_page = woken.get(page)
+        is_shown = isinstance(s_page, dict) and ts is not None and s_page.get(key) == ts
+        is_woken = isinstance(w_page, dict) and ts is not None and w_page.get(key) == ts
+        if is_shown or is_woken:
+            continue
+        missing.append(w)
+        route = route_by_ver.get((page, key, ts))
+        line = route.get("line") if isinstance(route, dict) else None
+        if line:
+            lines.append(line)
+        else:
+            lines.extend(_alarm_lines_of([page]))
+    if not missing:
+        return 0, []
+    return len(missing), [x for i, x in enumerate(lines) if x not in lines[:i]]
 
 
 def _alarm_summary(kind, fails, err):

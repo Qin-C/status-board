@@ -531,6 +531,21 @@ def cmd_reject_stats(since=None, log_path=None, *, detail=False):
     return 0
 
 
+def _safe_print(*args, **kwargs):
+    """写盘后的终端输出若遇下游关闭管道(如 `| head -1`),静默吞掉 BrokenPipeError,避免中断后续记账/结账/清回复。"""
+    try:
+        print(*args, **kwargs)
+    except BrokenPipeError:
+        pass
+
+
+def _safe_write(stream, text):
+    try:
+        stream.write(text)
+    except BrokenPipeError:
+        pass
+
+
 class _WriteChecks:
     def __init__(self, command, args, preview=False):
         self.command = command
@@ -623,9 +638,12 @@ class _WriteChecks:
     def commit(self, receipt, src=None):
         self.written = True
         if receipt is not None:
-            print(receipt, flush=True)
+            _safe_print(receipt, flush=True)
         if src is not None:
-            _print_pending_notes(src)
+            try:
+                _print_pending_notes(src)
+            except BrokenPipeError:
+                pass
         self.show_path_messages()
         soft_keys = list(dict.fromkeys(key for key, _ in self.soft_items))
         if soft_keys:
@@ -638,7 +656,7 @@ class _WriteChecks:
                 row_id = str(getattr(self.original, "ack", None) or getattr(self.original, "row", None) or "")
                 note = _soft_remind_once(self.path, row_id, remind_items)
                 if note:
-                    print("⚠ 已写入 · 下次补:%s" % note, flush=True)
+                    _safe_print("⚠ 已写入 · 下次补:%s" % note, flush=True)
         wait_for = getattr(self.original, "wait_for", None)
         if _vague_wait_target(wait_for):
             _board_write_event(self.path, self.command, [], event="wait-for-vague",
@@ -646,9 +664,9 @@ class _WriteChecks:
                                wait_for=wait_for)
 
     def show_path_messages(self):
-        self._err().write(self.path_messages.getvalue())
+        _safe_write(self._err(), self.path_messages.getvalue())
         if self.restored:
-            print(self.restored.getvalue(), end="")
+            _safe_print(self.restored.getvalue(), end="")
 
     def repair_review(self, drop, asked, small, title, gots, answer):
         """只改有确定目标的参数。选择内容或缩写正文交给原作者。"""
@@ -20612,7 +20630,7 @@ def _touch_child(p, what="改动", *, timeout=None, on_failure=None, wake_refres
     except subprocess.TimeoutExpired:
         raise                         # wake-lines 会将超时的刷新留到下一轮
     except (OSError, subprocess.SubprocessError) as e:
-        print("  ⛔ 改动已写进板，但 touch 没跑完(退出码 3):%s" % e)
+        _safe_print("  ⛔ 改动已写进板，但 touch 没跑完(退出码 3):%s" % e)
         if on_failure is not None:
             on_failure(("%s: %s" % (type(e).__name__, e)).splitlines()[0][:120])
         return 3
@@ -20622,13 +20640,13 @@ def _touch_child(p, what="改动", *, timeout=None, on_failure=None, wake_refres
     if wake_refresh and r.returncode == _TOUCH_REFRESH_WRITTEN:
         return 0
     if not wake_refresh and r.returncode and "一模一样" in err and not re.search(r"^\s*✗", out, re.M):
-        print("  ✓ 板的内容和上次盖戳时一样(这次%s没让板变)—— 不用再 touch。" % what)
+        _safe_print("  ✓ 板的内容和上次盖戳时一样(这次%s没让板变)—— 不用再 touch。" % what)
         return 0
     # touch 的子步骤可能打印拒写尾巴，那句话只描述子步骤。
     out, err = (re.sub(r"^([ \t]*)⇒ 什么都没写。$", r"\1⇒ 这个 touch 步骤没有写入。", part, flags=re.M)
                 for part in (out, err))
-    sys.stdout.write(out)
-    sys.stdout.write(err)
+    _safe_write(sys.stdout, out)
+    _safe_write(sys.stdout, err)
     if r.returncode or wake_refresh:
         fallback = "子进程没印出原因 —— 报给状态板线"
         if wake_refresh:
@@ -20641,15 +20659,18 @@ def _touch_child(p, what="改动", *, timeout=None, on_failure=None, wake_refres
             on_failure(why[:120])
         if wake_refresh:
             return 3
-        print("  ⛔ touch 没过(子进程退出码 %d):%s\n     这次改动已写进板(退出码 3 = 已写、板上有别的错要修)。修好后再 touch 一次。"
-              % (r.returncode, why[:200]))
-    _pane_tail(p)
+        _safe_print("  ⛔ touch 没过(子进程退出码 %d):%s\n     这次改动已写进板(退出码 3 = 已写、板上有别的错要修)。修好后再 touch 一次。"
+                    % (r.returncode, why[:200]))
+    try:
+        _pane_tail(p)
+    except BrokenPipeError:
+        pass
     return 3 if r.returncode else 0
 
 
 def _touch_after_edit(p, no_touch):
     if no_touch:
-        print("  ⚠ 没盖戳(--no-touch)⇒ 记得 `board.py touch` 一次,否则面板上还是旧的。")
+        _safe_print("  ⚠ 没盖戳(--no-touch)⇒ 记得 `board.py touch` 一次,否则面板上还是旧的。")
         return 0
     return _touch_child(p)
 
@@ -21703,7 +21724,7 @@ def _answer_left_on_board(path, ack, original=None, planned=None):
         with BP.open_board_snapshot(path) as fh:
             src = fh.read()
     except (OSError, UnicodeError) as e:
-        print("  ⛔ 已写，但复核板失败，保留回答记录(退出码 3):%s" % e)
+        _safe_print("  ⛔ 已写，但复核板失败，保留回答记录(退出码 3):%s" % e)
         return True
     out = _strip_collected_card(src, ack)
     if out == src:
@@ -21712,14 +21733,14 @@ def _answer_left_on_board(path, ack, original=None, planned=None):
         # 如果盖戳完整退回旧版，同时恢复收卡时原子写入的行状态。
         out = planned
     if _strip_collected_card(out, ack) != out:
-        print("  ⛔ 已写，但卡或行标记仍在，保留回答记录(退出码 3)")
+        _safe_print("  ⛔ 已写，但卡或行标记仍在，保留回答记录(退出码 3)")
         return True
     try:
         _write_back(path, src, out, pending=False, maintenance=True)
     except (OSError, SystemExit) as e:
-        print("  ⛔ 卡或行标记仍在，保留回答记录(退出码 3)：%s" % e)
+        _safe_print("  ⛔ 卡或行标记仍在，保留回答记录(退出码 3)：%s" % e)
         return True
-    print("  ✓ 收卡复核发现残留，已清掉卡和行标记：%s" % ack)
+    _safe_print("  ✓ 收卡复核发现残留，已清掉卡和行标记：%s" % ack)
     return False
 
 
@@ -21806,12 +21827,8 @@ def _row_settlement_records(page, src, out, ack, old):
 
 
 def _answer_after_write(a, p, _answer_page, s, notes):
-    for x in notes:
-        print("  " + x)
-    # 1008:他的回答原文在板上不再有落点(以前写进那一行的现状,现在那一句由作者写)⇒ 印出来,提醒留痕。--done 时它就是那一行的结论,不用印。
-    if not a.done and not any("没链到「你交代的」里的行" in x for x in notes):
-        print("  他的回答(板上不留这句,要留痕就写进卡号或账本):%s" % re.sub(r"\s+", " ", str(a.res)).strip())
-    # 1006:他在板上点的那条回答(看板服务记的)到这里就消化完了 ⇒ 一起清掉。没有记录就跳过;清不掉只出一声,不影响上面的结果。
+    # 1216 owe51:先落账(结算记录、欠账流水、清掉已消化回复、方案题标已消化)再印终端提示,
+    # 防止调用方 `| head -1` 关闭管道触发 BrokenPipeError 导致板已写 data-owe 但欠账流水与清回复中断。
     source = _work_items(_answer_page, s).get((_answer_page, a.ack), {}).get("source")
     work_source = _work_label(source) if source else None
     snapshot = getattr(a, "_settlement_records", None)
@@ -21838,6 +21855,7 @@ def _answer_after_write(a, p, _answer_page, s, notes):
     _dr = _answers_drop(_answer_page, a.ack, work_source=work_source, expected=rec or object(),
                         biz_key=_card_biz_key, decision_key=_card_dec_key)
     deep = getattr(a, "_deep_answers", ())
+    _consumed_err = None
     if _dr is None and not deep:
         # 对话内答的卡也需要留下已收凭证，供 lint 查后来复活的旧卡。
         try:
@@ -21855,21 +21873,29 @@ def _answer_after_write(a, p, _answer_page, s, notes):
                     entry["decision_key"] = _card_dec_key
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError as e:
-            print("  ⚠ 已收卡，收卡记录没能写入：%s" % e)
-    if _dr is not None:
-        # 1020:原文整条印出来 —— 收卡时他可能刚答过、你还没看(AI平台 v1.9 报的那次就是这样丢了一段补充)
-        _dn = re.sub(r"\s*\n\s*", " ⏎ ", str(_dr.get("note") or "").strip())
-        print("  ✓ 他在板上答的那条记录已清掉;原文:选了「%s」%s(答于 %s)"
-              % (re.sub(r"\s+", " ", str(_dr.get("choice") or "")).strip() or "没选",
-                 ";补充:" + _dn if _dn else "", _ans_when(_dr.get("ts"))))
-        print("    ⇒ 核一眼你的 --res 是不是照这条办的;不是就改卡对应的行。原文另存在 %s" % _answers_consumed_file())
+            _consumed_err = e
     # 方案题留原文，只标收卡时读到的版本，避免把写板期间的新补充标为已消化。
     marked = [dict(kind="page", page=page, id=key, ts=str(rec["ts"])) for (page, key), rec in snapshot.items()
               if (page, key) != (_answer_page, a.ack) and rec and rec.get("ts") and not rec.get("copied")]
+    failed_marks = []
     if marked:
-        _, failed = _answers_mark(marked, datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
-        for msg in failed:
-            print("  ⚠ " + msg)
+        _, failed_marks = _answers_mark(marked, datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+    for x in notes:
+        _safe_print("  " + x)
+    # 1008:他的回答原文在板上不再有落点(以前写进那一行的现状,现在那一句由作者写)⇒ 印出来,提醒留痕。--done 时它就是那一行的结论,不用印。
+    if not a.done and not any("没链到「你交代的」里的行" in x for x in notes):
+        _safe_print("  他的回答(板上不留这句,要留痕就写进卡号或账本):%s" % re.sub(r"\s+", " ", str(a.res)).strip())
+    if _consumed_err is not None:
+        _safe_print("  ⚠ 已收卡，收卡记录没能写入：%s" % _consumed_err)
+    if _dr is not None:
+        # 1020:原文整条印出来 —— 收卡时他可能刚答过、你还没看(AI平台 v1.9 报的那次就是这样丢了一段补充)
+        _dn = re.sub(r"\s*\n\s*", " ⏎ ", str(_dr.get("note") or "").strip())
+        _safe_print("  ✓ 他在板上答的那条记录已清掉;原文:选了「%s」%s(答于 %s)"
+                    % (re.sub(r"\s+", " ", str(_dr.get("choice") or "")).strip() or "没选",
+                       ";补充:" + _dn if _dn else "", _ans_when(_dr.get("ts"))))
+        _safe_print("    ⇒ 核一眼你的 --res 是不是照这条办的;不是就改卡对应的行。原文另存在 %s" % _answers_consumed_file())
+    for msg in failed_marks:
+        _safe_print("  ⚠ " + msg)
 
 
 def _answer_clear_queue(a, p, src):
@@ -21878,19 +21904,22 @@ def _answer_clear_queue(a, p, src):
     _cn = re.search(r'<span class="chip id">#(\d+)</span>', _ca.group(0)) if _ca else None
     if _cn and not getattr(a, "keep_you", False):
         if _queue_drop_you(p, _cn.group(1)):
-            print("  ✓ .queue.json 里 #%s 的「要你」一并拿掉(他已在这张卡上答过;还要他再定 ⇒ 加回 you,或下次用 --keep-you)" % _cn.group(1))
+            _safe_print("  ✓ .queue.json 里 #%s 的「要你」一并拿掉(他已在这张卡上答过;还要他再定 ⇒ 加回 you,或下次用 --keep-you)" % _cn.group(1))
 
 
 def _answer_finish_hints(a, p, notes):
     # 1007 F:这张卡没挂行(`ask --row` 挂的、按卡号找到行的都不算;--no-row 是作者明说不动行)⇒ 提示一句,印在最后免得被 touch 的输出淹掉
     if any("没链到「你交代的」里的行" in x for x in notes):
         for _l in _answer_rows_hint(p, _read_board_path(p)):
-            print(_l)
+            _safe_print(_l)
     if not a.done:                                   # 1008 D:只提示,不改退出码
         for _l in _answer_later_hint(a.res, p):
-            print(_l)
+            _safe_print(_l)
     if a.done:
-        _dir_stale_tail(p)                           # 1021:大方向久没核、下面又做完一件 ⇒ 排在最后提醒(见 _dir_stale)
+        try:
+            _dir_stale_tail(p)                           # 1021:大方向久没核、下面又做完一件 ⇒ 排在最后提醒(见 _dir_stale)
+        except BrokenPipeError:
+            pass
 
 
 # ── 1021(负责人经 示例项目-CI/AI Review v6.9 转):线合并 / 改名 / 结束后,板怎么退场 ─────────
@@ -29900,18 +29929,21 @@ def cmd_row(a):
         _write_back(p, s, out, pending=False, cards=cards,
                     validate=_replacement_validator(p, replaces, replacement))
     if wait_note and wait_note != "none":
-        print("--not-waiting 只更新原行。要单独追另一件事，可用 row --new。")
+        _safe_print("--not-waiting 只更新原行。要单独追另一件事，可用 row --new。")
     elif wait_note and not wait_confirmation:
-        print("这次不需要 --not-waiting,已忽略")
+        _safe_print("这次不需要 --not-waiting,已忽略")
     checks.commit(None if cards and not a.no_touch else receipt, out)
     history_rc = _finish_replacement(p, s, replaces, replacement, next(iter(cards)), a.ack) if replacement else 0
-    if asked_write_hint and not checks.preview:
-        _asked_print_hint(p, a.ack)
     _answer_settle(os.path.basename(p), settlement,
                    dict(command="row", row=a.ack, result=getattr(a, "sum", None) or a.say, covered_by=_cov))
     _owe_append(_owe_ev)
+    if asked_write_hint and not checks.preview:
+        try:
+            _asked_print_hint(p, a.ack)
+        except BrokenPipeError:
+            pass
     for _ow in _owe_say:
-        print("  " + _ow)
+        _safe_print("  " + _ow)
     if _self_close:
         _board_write_event(p, "row", [], event="selfclose", row=a.ack, tested=_sc_tested, summary=_sc_sum)
     if _review and _drop is None and not _small:
