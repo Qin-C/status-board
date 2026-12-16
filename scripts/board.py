@@ -12094,6 +12094,33 @@ def _owe_fold(events):
             continue
         elif ev == "deliver" and cur.get("open"):
             cur["delivered_at"] = e.get("at")
+            if e.get("delivery_row"):
+                cur["delivery_row"] = e.get("delivery_row")
+            if e.get("delivery_card"):
+                cur["delivery_card"] = e.get("delivery_card")
+        elif ev == "bind" and cur.get("open"):
+            to_row = e.get("row")
+            to_key = e.get("to_key") or (_owe_key(cur.get("board"), to_row, None) if to_row else None)
+            if not to_row or not to_key or to_key == k:
+                continue
+            existing_target = st.get(to_key)
+            if existing_target and existing_target.get("open"):
+                continue
+            moved = st.pop(k)
+            moved["key"] = to_key
+            moved["row"] = to_row
+            moved["display"] = False
+            moved["bound_from"] = k
+            moved["bound_at"] = e.get("at")
+            if e.get("evidence"):
+                moved["bound_evidence"] = e.get("evidence")
+            if "row_work_source" in e:
+                moved["row_work_source"] = e.get("row_work_source")
+            if e.get("source_diff_confirmed"):
+                moved["source_diff_confirmed"] = True
+            for it in (moved.get("items") or []):
+                it["display"] = False
+            st[to_key] = moved
         elif ev == "unmove" and cur.get("open") and e.get("moved_back"):
             mb = e.get("moved_back")
             cur["items"] = [it for it in (cur.get("items") or []) if it.get("moved_from") != mb]
@@ -12152,7 +12179,7 @@ def _owe_open_rows(board, events=None):
 #   否过什么、为什么:⛔ 移交时自动把账跨板转到接手板 —— 欠的是原线答应他的新稿,换线交要他知道,不由机器悄悄改主人;
 #     ⛔ retire --force 越过欠账 —— --force 是「没做完的行我确定不要了」,欠他的新稿只有他能说不要;
 #     ⛔ 只看流水或只看行上 data-owe 之一 —— 两边任一开着都算欠(流水读不出时照行上的挡,与收行同口径)。
-_OWE_FOLD_ONLY = ("open", "opened_at", "delivered_at", "closed_at", "n", "reopened", "last_at", "why", "items", "settled_items")
+_OWE_FOLD_ONLY = ("open", "opened_at", "delivered_at", "closed_at", "n", "reopened", "last_at", "why", "items", "settled_items", "bound_from", "bound_at", "bound_evidence", "row_work_source", "source_diff_confirmed", "delivery_row", "delivery_card")
 OWE_REFUSE_HINT = "先把新稿挂回这一行等他点通过,或让他在卡上点「不要了」(row --drop 挂卡)"
 
 
@@ -12691,9 +12718,18 @@ def _owe_settle_card_check(board_path, card_ack, evidence, answer_ts):
     key = _owe_key(board_name, None, card)
     cur = st.get(key)
     if cur is None:
-        row_hit = next((o for o in st.values() if o.get("board") == board_name and o.get("card") == card and o.get("row")), None)
+        row_hit = next(
+            (o for o in st.values()
+             if o.get("board") == board_name and o.get("row")
+             and (o.get("bound_from") == key or o.get("card") == card
+                  or any(it.get("card") == card for it in (o.get("items") or ())))),
+            None,
+        )
         if row_hit:
             return False, "has_row", "卡 %s 的欠账已绑定行 %s（有行），请走 row --review 挂回该行" % (card, row_hit.get("row")), None
+        bind_hit = next((e for e in reversed(events) if e.get("ev") == "bind" and e.get("key") == key), None)
+        if bind_hit:
+            return False, "has_row", "卡 %s 的欠账已绑定行 %s（有行），不能用 --settle-card" % (card, bind_hit.get("row")), None
         other_hit = next((o for o in st.values() if o.get("card") == card and o.get("board") != board_name), None)
         if other_hit:
             return False, "wrong_board", "卡 %s 的欠账在板 %s 上，不在本板 %s（错误板）" % (card, other_hit.get("board"), board_name), None
@@ -12774,8 +12810,226 @@ def _owe_settle_card(board_path, card_ack, evidence, answer_ts, *, apply=False, 
     return 0
 
 
-def cmd_owe(as_json=False, daily=False, settle_card=None, board=None, evidence=None, answer_ts=None, apply=False):
-    """只读:列开着的欠账和今天的数。--daily ⇒ 出日报并核对两边；--settle-card ⇒ 显式结掉无行补充欠账（默认演练）。"""
+def _owe_bind_card_check(board_path, card_ack, row_ack, evidence, answer_ts, *, confirm_source_diff=False):
+    """--bind-card 只读校验：限同板 open、row=null、kind=补充、单一版本精确 answer_ts 与卡号，
+    目标须为本板唯一真实未完行且无其他欠账；要求 data-work-source=本板#原卡，或不同来源时显式确认。
+    兼容原键已记 deliver（须携带一致的 delivery_row/delivery_card 且验收卡真实在挂）；未交稿绝不自动记 deliver，不改板。"""
+    card = str(card_ack or "").strip()
+    if not re.fullmatch(r"ask-[0-9a-f]{8}", card):
+        return False, "invalid", "--bind-card 须给严格格式的卡号（ask-8位小写十六进制，如 ask-1234abcd）", None
+    row = str(row_ack or "").strip()
+    if not row or not _ACK_OK_RE.fullmatch(row):
+        return False, "invalid", "--row 须给精确行号（不能用关键词或空值）", None
+    ev_prob = _owe_evidence_problem(evidence)
+    if ev_prob:
+        return False, "invalid", ev_prob, None
+    ev_clean = re.sub(r"\s+", " ", str(evidence)).strip()
+    arg_epoch = _ans_ts_epoch(answer_ts)
+    if arg_epoch is None:
+        return False, "invalid", "--answer-ts 不是有效的时间格式", None
+    p = assert_canonical(board_path)
+    board_name = os.path.basename(p)
+    src = _read_board_path(p)
+    log_path = Path(_owe_file())
+    if log_path.exists():
+        try:
+            with open(log_path, encoding="utf-8"):
+                pass
+        except OSError as e:
+            return False, "io_error", "读取欠账流水失败: %s" % e, None
+    events = _owe_events()
+    st = _owe_fold(events)
+    old_key = _owe_key(board_name, None, card)
+    new_key = _owe_key(board_name, row, None)
+    cur = st.get(old_key)
+    if cur is None:
+        bind_ev = next((e for e in reversed(events) if e.get("ev") == "bind" and e.get("key") == old_key), None)
+        if bind_ev:
+            b_ts = bind_ev.get("answer_ts")
+            b_ep = _ans_ts_epoch(b_ts)
+            if b_ep is None or arg_epoch != b_ep:
+                return False, "stale_ts", "--answer-ts (%s) 与已绑定欠账原补充时间 (%s) 不一致" % (answer_ts, b_ts), None
+            if bind_ev.get("row") == row:
+                return True, "already_bound", "卡 %s 的欠账已绑定到行 %s，不重复写" % (card, row), dict(
+                    key=old_key, to_key=new_key, board=board_name, card=card, row=row,
+                    answer_ts=b_ts, bound_at=bind_ev.get("at"))
+            return False, "already_bound_other", "卡 %s 的欠账已绑定到行 %s，不能再绑定到行 %s" % (
+                card, bind_ev.get("row"), row), None
+        row_hit = next(
+            (o for o in st.values() if o.get("board") == board_name and o.get("card") == card and o.get("row")),
+            None,
+        )
+        if row_hit:
+            return False, "has_row", "卡 %s 的欠账已有行 %s，无需绑定" % (card, row_hit.get("row")), None
+        other_hit = next((o for o in st.values() if o.get("card") == card and o.get("board") != board_name), None)
+        if other_hit is None:
+            other_hit = next((e for e in reversed(events) if e.get("card") == card and e.get("board") != board_name), None)
+        if other_hit:
+            return False, "wrong_board", "卡 %s 的欠账在板 %s 上，不在本板 %s（跨板拒绝）" % (
+                card, other_hit.get("board"), board_name), None
+        return False, "not_found", "本板 %s 的欠账流水里找不到卡 %s" % (board_name, card), None
+    if cur.get("board") != board_name:
+        return False, "wrong_board", "卡 %s 的欠账在板 %s 上，不在本板 %s（跨板拒绝）" % (
+            card, cur.get("board"), board_name), None
+    if not cur.get("open"):
+        return False, "not_open", "卡 %s 的欠账已了结（%s），不能绑定" % (card, cur.get("why") or "已关"), None
+    if cur.get("row") is not None:
+        return False, "has_row", "该欠账已有行 %s，不能再用 --bind-card" % cur.get("row"), None
+    if cur.get("kind") != "补充":
+        return False, "wrong_kind", "只允许 kind=补充 绑定，当前类型为「%s」" % (cur.get("kind") or "?"), None
+    items = cur.get("items") or []
+    if len(items) > 1:
+        return False, "multi_version", "卡 %s 存在多笔/多版本补充（%d 项），不能直接绑定" % (card, len(items)), None
+    if cur.get("card") != card or (items and items[0].get("card") != card):
+        return False, "wrong_card", "流水卡号与 --bind-card (%s) 不一致" % card, None
+    open_ts_set = {
+        _ans_ts_epoch(e.get("answer_ts") or e.get("at"))
+        for e in events if e.get("ev") == "open" and e.get("key") == old_key
+    }
+    if len(open_ts_set) > 1:
+        return False, "multi_version", "卡 %s 在流水中存在多个版本补充，不能直接绑定" % card, None
+    for x in _owe_consumed_for_card(board_name, card):
+        rec = x.get("rec") if isinstance(x.get("rec"), dict) else {}
+        ts_e = _ans_ts_epoch(rec.get("ts"))
+        if ts_e is not None and ts_e > arg_epoch:
+            return False, "stale_ts", "--answer-ts 早于该卡最新已收回答时间，属陈旧时间", None
+    cur_ts = cur.get("answer_ts") or cur.get("opened_at")
+    cur_epoch = _ans_ts_epoch(cur_ts)
+    if cur_epoch is None or arg_epoch != cur_epoch:
+        return False, "stale_ts", "--answer-ts (%s) 与流水原补充时间 (%s) 不一致" % (answer_ts, cur_ts), None
+    try:
+        r_start, r_body, r_end = _row_span(src, row)
+    except ValueError as e:
+        msg = str(e)
+        code = "row_not_unique" if "行都是" in msg else "row_not_found"
+        return False, code, msg, None
+    row_tag = src[r_start:r_body]
+    facts = _row_facts(row_tag, src[r_body:r_end])
+    if not facts.get("open"):
+        return False, "row_not_open", "目标行 %s 不是未完行（当前状态：%s），不能绑定" % (
+            row, _card_attr(row_tag, "data-status") or "?"), None
+    target_cur = st.get(new_key)
+    if target_cur and target_cur.get("open"):
+        return False, "row_conflict", "目标行 %s 已有其他开着的欠账（卡 %s），拒绝绑定" % (
+            row, target_cur.get("card") or "?"), None
+    if 'data-owe="' in row_tag:
+        return False, "row_conflict", "目标行 %s 板上已有 data-owe 欠账标记，拒绝绑定" % row, None
+    raw_work_source = _card_attr(row_tag, _WORK_SOURCE_ATTR)
+    expected_source = "%s#%s" % (board_name, card)
+    exact_source_match = (raw_work_source == expected_source)
+    if not exact_source_match and not confirm_source_diff:
+        return False, "source_mismatch", (
+            "目标行 %s 的 %s 为 %s，与期望的 %s 不一致；如经负责人复核确属同一件，"
+            "请显式加 --confirm-source-diff 并在 --evidence 中写明复核依据"
+        ) % (row, _WORK_SOURCE_ATTR, raw_work_source or "(空)", expected_source), None
+    if cur.get("delivered_at"):
+        d_row = cur.get("delivery_row")
+        d_card = cur.get("delivery_card")
+        if not d_row or d_row != row:
+            return False, "delivery_mismatch", "原欠账已记 deliver 的 delivery_row (%s) 与目标 --row (%s) 不一致" % (
+                d_row or "(空)", row), None
+        if not d_card or not _owe_card_live_on_board(src, d_card):
+            return False, "delivery_card_missing", "原欠账 deliver 记载的验收卡 %s 未在板上挂着" % (d_card or "(空)"), None
+        if d_card not in _row_linked_cards(src, row):
+            return False, "delivery_card_unlinked", "原欠账 deliver 记载的验收卡 %s 未链到目标行 %s" % (d_card, row), None
+    entry = dict(
+        ev="bind",
+        key=old_key,
+        to_key=new_key,
+        board=board_name,
+        card=card,
+        row=row,
+        at=_owe_iso(time.time()),
+        answer_ts=cur_ts,
+        evidence=ev_clean,
+        src="bind-card",
+        display=False,
+        row_work_source=raw_work_source,
+        source_diff_confirmed=bool(not exact_source_match and confirm_source_diff),
+    )
+    if cur.get("delivered_at"):
+        entry["delivery_row"] = cur.get("delivery_row")
+        entry["delivery_card"] = cur.get("delivery_card")
+    return True, "ready", "核验通过，可追加 bind 绑定到行 %s" % row, entry
+
+
+def _owe_bind_card(board_path, card_ack, row_ack, evidence, answer_ts, *, confirm_source_diff=False, apply=False, as_json=False):
+    """把无行补充欠账显式绑定到本板唯一未完行：默认演练（不写盘）；--apply 时加锁复核并追加单笔 bind，不动板。"""
+    ok, status, msg, payload = _owe_bind_card_check(
+        board_path, card_ack, row_ack, evidence, answer_ts, confirm_source_diff=confirm_source_diff)
+    if not ok:
+        if as_json:
+            print(json.dumps(dict(ok=False, status=status, error=msg, applied=False, appended=False), ensure_ascii=False))
+        else:
+            sys.stderr.write("⛔ %s\n" % msg)
+        return 1
+    if status == "already_bound":
+        if as_json:
+            print(json.dumps(dict(ok=True, status=status, message=msg, applied=False, appended=False, info=payload), ensure_ascii=False))
+        else:
+            print("✓ %s" % msg)
+        return 0
+    if not apply:
+        if as_json:
+            print(json.dumps(dict(ok=True, status="dry_run", message=msg, applied=False, appended=False, entry=payload), ensure_ascii=False))
+        else:
+            print("演练通过（未写流水，加 --apply 才追加）: %s -> %s · 原补充时间 %s · 证据: %s"
+                  % (payload["key"], payload["to_key"], payload["answer_ts"], payload["evidence"]))
+        return 0
+    log_path = Path(_owe_file())
+    lock_path = log_path.with_name("owe-ledger.lock")
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lk:
+            BP.lock_fd(lk.fileno())
+            ok2, status2, msg2, payload2 = _owe_bind_card_check(
+                board_path, card_ack, row_ack, evidence, answer_ts, confirm_source_diff=confirm_source_diff)
+            if not ok2:
+                if as_json:
+                    print(json.dumps(dict(ok=False, status=status2, error=msg2, applied=False, appended=False), ensure_ascii=False))
+                else:
+                    sys.stderr.write("⛔ %s\n" % msg2)
+                return 1
+            if status2 == "already_bound":
+                if as_json:
+                    print(json.dumps(dict(ok=True, status=status2, message=msg2, applied=False, appended=False, info=payload2), ensure_ascii=False))
+                else:
+                    print("✓ %s" % msg2)
+                return 0
+            with log_path.open("ab", buffering=0) as stream:
+                stream.write((json.dumps(payload2, ensure_ascii=False) + "\n").encode("utf-8"))
+    except OSError as e:
+        err = "写入欠账流水失败: %s" % e
+        if as_json:
+            print(json.dumps(dict(ok=False, status="write_error", error=err, applied=False, appended=False), ensure_ascii=False))
+        else:
+            sys.stderr.write("⛔ %s\n" % err)
+        return 1
+    if as_json:
+        print(json.dumps(dict(ok=True, status="bound", message="已追加 bind 绑定到行 %s" % payload2["row"],
+                              applied=True, appended=True, entry=payload2), ensure_ascii=False))
+    else:
+        print("✓ 已追加 bind 绑定（不动板）: %s -> %s · 原补充时间 %s"
+              % (payload2["key"], payload2["to_key"], payload2["answer_ts"]))
+    return 0
+
+
+def cmd_owe(as_json=False, daily=False, settle_card=None, board=None, evidence=None, answer_ts=None, apply=False,
+            bind_card=None, row=None, confirm_source_diff=False):
+    """只读:列开着的欠账和今天的数。--daily ⇒ 出日报并核对两边；--settle-card ⇒ 显式结掉无行补充欠账；--bind-card ⇒ 把无行补充欠账绑定到本板未完行。"""
+    if settle_card is not None and bind_card is not None:
+        sys.stderr.write("⛔ --settle-card 与 --bind-card 不能同用\n")
+        return 2
+    bind_opts = any(x is not None for x in (bind_card, row)) or bool(confirm_source_diff)
+    if bind_opts:
+        if daily or settle_card is not None:
+            sys.stderr.write("⛔ --bind-card 不能与 --daily 或 --settle-card 同用\n")
+            return 2
+        if bind_card is None or board is None or row is None or evidence is None or answer_ts is None:
+            sys.stderr.write("⛔ 使用 --bind-card 时必须同时提供 --board、--row、--evidence 和 --answer-ts\n")
+            return 2
+        return _owe_bind_card(board, bind_card, row, evidence, answer_ts,
+                              confirm_source_diff=confirm_source_diff, apply=apply, as_json=as_json)
     settle_opts = any(x is not None for x in (settle_card, board, evidence, answer_ts)) or bool(apply)
     if settle_opts:
         if daily:
@@ -17931,28 +18185,74 @@ _WAIT_DAY_RE = re.compile(r"^(\s*日子\s*[:：]\s*)(\d{1,2})-(\d{1,2})")
 #   宽限 30 分钟理由: 给定时任务 / 外部回调留出首跑与读结果的窗口,避免 00:02 或刚到点就误报叫醒/标过期;
 #   没认出钟点(如「日子:12-12 攒满一周」)保持原来按日期到点行为。
 WAIT_CLOCK_GRACE_MIN = 30
-_WAIT_DATE_CLOCK_RE = re.compile(
-    r"^\s*日子\s*[:：]\s*(?:(?P<m>\d{1,2})-(?P<d>\d{1,2})\s+)?(?P<H>\d{1,2})[:：](?P<M>\d{2})(?!\d)"
+_WAIT_DATE_CLOCK_ITEM = (
+    r"(?:(?P<m>\d{1,2})-(?P<d>\d{1,2})(?!\d)[^\S\r\n]+"
+    r"|(?P<cm>\d{1,2})[^\S\r\n]*月[^\S\r\n]*(?P<cd>\d{1,2})[^\S\r\n]*[日号][^\S\r\n]*)?"
+    r"(?<![\d.])(?:"
+    r"(?P<H>\d{1,2})[:：](?P<M>\d{2})(?!\d)"
+    r"|(?P<cH>\d{1,2})[^\S\r\n]*点(?:[^\S\r\n]*(?P<cM>\d+)[^\S\r\n]*分|[^\S\r\n]*(?P<cHalf>半)(?!小时)|[^\S\r\n]*整)?"
+    r")"
+)
+_WAIT_DATE_CLOCK_RE = re.compile(r"^\s*日子[^\S\r\n]*[:：][^\S\r\n]*" + _WAIT_DATE_CLOCK_ITEM)
+_WAIT_DATE_CLOCK_CONT_RE = re.compile(
+    r"(?:[^\S\r\n]*[,，][^\S\r\n]*"
+    r"|[^、，,。；;!?！？()（）\[\]【】\r\n]{0,16}?(?:[^\S\r\n]*[、/+][^\S\r\n]*(?:(?:和|及|与)[^\S\r\n]*)?|[^\S\r\n]*(?:和|及|与)[^\S\r\n]*))"
+    + _WAIT_DATE_CLOCK_ITEM
 )
 
 
+def _wait_date_clock_parse_item(m, default_day, ref_day):
+    if m.group("H") is not None:
+        hour, minute = int(m.group("H")), int(m.group("M"))
+    else:
+        hour = int(m.group("cH"))
+        if m.group("cM") is not None:
+            cm_str = m.group("cM")
+            if len(cm_str) > 2:
+                return None
+            minute = int(cm_str)
+        elif m.group("cHalf") is not None:
+            minute = 30
+        else:
+            minute = 0
+    if hour > 23 or minute > 59:
+        return None
+    mm = m.group("m") or m.group("cm")
+    dd = m.group("d") or m.group("cd")
+    if mm and dd:
+        day = _md_to_date(mm, dd, ref_day, "near")
+        if day is None:
+            return None
+    else:
+        day = default_day
+    return datetime.datetime(day.year, day.month, day.day, hour, minute)
+
+
 def _wait_date_clock_dt(f, today=None):
-    """从「日子:MM-DD HH:MM …」或「日子:HH:MM …」提取目标时刻(naive datetime);认不出钟点 ⇒ None。纯函数。"""
+    """从「日子:MM-DD HH:MM …」「日子:M月D日 H点/H:MM …」或并列多钟点提取最晚目标时刻(naive datetime);认不出或非法 ⇒ None。纯函数。"""
     wf = _html_unescape_attr((f or {}).get("wait_for") or "").strip()
     m = _WAIT_DATE_CLOCK_RE.match(wf)
     if not m:
         return None
-    hour, minute = int(m.group("H")), int(m.group("M"))
-    if hour > 23 or minute > 59:
-        return None
     ref_day = today or (f or {}).get("eta") or datetime.date.today()
-    if m.group("m") and m.group("d"):
-        day = _md_to_date(m.group("m"), m.group("d"), ref_day, "near")
-        if day is None:
+    default_day = (f or {}).get("eta") or ref_day
+    best_dt = _wait_date_clock_parse_item(m, default_day, ref_day)
+    if best_dt is None:
+        return None
+    cur_day = best_dt.date()
+    pos = m.end()
+    while pos < len(wf):
+        cm = _WAIT_DATE_CLOCK_CONT_RE.match(wf, pos)
+        if not cm:
+            break
+        cur_dt = _wait_date_clock_parse_item(cm, cur_day, ref_day)
+        if cur_dt is None:
             return None
-    else:
-        day = (f or {}).get("eta") or ref_day
-    return datetime.datetime(day.year, day.month, day.day, hour, minute)
+        cur_day = cur_dt.date()
+        if cur_dt > best_dt:
+            best_dt = cur_dt
+        pos = cm.end()
+    return best_dt
 
 
 def _wait_date_due(f, today, now=None):
@@ -57759,10 +58059,14 @@ def _board_parser(parser_class=argparse.ArgumentParser):
     p_owe.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
     p_owe.add_argument("--daily", action="store_true", help="出一次欠账日报并核对板和账")
     p_owe.add_argument("--settle-card", dest="settle_card", default=None, help="要结账的卡号（严格 ask-8位小写十六进制，如 ask-1234abcd）")
-    p_owe.add_argument("--board", default=None, help="配合 --settle-card：目标板文件路径（限本板）")
-    p_owe.add_argument("--evidence", default=None, help="配合 --settle-card：可追溯的执行记录")
-    p_owe.add_argument("--answer-ts", dest="answer_ts", default=None, help="配合 --settle-card：流水里的原补充时间")
-    p_owe.add_argument("--apply", action="store_true", help="配合 --settle-card：实际追加 close 到流水（默认仅演练）")
+    p_owe.add_argument("--bind-card", dest="bind_card", default=None, help="要绑定到未完行的无行补充卡号（严格 ask-8位小写十六进制，如 ask-1234abcd）")
+    p_owe.add_argument("--row", default=None, help="配合 --bind-card：本板唯一真实未完行号")
+    p_owe.add_argument("--board", default=None, help="配合 --settle-card / --bind-card：目标板文件路径（限本板）")
+    p_owe.add_argument("--evidence", default=None, help="配合 --settle-card / --bind-card：可追溯的执行/复核记录")
+    p_owe.add_argument("--answer-ts", dest="answer_ts", default=None, help="配合 --settle-card / --bind-card：流水里的原补充时间")
+    p_owe.add_argument("--confirm-source-diff", dest="confirm_source_diff", action="store_true",
+                       help="配合 --bind-card：当目标行 data-work-source 与本板#原卡不一致时，负责人显式确认仍绑定（保留原来源）")
+    p_owe.add_argument("--apply", action="store_true", help="配合 --settle-card / --bind-card：实际追加流水（默认仅演练）")
     p_answers = sub.add_parser(
         "answers", help="⭐ 他在板上 / 方案页上直接点的回答里,还没消化的(普通查询登记已看，--mark 标已消化)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -58224,7 +58528,7 @@ def main():
         return cmd_batch(a, ap)
 
     if a.cmd == "owe":
-        sys.exit(cmd_owe(a.json, a.daily, a.settle_card, a.board, a.evidence, a.answer_ts, a.apply))
+        sys.exit(cmd_owe(a.json, a.daily, a.settle_card, a.board, a.evidence, a.answer_ts, a.apply, a.bind_card, a.row, a.confirm_source_diff))
     if a.cmd == "answers":
         return cmd_answers(a)
 
